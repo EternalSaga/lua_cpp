@@ -94,7 +94,7 @@ lua.cli    解释器主程序
 | **M0** | 骨架：工具链验证、模块骨架、宪法/ADR 落地 | `./build.sh` 绿 + 冒烟（modules/coroutine/expected/ranges/concepts 全过） | 本次 ✅ |
 | **M1** | 对象模型 + 分配器 + **GC 照抄**（增量+分代+ephemeron）+ 根句柄架构 | GC 单测：step/pause/原子阶段/弱表收敛；分配失败注入（ltests 移植） | 3 周 ✅ |
 | **M2** | **差分 fuzz harness 先行**（第一周，链接参考 liblua 对拍，双方固定 seed）+ TString（interning/短串/长串，**hash 逐位照抄**——pairs/#t 可观测，ADR-0009 判据修正）+ 浮点 I/O（**算法移植 ✅**，引擎暂 snprintf/strtod，dragon4+fast_float 延 M7 且须过同一 floatdiff）+ UTable（0-based 混合哈希，rehash 边界规则重推；lstrlib 位置站点按 ADR-0009 纪律改造） | 差分 fuzz：同语义 1-based 脚本 vs 0-based 脚本结果一致；浮点 I/O 位相同 fuzz 通过 ✅；**pairs 顺序对拍（固定 seed）+ string 位置专项 fuzz 绿**（均 ✅，匹配器站点随 M6 复用同一对换算器） | 2 周 ✅ |
-| **M3** | 词法 + 语法 → AST（RAII 展示区，`std::expected` 报错）——**M3a 词法 ✅**（lexdiff 16024 例 + lex_tests 27/27，ADR-0010 定案） | 官方全部语法用例 parse 通过（`luac -p` 差分） | 2 周 |
+| **M3** | 词法 + 语法 → AST（RAII 展示区，`std::expected` 报错）——**M3a 词法 ✅ + M3b 解析器 ✅**（lexdiff 16024 例 + parsediff 16882 例零白名单；lex_tests 27/27、parse_tests 45/45；ADR-0010 定案） | 官方全部语法用例 parse 通过（`luac -p` 差分）✅ **达成**（34 官方文件 + 全部错误用例逐字节一致） | 2 周 ✅ |
 | **M4** | codegen + 字节码格式 + loader/dumper | `luacpp -l` 输出可读；自举编译 M6 所需脚本 | 2 周 |
 | **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧/`__close` 中 yield 全部正确 | 4 周 |
 | **M6** | 标准库：base/string/utf8/table/math → io/os → debug/coroutine | 各库单测 | 3 周 |
@@ -243,8 +243,27 @@ lua.cli    解释器主程序
 > lua.org tarball sha256 钉死）——16024 例零差异，负对照三突变秒抓。
 > 前端架构定案入 ADR-0010（arena+平凡析构节点、AST 零字节码概念、
 > goto 验证 pass 的错误时序对齐、Span+行表、标准合规 TRY 宏）。
-> **M3b 待做**：arena、Stmt/Expr 节点、lparser 0-based 改造（`global`
-> 语句/前导括号/多返回值上下文）、AstPrinter、`luac -p` 差分第六张网。
+> **M3b 进度：解析器 ✅ + parsediff 16882 例全绿零白名单 ⇒ M3 收官。**
+> `lua.ast`（分块 bump arena + 平凡析构节点 + arena Vec + sexp Printer）与
+> `lua.parse`（lparser.c 全产生式 + 解析期语义全套：const/close 属性与
+> 只读检查、goto/label 块级解析（closegoto/solvegotos/undefgoto/
+> jumpscopeerror 逐点照抄）、checkrepeated、global 严格模式三态扫描
+> （preambular/-1/-2）、"_ENV is global"、命名 vararg、MAXVARS、C 栈
+> 深度）。**M3 退出标准达成**：官方 34 文件双侧 parse 一致通过 + 全部
+> 错误用例消息逐字节一致（行 0-based 映射）。
+> 移植中钉死的可观测细节：① **luaK_semerror 双通道**（lcode.c:43）——
+> 语义错误**无 near 且行号回退 lastline**，与语法错误分通道；② label 块尾
+> `last`-optimization（`::l::` 是块内最后语句时局部视为已出 scope——
+> `do goto l local y=1 ::l:: end` 合法而补一句 `x=2` 就报跳进 scope）；
+> ③ leaveblock 内部次序（逻辑收缩→brkn 标号→solvegotos（读"已移除但
+> 物理仍在"的 actvar 条目）→undefgoto→物理收缩）；④ `goto break` 写不
+> 出来（break 保留字；brkn 机制纯内部）；⑤ C 栈边界双侧同点（198 过
+> 199 挂，ccalls_base_=0 恰好吻合，边界扫描语料钉死）。
+> 自抓 bug 三枚：Arena::alloc grow 后未重算 base（堆腐蚀，asan 秒抓）；
+> str_checkname 返回被 advance 覆写的 token 视图（悬垂）；类内声明+定义
+> 双份（两编译器均拒——ill-formed，记忆修正）。
+> 负对照三突变（last-optimization 关闭/严格模式失效/C 栈基线偏移）全部
+> 秒抓。parse_tests 45/45（sexp 快照 + 全部语义错误消息钉死）。
 
 ## 5. 测试策略
 

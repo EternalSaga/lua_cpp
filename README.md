@@ -28,6 +28,10 @@ ltests 校验器压测；`str_tests` 10/10、`num_tests` 20/20。
 M5 spike ✅ — 宪法 3/4/5 共存，12/12。
 M3a（词法器：llex.c 忠实移植 + 行号 0-based + 第五张网 lexdiff——参考端
 直接驱动 liblua 内部 luaX_next，16024 例含官方套件 34 文件零差异）✅ —
-`lex_tests` 27/27。前端架构定案见 ADR-0010。
-下一步：M3b（arena + AST + lparser 0-based 改造 + `luac -p` 差分）。
+`lex_tests` 27/27。
+M3b（解析器：lparser.c→AST——arena + 平凡析构节点 + 全部解析期语义
+检查；第六张网 parsediff 16882 例零白名单，官方套件全过）✅ —
+`parse_tests` 45/45。**M3 退出标准达成。** 前端架构定案见 ADR-0010。
+下一步：M4（codegen + 字节码格式 + loader/dumper——AST 吃进 M2 的
+Table/TString/GC 机器）。
 参考实现在 `../lua-5.5.1`；官方测试套件 `tools/fetch_tests.sh`。

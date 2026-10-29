@@ -1,6 +1,6 @@
 # ADR-0010: 编译器前端（M3）——内存模型、AST 纯度、错误通道、差分策略
 
-- 状态：已接受（M3a 词法部分已落地；arena/解析器部分 M3b 落地）
+- 状态：已接受（M3a 词法 + M3b arena/解析器均已落地）
 - 相关：宪法 4（错误双通道）、ADR-0009（可观测性判据）、DIALECT.md（0-based）
 
 ## 背景
@@ -78,3 +78,30 @@ lua_cpp 要造 AST（M4 codegen、诊断、未来工具链都需要），前端�
   节点层，但接口层（parse 入口 + AstPrinter + 差分）不动。
 - lexdiff 是永久回归网：M3b 的解析器直接吃 lua.lex，词法回归随时可查。
 - 负对照已做：行号基准/global 保留字/\x 转义三处突变均被 lexdiff 秒抓。
+
+## M3b 落地时钉死的可观测细节（对拍验证）
+
+1. **luaK_semerror 双通道**（lcode.c:43）：语义错误 `ls->t.token = 0`
+   （**无 near**）且 `linenumber = lastline`（**行号回退到最后消费的
+   token**）——与 luaX_syntaxerror（near + 当前行）是两个通道，测试
+   期望值曾因此连错。语义错误族：not declared / attempt to assign /
+   jumps into scope / no visible label / already defined on line /
+   unknown attribute / multiple to-be-closed / global-tbc / _ENV-is-
+   global。语法错误族：expected 族 / unexpected symbol / syntax error /
+   break outside loop / cannot use '...' / errorlimit。
+2. **label 块尾 last-optimization**：`::l::` 是块内最后语句时
+   `label.nactvar = bl->nactvar`（局部视为已出 scope）——
+   `do goto l local y=1 ::l:: end` 合法，补一句 `x=2` 即报跳进 scope。
+3. **leaveblock 次序**：nactvar 逻辑收缩 → createlabel(break) →
+   solvegotos（jumpscopeerror 读"已移除但物理仍在"的 actvar 条目——
+   参考靠 over-allocate 数组残留值，物理收缩必须推迟）→ undefgoto →
+   物理收缩。
+4. **`goto break` 写不出来**（break 是保留字，str_checkname 拒）——
+   brkn 机制纯内部；`::break::` 同理。
+5. **C 栈边界**：双侧同点（198 层括号过、199 挂）——本侧
+   `ccalls_base_=0` 与参考 load 路径的 nCcalls 起点恰好吻合，边界扫描
+   语料（100..199 + 函数内路径）钉死；"C stack overflow" 走
+   luaG_runerror 通道（**无 chunk:line: 前缀**，对端表现为 ERRRAW）。
+6. **字符串持久化纪律**：token 文本会被下一次 advance 覆写——一切入
+   AST/actvar/label/goto 的 name 必须 `arena.dup`（str_checkname 返回
+   即 dup）。类内"声明+定义"双份是 ill-formed（两编译器一致拒绝）。

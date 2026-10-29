@@ -110,6 +110,8 @@ struct Token {
   int kind = TK_EOS;
   std::int64_t line = 0;  // 词法返回时的 linenumber（多行长串=结束行，
                           //  与参考 luaX_next 后读 ls.linenumber 一致）
+  std::size_t offset = 0;  // token 首字符的字节偏移（AST Span 用；
+                           //  TK_EOS = 源码长度）
   std::string text;       // TK_NAME 词素 / TK_STRING 解码字节
   std::int64_t i = 0;     // TK_INT
   double n = 0;           // TK_FLT
@@ -139,7 +141,7 @@ class Lexer {
  public:
   Lexer(std::string_view source, std::string_view chunkname)
       : src_(source), chunkid_(chunk_id(chunkname)) {
-    advance();  // current = 首字符（f_parser 的 zgetc 语义；BOM 不在此层）
+    nextchar();  // current = 首字符（f_parser 的 zgetc 语义；BOM 不在此层）
   }
 
   /// luaX_next：返回下一个 token；出错 unexpected（此后不可恢复续读，
@@ -147,8 +149,59 @@ class Lexer {
   std::expected<Token, SyntaxError> next_token() {
     last_line_ = line_;  // luaX_next: lastline = linenumber
     auto t = llex();
-    if (t) t->line = line_;
+    if (t) { t->line = line_; t->offset = tok_start_; }
     return t;
+  }
+
+  // ---------- 解析器接口（luaX_next/luaX_lookahead 的有状态镜像） ----------
+  /// luaX_next：消费到 t_。lookahead 存在则优先消费（llex 不再调用，
+  /// 但 lastline 语义照参考：先置）。
+  std::expected<void, SyntaxError> advance() {
+    last_line_ = line_;
+    if (has_look_) {
+      t_ = std::move(look_);
+      has_look_ = false;
+      return {};
+    }
+    auto t = llex();
+    if (!t) return std::unexpected(std::move(t.error()));
+    t->line = line_;
+    t->offset = tok_start_;
+    t_ = std::move(*t);
+    return {};
+  }
+  /// luaX_lookahead：预读一个 token（参考无双重 peek 防护——release 下
+  /// 覆盖 lookahead；照抄）。⚠️ 副作用：llex 重置 buff_，peek 之后对
+  /// 当前 token 渲染 near 文本会显示 peeked 的缓冲——参考同款 quirk，
+  /// 差分网语料（parsegen）避开触发面。
+  std::expected<int, SyntaxError> peek() {
+    auto t = llex();
+    if (!t) return std::unexpected(std::move(t.error()));
+    t->line = line_;
+    t->offset = tok_start_;
+    look_ = std::move(*t);
+    has_look_ = true;
+    return look_.kind;
+  }
+  const Token& t() const { return t_; }
+  std::int64_t t_line() const { return t_.line; }
+
+  /// luaX_syntaxerror（llex.c:124）：以当前 token 渲染 near 文本。
+  SyntaxError syntax_error(std::string msg) const {
+    return error(std::move(msg), t_.kind);
+  }
+  /// luaK_semerror（lcode.c:43）通道：语义错误**去掉 near** 且行号回退到
+  /// lastline（最后消费 token 的行）——与语法错误分通道。
+  SyntaxError sem_error(std::string msg) const {
+    SyntaxError e;
+    e.line = last_line_;
+    e.body = std::move(msg);
+    e.message = chunkid_ + ":" + std::to_string(e.line) + ": " + e.body;
+    return e;
+  }
+  /// error_expected 用：以任意 token 渲染（不含 near）。
+  SyntaxError error_at(std::string msg, int token) const {
+    return error(std::move(msg), token);
   }
 
   std::int64_t line() const { return line_; }       // 方言：0-based
@@ -163,19 +216,23 @@ class Lexer {
   std::int64_t line_ = 0;
   std::int64_t last_line_ = 0;
   std::string chunkid_;
+  std::size_t tok_start_ = 0;  // 当前 token 首字符偏移（Span 用）
+  Token t_;                    // 解析器接口的当前 token
+  Token look_;                 // luaX_lookahead 缓冲
+  bool has_look_ = false;
 
-  void advance() {  // next(ls)
+  void nextchar() {  // next(ls)
     cur_ = pos_ < src_.size() ? static_cast<unsigned char>(src_[pos_++])
                               : kEoz;
   }
   void save(int c) { buff_.push_back(static_cast<char>(c)); }
   void save_advance() {
     save(cur_);
-    advance();
+    nextchar();
   }
   void buff_remove(std::size_t n) { buff_.resize(buff_.size() - n); }
   bool check_next1(int c) {
-    if (cur_ == c) { advance(); return true; }
+    if (cur_ == c) { nextchar(); return true; }
     return false;
   }
   bool check_next2(const char* set) {
@@ -195,8 +252,8 @@ class Lexer {
   /// inclinenumber：\n、\r、\n\r、\r\n 均算一行。
   void incline() {
     const int old = cur_;
-    advance();
-    if (is_nl(cur_) && cur_ != old) advance();
+    nextchar();
+    if (is_nl(cur_) && cur_ != old) nextchar();
     line_++;  // Dialect: D1（参考 ++linenumber 从 1；方言从 0）
   }
 
@@ -285,7 +342,7 @@ class Lexer {
           if (!out) buff_.clear();  // 注释不留内容
           break;
         default:
-          if (out) save_advance(); else advance();
+          if (out) save_advance(); else nextchar();
       }
     }
   }
@@ -331,7 +388,7 @@ class Lexer {
     }
     if (auto e = esc_check(cur_ == '}', "missing '}'"))
       return std::unexpected(std::move(*e));
-    advance();  // 跳过 '}'
+    nextchar();  // 跳过 '}'
     buff_remove(i);
     return r;
   }
@@ -393,9 +450,9 @@ class Lexer {
             case kEoz: no_save = true; break;  // 下轮循环报错
             case 'z': {
               buff_remove(1);  // 移除 '\\'
-              advance();       // 跳过 'z'
+              nextchar();       // 跳过 'z'
               while (cur_ == ' ' || (cur_ >= '\t' && cur_ <= '\r')) {
-                if (is_nl(cur_)) incline(); else advance();
+                if (is_nl(cur_)) incline(); else nextchar();
               }
               no_save = true;
               break;
@@ -412,7 +469,7 @@ class Lexer {
             }
           }
           if (!no_save) {
-            if (!only_save) advance();  // read_save: next(ls)
+            if (!only_save) nextchar();  // read_save: next(ls)
             buff_remove(1);             // 移除 '\\'
             save(c);
           }
@@ -430,13 +487,15 @@ class Lexer {
   std::expected<Token, SyntaxError> llex() {
     buff_.clear();  // luaZ_resetbuffer
     for (;;) {
+      // token 首字符偏移：空白/注释分支会循环回来刷新它
+      tok_start_ = pos_ > 0 ? pos_ - 1 : 0;
       switch (cur_) {
         case '\n': case '\r': incline(); break;
-        case ' ': case '\f': case '\t': case '\v': advance(); break;
+        case ' ': case '\f': case '\t': case '\v': nextchar(); break;
         case '-': {
-          advance();
+          nextchar();
           if (cur_ != '-') return token_of('-');
-          advance();
+          nextchar();
           if (cur_ == '[') {  // 长注释？
             const std::size_t sep = skip_sep();
             buff_.clear();  // skip_sep 可能脏了缓冲
@@ -447,7 +506,7 @@ class Lexer {
               break;
             }
           }
-          while (!is_nl(cur_) && cur_ != kEoz) advance();  // 短注释
+          while (!is_nl(cur_) && cur_ != kEoz) nextchar();  // 短注释
           break;
         }
         case '[': {
@@ -464,29 +523,29 @@ class Lexer {
           return token_of('[');
         }
         case '=':
-          advance();
+          nextchar();
           if (check_next1('=')) return token_of(TK_EQ);
           return token_of('=');
         case '<':
-          advance();
+          nextchar();
           if (check_next1('=')) return token_of(TK_LE);
           if (check_next1('<')) return token_of(TK_SHL);
           return token_of('<');
         case '>':
-          advance();
+          nextchar();
           if (check_next1('=')) return token_of(TK_GE);
           if (check_next1('>')) return token_of(TK_SHR);
           return token_of('>');
         case '/':
-          advance();
+          nextchar();
           if (check_next1('/')) return token_of(TK_IDIV);
           return token_of('/');
         case '~':
-          advance();
+          nextchar();
           if (check_next1('=')) return token_of(TK_NE);
           return token_of('~');
         case ':':
-          advance();
+          nextchar();
           if (check_next1(':')) return token_of(TK_DBCOLON);
           return token_of(':');
         case '"': case '\'': {
@@ -521,7 +580,7 @@ class Lexer {
             return t;
           } else {  // 单字符 token（'+' '*' '%' '{' '}' ...）
             const int c = cur_;
-            advance();
+            nextchar();
             return token_of(c);
           }
         }
