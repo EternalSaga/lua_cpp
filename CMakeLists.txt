@@ -22,6 +22,7 @@ target_sources(lua_core PUBLIC FILE_SET CXX_MODULES FILES
   src/obj/lua.obj.cppm
   src/num/lua.num.cppm
   src/str/lua.str.cppm
+  src/lex/lua.lex.cppm
   src/gc/lua.gc.cppm
 )
 
@@ -39,6 +40,8 @@ add_executable(str_tests tests/unit/str_test.cpp)
 target_link_libraries(str_tests PRIVATE lua_core)
 add_executable(num_tests tests/unit/num_test.cpp)
 target_link_libraries(num_tests PRIVATE lua_core)
+add_executable(lex_tests tests/unit/lex_test.cpp)
+target_link_libraries(lex_tests PRIVATE lua_core)
 
 # 差分 harness 本侧驱动（tools/reftable/difftest.py 调用）
 add_executable(ourdriver tools/reftable/ourdriver.cpp)
@@ -51,3 +54,7 @@ target_link_libraries(ourfloat PRIVATE lua_core)
 # 字符串位置差分本侧驱动（tools/reftable/strdiff.py 调用）
 add_executable(ourstr tools/reftable/ourstr.cpp)
 target_link_libraries(ourstr PRIVATE lua_core)
+
+# 词法差分本侧驱动（tools/reftable/lexdiff.py 调用）
+add_executable(ourtok tools/reftable/ourtok.cpp)
+target_link_libraries(ourtok PRIVATE lua_core)

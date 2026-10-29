@@ -26,5 +26,8 @@ M2（TString hash 照抄 + interning；UTable 0-based 混合哈希重推；数�
 （pairs 顺序/成员，96 语料）、floatdiff（3307×3）、strdiff（7200）、
 ltests 校验器压测；`str_tests` 10/10、`num_tests` 20/20。
 M5 spike ✅ — 宪法 3/4/5 共存，12/12。
-下一步：M3（词法 + 语法 → AST，官方语法用例 parse 全绿）。
-参考实现在 `../lua-5.5.1`。
+M3a（词法器：llex.c 忠实移植 + 行号 0-based + 第五张网 lexdiff——参考端
+直接驱动 liblua 内部 luaX_next，16024 例含官方套件 34 文件零差异）✅ —
+`lex_tests` 27/27。前端架构定案见 ADR-0010。
+下一步：M3b（arena + AST + lparser 0-based 改造 + `luac -p` 差分）。
+参考实现在 `../lua-5.5.1`；官方测试套件 `tools/fetch_tests.sh`。

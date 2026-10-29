@@ -94,7 +94,7 @@ lua.cli    解释器主程序
 | **M0** | 骨架：工具链验证、模块骨架、宪法/ADR 落地 | `./build.sh` 绿 + 冒烟（modules/coroutine/expected/ranges/concepts 全过） | 本次 ✅ |
 | **M1** | 对象模型 + 分配器 + **GC 照抄**（增量+分代+ephemeron）+ 根句柄架构 | GC 单测：step/pause/原子阶段/弱表收敛；分配失败注入（ltests 移植） | 3 周 ✅ |
 | **M2** | **差分 fuzz harness 先行**（第一周，链接参考 liblua 对拍，双方固定 seed）+ TString（interning/短串/长串，**hash 逐位照抄**——pairs/#t 可观测，ADR-0009 判据修正）+ 浮点 I/O（**算法移植 ✅**，引擎暂 snprintf/strtod，dragon4+fast_float 延 M7 且须过同一 floatdiff）+ UTable（0-based 混合哈希，rehash 边界规则重推；lstrlib 位置站点按 ADR-0009 纪律改造） | 差分 fuzz：同语义 1-based 脚本 vs 0-based 脚本结果一致；浮点 I/O 位相同 fuzz 通过 ✅；**pairs 顺序对拍（固定 seed）+ string 位置专项 fuzz 绿**（均 ✅，匹配器站点随 M6 复用同一对换算器） | 2 周 ✅ |
-| **M3** | 词法 + 语法 → AST（RAII 展示区，`std::expected` 报错） | 官方全部语法用例 parse 通过 | 2 周 |
+| **M3** | 词法 + 语法 → AST（RAII 展示区，`std::expected` 报错）——**M3a 词法 ✅**（lexdiff 16024 例 + lex_tests 27/27，ADR-0010 定案） | 官方全部语法用例 parse 通过（`luac -p` 差分） | 2 周 |
 | **M4** | codegen + 字节码格式 + loader/dumper | `luacpp -l` 输出可读；自举编译 M6 所需脚本 | 2 周 |
 | **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧/`__close` 中 yield 全部正确 | 4 周 |
 | **M6** | 标准库：base/string/utf8/table/math → io/os → debug/coroutine | 各库单测 | 3 周 |
@@ -230,6 +230,21 @@ lua.cli    解释器主程序
 > （A 自洽/B 对拍/浮点/字符串位置四张网）✅、UTable 0-based 重推 ✅、
 > 数字 I/O 算法移植 ✅、位置站点非匹配器面 ✅。遗留（不阻塞）：
 > dragon4/fast_float 引擎（M7，验收=同一 floatdiff）、匹配器站点（M6）。
+
+> **M3a 进度：词法器 ✅（第五张网 lexdiff 建成）。** `lua.lex` 模块：
+> llex.c 忠实移植（长括号层级/CRLF 归一/全转义族含 \x \u \z \ddd/数字
+> 扫描接 lua::num），方言定案 D1 行号 0-based（含 "starting at line N"
+> 内嵌行号）、D2 `global` 非保留字（默认 compat 模式净效果）。错误
+> 消息逐字节对齐 `luaG_addinfo`+`lexerror`（chunkid 三形态+60 字节截断
+> 照抄 `luaO_chunkid`；near 文本 NUL 截断语义照抄）。lexdiff 参考端
+> **直接驱动 liblua 内部 luaX_next**（f_parser 同款 anchor 表初始化），
+> token 种类/seminfo（含 double 位模式）/行号/错误体全入拍；语料 =
+> 边界清单+随机汤+官方测试套件 34 文件（`tools/fetch_tests.sh`，
+> lua.org tarball sha256 钉死）——16024 例零差异，负对照三突变秒抓。
+> 前端架构定案入 ADR-0010（arena+平凡析构节点、AST 零字节码概念、
+> goto 验证 pass 的错误时序对齐、Span+行表、标准合规 TRY 宏）。
+> **M3b 待做**：arena、Stmt/Expr 节点、lparser 0-based 改造（`global`
+> 语句/前导括号/多返回值上下文）、AstPrinter、`luac -p` 差分第六张网。
 
 ## 5. 测试策略
 
