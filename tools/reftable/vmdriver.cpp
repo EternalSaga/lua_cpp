@@ -53,7 +53,13 @@ static int c_type(VM& vm, int base, int) {
 static int c_setmt(VM& vm, int base, int) {
   obj::gco2t(gc_value(&vm.s(base)))->metatable =
       obj::gco2t(gc_value(&vm.s(base + 1)));
-  return 0;
+  return 1;  // 返回首参 t（对齐 setmetatable(t,mt)→t；结果已在 base 槽）
+}
+static int c_rawset(VM& vm, int base, int) {
+  // rawset(t, k, v)：绕过 __newindex 直写，返回 t（t 在 base 槽）
+  auto* t = obj::gco2t(gc_value(&vm.s(base)));
+  vm.gc_.t_set(t, vm.s(base + 1), vm.s(base + 2));
+  return 1;
 }
 // 规范 tostring：nil/bool/num/int/串（table/function 打印类型名，语料避免）
 static void print_canonical(VM& vm, const Value& v) {
@@ -99,6 +105,7 @@ int main(int argc, char** argv) {
   load::set_cfn(vm, "error", c_error);
   load::set_cfn(vm, "type", c_type);
   load::set_cfn(vm, "setmt", c_setmt);
+  load::set_cfn(vm, "rawset", c_rawset);
 
   parse::Parser::Options o;
   o.default_strict = strict;

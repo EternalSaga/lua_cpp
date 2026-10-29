@@ -105,14 +105,69 @@ class G:
             lines.append(f"{ind}return {outs}")
         return "\n".join(lines)
 
+    def metamethod_stmt(self, ind):
+        """自包含元方法片段：建带元方法的表、用之、结果绑到局部（必为原语）。"""
+        nm = self.name("mm")
+        kind = self.rng.choice(
+            ["idx_fn", "idx_tab", "len", "concat", "add", "eq", "lt", "call",
+             "newindex", "chain"])
+        lit = self.rng.choice(INTS + FLT + STR)
+        if kind == "idx_fn":
+            use = f"{nm}.zzz"
+            decl = (f"{ind}local {nm} = setmt({{}}, {{__index = "
+                    f"function(s, k) return {lit} end}})")
+        elif kind == "idx_tab":
+            use = f"{nm}.q"
+            decl = f"{ind}local {nm} = setmt({{}}, {{__index = {{q = {lit}}}}})"
+        elif kind == "len":
+            use = f"#{nm}"
+            decl = (f"{ind}local {nm} = setmt({{}}, {{__len = "
+                    f"function() return {self.rng.choice(INTS)} end}})")
+        elif kind == "concat":
+            use = f'{nm} .. "!"'
+            decl = (f"{ind}local {nm} = setmt({{}}, {{__concat = "
+                    f"function() return {lit} end}})")
+        elif kind == "add":
+            use = f"{nm} + {self.rng.choice(INTS)}"
+            decl = (f"{ind}local {nm} = setmt({{}}, {{__add = "
+                    f"function(a, b) return {lit} end}})")
+        elif kind == "eq":
+            use = f"({nm} == {{}})"
+            decl = (f"{ind}local {nm} = setmt({{}}, {{__eq = "
+                    f"function() return {self.rng.choice(['true','false'])} end}})")
+        elif kind == "lt":
+            use = f"({nm} < {self.rng.choice(INTS)})"
+            decl = (f"{ind}local {nm} = setmt({{}}, {{__lt = "
+                    f"function(p, q) return {self.rng.choice(['true','false'])} end}})")
+        elif kind == "call":
+            use = f"{nm}({self.rng.choice(INTS)})"
+            decl = (f"{ind}local {nm} = setmt({{}}, {{__call = "
+                    f"function(s, x) return {lit} end}})")
+        elif kind == "newindex":
+            use = f"{nm}.w"
+            decl = (f"{ind}local {nm} = setmt({{}}, {{__newindex = "
+                    f"function(t, k, v) rawset(t, k, {lit}) end}})\n"
+                    f"{ind}{nm}.w = 0")
+        else:  # chain：__index 表链
+            use = f"{nm}.deep"
+            decl = (f"{ind}local base = {{deep = {lit}}}\n"
+                    f"{ind}local {nm} = setmt(setmt({{}}, {{__index = base}}), "
+                    f"{{}})")
+        self.locals().append(nm)
+        res = self.name("mvr")
+        self.locals().append(res)
+        return f"{decl}\n{ind}local {res} = {use}"
+
     def stmt(self, depth, ind):
         r = self.rng.random()
-        if r < 0.28:
+        if r < 0.16:
+            return self.metamethod_stmt(ind)
+        if r < 0.40:
             nm = self.name()
             e = self.expr(depth)
             self.locals().append(nm)
             return f"{ind}local {nm} = {e}"
-        if r < 0.36:
+        if r < 0.48:
             # 表（命名/显式键，禁位置列表）
             nm = self.name("t")
             fields = []
@@ -122,7 +177,7 @@ class G:
             self.locals().append(nm)
             self.tables.append(nm)
             return f"{ind}local {nm} = {{ {', '.join(fields)} }}"
-        if r < 0.46:
+        if r < 0.56:
             # 数值 for 累加
             acc = self.name("acc")
             iv = self.name("i")
@@ -137,13 +192,13 @@ class G:
             self.consts.discard(iv)
             return (f"{ind}local {acc} = 0\n{ind}for {iv} = {lo}, {hi}{step} do\n"
                     f"{body}\n{ind}end")
-        if r < 0.54:
+        if r < 0.64:
             # if/elseif/else
             c = self.expr(depth + 1)
             then = self.block(depth + 1, ind=ind + "  ")
             els = self.block(depth + 1, ind=ind + "  ")
             return (f"{ind}if {c} then\n{then}\n{ind}else\n{els}\n{ind}end")
-        if r < 0.62:
+        if r < 0.72:
             # while（带守卫计数，避免死循环）
             g = self.name("g")
             self.locals().append(g)
@@ -152,7 +207,7 @@ class G:
             self.in_loop -= 1
             return (f"{ind}local {g} = {self.rng.randint(1,5)}\n"
                     f"{ind}while {g} > 0 do\n{body}\n{ind}end")
-        if r < 0.70:
+        if r < 0.80:
             # 局部函数定义（闭包/递归）
             fn = self.name("f")
             arg = self.name("a")
@@ -161,7 +216,7 @@ class G:
             self.scopes.pop()
             self.locals().append(fn)
             return f"{ind}local function {fn}({arg})\n{body}\n{ind}end"
-        if r < 0.78:
+        if r < 0.86:
             # vararg 定长解包函数
             fn = self.name("vf")
             self.scopes.append([])
@@ -170,12 +225,12 @@ class G:
             self.locals().append(fn)
             return (f"{ind}local function {fn}(...)\n{ind}  local {a}, {b} = ...\n"
                     f"{ind}  return {a}, {b}\n{ind}end")
-        if r < 0.85:
+        if r < 0.91:
             # 多重赋值
             x, y = self.name(), self.name()
             self.locals().extend([x, y])
             return f"{ind}local {x}, {y} = {self.expr(depth+1)}, {self.expr(depth+1)}"
-        if r < 0.92:
+        if r < 0.96:
             # 给已有局部赋值（非 const）
             muts = [v for sc in self.scopes for v in sc if v not in self.consts]
             if muts:
