@@ -268,11 +268,20 @@ class Collector {
   }
 
   // ---------- UTable 公共操作（0-based；driver/VM 用） ----------
+  /// luaH_resize 公共入口（VM 的 SETLIST/NEWTABLE 用）
+  void table_resize(obj::Table* t, std::uint32_t newasize,
+                    std::uint32_t nhsize) {
+    resize(t, newasize, nhsize);
+  }
+  /// lerr 接线：VM 装配错误消息回调（raise_error 经此构造错误值）
+  void set_error_fn(std::function<void(Collector&, const char*)> f) {
+    error_fn = std::move(f);
+  }
   /// luaH_set 本质路径：数组命中直写 / 哈希命中改值 / 新键 newkey。
   /// 屏障用后向（C 对 table 的一贯选择：黑表退灰重访，键值一并覆盖）。
   void t_set(obj::Table* t, const Value& key0, const Value& v) {
     Value key = normkey(key0, /*forset=*/true);
-    if (key.tt == tt::VNIL) raise_badkey();  // nil 键
+    if (key.tt == tt::VNIL) raise_error("table index is nil");  // nil 键
     if (key.tt == tt::VNUMINT) {
       const auto k = key.payload.i;
       if (k >= 0 && static_cast<std::uint64_t>(k) < t->asize) {
@@ -299,6 +308,33 @@ class Collector {
     if (is_nil(&v)) return;  // 给不存在键写 nil：no-op（luaH_newkey 跳过）
     newkey(t, key, &v);
     barrier_back(obj2gco(t), &v);  // 值屏障（C 在 OP_SETTABLE 层做）
+  }
+  /// luaH_pset（finishset 链内用）：键已存在则写并返回 true；缺席不建，
+  /// 返回 false（调用方走 __newindex 链或下一环）。数组范围内恒"存在"。
+  bool t_set_existing(obj::Table* t, const Value& key0, const Value& v) {
+    Value key = normkey(key0, /*forset=*/true);
+    if (key.tt == tt::VNUMINT) {
+      const auto k = key.payload.i;
+      if (k >= 0 && static_cast<std::uint64_t>(k) < t->asize) {
+        Value& slot = t->array[k];
+        if (is_nil(&v))
+          set_nil(&slot);
+        else
+          slot = v;
+        barrier_back(obj2gco(t), &slot);
+        return true;
+      }
+    }
+    if (const Value* old = getgeneric(t, key, false)) {
+      Value* slot = const_cast<Value*>(old);
+      if (is_nil(&v))
+        set_empty(slot);
+      else
+        *slot = v;
+      barrier_back(obj2gco(t), slot);
+      return true;
+    }
+    return false;
   }
   /// luaH_get：nullptr = 缺席（nil 与"无"在语义上同为缺席）
   const Value* t_get(obj::Table* t, const Value& key0) {
@@ -730,14 +766,22 @@ class Collector {
     return u <= static_cast<std::uint32_t>(INT_MAX) ? u : ~u;
   }
 
+  /// lerr 接线（M5a）：收集器只报事件，错误值的构造（intern + 压栈 +
+  /// Raise{真实槽}）归上层 VM。未接线时兜底抛槽 0（gc_tests 语义不变）。
+  std::function<void(Collector&, const char* msg)> error_fn;
+  [[noreturn]] void raise_error(const char* msg) {
+    if (error_fn) error_fn(*this, msg);  // 必抛
+    throw lua::Raise{lua::SlotIndex{0}, lua::DeoptReason::Error};
+  }
+
   /// 浮点整值键归一为整数键（luaH_get/luaH_pset 入口）。**仅 NaN 报错**
   /// （luaH_newkey：inf 与非整浮点同为合法浮点键）；get 侧 NaN 恒缺席。
   /// -0.0 → 0（== 忽略符号，与 lua_numbertointeger 一致）。
-  static Value normkey(const Value& k, bool forset) {
+  Value normkey(const Value& k, bool forset) {
     if (k.tt == tt::VNUMFLT) {
       const double n = k.payload.n;
       if (std::isnan(n)) {
-        if (forset) raise_badkey();
+        if (forset) raise_error("table index is NaN");
       } else if (std::isfinite(n)) {
         const auto i = static_cast<std::int64_t>(n);
         if (static_cast<double>(i) == n) {
@@ -748,10 +792,6 @@ class Collector {
       }
     }
     return k;
-  }
-
-  [[noreturn]] static void raise_badkey() {  // 消息文本随 lerr 落地（"table
-    throw lua::Raise{lua::SlotIndex{0}, lua::DeoptReason::Error};  // index is NaN"/"invalid key to 'next'"）
   }
 
   static bool eqstr_keys(const Value& a, const Value& b) {
@@ -1115,13 +1155,13 @@ class Collector {
     }
     if (obj::Node* n = getnode(t, key, true))  // deadok：next 允许死键残影
       return t->asize + static_cast<std::uint32_t>(n - t->node) + 1;
-    raise_badkey();  // invalid key to 'next'
+    raise_error("invalid key to 'next'");  // 参考 luaH_next 经 findindex 报错
   }
 
   [[noreturn]] void raise_oom() {
-    // 宪法 4：分配失败是非局部退出，抛唯一异常类型 Raise。
-    // 真实场景由 luaG 把预分配的 memerrmsg 压栈后抛；此处载荷占位槽 0。
-    throw lua::Raise{lua::SlotIndex{0}, lua::DeoptReason::Error};
+    // 宪法 4：分配失败是非局部退出；消息 = 参考预分配的 memerrmsg
+    // （"not enough memory"，无位置前缀——error_fn 侧对 OOM 特判）。
+    raise_error("not enough memory");
   }
 
   // 对象尺寸（lgc.c objsize:113）——GCmarked 记账与 free 的 osize 提示

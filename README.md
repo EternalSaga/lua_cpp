@@ -41,5 +41,12 @@ M4b（codegen：lcode.c 全移植为 `lua.code`，FuncState/expdesc/kcache/
 luacpp CLI 默认严格 + `--lua55-compat`；第七张网 codediff 指令级对拍
 1174 例零差异——官方 34 文件全指令流逐字节一致，另含 dump 往返与严格
 变体自洽）✅ — `parse_tests` 45/45，parsediff 白名单 0 触发（codegen
-限额错误已真实对拍）。下一步：M4c（loader/dumper 端到端 + 自举）。
+限额错误已真实对拍）。
+M5a（VM 底座：`lua.state`/`lua.ltm`/`lua.vm`/`lua.load` 四模块——execute
+单循环 + Lua→Lua 压 CI 续循环（尾递归 10 万层 O(1)）+ C 函数 run_c 再入 +
+可恢复展开状态机（pcall = C 函数 try/catch）+ ltm 元方法/字符串元表（"5"+1）
++ varinfo 命名回溯 + 错误位置 0-based；GETVARG/命名 vararg 表 0-based 方言
+改造）✅ — `vm_tests` 93/93 端到端（Parser→Proto→load→run），常规 + asan
+双构建全绿，七网回归全过。下一步：M5b（GC 接线 closure/upval tracer +
+TBC/`__close` + `__name`/`__gc`）。
 参考实现在 `../lua-5.5.1`；官方测试套件 `tools/fetch_tests.sh`。

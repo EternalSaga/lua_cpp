@@ -1,0 +1,366 @@
+// lstate.h/lstate.c + ldo.c 的运行时核心（M5a）：VM 状态、调用信息、
+// 错误机制、上值/闭包工厂。
+//
+// 与参考的结构差异（宪法落点）：
+//   * 栈 = std::vector<Value>，一切按**索引**（宪法 3 铁律）：栈可
+//     resize 搬移，CallInfo/UpVal/错误载荷全存索引，无 savestack/
+//     restorestack 杂技；
+//   * CI 链 = std::deque（数据，不是原生栈帧）：Lua→Lua 调用是循环
+//     （递归 O(1) 原生栈），C 函数再入 VM 才用 C++ 递归（c_calls 计
+//     数对应 LUAI_MAXCCALLS）；
+//   * 错误双通道（宪法 4）：Raise 只用于"抛"，循环边界转 pending 值，
+//     展开是显式状态机（lua.vm）；pcall = C 函数 try/catch（对应参考
+//     luaD_pcall 的 setjmp 边界）；
+//   * 调用机制（precall/poscall/execute）实现在 lua.vm——模块环
+//     （state→vm→ltm→state）用 call_fn/tryfunc_fn 函数指针在装配期
+//     接通（参考靠头文件互含的 C 版等价物）。
+module;
+#include <cstdint>
+#include <deque>
+#include <expected>
+#include <format>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+export module lua.state;
+
+import lua.core;
+import lua.err;
+import lua.obj;
+import lua.proto;
+import lua.gc;
+
+// lfunc.c（闭包/上值）并入本模块：CFn 与 VM 同处一个模块，
+// state→func→state 的模块环就此消解（参考靠 C 头文件互含）。
+export namespace lua::state {
+
+using proto::Proto;
+using proto::Instruction;
+
+struct VM;  // 前置（本模块内定义；CFn 参数用）
+
+/// 运行时 Proto（M5a）：编译器 Proto 的只读包装 + **interned 常量**
+/// （Constant::Str → TString*，加载期一次转换；参考在 undump/parse 期
+/// 完成同一件事）。code/lineinfo/调试信息经 src 访问。
+struct RProto {
+  const proto::Proto* src = nullptr;
+  std::vector<Value> k;
+  std::vector<const RProto*> p;
+};
+
+// 对象头 tt（lobject.h）：LUA_TUPVAL = LUA_NUMTYPES = 9；
+// 函数三变体 VLCL/VLCF/VCCL = variant(TFUNCTION, 0/1/2)。
+inline constexpr std::uint8_t kTtUpval = tt::variant(9, 0);
+inline constexpr std::uint8_t kTtLCL = tt::variant(tt::TFUNCTION, 0);
+inline constexpr std::uint8_t kTtLCF = tt::variant(tt::TFUNCTION, 1);
+inline constexpr std::uint8_t kTtCCL = tt::variant(tt::TFUNCTION, 2);
+
+/// C 函数（lua_CFunction 的方言形态）：结果写 stack[base..)，返回个数；
+/// 可再入 VM；可抛 Raise（= luaD_throw）；不可 yield（宪法 5：普通函数
+/// 指针，类型系统保证）。
+using CFn = int (*)(VM& vm, int base, int narg);
+
+/// 上值（lobject.h UpVal）：开态 p_slot = 栈槽索引（值在 VM 栈上，天然
+/// 共享）；闭态值自持。与参考差异：参考用指针别名 v.p ↔ 栈槽；本侧持
+/// **索引**，免疫栈搬移（宪法 3），无需 adjustupval 杂技。open 链由 VM
+/// 按槽升序维护（参考按地址降序——同构，方向差异不外露）。
+/// M5a 非 GC：marked 恒 BLACK（收集器视其不可回收，只泄漏不悬垂），
+/// 闭环回收随 M5b GC 接线。
+struct UpVal {
+  std::uint8_t tt = kTtUpval;
+  std::uint8_t marked = color::BLACK;
+  int p_slot = -1;  // 开态：栈槽索引
+  bool closed = false;
+  Value value{};    // 闭态值（开态不用）
+  bool is_open() const { return !closed; }
+};
+
+/// 闭包（lobject.h Closure 的扁平化）：Lua 闭包持 Proto + UpVal*；
+/// C 闭包持 CFn + 值上值。轻 C 函数不建对象（指针直接存 Value）。
+struct Closure {
+  std::uint8_t tt = kTtLCL;
+  std::uint8_t marked = color::BLACK;  // M5a：恒黑
+  std::uint8_t nup = 0;
+  const RProto* p = nullptr;  // Lua 闭包
+  std::vector<UpVal*> upvals;
+  CFn f = nullptr;            // C 闭包
+  std::vector<Value> upvalues;
+
+  Closure(const RProto* proto, std::size_t n) : tt(kTtLCL) {
+    p = proto;
+    nup = static_cast<std::uint8_t>(n);
+    upvals.assign(n, nullptr);
+  }
+  Closure(CFn fn, std::size_t n) : tt(kTtCCL) {
+    f = fn;
+    nup = static_cast<std::uint8_t>(n);
+    upvalues.assign(n, Value{});
+  }
+  bool is_lua() const { return tt == kTtLCL; }
+};
+
+inline bool is_lclosure(const Value* o) { return o->tt == tt::ctb(kTtLCL); }
+inline bool is_cclosure(const Value* o) { return o->tt == tt::ctb(kTtCCL); }
+inline bool is_lcfunction(const Value* o) { return o->tt == tt::ctb(kTtLCF); }
+inline bool is_function(const Value* o) {
+  return tt::novariant(o->tt) == tt::TFUNCTION;
+}
+inline Closure* cl_value(const Value* o) {
+  return static_cast<Closure*>(const_cast<void*>(o->payload.p));
+}
+inline CFn f_value(const Value* o) {  // 轻 C 函数指针存 payload.p
+  return reinterpret_cast<CFn>(const_cast<void*>(o->payload.p));
+}
+
+/// setclLvalue / setclCvalue / setfvalue（lobject.h）
+inline void set_closure(Value* o, Closure* cl) {
+  o->payload.p = cl;
+  o->tt = tt::ctb(cl->tt);
+}
+inline void set_cfunction(Value* o, CFn f) {
+  o->payload.p = reinterpret_cast<void*>(f);
+  o->tt = tt::ctb(kTtLCF);
+}
+
+/// luaF_closeupval（level 及以上全部关闭）：值从栈槽拷贝——getter 由
+/// 调用方给出。返回关闭个数。
+template <class Getter>
+inline int do_close_upvals(std::vector<UpVal*>& open, int level, Getter&& get) {
+  int n = 0;
+  while (!open.empty() && open.back()->p_slot >= level) {
+    UpVal* uv = open.back();
+    uv->value = get(uv->p_slot);
+    uv->closed = true;
+    open.pop_back();
+    ++n;
+  }
+  return n;
+}
+
+inline constexpr int kMultRet = -1;     // LUA_MULTRET
+inline constexpr int kMaxStack = 1 << 20;  // 参考 LUA_MAXSTACK（超限报 "stack overflow"）
+inline constexpr int kMaxCCalls = 200;  // LUAI_MAXCCALLS（"C stack overflow"）
+
+/// 调用信息（lstate.h CallInfo 的数据化）：全部是索引/值，可搬移。
+struct CallInfo {
+  int func = 0;              // 函数值所在槽（VARARGPREP 后可右移）
+  int base = 0;              // 寄存器 0 = func + 1
+  int top = 0;               // 帧顶 = func + 1 + maxstacksize
+  int nresults = 0;          // 调用方要的结果数；kMultRet = 全收
+  const RProto* p = nullptr;  // nullptr = C 帧
+  CFn cf = nullptr;           // C 帧的函数
+  std::uint32_t pc = 0;      // 下一条指令（参考 savedpc 同款语义）
+  int nextraargs = 0;        // VAHID 隐藏实参数（u.l.nextraargs）
+  bool is_c = false;
+  bool fresh = false;        // CIST_FRESH：宿主边界
+  int close_level = -1;      // M5b：TBC 链（本帧待关最低槽）
+  bool in_close = false;     // M5b：展开中正在跑 __close（CIST_CLSRET）
+};
+
+/// 展开状态 = 显式数据，跨 yield 存活（spike S4/S5 形态）。
+struct PendingErr {
+  int value_slot;
+  DeoptReason reason;
+};
+
+/// 当前活跃 VM（Collector::error_fn 回调找回 VM 用——error_fn 签名
+/// 只有 Collector&；M5a 单线程单活跃 VM，lua.vm::setup 置位）
+inline thread_local VM* current_vm = nullptr;
+
+/// 一个 VM = global_State + 主线程（M5e 协程线程共享 GlobalState 部分）。
+struct VM {
+  explicit VM(gc::Collector& g) : gc_(g) {}
+
+  gc::Collector& gc_;
+  // ---- 栈与帧（索引世界） ----
+  std::vector<Value> stack{std::size_t(256)};  // 参考初始 stacksize
+  std::deque<CallInfo> cis;
+  int top = 0;
+  std::optional<PendingErr> pending;
+  // ---- 全局状态（global_State） ----
+  obj::Table* globals = nullptr;  // _ENV 表
+  obj::Table* mt[16] = {};        // G->mt[ttype]（ltm 装配）
+  obj::TString* tmname[32] = {};  // G->tmname（luaT_init 驻留，前 25 项）
+  // ---- M5a 非 GC 对象存储（见 lua.func 文件头） ----
+  std::deque<UpVal> upval_store;
+  std::deque<Closure> closure_store;
+  std::vector<UpVal*> openupvals;  // 按槽升序（close 从尾部弹）
+  std::vector<std::unique_ptr<Proto>> protos;  // loader 产物所有权
+  std::deque<RProto> rprotos;                  // 运行时 Proto 存储
+  int c_calls = 0;                 // LUAI_MAXCCALLS 计数
+  // ---- 装配钩子（模块环断点） ----
+  int (*call_fn)(VM& vm, int func, int narg, int nresults) = nullptr;  // lua.vm
+  void (*tryfunc_fn)(VM& vm, int func) = nullptr;                      // lua.ltm
+
+  // ---------- 栈原语 ----------
+  Value& s(int i) { return stack[static_cast<std::size_t>(i)]; }
+  const Value& s(int i) const { return stack[static_cast<std::size_t>(i)]; }
+  /// luaD_growstack：只增不减；越限报 "stack overflow"（参考 MAXSTACK）
+  void ensure(int n) {
+    if (n > static_cast<int>(stack.size())) {
+      if (n > kMaxStack) error("stack overflow");
+      int ns = static_cast<int>(stack.size());
+      while (ns < n) ns *= 2;
+      stack.resize(static_cast<std::size_t>(ns));  // 索引免疫搬移（宪法 3）
+    }
+  }
+  void push(const Value& v) {
+    ensure(top + 1);
+    s(top++) = v;
+  }
+
+  // ---------- 错误（lerr/ldebug 接线） ----------
+  /// luaG_runerror：intern("source:line: msg") → 压栈 → Raise（seterrorobj
+  /// 模式：抛出前错误值必须已在栈上）。行号 0-based（方言）。
+  /// skip_c=true：位置取第一个 Lua 帧（error() C 函数=luaL_error level 1）
+  [[noreturn]] void error(std::string msg, bool skip_c = false) {
+    const std::string pre = pos_prefix(skip_c);
+    obj::TString* ts = gc_.new_string(pre.empty() ? msg : pre + msg);
+    Value v;
+    set_gc(&v, reinterpret_cast<GCObject*>(ts));
+    push(v);
+    throw Raise{SlotIndex{top - 1}, DeoptReason::Error};
+  }
+  /// 无位置前缀（OOM 等，参考 memerrmsg 形态）
+  [[noreturn]] void error_plain(std::string msg) {
+    obj::TString* ts = gc_.new_string(msg);
+    Value v;
+    set_gc(&v, reinterpret_cast<GCObject*>(ts));
+    push(v);
+    throw Raise{SlotIndex{top - 1}, DeoptReason::Error};
+  }
+  /// luaG_addinfo 的方言版："source:line: "。参考只对 **最内层** Lua 帧
+  /// 加前缀（C 帧/无行信息 → 无前缀）；行号 0-based（方言）。
+  /// skip_c=true：跳过 C 帧找第一个 Lua 帧（error() 的 level-1 语义）。
+  std::string pos_prefix(bool skip_c = false) const {
+    if (cis.empty()) return {};
+    const CallInfo* target = &cis.back();
+    if (skip_c) {
+      for (auto it = cis.rbegin(); it != cis.rend(); ++it) {
+        if (!it->is_c && it->p != nullptr) { target = &*it; break; }
+        target = nullptr;
+      }
+      if (target == nullptr) return {};
+    } else if (target->is_c || target->p == nullptr) {
+      return {};
+    }
+    if (target->p == nullptr) return {};
+    const int line =
+        proto::get_func_line(*target->p->src, static_cast<int>(target->pc) - 1);
+    if (line < 0) return {};  // 方言哨兵：无行信息不加前缀
+    return chunkid(*target->p->src) + ":" + std::to_string(line) + ": ";
+  }
+  /// luaO_chunkid（lobject.c:530）简化：@file→file；=name→name；
+  /// 其余 "(string)前49字符"。LUA_IDSIZE=60。
+  static std::string chunkid(const Proto& p) {
+    if (!p.source) return "=?";
+    const std::string& src = *p.source;
+    if (src.empty()) return "(string)";
+    if (src[0] == '@' || src[0] == '=') return src.substr(1);
+    if (src.size() <= 49) return "(string)" + src;
+    return "(string)" + src.substr(0, 49) + "...";
+  }
+
+  // ---------- 类型名（luaO_typename / luaT_objtypename） ----------
+  static std::string_view typename_of(std::uint8_t t) {
+    switch (tt::novariant(t)) {
+      case tt::TNIL: return "nil";
+      case tt::TBOOLEAN: return "boolean";
+      case tt::TLIGHTUSERDATA: return "userdata";
+      case tt::TNUMBER: return "number";
+      case tt::TSTRING: return "string";
+      case tt::TTABLE: return "table";
+      case tt::TFUNCTION: return "function";
+      case tt::TUSERDATA: return "userdata";
+      case tt::TTHREAD: return "thread";
+      default: return "no value";  // LUA_TUPVAL 等内部类型不外露
+    }
+  }
+  /// luaT_objtypename：元表 __name 优先（"attempt to call a X value" 的 X）
+  std::string objtypename(const Value& o) {
+    obj::Table* m = metatable_of(o);
+    if (m != nullptr) {
+      Value k;
+      set_gc(&k, reinterpret_cast<GCObject*>(gc_.new_string("__name")));
+      if (const Value* n = gc_.t_get(m, k); n != nullptr && is_string(n))
+        return std::string(string_view_of(*n));
+    }
+    return std::string(typename_of(o.tt));
+  }
+  obj::Table* metatable_of(const Value& o) {
+    switch (tt::novariant(o.tt)) {
+      case tt::TTABLE: return obj::gco2t(gc_value(&o))->metatable;
+      case tt::TSTRING: return mt[tt::TSTRING];  // 字符串共享元表
+      default: return mt[tt::novariant(o.tt)];
+    }
+  }
+
+  // ---------- 字符串值 ----------
+  obj::TString* intern(std::string_view s) { return gc_.new_string(s); }
+  static std::string_view string_view_of(const Value& o) {
+    return obj::gco2ts(gc_value(&o))->view();
+  }
+  void set_str(Value* o, std::string_view s) {
+    set_gc(o, reinterpret_cast<GCObject*>(gc_.new_string(s)));
+  }
+
+  // ---------- 闭包/上值工厂（luaF_new*closure / luaF_findupval） ----------
+  Closure* new_lua_closure(const RProto* p) {
+    closure_store.emplace_back(p, p->src->upvalues.size());
+    return &closure_store.back();
+  }
+  Closure* new_c_closure(CFn f, std::span<const Value> ups) {
+    closure_store.emplace_back(f, ups.size());
+    Closure* cl = &closure_store.back();
+    for (std::size_t i = 0; i < ups.size(); i++) cl->upvalues[i] = ups[i];
+    return cl;
+  }
+  /// luaF_findupval：同槽复用；分配归 VM（M5a 非 GC）
+  UpVal* find_upval(int slot) {
+    for (UpVal* uv : openupvals)
+      if (uv->p_slot == slot) return uv;
+    upval_store.emplace_back();
+    UpVal* uv = &upval_store.back();
+    uv->p_slot = slot;
+    auto pos = openupvals.begin();
+    while (pos != openupvals.end() && (*pos)->p_slot < slot) ++pos;
+    openupvals.insert(pos, uv);
+    return uv;
+  }
+  /// luaF_closeupval：level 及以上全部关闭（值从栈槽拷贝）
+  int close_upvals(int level) {
+    return do_close_upvals(openupvals, level,
+                           [this](int sl) { return s(sl); });
+  }
+
+  // ---------- 调用（luaD_call / luaD_pcall 形态） ----------
+  /// 调 func 槽的函数（实参在 func+1..func+narg）：结果落 func..，
+  /// 返回结果数。C 函数/宿主再入用（C++ 递归，c_calls 限深）。
+  int call(int func, int narg, int nresults) {
+    if (++c_calls > kMaxCCalls) {
+      --c_calls;
+      error("C stack overflow");
+    }
+    struct Guard {
+      VM& v;
+      ~Guard() { --v.c_calls; }
+    } guard{*this};
+    return call_fn(*this, func, narg, nresults);
+  }
+  /// 保护调用（宪法 4 的转换点之一）：Raise → Expected::error
+  Expected<void> try_call(int func, int narg, int nresults) {
+    try {
+      call(func, narg, nresults);
+      return {};
+    } catch (const Raise& r) {
+      return std::unexpected(Error{r.err_value, r.reason});
+    }
+  }
+};
+
+}  // namespace lua::state

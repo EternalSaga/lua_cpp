@@ -1,0 +1,660 @@
+// ltm.c 的移植（M5a）+ ldebug.c 的命名回溯子集（varinfo/getobjname）。
+//
+// 5.5.1 关键事实（决定 ltm 与基础算术语义不可分）：字符串算术强转
+// **不是** VM 内联逻辑，而是字符串元表上的 __add..__unm 元方法
+// （lstrlib.c:332 stringmetamethods）——没有字符串元表就没有 "5"+1。
+// init() 装配该元表，行为对齐参考 lua（含 string 库的默认发行版）。
+//
+// 指针纪律（宪法 3）：本模块各函数收 `const Value*`（栈/k 数组/堆对象
+// 内地址）以保留 varinfo 的**身份**（参考同款：错误消息按地址找变量
+// 名）。跨调用点只使用索引；指针在"可能重分配栈"的调用之后不再解引
+// 用——参考注释（ltm.c:169）保证无元方法路径不碰栈，成立。
+module;
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <string_view>
+
+export module lua.ltm;
+
+import lua.core;
+import lua.err;
+import lua.obj;
+import lua.state;
+import lua.gc;
+import lua.num;
+import lua.proto;
+
+export namespace lua::ltm {
+
+using state::CallInfo;
+using state::VM;
+using proto::Instruction;
+using state::UpVal;
+using state::is_function;
+
+/// TMS 事件序（ltm.h ORDER TM，与 codegen MMBIN 事件号一致）
+enum Tms : int {
+  TmIndex, TmNewindex, TmGc, TmMode, TmLen, TmEq,
+  TmAdd, TmSub, TmMul, TmMod, TmPow, TmDiv, TmIdiv,
+  TmBand, TmBor, TmBxor, TmShl, TmShr, TmUnm, TmBnot,
+  TmLt, TmLe, TmConcat, TmCall, TmClose, TmN
+};
+
+/// LUA_OP* 编号（lua.h）；(op - OpAdd) + TmAdd 映射到 TM 事件
+enum Ops : int {
+  OpAdd, OpSub, OpMul, OpMod, OpPow, OpDiv, OpIdiv,
+  OpBand, OpBor, OpBxor, OpShl, OpShr, OpUnm, OpBnot
+};
+
+inline constexpr int kMaxTagLoop = 100;  // MAXTAGLOOP
+
+inline constexpr std::string_view kTmName[TmN] = {
+    "__index",  "__newindex", "__gc",     "__mode", "__len",
+    "__eq",     "__add",      "__sub",    "__mul",  "__mod",
+    "__pow",    "__div",      "__idiv",   "__band", "__bor",
+    "__bxor",   "__shl",      "__shr",    "__unm",  "__bnot",
+    "__lt",     "__le",       "__concat", "__call", "__close"};
+
+// ---------- 元方法查找（luaT_gettm / gettmbyobj） ----------
+inline const Value* gettm(VM& vm, obj::Table* mt, int event) {
+  if (mt == nullptr) return nullptr;
+  Value k;
+  set_gc(&k, reinterpret_cast<GCObject*>(vm.tmname[event]));
+  const Value* v = vm.gc_.t_get(mt, k);
+  return (v != nullptr && !is_nil(v)) ? v : nullptr;  // notm
+}
+inline const Value* gettmbyobj(VM& vm, const Value* o, int event) {
+  return gettm(vm, vm.metatable_of(*o), event);
+}
+
+// ---------- 命名回溯（ldebug.c findsetreg/getobjname 移植） ----------
+inline int filterpc(int pc, int jmptarget) { return pc < jmptarget ? -1 : pc; }
+
+/// findsetreg（ldebug.c:443）：lastpc 之前最后一条改写 reg 的指令
+inline int findsetreg(const proto::Proto& p, int lastpc, int reg) {
+  int setreg = -1;
+  int jmptarget = 0;
+  if (const int op0 = proto::get_op(p.code[static_cast<std::size_t>(lastpc)]);
+      proto::kOpModes[op0] & (1 << 7))  // testMMMode：MMBIN 未真正执行
+    lastpc--;
+  for (int pc = 0; pc < lastpc; pc++) {
+    const Instruction i = p.code[static_cast<std::size_t>(pc)];
+    const int op = proto::get_op(i);
+    const int a = proto::get_a(i);
+    bool change = false;
+    switch (op) {
+      case proto::OP_LOADNIL: {
+        const int b = proto::get_b(i);
+        change = (a <= reg && reg <= a + b);
+      } break;
+      case proto::OP_TFORCALL:
+        change = (reg >= a + 2);
+        break;
+      case proto::OP_CALL: case proto::OP_TAILCALL:
+        change = (reg >= a);
+        break;
+      case proto::OP_JMP: {
+        const int dest = pc + 1 + proto::get_sj(i);
+        if (dest <= lastpc && dest > jmptarget) jmptarget = dest;
+      } break;
+      default:
+        change = (proto::op_sets_a(op) && reg == a);
+        break;
+    }
+    if (change) setreg = filterpc(pc, jmptarget);
+  }
+  return setreg;
+}
+
+inline const std::string* kname(const proto::Proto& p, int index) {
+  const auto& k = p.k[static_cast<std::size_t>(index)];
+  return k.tag == proto::Constant::Str ? &k.s : nullptr;
+}
+inline const std::string* upvalname(const proto::Proto& p, int idx) {
+  return p.upvalues[static_cast<std::size_t>(idx)].name
+      ? &*p.upvalues[static_cast<std::size_t>(idx)].name
+      : nullptr;
+}
+
+/// luaF_getlocalname（lfunc.c:303）：第 local_number 个活跃局部（1 基）
+inline const std::string* get_localname(const proto::Proto& p,
+                                        int local_number, int pc) {
+  for (std::size_t i = 0;
+       i < p.locvars.size() && p.locvars[i].startpc <= pc; i++) {
+    if (pc < p.locvars[i].endpc) {
+      local_number--;
+      if (local_number == 0)
+        return p.locvars[i].varname ? &*p.locvars[i].varname : nullptr;
+    }
+  }
+  return nullptr;
+}
+
+/// basicgetobjname（ldebug.c:497）：局部名 → 赋值指令回溯（MOVE/GETUPVAL/
+/// LOADK/LOADKX 子集）
+inline const char* basicgetobjname(const proto::Proto& p, int* ppc, int reg,
+                                   const std::string** name) {
+  int pc = *ppc;
+  if (const std::string* n = get_localname(p, reg + 1, pc)) {
+    *name = n;
+    return "local";
+  }
+  *ppc = pc = findsetreg(p, pc, reg);
+  if (pc != -1) {
+    const Instruction i = p.code[static_cast<std::size_t>(pc)];
+    switch (const int op = proto::get_op(i)) {
+      case proto::OP_MOVE: {
+        const int b = proto::get_b(i);
+        if (b < proto::get_a(i)) return basicgetobjname(p, ppc, b, name);
+      } break;
+      case proto::OP_GETUPVAL:
+        if (const std::string* n = upvalname(p, proto::get_b(i))) {
+          *name = n;
+          return "upvalue";
+        }
+        break;
+      case proto::OP_LOADK:
+        if (const std::string* n = kname(p, proto::get_bx(i))) {
+          *name = n;
+          return "constant";
+        }
+        break;
+      case proto::OP_LOADKX:
+        if (const std::string* n =
+                kname(p, proto::get_ax(p.code[static_cast<std::size_t>(pc + 1)]))) {
+          *name = n;
+          return "constant";
+        }
+        break;
+      default:
+        (void)op;
+        break;
+    }
+  }
+  return nullptr;
+}
+
+inline void rname(const proto::Proto& p, int pc, int c,
+                  const std::string** name) {
+  static const std::string kUnknown = "?";
+  const char* what = basicgetobjname(p, &pc, c, name);
+  if (!(what != nullptr && what[0] == 'c'))  // 非常量名 → "?"
+    *name = &kUnknown;
+}
+
+/// isEnv（ldebug.c:551）：索引基是 _ENV 则报 "global"，否则 "field"
+inline const char* is_env(const proto::Proto& p, int pc, Instruction i,
+                          bool isup, const std::string*& scratch) {
+  const int t = proto::get_b(i);
+  const std::string* name = nullptr;
+  if (isup) {
+    name = upvalname(p, t);
+  } else {
+    const char* what = basicgetobjname(p, &pc, t, &name);
+    if (what == nullptr) name = nullptr;  // 非 local/upvalue 不可能是 _ENV
+  }
+  (void)scratch;
+  return (name != nullptr && *name == "_ENV") ? "global" : "field";
+}
+
+/// getobjname（ldebug.c:574）：表访问类指令的命名（GETTABUP/GETTABLE/
+/// GETVARG/GETI/GETFIELD/SELF）
+inline const char* getobjname(const proto::Proto& p, int lastpc, int reg,
+                              const std::string** name) {
+  int scan = lastpc;
+  const char* kind = basicgetobjname(p, &scan, reg, name);
+  if (kind != nullptr) return kind;
+  if (scan != -1) {
+    const Instruction i = p.code[static_cast<std::size_t>(scan)];
+    switch (const int op = proto::get_op(i)) {
+      case proto::OP_GETTABUP: {
+        if (const std::string* n = kname(p, proto::get_c(i))) *name = n;
+        static const std::string kQ = "?";
+        if (*name == nullptr) *name = &kQ;
+        return is_env(p, scan, i, true, *name);
+      }
+      case proto::OP_GETTABLE: case proto::OP_GETVARG: {
+        rname(p, scan, proto::get_c(i), name);
+        return is_env(p, scan, i, false, *name);
+      }
+      case proto::OP_GETI: {
+        static const std::string kIntIdx = "integer index";
+        *name = &kIntIdx;
+        return "field";
+      }
+      case proto::OP_GETFIELD: {
+        if (const std::string* n = kname(p, proto::get_c(i)))
+          *name = n;
+        else {
+          static const std::string kQ = "?";
+          *name = &kQ;
+        }
+        return is_env(p, scan, i, false, *name);
+      }
+      case proto::OP_SELF: {
+        if (const std::string* n = kname(p, proto::get_c(i)))
+          *name = n;
+        else {
+          static const std::string kQ = "?";
+          *name = &kQ;
+        }
+        return "method";
+      }
+      default:
+        (void)op;
+        break;
+    }
+  }
+  return nullptr;
+}
+
+/// varinfo（ldebug.c:727）：" (upvalue 'x')" / " (local 'y')" / ... / ""
+inline std::string varinfo(VM& vm, const Value* o) {
+  if (vm.cis.empty()) return {};
+  const CallInfo& ci = vm.cis.back();  // 参考用 L->ci（C 帧无名可找）
+  if (ci.is_c || ci.p == nullptr) return {};
+  const proto::Proto& p = *ci.p->src;
+  const int pc = static_cast<int>(ci.pc) - 1;
+  // 1) getupvalname：按身份比对（开态=栈槽地址；闭态=&uv->value）
+  const auto* cl = state::cl_value(&vm.s(ci.func));
+  for (std::size_t i = 0; i < cl->upvals.size(); i++) {
+    const UpVal* uv = cl->upvals[i];
+    const bool same =
+        uv->closed ? (o == &uv->value) : (o == &vm.s(uv->p_slot));
+    if (same) {
+      if (const std::string* n = upvalname(p, static_cast<int>(i)))
+        return " (upvalue '" + *n + "')";
+      return {};
+    }
+  }
+  // 2) instack + getobjname
+  const int pos = static_cast<int>(o - vm.stack.data());
+  if (const int reg = pos - ci.func - 1; reg >= 0 && pos <= ci.top) {
+    const std::string* name = nullptr;
+    if (const char* kind = getobjname(p, pc, reg, &name); kind != nullptr && name != nullptr)
+      return std::string(" (") + kind + " '" + *name + "')";
+  }
+  return {};
+}
+
+// ---------- 错误（ldebug.c luaG_* 族） ----------
+[[noreturn]] inline void typeerror(VM& vm, const Value* o,
+                                   std::string_view op) {
+  vm.error(std::string("attempt to ").append(op) + " a " + vm.objtypename(*o) +
+           " value" + varinfo(vm, o));
+}
+[[noreturn]] inline void opinterror(VM& vm, const Value* p1, const Value* p2,
+                                    std::string_view op) {
+  // luaG_opinterror（ldebug.c:790）：p1 非数则报 p1，否则报 p2
+  if (!is_number(p1)) p2 = p1;
+  typeerror(vm, p2, op);
+}
+[[noreturn]] inline void tointerror(VM& vm, const Value* p1, const Value* p2) {
+  std::int64_t tmp = 0;
+  if (!to_integer_ns(p1, &tmp)) p2 = p1;
+  vm.error(std::string("number") + varinfo(vm, p2) +
+           " has no integer representation");
+}
+[[noreturn]] inline void ordererror(VM& vm, const Value* p1, const Value* p2) {
+  const std::string t1 = vm.objtypename(*p1), t2 = vm.objtypename(*p2);
+  if (t1 == t2) vm.error("attempt to compare two " + t1 + " values");
+  else vm.error("attempt to compare " + t1 + " with " + t2);
+}
+[[noreturn]] inline void concaterror(VM& vm, const Value* p1,
+                                     const Value* p2) {
+  typeerror(vm, is_string(p1) ? p2 : p1, "concatenate");
+}
+
+// ---------- 元方法调用（luaT_callTMres / callTM / callbinTM） ----------
+/// savestate 等价（lvm.c:1157）：元方法调用前把 top 抬到帧顶，push 才不
+/// 踩寄存器。C 帧的 top 已由 run_c 维护在参数之上，不动。
+inline void raise_top(VM& vm) {
+  if (!vm.cis.empty() && !vm.cis.back().is_c) vm.top = vm.cis.back().top;
+}
+inline std::uint8_t call_tmres(VM& vm, const Value* f, const Value* p1,
+                               const Value* p2, int res) {
+  raise_top(vm);
+  const int func = vm.top;
+  vm.push(*f);
+  vm.push(*p1);
+  vm.push(*p2);
+  vm.call(func, 2, 1);
+  vm.s(res) = vm.s(func);
+  vm.top = func;
+  return vm.s(res).tt;
+}
+inline void call_tm(VM& vm, const Value* f, const Value* p1, const Value* p2,
+                    const Value* p3) {
+  raise_top(vm);
+  const int func = vm.top;
+  vm.push(*f);
+  vm.push(*p1);
+  vm.push(*p2);
+  vm.push(*p3);
+  vm.call(func, 3, 0);
+  vm.top = func;
+}
+
+/// 返回结果 tag；无元方法返回 -1（luaT_callbinTM）
+inline int callbin_tm(VM& vm, const Value* p1, const Value* p2, int res,
+                      int event) {
+  const Value* tm = gettmbyobj(vm, p1, event);
+  if (tm == nullptr) tm = gettmbyobj(vm, p2, event);
+  if (tm == nullptr) return -1;
+  return call_tmres(vm, tm, p1, p2, res);
+}
+
+/// 二元算术/位运算回退（luaT_trybinTM）
+inline void trybin_tm(VM& vm, const Value* p1, const Value* p2, int res,
+                      int event) {
+  if (callbin_tm(vm, p1, p2, res, event) >= 0) return;
+  switch (event) {
+    case TmBand: case TmBor: case TmBxor: case TmShl: case TmShr: case TmBnot: {
+      if (is_number(p1) && is_number(p2)) tointerror(vm, p1, p2);
+      opinterror(vm, p1, p2, "perform bitwise operation on");
+    }
+    default:
+      opinterror(vm, p1, p2, "perform arithmetic on");
+  }
+}
+inline void trybinassoc_tm(VM& vm, const Value* p1, const Value* p2, int flip,
+                           int res, int event) {
+  if (flip)
+    trybin_tm(vm, p2, p1, res, event);
+  else
+    trybin_tm(vm, p1, p2, res, event);
+}
+inline void trybini_tm(VM& vm, const Value* p1, std::int64_t i2, int flip,
+                       int res, int event) {
+  Value aux;
+  set_int(&aux, i2);
+  trybinassoc_tm(vm, p1, &aux, flip, res, event);
+}
+
+/// 比较元方法（luaT_callorderTM）：结果非 false 即真
+inline bool callorder_tm(VM& vm, const Value* p1, const Value* p2, int event) {
+  const int res = vm.top;
+  vm.ensure(res + 1);
+  const int tag = callbin_tm(vm, p1, p2, res, event);
+  if (tag >= 0) {
+    const bool r = vm.s(res).tt != tt::VFALSE;
+    vm.top = res;
+    return r;
+  }
+  ordererror(vm, p1, p2);
+}
+inline bool callorderi_tm(VM& vm, const Value* p1, std::int64_t v2, int flip,
+                          int isfloat, int event) {
+  Value aux;
+  if (isfloat)
+    set_flt(&aux, static_cast<double>(v2));
+  else
+    set_int(&aux, v2);
+  if (flip) return callorder_tm(vm, &aux, p1, event);
+  return callorder_tm(vm, p1, &aux, event);
+}
+
+/// __concat 回退（luaT_tryconcatTM）：操作数在 top-2/top-1
+inline void tryconcat_tm(VM& vm) {
+  const int p1 = vm.top - 2;
+  if (callbin_tm(vm, &vm.s(p1), &vm.s(p1 + 1), p1, TmConcat) < 0)
+    concaterror(vm, &vm.s(p1), &vm.s(p1 + 1));
+}
+
+/// __call（luaD_tryfuncTM）：元方法插到 func 槽下；参数上移一位
+inline void tryfunc_tm(VM& vm, int func) {
+  const Value* tm = gettmbyobj(vm, &vm.s(func), TmCall);
+  if (tm == nullptr) typeerror(vm, &vm.s(func), "call");
+  const Value tmv = *tm;  // 拷贝：shift 可能覆盖 tm 所在栈槽
+  vm.ensure(vm.top + 2);
+  for (int p = vm.top; p > func; p--) vm.s(p) = vm.s(p - 1);
+  vm.s(func) = tmv;
+  vm.top++;
+}
+
+// ---------- __index / __newindex 链（luaV_finishget / finishset） ----------
+inline std::uint8_t finishget(VM& vm, const Value* t0, const Value* key,
+                              int val) {
+  Value t = *t0;  // 链上 t 换成元方法值——拷贝推进（参考是指针）
+  bool is_tab = is_table(&t);
+  for (int loop = 0; loop < kMaxTagLoop; loop++) {
+    const Value* tm;
+    if (!is_tab) {
+      tm = gettmbyobj(vm, &t, TmIndex);
+      if (tm == nullptr) typeerror(vm, &t, "index");
+    } else {
+      tm = gettm(vm, obj::gco2t(gc_value(&t))->metatable, TmIndex);
+      if (tm == nullptr) {
+        set_nil(&vm.s(val));
+        return tt::VNIL;
+      }
+    }
+    if (is_function(tm)) return call_tmres(vm, tm, &t, key, val);
+    t = *tm;
+    is_tab = is_table(&t);
+    if (is_tab) {
+      if (const Value* v = vm.gc_.t_get(obj::gco2t(gc_value(&t)), *key);
+          v != nullptr) {
+        vm.s(val) = *v;
+        return v->tt;
+      }
+      // 缺席 → 继续链（参考 tagisempty 尾循环）
+    }
+  }
+  vm.error("'__index' chain too long; possible loop");
+}
+
+inline void finishset(VM& vm, const Value* t0, const Value* key,
+                      const Value* val) {
+  Value t = *t0;
+  bool is_tab = is_table(&t);
+  for (int loop = 0; loop < kMaxTagLoop; loop++) {
+    const Value* tm;
+    if (is_tab) {
+      auto* h = obj::gco2t(gc_value(&t));
+      tm = gettm(vm, h->metatable, TmNewindex);
+      if (tm == nullptr) {  // 无元方法：rawset（t_set 含 rehash/屏障）
+        vm.gc_.t_set(h, *key, *val);
+        return;
+      }
+    } else {
+      tm = gettmbyobj(vm, &t, TmNewindex);
+      if (tm == nullptr) typeerror(vm, &t, "index");
+    }
+    if (is_function(tm)) {
+      call_tm(vm, tm, &t, key, val);
+      return;
+    }
+    t = *tm;
+    is_tab = is_table(&t);
+    if (is_tab &&
+        vm.gc_.t_set_existing(obj::gco2t(gc_value(&t)), *key, *val))
+      return;  // 键已存在：rawset 完成（参考 luaH_pset HOK）
+  }
+  vm.error("'__newindex' chain too long; possible loop");
+}
+
+// ---------- 运行时原始算术（luaO_rawarith + intarith/numarith） ----------
+inline std::int64_t shiftl(std::int64_t x, std::int64_t y) {  // luaV_shiftl
+  if (y < 0) {
+    if (y <= -64) return 0;
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(x) >> -y);
+  }
+  if (y >= 64) return 0;
+  return static_cast<std::int64_t>(static_cast<std::uint64_t>(x) << y);
+}
+inline std::int64_t int_arith_rt(VM& vm, int op, std::int64_t v1,
+                                 std::int64_t v2) {
+  const auto u = [](std::int64_t x) { return static_cast<std::uint64_t>(x); };
+  const auto s = [](std::uint64_t x) { return static_cast<std::int64_t>(x); };
+  switch (op) {
+    case OpAdd: return s(u(v1) + u(v2));
+    case OpSub: return s(u(v1) - u(v2));
+    case OpMul: return s(u(v1) * u(v2));
+    case OpMod: {
+      if (v2 == 0) vm.error("attempt to perform 'n%0'");
+      if (v2 == -1) return 0;
+      const std::int64_t r = v1 % v2;
+      return (r != 0 && (r ^ v2) < 0) ? r + v2 : r;
+    }
+    case OpIdiv: {
+      if (v2 == 0) vm.error("attempt to divide by zero");
+      if (v2 == -1) return s(0ULL - u(v1));
+      std::int64_t q = v1 / v2;
+      if ((v1 ^ v2) < 0 && v1 % v2 != 0) q -= 1;
+      return q;
+    }
+    case OpBand: return v1 & v2;
+    case OpBor: return v1 | v2;
+    case OpBxor: return v1 ^ v2;
+    case OpShl: return shiftl(v1, v2);
+    case OpShr: return shiftl(v1, s(0ULL - u(v2)));
+    case OpUnm: return s(0ULL - u(v1));
+    case OpBnot: return ~v1;
+    default: return 0;
+  }
+}
+inline double num_arith_rt(VM& vm, int op, double v1, double v2) {
+  switch (op) {
+    case OpAdd: return v1 + v2;
+    case OpSub: return v1 - v2;
+    case OpMul: return v1 * v2;
+    case OpDiv: return v1 / v2;
+    case OpPow: return v2 == 2 ? v1 * v1 : std::pow(v1, v2);
+    case OpIdiv: return std::floor(v1 / v2);
+    case OpUnm: return -v1;
+    case OpMod: {
+      double m = std::fmod(v1, v2);
+      if (m > 0 ? v2 < 0 : (m < 0 && v2 > 0)) m += v2;
+      if (std::isnan(m)) vm.error("attempt to perform 'n%0'");
+      return m;
+    }
+    default: return 0;
+  }
+}
+/// luaO_rawarith：int/int → int；number/number → float；位运算走
+/// tointegerns（整值浮点可）；DIV/POW 只走 float。失败返回 false
+/// （调用方走元方法/报错）。
+inline bool rawarith(VM& vm, int op, const Value* p1, const Value* p2,
+                     Value* res) {
+  switch (op) {
+    case OpBand: case OpBor: case OpBxor: case OpShl: case OpShr: case OpBnot: {
+      std::int64_t i1 = 0, i2 = 0;
+      if (to_integer_ns(p1, &i1) && to_integer_ns(p2, &i2)) {
+        set_int(res, int_arith_rt(vm, op, i1, i2));
+        return true;
+      }
+      return false;
+    }
+    case OpDiv: case OpPow: {
+      double n1 = 0, n2 = 0;
+      if (to_number_ns(p1, &n1) && to_number_ns(p2, &n2)) {
+        set_flt(res, num_arith_rt(vm, op, n1, n2));
+        return true;
+      }
+      return false;
+    }
+    default: {
+      if (is_integer(p1) && is_integer(p2)) {
+        set_int(res, int_arith_rt(vm, op, p1->payload.i, p2->payload.i));
+        return true;
+      }
+      double n1 = 0, n2 = 0;
+      if (to_number_ns(p1, &n1) && to_number_ns(p2, &n2)) {
+        set_flt(res, num_arith_rt(vm, op, n1, n2));
+        return true;
+      }
+      return false;
+    }
+  }
+}
+
+// ---------- 字符串元表（lstrlib.c:259-342 移植） ----------
+/// tonum（lstrlib.c:259）：数字直通；纯数值串全串转换
+inline bool to_num_coerce(VM&, const Value* o, Value& out) {
+  if (is_number(o)) {
+    out = *o;
+    return true;
+  }
+  if (is_string(o)) {
+    const char* s = obj::gco2ts(gc_value(o))->data();  // TString 恒 NUL 尾
+    std::int64_t i = 0;
+    double n = 0;
+    if (const char* e = num::l_str2int(s, &i); e != nullptr && *e == '\0') {
+      set_int(&out, i);
+      return true;
+    }
+    if (const char* e = num::l_str2d(s, &n); e != nullptr && *e == '\0') {
+      set_flt(&out, n);
+      return true;
+    }
+  }
+  return false;
+}
+
+/// trymt（lstrlib.c:277）：第二操作数的同名元方法；否则
+/// "attempt to add a 'string' with a 'table'"（luaL_error 带位置前缀）
+inline void trymt(VM& vm, int base, std::string_view mtname, int op) {
+  vm.top = base + 2;  // lua_settop(L, 2)：回到原始两参数
+  const Value* a2 = &vm.s(base + 1);
+  const Value* tm =
+      is_string(a2) ? nullptr : gettmbyobj(vm, a2, (op - OpAdd) + TmAdd);
+  if (tm == nullptr)
+    vm.error(std::string("attempt to ").append(mtname.substr(2)) + " a '" +
+             std::string(vm.typename_of(vm.s(base).tt)) + "' with a '" +
+             std::string(vm.typename_of(vm.s(base + 1).tt)) + "'",
+             /*skip_c=*/true);  // luaL_error level 1：位置取调用方 Lua 帧
+  const Value tmv = *tm;
+  vm.ensure(vm.top + 1);
+  for (int p = vm.top; p > base; p--) vm.s(p) = vm.s(p - 1);  // lua_insert
+  vm.s(base) = tmv;
+  vm.call(base, 2, 1);  // 结果落 base
+}
+
+/// __add..__unm 的 C 元方法（lstrlib.c arith/arith_*）：上值 0=Op 编号，
+/// 上值 1="__add" 名
+inline int str_arith(VM& vm, int base, int narg) {
+  (void)narg;
+  const auto* cl = state::cl_value(&vm.s(base - 1));
+  const int op = static_cast<int>(cl->upvalues[0].payload.i);
+  const std::string_view mtname = vm.string_view_of(cl->upvalues[1]);
+  Value n1, n2;
+  if (to_num_coerce(vm, &vm.s(base), n1) &&
+      to_num_coerce(vm, &vm.s(base + 1), n2)) {
+    Value res;
+    if (!rawarith(vm, op, &n1, &n2, &res)) {
+      // luaO_arith 失败 → trybinTM（lua.h 事件映射）
+      trybin_tm(vm, &n1, &n2, base, (op - OpAdd) + TmAdd);
+      res = vm.s(base);
+    }
+    vm.s(base) = res;
+    return 1;
+  }
+  trymt(vm, base, mtname, op);
+  return 1;
+}
+
+/// 装配（luaT_init + luaopen_string 元表部分；__index=string 库随 M6）
+inline void init(VM& vm) {
+  for (int i = 0; i < TmN; i++) vm.tmname[i] = vm.intern(kTmName[i]);
+  obj::Table* sm = vm.gc_.new_table(0, 8);
+  static constexpr struct { std::string_view name; int op; } kArith[] = {
+      {"__add", OpAdd}, {"__sub", OpSub},   {"__mul", OpMul},
+      {"__mod", OpMod}, {"__pow", OpPow},   {"__div", OpDiv},
+      {"__idiv", OpIdiv}, {"__unm", OpUnm}};
+  for (const auto& a : kArith) {
+    Value ups[2];
+    set_int(&ups[0], a.op);
+    vm.set_str(&ups[1], a.name);
+    Value f;
+    state::set_closure(&f, vm.new_c_closure(str_arith, {ups, 2}));
+    Value k;
+    vm.set_str(&k, a.name);
+    vm.gc_.t_set(sm, k, f);
+  }
+  vm.mt[tt::TSTRING] = sm;
+}
+
+}  // namespace lua::ltm

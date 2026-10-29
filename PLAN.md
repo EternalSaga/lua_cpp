@@ -71,21 +71,28 @@
 
 ```
 lua.core   Value/Type/GCObject 头/Color/ArrayIndex/SlotIndex/limits
-lua.gc     Heap/Root<>/根链表/写屏障/增量+分代状态机
-lua.obj    TString/UTable(0-based 混合哈希)/Closure/Proto/UpVal/mtag
-lua.lex    词法（ranges 友好，零拷贝 view）
-lua.parse  语法 → AST（纯 RAII 区，无 GC 对象；lparser.c 的展示窗）
-lua.code   codegen → Instr（RK 编码按 0-based 重推）
-lua.bin    chunk 载入/导出（新魔数，格式自定）
 lua.err    Error/Expected/DeoptReason/可恢复展开状态机
-lua.vm     协程解释器/CallInfo/保护调用/栈管理
-lua.api    新 FFI：类型化 extern + 属性系统 + 注册表
+lua.obj    TString/UTable(0-based 混合哈希)/mtag（Closure/UpVal 随 M5a 移入 state）
+lua.num    数字 I/O（int_tostr/float_tostr/l_str2int/l_str2d）
+lua.str    字符串机器（interning/长串/compare）
+lua.gc     Heap/Root<>/根链表/写屏障/增量+分代状态机/error_fn 钩子
+lua.lex    词法（ranges 友好，零拷贝 view）
+lua.ast    AST 节点 + Arena（RAII 展示区）
+lua.proto  字节码格式：32 位指令六格式 + opcode + Proto 结构（M4a）
+lua.parse  语法 → AST + codegen 织入（lparser.c 镜像）
+lua.code   codegen → Proto（lcode.c 移植）+ dumper
+lua.state  VM/CallInfo/UpVal/Closure/RProto/error+pos_prefix/闭包工厂（M5a）
+lua.ltm    元方法分发/rawarith/varinfo 命名回溯/字符串元表（M5a）
+lua.vm     execute 单循环/全指令 step/precall-poscall/try_call（M5a）
+lua.load   Proto→RProto→主闭包加载 + C 函数注册（M5a）
+lua.api    新 FFI：类型化 extern + 属性系统 + 注册表（M5d+）
 lua.libs   标准库（base/string/utf8/table/math/io/os/debug/coroutine）
 lua.cli    解释器主程序
 ```
 
-依赖方向严格单向：`core ← gc ← obj ← {lex,parse,code,bin,err} ← vm ← {api,libs} ← cli`。
+依赖方向严格单向：`core ← err ← obj ← {num,str} ← gc ← {lex,ast,proto} ← {parse,code} ← state ← ltm ← vm ← load ← {api,libs} ← cli`。
 `lex/parse/code` 不依赖 `gc`（AST 是 RAII 世界，编译完成才生成 Proto 进 GC 堆）。
+模块环 `state→vm→ltm→state`（CFn 需 VM 类型）用 call_fn/tryfunc_fn 函数指针在装配期（`vm::setup`）接通。
 
 ## 4. 里程碑
 
@@ -96,7 +103,7 @@ lua.cli    解释器主程序
 | **M2** | **差分 fuzz harness 先行**（第一周，链接参考 liblua 对拍，双方固定 seed）+ TString（interning/短串/长串，**hash 逐位照抄**——pairs/#t 可观测，ADR-0009 判据修正）+ 浮点 I/O（**算法移植 ✅**，引擎暂 snprintf/strtod，dragon4+fast_float 延 M7 且须过同一 floatdiff）+ UTable（0-based 混合哈希，rehash 边界规则重推；lstrlib 位置站点按 ADR-0009 纪律改造） | 差分 fuzz：同语义 1-based 脚本 vs 0-based 脚本结果一致；浮点 I/O 位相同 fuzz 通过 ✅；**pairs 顺序对拍（固定 seed）+ string 位置专项 fuzz 绿**（均 ✅，匹配器站点随 M6 复用同一对换算器） | 2 周 ✅ |
 | **M3** | 词法 + 语法 → AST（RAII 展示区，`std::expected` 报错）——**M3a 词法 ✅ + M3b 解析器 ✅**（lexdiff 16024 例 + parsediff 16882 例零白名单；lex_tests 27/27、parse_tests 45/45；ADR-0010 定案） | 官方全部语法用例 parse 通过（`luac -p` 差分）✅ **达成**（34 官方文件 + 全部错误用例逐字节一致） | 2 周 ✅ |
 | **M4** | codegen + 字节码格式 + loader/dumper——**M4a 字节码格式层 ✅**（ADR-0007；dump_tests 31/31 + dumpdiff 36/36 互斥）+ **M4b codegen 织入解析器 ✅**（lua.code 移植 lcode.c + codediff 1174 例零差异 + luacpp CLI 默认严格） | `luacpp -l` 输出可读 ✅；自举编译 M6 所需脚本（M4c loader 端到端待做） | 2 周 |
-| **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧/`__close` 中 yield 全部正确 | 4 周 |
+| **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike）——**M5a VM 底座 ✅**（lua.state/ltm/vm/load 四模块：execute 单循环 + Lua→Lua 压 CI 续循环 + C 函数 run_c 再入 + 可恢复展开状态机 + ltm 元方法/字符串元表 + varinfo 命名回溯 + 端到端 vm_tests 93/93） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧/`__close` 中 yield 全部正确（尾调用 O(1) ✅ 10 万层；协程/`__close` 随 M5b/M5c） | 4 周 |
 | **M6** | 标准库：base/string/utf8/table/math → io/os → debug/coroutine | 各库单测 | 3 周 |
 | **M7** | 新 FFI + CLI（REPL、参数处理）+ **零拷贝验收基准进 CI**（ADR-0008：FFI 调用 ≤5ns+callee、Vec3 往返零分配、string_view 零拷贝） | 嵌入示例：宿主注册 typed extern 并被脚本调用；microbench 达标 | 2 周 |
 | **M8** | 测试套件转换（`tools/dialect_trans.py`，用官方 lua 跑转换脚本）+ 全量绿 | 官方套件（转换后）100% 通过；`api/` 部分按新 FFI 重写 | 3 周 |
@@ -302,6 +309,32 @@ lua.cli    解释器主程序
 > 1174/1174 例零差异（含官方 34 文件全指令流逐字节一致）。
 > 教训再固化：**打印器/编码器必须被外部绝对值锚点测**——dumpdiff 的
 > 自洽测不出 TFORCALL 格式错（双侧同错），codediff 对参考才抓得住。
+
+> **M5a 进度：VM 底座 ✅（lua.state + lua.ltm + lua.vm + lua.load 四模块，vm_tests 93/93 端到端，asan 干净）。**
+> 架构落地（承 M5 spike S4/S5 形态）：`execute` 单循环；Lua→Lua 调用压 CI
+> 继续循环（原生栈 O(1)，尾递归 10 万层实证）；C 函数经 `run_c` 同步执行、
+> 其再入 `VM::call` 用 C++ 递归（c_calls≤200 → "C stack overflow"）；`Raise`
+> 只在循环边界转 pending 值，展开状态机到本循环入口帧重抛给 C 调用方
+> （pcall = C 函数 try/catch）。协程壳延后 M5c。模块环 state→vm→ltm→state
+> 用 call_fn/tryfunc_fn 函数指针在装配期接通；RProto（常量 intern 成 Value）
+> 在 lua.state，loader 在 lua.load。**UpVal 持栈槽索引**（非指针）免疫栈
+> vector 搬移（宪法 3）；闭包/上值 M5a 不走 GC（VM deque 持有、只泄漏不悬垂），
+> 闭环回收随 M5b。
+> **首跑抓出的真 bug（差分纪律的胜利，每条都有 vm_tests 锚点）**：① lvm.c
+> 本地宏 `KB(i)=k+GETARG_B`（**非 Bx**，遮蔽 lopcodes）——SETFIELD/SETTABUP/
+> EQK/MMBINK 用 k[b]、arithK/bitwiseK 用 k[c]，首稿误用 k[bx]；② 元方法调用
+> 前未 `savestate`（参考 `Protect→L->top=ci->top`，lvm.c:1157）——call_tmres
+> 在 vm.top（=base）push 踩了 R[0]，字符串算术全废；③ RETURN0/RETURN1 把
+> kMultRet 当 0 结果——`return f()`（f 返 1 值）丢结果，正解是 nres=-1 让补位
+> 循环自然不跑；④ SETFIELD/SETI/SETTABLE/SETTABUP 快路径漏检 `__newindex`
+> （参考 pset 仅覆盖已存在键，新键走 finishset）；⑤ concat 空串检查未先判
+> `is_string` 就 `gc_value` 解引用——`1 .. 2` 崩；⑥ typeerror op 串 "call a"
+> 多带 " a" → "call a a nil value"；⑦ l_strcmp 段前缀比较（"ab"<"abc"）。
+> 方言运行时差异钉死：GETVARG（`...r[k]`）**0-based**、命名 vararg 表数组段
+> 0-based 而 `t.n` 不变、错误位置行号 0-based（哨兵 -1）、error() 用 skip_c
+> 变体取 level-1 Lua 帧位置、非串错误值原样透传。
+> 教训再固化：**参考宏名会遮蔽 lopcodes 同名宏**（KB/KC/RKC 在 lvm.c 本地
+> 重定义）——移植 VM 操作数必须逐条对 lvm.c 的本地宏，不能信 lopcodes.h。
 
 ## 5. 测试策略
 

@@ -29,6 +29,10 @@ target_sources(lua_core PUBLIC FILE_SET CXX_MODULES FILES
   src/code/lua.dump.cppm
   src/code/lua.code.cppm
   src/gc/lua.gc.cppm
+  src/state/lua.state.cppm
+  src/ltm/lua.ltm.cppm
+  src/vm/lua.vm.cppm
+  src/load/lua.load.cppm
 )
 
 add_executable(luacpp src/main.cpp)
@@ -51,6 +55,8 @@ add_executable(parse_tests tests/unit/parse_test.cpp)
 target_link_libraries(parse_tests PRIVATE lua_core)
 add_executable(dump_tests tests/unit/dump_test.cpp)
 target_link_libraries(dump_tests PRIVATE lua_core)
+add_executable(vm_tests tests/unit/vm_test.cpp)
+target_link_libraries(vm_tests PRIVATE lua_core)
 add_executable(code_tests tests/unit/code_test.cpp)
 target_link_libraries(code_tests PRIVATE lua_core)
 
@@ -77,3 +83,6 @@ target_link_libraries(ourparse PRIVATE lua_core)
 # 字节码互斥/往返检查驱动（tools/reftable/dumpdiff.py 调用）
 add_executable(ourdump tools/reftable/ourdump.cpp)
 target_link_libraries(ourdump PRIVATE lua_core)
+
+add_executable(vmrun tools/vmrun.cpp)
+target_link_libraries(vmrun PRIVATE lua_core)

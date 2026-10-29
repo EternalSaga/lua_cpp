@@ -171,5 +171,43 @@ inline bool is_table(const Value* o) {
 inline bool is_string(const Value* o) {
   return tt::novariant(o->tt) == tt::TSTRING;
 }
+inline bool is_number(const Value* o) {
+  return tt::novariant(o->tt) == tt::TNUMBER;
+}
+inline bool is_integer(const Value* o) { return o->tt == tt::VNUMINT; }
+inline bool is_float(const Value* o) { return o->tt == tt::VNUMFLT; }
+/// l_isfalse：nil 或 false
+inline bool is_false(const Value* o) {
+  return o->tt == tt::VNIL || o->tt == tt::VFALSE;
+}
+/// tointegerns（lvm.h，LUA_FLOORN2I=F2Ieq）：整数或整值浮点，无串强转
+inline bool to_integer_ns(const Value* o, std::int64_t* p) {
+  if (o->tt == tt::VNUMINT) {
+    *p = o->payload.i;
+    return true;
+  }
+  if (o->tt == tt::VNUMFLT) {
+    const double n = o->payload.n;
+    const double f = __builtin_floor(n);
+    std::int64_t i;
+    if (n == f && (i = static_cast<std::int64_t>(n), static_cast<double>(i) == n)) {
+      *p = i;
+      return true;
+    }
+  }
+  return false;
+}
+/// tonumberns（lvm.h）：数（含 int→float），无串强转
+inline bool to_number_ns(const Value* o, double* p) {
+  if (o->tt == tt::VNUMFLT) {
+    *p = o->payload.n;
+    return true;
+  }
+  if (o->tt == tt::VNUMINT) {
+    *p = static_cast<double>(o->payload.i);
+    return true;
+  }
+  return false;
+}
 
 }  // namespace lua

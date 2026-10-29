@@ -1,0 +1,1282 @@
+// lvm.c 的移植（M5a）：指令循环 + ldo.c 调用机制（precall/poscall/
+// tailcall/execute）。
+//
+// 方言运行时差异（ADR-0001 落地，DIALECT.md 同步）：
+//   * GETVARG（命名 vararg 索引 `...r`）：**0-based**——参考在 VM 里
+//     硬编码 1-based（`func - nextra + n - 1`），方言 `r[0]` 即首个
+//     额外实参（`func - nextra + n`）；
+//   * 命名 vararg 表（VATAB）：数组部分 0-based（extras 落 [0,n)），
+//     `t.n` 不变；
+//   * 错误位置前缀行号 0-based（lua.state::pos_prefix）。
+//
+// 调用架构（spike S4/S5 形态）：execute 是单循环；Lua→Lua 调用压 CI
+// 继续循环（原生栈 O(1) 递归）；C 函数经 run_c 同步执行，其再入
+// VM::call 才用 C++ 递归（c_calls 限深）。Raise 只在循环边界转 pending
+// 值；展开是显式状态机（M5a 无 __close → 逐层弹帧；到本循环入口帧
+// 则重抛给 C 调用方——pcall 即 C 函数 try/catch）。
+module;
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <vector>
+
+export module lua.vm;
+
+import lua.core;
+import lua.err;
+import lua.obj;
+import lua.state;
+import lua.ltm;
+import lua.gc;
+import lua.num;
+import lua.proto;
+
+export namespace lua::vm {
+
+using state::CallInfo;
+using state::CFn;
+using state::Closure;
+using state::kMaxCCalls;
+using state::kMultRet;
+using state::RProto;
+using state::UpVal;
+using state::VM;
+using state::is_lclosure;
+using state::is_cclosure;
+using state::is_lcfunction;
+using state::is_function;
+using state::cl_value;
+using state::f_value;
+using state::set_closure;
+using proto::Instruction;
+
+namespace P = proto;
+namespace M = ltm;
+
+// ---------- 字符串比较（l_strcmp，lvm.c:397；C locale strcoll==strcmp） ----------
+// '\0' 分段比较：段内 strcmp；段等则越过 '\0' 续比剩余段。
+inline int ts_strcmp(obj::TString* t1, obj::TString* t2) {
+  std::string_view s1 = t1->view(), s2 = t2->view();
+  for (;;) {
+    const std::size_t zl1 = s1.find('\0') == std::string_view::npos
+                                ? s1.size()
+                                : s1.find('\0');
+    const std::size_t zl2 = s2.find('\0') == std::string_view::npos
+                                ? s2.size()
+                                : s2.find('\0');
+    const std::size_t n = std::min(zl1, zl2);
+    if (const int seg = std::memcmp(s1.data(), s2.data(), n); seg != 0)
+      return seg;
+    if (zl1 != zl2) return zl1 < zl2 ? -1 : 1;  // 段互为前缀：短者小
+    if (zl2 == s2.size()) return zl1 == s1.size() ? 0 : 1;  // s2 到头
+    if (zl1 == s1.size()) return -1;                        // s1 到头
+    s1 = s1.substr(zl1 + 1);                                // 越过 '\0'
+    s2 = s2.substr(zl2 + 1);
+  }
+}
+
+// ---------- 数值转换助手 ----------
+enum F2Imode : int { kF2Ieq, kF2Ifloor, kF2Iceil };
+
+inline bool flt_to_integer(double n, std::int64_t* p, int mode) {  // luaV_flttointeger
+  const double f = std::floor(n);
+  double fv = f;
+  if (n != f) {
+    if (mode == kF2Ieq) return false;
+    if (mode == kF2Iceil) fv = f + 1;
+  }
+  if (!(fv >= -9223372036854775808.0 && fv < 9223372036854775808.0))
+    return false;  // lua_numbertointeger 范围判
+  *p = static_cast<std::int64_t>(fv);
+  return true;
+}
+inline bool to_integer_mode(const Value* o, std::int64_t* p, int mode) {
+  if (is_integer(o)) {
+    *p = o->payload.i;
+    return true;
+  }
+  if (is_float(o)) return flt_to_integer(o->payload.n, p, mode);
+  return false;
+}
+/// tointeger（含串强转，lvm.h:62）：串先整体转数再按 mode 取整
+inline bool str_to_num(VM& vm, const Value* o, Value& out) {
+  (void)vm;
+  if (is_number(o)) {
+    out = *o;
+    return true;
+  }
+  if (is_string(o)) {
+    const char* s = obj::gco2ts(gc_value(o))->data();
+    std::int64_t i = 0;
+    double n = 0;
+    if (const char* e = num::l_str2int(s, &i); e != nullptr && *e == '\0') {
+      set_int(&out, i);
+      return true;
+    }
+    if (const char* e = num::l_str2d(s, &n); e != nullptr && *e == '\0') {
+      set_flt(&out, n);
+      return true;
+    }
+  }
+  return false;
+}
+inline bool to_integer_coerce(VM& vm, const Value* o, std::int64_t* p,
+                              int mode) {
+  Value v;
+  if (is_string(o) && str_to_num(vm, o, v)) o = &v;
+  return to_integer_mode(o, p, mode);
+}
+/// tonumber（含串强转，luaV_tonumber_）
+inline bool to_number_coerce(const Value* o, double* p) {
+  if (is_float(o)) {
+    *p = o->payload.n;
+    return true;
+  }
+  if (is_integer(o)) {
+    *p = static_cast<double>(o->payload.i);
+    return true;
+  }
+  if (is_string(o)) {
+    const char* s = obj::gco2ts(gc_value(o))->data();
+    std::int64_t i = 0;
+    double n = 0;
+    if (const char* e = num::l_str2int(s, &i); e != nullptr && *e == '\0') {
+      *p = static_cast<double>(i);
+      return true;
+    }
+    if (const char* e = num::l_str2d(s, &n); e != nullptr && *e == '\0') {
+      *p = n;
+      return true;
+    }
+  }
+  return false;
+}
+
+// ---------- 相等/比较（luaV_equalobj / lessthan / lessequal） ----------
+inline bool equalobj(VM& vm, const Value* t1, const Value* t2, bool raw = false) {
+  if (tt::novariant(t1->tt) != tt::novariant(t2->tt)) return false;
+  if (t1->tt != t2->tt) {  // 同类型不同变体：int/float、短串/长串
+    switch (tt::novariant(t1->tt)) {
+      case tt::TNUMBER: {
+        std::int64_t i = 0;
+        const Value* pint = is_integer(t1) ? t1 : t2;
+        const Value* pflt = is_integer(t1) ? t2 : t1;
+        return flt_to_integer(pflt->payload.n, &i, kF2Ieq) &&
+               pint->payload.i == i;
+      }
+      case tt::TSTRING:
+        return obj::gco2ts(gc_value(t1))->view() ==
+               obj::gco2ts(gc_value(t2))->view();
+      default:
+        return false;
+    }
+  }
+  switch (t1->tt) {
+    case tt::VNIL: case tt::VFALSE: case tt::VTRUE: return true;
+    case tt::VNUMINT: return t1->payload.i == t2->payload.i;
+    case tt::VNUMFLT: return t1->payload.n == t2->payload.n;
+    case tt::ctb(tt::VSHRSTR):
+      return gc_value(t1) == gc_value(t2) ||  // eqshrstr：interned 指针
+             obj::gco2ts(gc_value(t1))->view() ==
+                 obj::gco2ts(gc_value(t2))->view();
+    case tt::ctb(tt::VLNGSTR):
+      return obj::gco2ts(gc_value(t1))->view() ==
+             obj::gco2ts(gc_value(t2))->view();
+    case tt::ctb(tt::VTABLE): {
+      if (gc_value(t1) == gc_value(t2)) return true;
+      if (raw) return false;
+      const Value* tm = M::gettm(vm, obj::gco2t(gc_value(t1))->metatable, M::TmEq);
+      if (tm == nullptr)
+        tm = M::gettm(vm, obj::gco2t(gc_value(t2))->metatable, M::TmEq);
+      if (tm == nullptr) return false;
+      const int res = vm.top;
+      vm.ensure(res + 1);
+      const std::uint8_t tag = M::call_tmres(vm, tm, t1, t2, res);
+      const bool r = tag != tt::VFALSE;
+      vm.top = res;
+      return r;
+    }
+    default:  // 函数（轻 C/闭包）/线程/上值/userdata：指针同一
+      return gc_value(t1) == gc_value(t2);
+  }
+}
+inline bool rawequalobj(const Value* t1, const Value* t2) {
+  // luaV_rawequalobj：无元方法路径（EQK 用）
+  if (tt::novariant(t1->tt) != tt::novariant(t2->tt)) return false;
+  if (t1->tt != t2->tt) {
+    switch (tt::novariant(t1->tt)) {
+      case tt::TNUMBER: {
+        std::int64_t i = 0;
+        const Value* pint = is_integer(t1) ? t1 : t2;
+        const Value* pflt = is_integer(t1) ? t2 : t1;
+        return flt_to_integer(pflt->payload.n, &i, kF2Ieq) &&
+               pint->payload.i == i;
+      }
+      case tt::TSTRING:
+        return obj::gco2ts(gc_value(t1))->view() ==
+               obj::gco2ts(gc_value(t2))->view();
+      default:
+        return false;
+    }
+  }
+  switch (tt::novariant(t1->tt)) {
+    case tt::TNIL: case tt::TBOOLEAN: return true;
+    case tt::TNUMBER:
+      return is_integer(t1) ? t1->payload.i == t2->payload.i
+                            : t1->payload.n == t2->payload.n;
+    case tt::TSTRING:
+      return obj::gco2ts(gc_value(t1))->view() ==
+             obj::gco2ts(gc_value(t2))->view();
+    default:
+      return gc_value(t1) == gc_value(t2);
+  }
+}
+inline bool lessthan(VM& vm, const Value* l, const Value* r) {
+  if (is_number(l) && is_number(r)) {
+    double n1, n2;
+    to_number_coerce(l, &n1);
+    to_number_coerce(r, &n2);
+    return n1 < n2;
+  }
+  if (is_string(l) && is_string(r))
+    return ts_strcmp(obj::gco2ts(gc_value(l)), obj::gco2ts(gc_value(r))) < 0;
+  return M::callorder_tm(vm, l, r, M::TmLt);
+}
+inline bool lessequal(VM& vm, const Value* l, const Value* r) {
+  if (is_number(l) && is_number(r)) {
+    double n1, n2;
+    to_number_coerce(l, &n1);
+    to_number_coerce(r, &n2);
+    return n1 <= n2;
+  }
+  if (is_string(l) && is_string(r))
+    return ts_strcmp(obj::gco2ts(gc_value(l)), obj::gco2ts(gc_value(r))) <= 0;
+  return M::callorder_tm(vm, l, r, M::TmLe);
+}
+
+// ---------- tostring / concat（luaO_tostring / luaV_concat） ----------
+inline void tostring_inplace(VM& vm, int slot) {
+  Value& o = vm.s(slot);
+  char buff[num::kN2SBuf];
+  std::size_t len;
+  if (is_integer(&o))
+    len = num::int_tostr(o.payload.i, buff, sizeof(buff));
+  else
+    len = num::float_tostr(o.payload.n, buff, sizeof(buff));
+  vm.set_str(&o, std::string_view(buff, len));
+}
+
+inline void concat(VM& vm, int total) {
+  if (total == 1) return;
+  do {
+    const int top = vm.top;
+    int n = 2;
+    const int i1 = top - 2, i2 = top - 1;
+    // isemptystr：短串且长度 0（参考 isemptystr，先判类型再取长）
+    auto isemptystr = [&](int slot) {
+      return is_string(&vm.s(slot)) &&
+             obj::gco2ts(gc_value(&vm.s(slot)))->view().empty();
+    };
+    // tostring(slot)：串或数（数就地转串）；返回是否可串化
+    auto tostring = [&](int slot) -> bool {
+      Value& v = vm.s(slot);
+      if (is_string(&v)) return true;
+      if (is_number(&v)) {
+        tostring_inplace(vm, slot);
+        return true;
+      }
+      return false;
+    };
+    if (!(is_string(&vm.s(i1)) || is_number(&vm.s(i1))) || !tostring(i2)) {
+      M::tryconcat_tm(vm);  // 结果写 p1=top-2；栈可能搬移（索引免疫）
+      total -= 1;           // n=2：n-1 个操作数并成 1 个结果
+      vm.top -= 1;
+    } else if (isemptystr(i2)) {
+      tostring(i1);  // 结果 = top-2（就地转串）
+    } else if (isemptystr(i1)) {
+      vm.s(i1) = vm.s(i2);
+    } else {
+      std::size_t tl = obj::gco2ts(gc_value(&vm.s(i2)))->view().size();
+      for (n = 1; n < total && tostring(top - n - 1); n++) {
+        const std::size_t l =
+            obj::gco2ts(gc_value(&vm.s(top - n - 1)))->view().size();
+        if (l >= std::numeric_limits<std::size_t>::max() - 64 - tl) {
+          vm.top = top - total;
+          vm.error("string length overflow");
+        }
+        tl += l;
+      }
+      std::string acc;
+      acc.reserve(tl);
+      for (int j = n; j >= 1; j--)  // copy2buff 序：top-n .. top-1
+        acc += obj::gco2ts(gc_value(&vm.s(top - j)))->view();
+      Value res;
+      vm.set_str(&res, acc);
+      vm.s(top - n) = res;
+    }
+    total -= n - 1;
+    vm.top -= n - 1;
+  } while (total > 1);
+}
+
+// ---------- 取长（luaV_objlen） ----------
+inline void objlen(VM& vm, int ra, const Value* rb) {
+  if (is_table(rb)) {
+    auto* h = obj::gco2t(gc_value(rb));
+    if (const Value* tm = M::gettm(vm, h->metatable, M::TmLen); tm != nullptr) {
+      M::call_tmres(vm, tm, rb, rb, ra);
+      return;
+    }
+    set_int(&vm.s(ra), static_cast<std::int64_t>(vm.gc_.t_len(h)));
+    return;
+  }
+  if (is_string(rb)) {
+    set_int(&vm.s(ra), static_cast<std::int64_t>(
+                           obj::gco2ts(gc_value(rb))->view().size()));
+    return;
+  }
+  const Value* tm = M::gettmbyobj(vm, rb, M::TmLen);
+  if (tm == nullptr) M::typeerror(vm, rb, "get length of");
+  M::call_tmres(vm, tm, rb, rb, ra);
+}
+
+// ---------- 数值 for（forprep/floatforloop，lvm.c:176-285） ----------
+[[noreturn]] inline void forerror(VM& vm, const Value* o,
+                                  std::string_view what) {
+  vm.error(std::string("bad 'for' ") + std::string(what) +
+           " (number expected, got " + vm.objtypename(*o) + ")");
+}
+
+inline bool forlimit(VM& vm, std::int64_t init, const Value* lim,
+                     std::int64_t* p, std::int64_t step) {
+  if (!to_integer_coerce(vm, lim, p, step < 0 ? kF2Iceil : kF2Ifloor)) {
+    double flim = 0;
+    if (!to_number_coerce(lim, &flim)) forerror(vm, lim, "limit");
+    if (0 < flim) {
+      if (step < 0) return true;
+      *p = std::numeric_limits<std::int64_t>::max();
+    } else {
+      if (step > 0) return true;
+      *p = std::numeric_limits<std::int64_t>::min();
+    }
+  }
+  return step > 0 ? init > *p : init < *p;  // 不跑？
+}
+
+inline bool forprep(VM& vm, int ra) {  // 返回 true = 跳过循环
+  Value& vinit = vm.s(ra);
+  Value& vlim = vm.s(ra + 1);
+  Value& vstep = vm.s(ra + 2);
+  if (is_integer(&vinit) && is_integer(&vstep)) {
+    const std::int64_t init = vinit.payload.i;
+    const std::int64_t step = vstep.payload.i;
+    if (step == 0) vm.error("'for' step is zero");
+    std::int64_t limit = 0;
+    if (forlimit(vm, init, &vlim, &limit, step)) return true;
+    std::uint64_t count;
+    if (step > 0) {
+      count = static_cast<std::uint64_t>(limit) - static_cast<std::uint64_t>(init);
+      if (step != 1) count /= static_cast<std::uint64_t>(step);
+    } else {
+      count = static_cast<std::uint64_t>(init) - static_cast<std::uint64_t>(limit);
+      count /= static_cast<std::uint64_t>(-(step + 1)) + 1u;
+    }
+    set_int(&vm.s(ra), static_cast<std::int64_t>(count));
+    set_int(&vm.s(ra + 1), step);
+    set_int(&vm.s(ra + 2), init);
+    return false;
+  }
+  double init = 0, limit = 0, step = 0;
+  if (!to_number_coerce(&vlim, &limit)) forerror(vm, &vlim, "limit");
+  if (!to_number_coerce(&vstep, &step)) forerror(vm, &vstep, "step");
+  if (!to_number_coerce(&vinit, &init)) forerror(vm, &vinit, "initial value");
+  if (step == 0) vm.error("'for' step is zero");
+  if (0 < step ? limit < init : init < limit) return true;
+  set_flt(&vm.s(ra), limit);
+  set_flt(&vm.s(ra + 1), step);
+  set_flt(&vm.s(ra + 2), init);
+  return false;
+}
+
+inline bool floatforloop(VM& vm, int ra) {
+  const double step = vm.s(ra + 1).payload.n;
+  const double limit = vm.s(ra).payload.n;
+  double idx = vm.s(ra + 2).payload.n;
+  idx += step;
+  if (0 < step ? idx <= limit : limit <= idx) {
+    set_flt(&vm.s(ra + 2), idx);
+    return true;
+  }
+  return false;
+}
+
+// ---------- vararg（luaT_adjustvarargs / getvarargs / getvararg） ----------
+inline void adjustvarargs(VM& vm, CallInfo& ci, const P::Proto& p) {
+  const int totalargs = vm.top - ci.func - 1;
+  const int nfix = p.numparams;
+  const int nextra = totalargs - nfix;
+  if (p.flag & P::kPfVaTab) {  // 命名 vararg 表（方言：数组 0-based）
+    auto* t = vm.gc_.new_table(static_cast<std::uint32_t>(nextra), 1);
+    Value nkey;
+    vm.set_str(&nkey, "n");
+    Value nval;
+    set_int(&nval, nextra);
+    vm.gc_.t_set(t, nkey, nval);
+    for (int i = 0; i < nextra; i++)  // 方言：extras 落 [0, n)
+      vm.gc_.set_array(t, static_cast<std::uint32_t>(i), vm.s(ci.func + nfix + 1 + i));
+    vm.s(ci.func + nfix + 1) =
+        Value{};  // 占位（下面覆盖）——参考 createvarargtab 在 top 建表再移回
+    set_gc(&vm.s(ci.func + nfix + 1), reinterpret_cast<GCObject*>(t));
+  } else {  // VAHID：隐藏参数布局（buildhiddenargs）
+    ci.nextraargs = nextra;
+    vm.ensure(ci.top + nfix + 2);
+    vm.s(vm.top++) = vm.s(ci.func);  // 函数拷到顶
+    for (int i = 1; i <= nfix; i++) {
+      vm.s(vm.top++) = vm.s(ci.func + i);
+      set_nil(&vm.s(ci.func + i));
+    }
+    ci.func += totalargs + 1;
+    ci.top += totalargs + 1;
+    set_nil(&vm.s(ci.func + nfix + 1));  // vararg 参数槽置 nil
+  }
+}
+
+inline int getnumargs(VM& vm, const CallInfo& ci, obj::Table* h) {
+  if (h == nullptr) return ci.nextraargs;
+  Value nkey;
+  vm.set_str(&nkey, "n");
+  const Value* n = vm.gc_.t_get(h, nkey);
+  if (n == nullptr || !is_integer(n) ||
+      static_cast<std::uint64_t>(n->payload.i) >
+          static_cast<std::uint64_t>(std::numeric_limits<int>::max() / 2))
+    vm.error("vararg table has no proper 'n'");
+  return static_cast<int>(n->payload.i);
+}
+
+inline void getvarargs(VM& vm, CallInfo& ci, int where, int wanted,
+                       int vatab) {
+  obj::Table* h = vatab < 0 ? nullptr : obj::gco2t(gc_value(&vm.s(ci.func + vatab + 1)));
+  const int nargs = getnumargs(vm, ci, h);
+  int touse;
+  if (wanted < 0) {
+    touse = wanted = nargs;
+    vm.ensure(where + nargs + 1);
+    vm.top = where + nargs;
+  } else {
+    touse = nargs > wanted ? wanted : nargs;
+  }
+  if (h == nullptr) {  // 隐藏参数：extras 在 func 之下
+    for (int i = 0; i < touse; i++)
+      vm.s(where + i) = vm.s(ci.func - nargs + i);
+  } else {  // 方言：表数组部分 0-based
+    for (int i = 0; i < touse; i++) {
+      const Value key;
+      Value k;
+      set_int(&k, i);
+      const Value* v = vm.gc_.t_get(h, k);
+      vm.s(where + i) = v != nullptr ? *v : Value{};
+      (void)key;
+    }
+  }
+  for (; touse < wanted; touse++) set_nil(&vm.s(where + touse));
+}
+
+/// GETVARG（`...r[k]`）——**方言 0-based**（参考 1-based，lvm.c/ltm.c）
+inline void getvararg(VM& vm, const CallInfo& ci, int ra, const Value* rc) {
+  const int nextra = ci.nextraargs;
+  std::int64_t n = 0;
+  if (to_integer_ns(rc, &n)) {
+    if (n >= 0 && n < nextra) {  // 方言：0 ≤ n < nextra
+      vm.s(ra) = vm.s(ci.func - nextra + n);
+      return;
+    }
+  } else if (is_string(rc)) {
+    const auto s = obj::gco2ts(gc_value(rc))->view();
+    if (s.size() == 1 && s[0] == 'n') {
+      set_int(&vm.s(ra), nextra);
+      return;
+    }
+  }
+  set_nil(&vm.s(ra));
+}
+
+// ---------- 闭包创建（pushclosure） ----------
+inline void pushclosure(VM& vm, const RProto& p, Closure& enccl, int base,
+                        int ra) {
+  Closure* ncl = vm.new_lua_closure(&p);
+  set_closure(&vm.s(ra), ncl);
+  const auto& uvs = p.src->upvalues;
+  for (std::size_t i = 0; i < uvs.size(); i++) {
+    ncl->upvals[i] = uvs[i].instack ? vm.find_upval(base + uvs[i].idx)
+                                    : enccl.upvals[uvs[i].idx];
+  }
+}
+
+// ---------- 调用机制（precall/poscall/moveresults/execute） ----------
+inline void moveresults(VM& vm, int res, int nres, int wanted) {
+  if (wanted == kMultRet) {
+    const int first = vm.top - nres;
+    for (int i = 0; i < nres; i++) vm.s(res + i) = vm.s(first + i);
+    vm.top = res + nres;
+    return;
+  }
+  if (wanted == 0) {
+    vm.top = res;
+    return;
+  }
+  if (wanted == 1) {
+    if (nres == 0)
+      set_nil(&vm.s(res));
+    else
+      vm.s(res) = vm.s(vm.top - nres);
+    vm.top = res + 1;
+    return;
+  }
+  const int first = vm.top - nres;
+  const int n = nres < wanted ? nres : wanted;
+  for (int i = 0; i < n; i++) vm.s(res + i) = vm.s(first + i);
+  for (int i = n; i < wanted; i++) set_nil(&vm.s(res + i));
+  vm.top = res + wanted;
+}
+
+inline void poscall(VM& vm, int nres) {
+  CallInfo& ci = vm.cis.back();
+  moveresults(vm, ci.func, nres, ci.nresults);
+  vm.cis.pop_back();
+}
+
+inline void precall(VM& vm, int func, int nresults) {
+  for (int tries = 0;; tries++) {
+    Value& fv = vm.s(func);
+    if (is_lclosure(&fv)) {
+      const RProto* p = cl_value(&fv)->p;
+      const int narg = vm.top - func - 1;
+      const int fsize = p->src->maxstacksize;
+      vm.ensure(func + 1 + fsize + 1);
+      CallInfo ci;
+      ci.func = func;
+      ci.base = func + 1;
+      ci.top = func + 1 + fsize;
+      ci.nresults = nresults;
+      ci.p = p;
+      for (int i = narg; i < p->src->numparams; i++) {
+        vm.ensure(vm.top + 1);
+        set_nil(&vm.s(vm.top++));
+      }
+      vm.cis.push_back(ci);
+      return;
+    }
+    if (is_cclosure(&fv) || is_lcfunction(&fv)) {
+      CallInfo ci;
+      ci.func = func;
+      ci.base = func + 1;
+      ci.nresults = nresults;
+      ci.is_c = true;
+      ci.cf = is_cclosure(&fv) ? cl_value(&fv)->f : f_value(&fv);
+      vm.cis.push_back(ci);
+      return;
+    }
+    if (tries >= 20) vm.error("'__call' chain too long");  // MAX_CCMT
+    vm.tryfunc_fn(vm, func);                               // ltm __call
+  }
+}
+
+inline void run_c(VM& vm) {
+  CallInfo& ci = vm.cis.back();
+  const int narg = vm.top - ci.func - 1;
+  const int n = ci.cf(vm, ci.func + 1, narg);
+  vm.top = ci.func + 1 + n;
+  poscall(vm, n);
+}
+
+inline void execute(VM& vm, std::size_t entry);  // 前向
+
+inline int vmcall(VM& vm, int func, int narg, int nresults) {
+  vm.ensure(func + narg + 2);
+  vm.top = func + narg + 1;
+  const std::size_t entry = vm.cis.size();
+  precall(vm, func, nresults);
+  execute(vm, entry);
+  return vm.top - func;
+}
+
+// ---------- 指令分发（luaV_execute 的 step） ----------
+inline void step(VM& vm, CallInfo& ci, Instruction i) {
+  const int op = P::get_op(i);
+  const int a = P::get_a(i);
+  const int b = P::get_b(i);
+  const int c = P::get_c(i);
+  const int bx = P::get_bx(i);
+  const int sbx = P::get_sbx(i);
+  const int ra = ci.base + a;
+  const auto& code = ci.p->src->code;
+  const auto& k = ci.p->k;
+  Closure* cl = cl_value(&vm.s(ci.func));
+  auto upval_value = [&](int idx) -> Value {
+    const UpVal* uv = cl->upvals[idx];
+    return uv->closed ? uv->value : vm.s(uv->p_slot);
+  };
+  auto docondjump = [&](bool cond) {
+    if (cond != static_cast<bool>(P::get_k(i)))
+      ci.pc++;  // 跳过伴随 JMP
+    else
+      ci.pc += P::get_sj(code[ci.pc]) + 1;
+  };
+  // 原始算术：int/int → int；number/number → float；否则落到伴随 MMBIN
+  auto op_arith = [&](int luaop) {
+    const Value* v1 = &vm.s(ci.base + b);
+    const Value* v2 = &vm.s(ci.base + c);
+    if (is_integer(v1) && is_integer(v2)) {
+      ci.pc++;
+      set_int(&vm.s(ra), M::int_arith_rt(vm, luaop, v1->payload.i, v2->payload.i));
+    } else {
+      double n1 = 0, n2 = 0;
+      if (to_number_ns(v1, &n1) && to_number_ns(v2, &n2)) {
+        ci.pc++;
+        set_flt(&vm.s(ra), M::num_arith_rt(vm, luaop, n1, n2));
+      }
+    }
+  };
+  auto op_arithK = [&](int luaop) {
+    const Value* v1 = &vm.s(ci.base + b);
+    const Value* v2 = &k[c];  // KC(i) = k + GETARG_C
+    if (is_integer(v1) && is_integer(v2)) {
+      ci.pc++;
+      set_int(&vm.s(ra), M::int_arith_rt(vm, luaop, v1->payload.i, v2->payload.i));
+    } else {
+      double n1 = 0, n2 = 0;
+      if (to_number_ns(v1, &n1) && to_number_ns(v2, &n2)) {
+        ci.pc++;
+        set_flt(&vm.s(ra), M::num_arith_rt(vm, luaop, n1, n2));
+      }
+    }
+  };
+  auto op_arithf = [&](int luaop) {  // 仅 float（DIV/POW）
+    double n1 = 0, n2 = 0;
+    if (to_number_ns(&vm.s(ci.base + b), &n1) && to_number_ns(&vm.s(ci.base + c), &n2)) {
+      ci.pc++;
+      set_flt(&vm.s(ra), M::num_arith_rt(vm, luaop, n1, n2));
+    }
+  };
+  auto op_arithfK = [&](int luaop) {
+    double n1 = 0, n2 = 0;
+    if (to_number_ns(&vm.s(ci.base + b), &n1) && to_number_ns(&k[c], &n2)) {
+      ci.pc++;
+      set_flt(&vm.s(ra), M::num_arith_rt(vm, luaop, n1, n2));
+    }
+  };
+  auto op_bitwise = [&](int luaop) {
+    std::int64_t i1 = 0, i2 = 0;
+    if (to_integer_ns(&vm.s(ci.base + b), &i1) &&
+        to_integer_ns(&vm.s(ci.base + c), &i2)) {
+      ci.pc++;
+      set_int(&vm.s(ra), M::int_arith_rt(vm, luaop, i1, i2));
+    }
+  };
+  auto op_bitwiseK = [&](int luaop) {
+    std::int64_t i1 = 0;
+    if (to_integer_ns(&vm.s(ci.base + b), &i1)) {
+      ci.pc++;
+      set_int(&vm.s(ra), M::int_arith_rt(vm, luaop, i1, k[c].payload.i));
+    }
+  };
+  auto op_order = [&](bool (*raw)(VM&, const Value*, const Value*), int tm) {
+    const Value* v1 = &vm.s(ra);
+    const Value* v2 = &vm.s(ci.base + b);
+    bool cond;
+    if (is_integer(v1) && is_integer(v2))
+      cond = tm == M::TmLt ? v1->payload.i < v2->payload.i
+                           : v1->payload.i <= v2->payload.i;
+    else if (is_number(v1) && is_number(v2))
+      cond = raw(vm, v1, v2);
+    else
+      cond = raw(vm, v1, v2);  // 串/TM 路径在 raw 内
+    docondjump(cond);
+  };
+  auto op_orderI = [&](bool gt) {  // LTI/LEI/GTI/GEI：ra vs sB
+    const std::int64_t im = P::get_sbc(i);
+    const Value* v1 = &vm.s(ra);
+    bool cond;
+    if (is_integer(v1)) {
+      const std::int64_t x = v1->payload.i;
+      cond = gt ? (P::get_op(i) == P::OP_GTI ? x > im : x >= im)
+                : (P::get_op(i) == P::OP_LTI ? x < im : x <= im);
+    } else if (is_float(v1)) {
+      const double x = v1->payload.n, fim = static_cast<double>(im);
+      cond = P::get_op(i) == P::OP_LTI   ? x < fim
+             : P::get_op(i) == P::OP_LEI ? x <= fim
+             : P::get_op(i) == P::OP_GTI ? x > fim
+                                         : x >= fim;
+    } else {
+      const bool isf = P::get_c(i);  // 常量侧是否浮点（codegen 置）
+      const bool flip = gt;
+      cond = M::callorderi_tm(vm, v1, im, flip ? 1 : 0, isf,
+                              P::get_op(i) == P::OP_LTI || P::get_op(i) == P::OP_GTI
+                                  ? M::TmLt
+                                  : M::TmLe);
+    }
+    docondjump(cond);
+  };
+
+  switch (op) {
+    case P::OP_MOVE: vm.s(ra) = vm.s(ci.base + b); return;
+    case P::OP_LOADI: set_int(&vm.s(ra), sbx); return;
+    case P::OP_LOADF: set_flt(&vm.s(ra), static_cast<double>(sbx)); return;
+    case P::OP_LOADK: vm.s(ra) = k[bx]; return;
+    case P::OP_LOADKX:
+      vm.s(ra) = k[P::get_ax(code[ci.pc])];
+      ci.pc++;
+      return;
+    case P::OP_LOADFALSE: set_bool(&vm.s(ra), false); return;
+    case P::OP_LFALSESKIP:
+      set_bool(&vm.s(ra), false);
+      ci.pc++;
+      return;
+    case P::OP_LOADTRUE: set_bool(&vm.s(ra), true); return;
+    case P::OP_LOADNIL:
+      for (int j = 0; j <= b; j++) set_nil(&vm.s(ra + j));
+      return;
+    case P::OP_GETUPVAL: vm.s(ra) = upval_value(b); return;
+    case P::OP_SETUPVAL: {
+      UpVal* uv = cl->upvals[b];
+      if (uv->closed)
+        uv->value = vm.s(ra);
+      else
+        vm.s(uv->p_slot) = vm.s(ra);
+      return;
+    }
+    case P::OP_GETTABUP: {
+      Value upv = upval_value(b);
+      const Value key = k[c];
+      if (is_table(&upv)) {
+        if (const Value* v =
+                vm.gc_.t_get(obj::gco2t(gc_value(&upv)), key);
+            v != nullptr) {
+          vm.s(ra) = *v;
+          return;
+        }
+      }
+      M::finishget(vm, &upv, &key, ra);
+      return;
+    }
+    case P::OP_GETTABLE: {
+      const int rb = ci.base + b;
+      const Value* key = &vm.s(ci.base + c);
+      if (is_integer(key)) {  // fastgeti
+        if (is_table(&vm.s(rb))) {
+          const std::int64_t kk = key->payload.i;
+          auto* h = obj::gco2t(gc_value(&vm.s(rb)));
+          if (kk >= 0 && static_cast<std::uint64_t>(kk) < h->asize) {
+            const Value& s = h->array[kk];
+            if (!is_nil(&s)) { vm.s(ra) = s; return; }
+          }
+        }
+      }
+      if (is_table(&vm.s(rb))) {
+        if (const Value* v =
+                vm.gc_.t_get(obj::gco2t(gc_value(&vm.s(rb))), *key);
+            v != nullptr) {
+          vm.s(ra) = *v;
+          return;
+        }
+      }
+      M::finishget(vm, &vm.s(rb), key, ra);
+      return;
+    }
+    case P::OP_GETI: {
+      const int rb = ci.base + b;
+      if (is_table(&vm.s(rb))) {
+        Value key;
+        set_int(&key, c);
+        if (const Value* v = vm.gc_.t_get(obj::gco2t(gc_value(&vm.s(rb))), key);
+            v != nullptr) {
+          vm.s(ra) = *v;
+          return;
+        }
+        Value tcopy = vm.s(rb);
+        M::finishget(vm, &tcopy, &key, ra);
+        return;
+      }
+      Value tcopy = vm.s(rb);
+      Value key;
+      set_int(&key, c);
+      M::finishget(vm, &tcopy, &key, ra);
+      return;
+    }
+    case P::OP_GETFIELD: {
+      const int rb = ci.base + b;
+      const Value key = k[c];
+      if (is_table(&vm.s(rb))) {
+        if (const Value* v =
+                vm.gc_.t_get(obj::gco2t(gc_value(&vm.s(rb))), key);
+            v != nullptr) {
+          vm.s(ra) = *v;
+          return;
+        }
+      }
+      M::finishget(vm, &vm.s(rb), &key, ra);
+      return;
+    }
+    case P::OP_SETTABUP: {
+      Value upv = upval_value(a);
+      const Value key = k[b];  // KB = k + GETARG_B（lvm.c:1112，非 Bx）
+      const Value* val = P::get_k(i) ? &k[c] : &vm.s(ci.base + c);
+      if (is_table(&upv) &&
+          vm.gc_.t_set_existing(obj::gco2t(gc_value(&upv)), key, *val))
+        return;
+      M::finishset(vm, &upv, &key, val);
+      return;
+    }
+    case P::OP_SETTABLE: {
+      const int rb = ci.base + b;
+      const Value* key = &vm.s(rb);
+      const Value* val = P::get_k(i) ? &k[c] : &vm.s(ci.base + c);
+      if (is_table(&vm.s(ra)) &&
+          vm.gc_.t_set_existing(obj::gco2t(gc_value(&vm.s(ra))), *key, *val))
+        return;  // 键已存在：覆盖（pset HOK）
+      M::finishset(vm, &vm.s(ra), key, val);  // 新键/非表：查 __newindex
+      return;
+    }
+    case P::OP_SETI: {
+      const Value* val = P::get_k(i) ? &k[c] : &vm.s(ci.base + c);
+      Value key;
+      set_int(&key, b);
+      if (is_table(&vm.s(ra)) &&
+          vm.gc_.t_set_existing(obj::gco2t(gc_value(&vm.s(ra))), key, *val))
+        return;
+      M::finishset(vm, &vm.s(ra), &key, val);
+      return;
+    }
+    case P::OP_SETFIELD: {
+      const Value key = k[b];
+      const Value* val = P::get_k(i) ? &k[c] : &vm.s(ci.base + c);
+      if (is_table(&vm.s(ra)) &&
+          vm.gc_.t_set_existing(obj::gco2t(gc_value(&vm.s(ra))), key, *val))
+        return;
+      M::finishset(vm, &vm.s(ra), &key, val);
+      return;
+    }
+    case P::OP_NEWTABLE: {
+      unsigned hb = P::get_vb(i);
+      unsigned asz = P::get_vc(i);
+      if (hb > 0) hb = 1u << (hb - 1);
+      if (P::get_k(i)) {
+        asz += P::get_ax(code[ci.pc]) * (P::kMaxArgVC + 1);
+        ci.pc++;
+      }
+      auto* t = vm.gc_.new_table(asz, hb);
+      set_gc(&vm.s(ra), reinterpret_cast<GCObject*>(t));
+      vm.top = ra + 1;
+      return;
+    }
+    case P::OP_SELF: {
+      const int rb = ci.base + b;
+      const Value key = k[c];
+      vm.s(ra + 1) = vm.s(rb);
+      if (is_table(&vm.s(rb))) {
+        if (const Value* v =
+                vm.gc_.t_get(obj::gco2t(gc_value(&vm.s(rb))), key);
+            v != nullptr) {
+          vm.s(ra) = *v;
+          return;
+        }
+      }
+      M::finishget(vm, &vm.s(rb), &key, ra);
+      return;
+    }
+    case P::OP_ADD: op_arith(M::OpAdd); return;
+    case P::OP_SUB: op_arith(M::OpSub); return;
+    case P::OP_MUL: op_arith(M::OpMul); return;
+    case P::OP_MOD: op_arith(M::OpMod); return;
+    case P::OP_POW: op_arithf(M::OpPow); return;
+    case P::OP_DIV: op_arithf(M::OpDiv); return;
+    case P::OP_IDIV: op_arith(M::OpIdiv); return;
+    case P::OP_BAND: op_bitwise(M::OpBand); return;
+    case P::OP_BOR: op_bitwise(M::OpBor); return;
+    case P::OP_BXOR: op_bitwise(M::OpBxor); return;
+    case P::OP_SHL: op_bitwise(M::OpShl); return;
+    case P::OP_SHR: op_bitwise(M::OpShr); return;
+    case P::OP_ADDI: {  // op_arithI
+      const std::int64_t imm = P::get_scc(i);
+      const Value* v1 = &vm.s(ci.base + b);
+      if (is_integer(v1)) {
+        ci.pc++;
+        set_int(&vm.s(ra), M::int_arith_rt(vm, M::OpAdd, v1->payload.i, imm));
+      } else if (is_float(v1)) {
+        ci.pc++;
+        set_flt(&vm.s(ra), M::num_arith_rt(vm, M::OpAdd, v1->payload.n,
+                                           static_cast<double>(imm)));
+      }
+      return;
+    }
+    case P::OP_ADDK: op_arithK(M::OpAdd); return;
+    case P::OP_SUBK: op_arithK(M::OpSub); return;
+    case P::OP_MULK: op_arithK(M::OpMul); return;
+    case P::OP_MODK: op_arithK(M::OpMod); return;
+    case P::OP_POWK: op_arithfK(M::OpPow); return;
+    case P::OP_DIVK: op_arithfK(M::OpDiv); return;
+    case P::OP_IDIVK: op_arithK(M::OpIdiv); return;
+    case P::OP_BANDK: op_bitwiseK(M::OpBand); return;
+    case P::OP_BORK: op_bitwiseK(M::OpBor); return;
+    case P::OP_BXORK: op_bitwiseK(M::OpBxor); return;
+    case P::OP_SHLI: {  // 1 << rb
+      std::int64_t ib = 0;
+      if (to_integer_ns(&vm.s(ci.base + b), &ib)) {
+        ci.pc++;
+        set_int(&vm.s(ra), M::shiftl(P::get_scc(i), ib));
+      }
+      return;
+    }
+    case P::OP_SHRI: {  // rb >> 1
+      std::int64_t ib = 0;
+      if (to_integer_ns(&vm.s(ci.base + b), &ib)) {
+        ci.pc++;
+        set_int(&vm.s(ra), M::shiftl(ib, -static_cast<std::int64_t>(P::get_scc(i))));
+      }
+      return;
+    }
+    case P::OP_UNM: {
+      const Value* rb = &vm.s(ci.base + b);
+      if (is_integer(rb)) {
+        set_int(&vm.s(ra), -rb->payload.i);
+        return;
+      }
+      if (is_float(rb)) {
+        set_flt(&vm.s(ra), -rb->payload.n);
+        return;
+      }
+      M::trybin_tm(vm, rb, rb, ra, M::TmUnm);
+      return;
+    }
+    case P::OP_BNOT: {
+      const Value* rb = &vm.s(ci.base + b);
+      std::int64_t ib = 0;
+      if (to_integer_ns(rb, &ib)) {
+        set_int(&vm.s(ra), ~ib);
+        return;
+      }
+      M::trybin_tm(vm, rb, rb, ra, M::TmBnot);
+      return;
+    }
+    case P::OP_NOT: set_bool(&vm.s(ra), is_false(&vm.s(ci.base + b))); return;
+    case P::OP_LEN: objlen(vm, ra, &vm.s(ci.base + b)); return;
+    case P::OP_CONCAT:
+      vm.top = ra + b;
+      concat(vm, b);
+      return;
+    case P::OP_CLOSE:
+      vm.close_upvals(ra);
+      return;
+    case P::OP_TBC: return;  // M5b：__close 接线后建 tbc 上值
+    case P::OP_JMP: ci.pc += P::get_sj(i); return;
+    case P::OP_EQ: docondjump(equalobj(vm, &vm.s(ra), &vm.s(ci.base + b))); return;
+    case P::OP_LT: op_order(lessthan, M::TmLt); return;
+    case P::OP_LE: op_order(lessequal, M::TmLe); return;
+    case P::OP_EQK: docondjump(rawequalobj(&vm.s(ra), &k[b])); return;  // KB=k[b]
+    case P::OP_EQI: {
+      const std::int64_t im = P::get_sbc(i);
+      const Value* v = &vm.s(ra);
+      bool cond;
+      if (is_integer(v))
+        cond = v->payload.i == im;
+      else if (is_float(v))
+        cond = v->payload.n == static_cast<double>(im);
+      else
+        cond = false;
+      docondjump(cond);
+      return;
+    }
+    case P::OP_LTI: op_orderI(false); return;
+    case P::OP_LEI: op_orderI(false); return;
+    case P::OP_GTI: op_orderI(true); return;
+    case P::OP_GEI: op_orderI(true); return;
+    case P::OP_TEST: docondjump(!is_false(&vm.s(ra))); return;
+    case P::OP_TESTSET: {
+      const Value* rb = &vm.s(ci.base + b);
+      if (is_false(rb) == static_cast<bool>(P::get_k(i)))
+        ci.pc++;
+      else {
+        vm.s(ra) = *rb;
+        ci.pc += P::get_sj(code[ci.pc]) + 1;
+      }
+      return;
+    }
+    case P::OP_CALL: {
+      if (b != 0) vm.top = ra + b;  // else 前一条指令置 top（MULTRET）
+      precall(vm, ra, c - 1);
+      return;
+    }
+    case P::OP_TAILCALL: {
+      int nb = b;
+      const int nparams1 = c;
+      const int delta = nparams1 ? ci.nextraargs + nparams1 : 0;
+      if (nb != 0)
+        vm.top = ra + nb;
+      else
+        nb = vm.top - ra;
+      if (P::get_k(i)) vm.close_upvals(ci.base);  // TESTARG_k
+      for (int tries = 0;; tries++) {
+        Value& fv = vm.s(ra);
+        if (is_lclosure(&fv)) {
+          const RProto* p = cl_value(&fv)->p;
+          const int fsize = p->src->maxstacksize;
+          const int nfix = p->src->numparams;
+          vm.ensure(ci.func + 1 + fsize + 2);
+          ci.func -= delta;
+          for (int j = 0; j < nb; j++) vm.s(ci.func + j) = vm.s(ra + j);
+          const int func = ci.func;
+          for (; nb <= nfix; nb++) set_nil(&vm.s(func + nb));
+          ci.base = func + 1;
+          ci.top = func + 1 + fsize;
+          ci.p = p;
+          ci.pc = 0;
+          ci.nresults = kMultRet;
+          ci.is_c = false;
+          ci.cf = nullptr;
+          ci.nextraargs = 0;
+          vm.top = func + nb;
+          return;
+        }
+        if (is_cclosure(&fv) || is_lcfunction(&fv)) {
+          CFn f = is_cclosure(&fv) ? cl_value(&fv)->f : f_value(&fv);
+          const int n = f(vm, ra + 1, nb - 1);
+          vm.top = ra + 1 + n;
+          ci.func -= delta;
+          poscall(vm, n);
+          return;
+        }
+        if (tries >= 20) vm.error("'__call' chain too long");
+        vm.tryfunc_fn(vm, ra);
+        nb++;
+      }
+    }
+    case P::OP_RETURN: {
+      int n = b - 1;
+      const int nparams1 = c;
+      if (n < 0) n = vm.top - ra;
+      if (P::get_k(i)) {  // 需关上值（含 tbc——M5b）
+        if (vm.top < ci.top) vm.top = ci.top;
+        vm.close_upvals(ci.base);
+      }
+      if (nparams1) ci.func -= ci.nextraargs + nparams1;  // 虚 func
+      vm.top = ra + n;
+      poscall(vm, n);
+      return;
+    }
+    case P::OP_RETURN0: {
+      int nres = ci.nresults;  // kMultRet(-1)：循环 nres>0 不补位 = 返 0 值
+      const int func = ci.func;
+      vm.cis.pop_back();
+      vm.top = func;
+      for (; nres > 0; nres--) {
+        set_nil(&vm.s(vm.top));
+        vm.top++;
+      }
+      return;
+    }
+    case P::OP_RETURN1: {
+      int nres = ci.nresults;  // kMultRet(-1)：返 1 值（补位循环 nres>1 不跑）
+      const int func = ci.func;
+      const Value v = vm.s(ra);
+      vm.cis.pop_back();
+      if (nres == 0) {
+        vm.top = func;
+        return;
+      }
+      vm.s(func) = v;
+      vm.top = func + 1;
+      for (; nres > 1; nres--) {
+        set_nil(&vm.s(vm.top));
+        vm.top++;
+      }
+      return;
+    }
+    case P::OP_FORLOOP: {
+      if (is_integer(&vm.s(ra + 1))) {
+        auto count = static_cast<std::uint64_t>(vm.s(ra).payload.i);
+        if (count > 0) {
+          const std::int64_t step = vm.s(ra + 1).payload.i;
+          const std::int64_t idx = vm.s(ra + 2).payload.i;
+          set_int(&vm.s(ra), static_cast<std::int64_t>(count - 1));
+          set_int(&vm.s(ra + 2), static_cast<std::int64_t>(
+                                     static_cast<std::uint64_t>(idx) +
+                                     static_cast<std::uint64_t>(step)));
+          ci.pc -= bx;
+        }
+      } else if (floatforloop(vm, ra)) {
+        ci.pc -= bx;
+      }
+      return;
+    }
+    case P::OP_FORPREP:
+      if (forprep(vm, ra)) ci.pc += bx + 1;
+      return;
+    case P::OP_TFORPREP: {
+      // ra: 迭代器 ra+1: 状态 ra+2: 控制 ra+3:  closing——交换控制/closing
+      const Value temp = vm.s(ra + 3);
+      vm.s(ra + 3) = vm.s(ra + 2);
+      vm.s(ra + 2) = temp;
+      // M5b：luaF_newtbcupval(ra+2)（closing 非 nil 时建 tbc 上值）
+      ci.pc += bx;  // 到 TFORCALL
+      const Instruction ni = code[ci.pc++];
+      // fallthrough: l_tforcall
+      {
+        const int na = P::get_a(ni);
+        const int nbase = ci.base + na;
+        vm.s(nbase + 5) = vm.s(nbase + 3);
+        vm.s(nbase + 4) = vm.s(nbase + 1);
+        vm.s(nbase + 3) = vm.s(nbase);
+        vm.top = nbase + 3 + 3;
+        precall(vm, nbase + 3, P::get_c(ni));
+        execute(vm, vm.cis.size() - 1);  // 迭代器调用（可含 C）
+        // 到 TFORLOOP
+        const Instruction li = code[ci.pc++];
+        if (!is_nil(&vm.s(nbase + 3))) ci.pc -= P::get_bx(li);  // 参考只判 nil
+      }
+      return;
+    }
+    case P::OP_TFORCALL: {
+      vm.s(ra + 5) = vm.s(ra + 3);
+      vm.s(ra + 4) = vm.s(ra + 1);
+      vm.s(ra + 3) = vm.s(ra);
+      vm.top = ra + 3 + 3;
+      precall(vm, ra + 3, c);
+      execute(vm, vm.cis.size() - 1);
+      const Instruction li = code[ci.pc++];
+      if (!is_nil(&vm.s(ra + 3))) ci.pc -= P::get_bx(li);
+      return;
+    }
+    case P::OP_TFORLOOP:
+      if (!is_nil(&vm.s(ra + 3))) ci.pc -= bx;
+      return;
+    case P::OP_SETLIST: {
+      unsigned n = P::get_vb(i);
+      unsigned last = P::get_vc(i);
+      auto* h = obj::gco2t(gc_value(&vm.s(ra)));
+      if (n == 0)
+        n = static_cast<unsigned>(vm.top - ra) - 1;
+      else
+        vm.top = ci.top;
+      last += n;
+      if (P::get_k(i)) {
+        last += P::get_ax(code[ci.pc]) * (P::kMaxArgVC + 1);
+        ci.pc++;
+      }
+      if (last > h->asize) vm.gc_.table_resize(h, last, h->nsize);
+      for (; n > 0; n--) {
+        const Value val = vm.s(ra + n);
+        vm.gc_.set_array(h, last - 1, val);
+        last--;
+      }
+      return;
+    }
+    case P::OP_CLOSURE: {
+      const RProto* sub = ci.p->p[bx];
+      pushclosure(vm, *sub, *cl, ci.base, ra);
+      return;
+    }
+    case P::OP_VARARG: {
+      const int n = c - 1;
+      const int vatab = P::get_k(i) ? b : -1;
+      getvarargs(vm, ci, ra, n, vatab);
+      return;
+    }
+    case P::OP_GETVARG:
+      getvararg(vm, ci, ra, &vm.s(ci.base + c));
+      return;
+    case P::OP_VARARGPREP:
+      adjustvarargs(vm, ci, *ci.p->src);
+      ci.base = ci.func + 1;  // updatebase
+      return;
+    case P::OP_MMBIN: {
+      const Instruction pi = code[ci.pc - 2];
+      const int result = ci.base + P::get_a(pi);
+      M::trybin_tm(vm, &vm.s(ra), &vm.s(ci.base + b), result, c);
+      return;
+    }
+    case P::OP_MMBINI: {
+      const Instruction pi = code[ci.pc - 2];
+      const int result = ci.base + P::get_a(pi);
+      M::trybini_tm(vm, &vm.s(ra), P::get_sbc(i), P::get_k(i), result, c);
+      return;
+    }
+    case P::OP_MMBINK: {
+      const Instruction pi = code[ci.pc - 2];
+      const int result = ci.base + P::get_a(pi);
+      M::trybinassoc_tm(vm, &vm.s(ra), &k[b], P::get_k(i), result, c);  // KB=k[b]
+      return;
+    }
+    case P::OP_ERRNNIL: {
+      if (!is_nil(&vm.s(ra))) {
+        // luaG_errnnil：kname(cl->p, bx-1)——常量是串则取名，否则 "?"
+        std::string name = "?";
+        if (bx > 0 && bx - 1 < static_cast<int>(k.size()) &&
+            is_string(&k[bx - 1]))
+          name = std::string(vm.string_view_of(k[bx - 1]));
+        vm.error("global '" + name + "' already defined");
+      }
+      return;
+    }
+    case P::OP_EXTRAARG:
+      return;  // 永不执行（消费方跳过）
+    default:
+      vm.error(std::string("unknown opcode ") + std::to_string(op));
+  }
+}
+
+inline void execute(VM& vm, std::size_t entry) {
+  while (vm.cis.size() > entry) {
+    if (vm.pending.has_value()) {
+      // —— 值驱动展开状态机（M5a：无 __close → 逐层弹帧）——
+      if (vm.cis.size() == entry + 1) {
+        const Raise r{SlotIndex{vm.pending->value_slot}, vm.pending->reason};
+        vm.pending.reset();
+        vm.cis.pop_back();
+        throw r;  // 重抛给本循环的 C 调用方（pcall/宿主边界）
+      }
+      vm.cis.pop_back();
+      continue;
+    }
+    CallInfo& ci = vm.cis.back();
+    if (ci.is_c) {
+      try {
+        run_c(vm);
+      } catch (const Raise& r) {
+        vm.pending = state::PendingErr{static_cast<int>(r.err_value.raw()),
+                                       r.reason};
+      }
+      continue;
+    }
+    const Instruction i = ci.p->src->code[ci.pc++];
+    try {
+      step(vm, ci, i);
+    } catch (const Raise& r) {
+      vm.pending = state::PendingErr{static_cast<int>(r.err_value.raw()),
+                                     r.reason};
+    }
+  }
+}
+
+// ---------- 装配 ----------
+inline void setup(VM& vm) {
+  vm.call_fn = &vmcall;
+  vm.tryfunc_fn = [](VM& v, int f) { M::tryfunc_tm(v, f); };
+  vm.gc_.set_error_fn([](gc::Collector&, const char* msg) {
+    // error_fn 只从 VM 路径触发（Collector 由 VM 驱动）；找回 VM 靠
+    // 线程局指针 state::current_vm（setup 置位；多 VM 并发随 M5e 改）
+    if (state::current_vm != nullptr) {
+      if (std::strcmp(msg, "not enough memory") == 0)
+        state::current_vm->error_plain(msg);
+      state::current_vm->error(msg);
+    }
+    throw Raise{SlotIndex{0}, DeoptReason::Error};
+  });
+  M::init(vm);
+  if (vm.globals == nullptr) vm.globals = vm.gc_.new_table();
+  state::current_vm = &vm;
+}
+
+}  // namespace lua::vm

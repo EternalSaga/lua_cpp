@@ -1,0 +1,528 @@
+// M5a VM 单元测试：端到端（Parser → Proto → load → run → 断言值/错误
+// 消息）。错误消息按参考串钉（映射后：位置 0-based）。负对照纪律：每个
+// 机制都配"缺席必挂"的消息/行为断言。
+#include <cstdint>
+#include <expected>
+#include <limits>
+#include <print>
+#include <string>
+#include <string_view>
+#include <vector>
+
+import lua.core;
+import lua.err;
+import lua.obj;
+import lua.state;
+import lua.vm;
+import lua.load;
+import lua.gc;
+import lua.parse;
+import lua.ast;
+import lua.proto;
+
+static int g_total = 0, g_passed = 0;
+#define CHECK(name, cond)                                      \
+  do {                                                         \
+    ++g_total;                                                 \
+    if (cond) { ++g_passed; std::print("  PASS {}\n", name); } \
+    else std::print("  FAIL {}\n", name);                      \
+  } while (0)
+
+using namespace lua;
+using state::VM;
+using state::kMultRet;
+
+namespace {
+
+struct Fixture {
+  gc::RootTable roots;
+  gc::Collector collector{roots};
+  state::VM vm{collector};
+  ast::Arena arena;
+  Fixture() {
+    load::open(vm);
+    load::set_cfn(vm, "pcall", c_pcall);
+    load::set_cfn(vm, "error", c_error);
+    load::set_cfn(vm, "type", c_type);
+    load::set_cfn(vm, "setmt", c_setmt);
+  }
+
+  // ---- C 函数（CFn 契约：参数在 base..base+narg-1，结果写 base..） ----
+  static int c_pcall(VM& vm, int base, int narg) {
+    auto r = vm.try_call(base, narg - 1, kMultRet);  // 结果落 base..
+    if (!r) {
+      const Value e = vm.s(static_cast<int>(r.error().value.raw()));
+      set_bool(&vm.s(base), false);
+      vm.s(base + 1) = e;
+      return 2;
+    }
+    const int n = vm.top - base;
+    vm.ensure(base + n + 1);
+    for (int i = n; i > 0; i--) vm.s(base + i) = vm.s(base + i - 1);
+    set_bool(&vm.s(base), true);
+    return 1 + n;
+  }
+  static int c_error(VM& vm, int base, int narg) {
+    const Value v = vm.s(base);
+    if (narg >= 1 && is_string(&v))
+      vm.error(std::string(vm.string_view_of(v)), /*skip_c=*/true);
+    vm.push(v);  // 非串值原样抛出
+    throw Raise{SlotIndex{vm.top - 1}, DeoptReason::Error};
+  }
+  static int c_type(VM& vm, int base, int) {
+    vm.set_str(&vm.s(base), vm.typename_of(vm.s(base).tt));
+    return 1;
+  }
+  static int c_setmt(VM& vm, int base, int) {
+    auto* t = obj::gco2t(gc_value(&vm.s(base)));
+    t->metatable = obj::gco2t(gc_value(&vm.s(base + 1)));
+    return 1;  // 不压返回值（测试不用返回值）
+  }
+};
+
+struct Run_ok {
+  std::vector<Value> results;
+};
+using Run_result = std::expected<Run_ok, std::string>;
+
+Run_result run(Fixture& f, std::string_view src,
+               std::string_view name = "vmtest", bool strict = false) {
+  parse::Parser::Options o;
+  o.default_strict = strict;
+  parse::Parser p(src, "@" + std::string(name), f.arena, o);
+  auto chunk = p.parse_chunk();
+  if (!chunk) return std::unexpected("COMPILE: " + chunk.error().body);
+  auto main = load::load_main(f.vm, p.take_proto());
+  const int func = f.vm.top;
+  Value cv;
+  state::set_closure(&cv, main);
+  f.vm.push(cv);
+  auto r = f.vm.try_call(func, 0, kMultRet);
+  if (!r) {
+    const Value& e = f.vm.s(static_cast<int>(r.error().value.raw()));
+    std::string msg = is_string(&e) ? std::string(f.vm.string_view_of(e))
+                                    : "<non-string err>";
+    f.vm.top = func;
+    return std::unexpected(msg);
+  }
+  Run_ok ok;
+  for (int i = func; i < f.vm.top; i++) ok.results.push_back(f.vm.s(i));
+  f.vm.top = func;
+  return ok;
+}
+
+// ---- 断言助手 ----
+const Value* res(const Run_result& r, std::size_t idx) {
+  if (!r || idx >= r->results.size()) return nullptr;
+  return &r->results[idx];
+}
+bool is_i(const Run_result& r, std::size_t idx, std::int64_t v) {
+  const Value* x = res(r, idx);
+  return x != nullptr && is_integer(x) && x->payload.i == v;
+}
+bool is_f(const Run_result& r, std::size_t idx, double v) {
+  const Value* x = res(r, idx);
+  return x != nullptr && is_float(x) && x->payload.n == v;
+}
+bool is_s(const Run_result& r, std::size_t idx, std::string_view v) {
+  const Value* x = res(r, idx);
+  return x != nullptr && is_string(x) && VM::string_view_of(*x) == v;
+}
+bool is_t(const Run_result& r, std::size_t idx) {
+  const Value* x = res(r, idx);
+  return x != nullptr && is_table(x);
+}
+bool truthy(const Run_result& r, std::size_t idx, bool v) {
+  const Value* x = res(r, idx);
+  return x != nullptr && !is_false(x) == v;
+}
+std::size_t nres(const Run_result& r) { return r ? r->results.size() : 0; }
+std::string err(const Run_result& r) { return r ? "<ok>" : r.error(); }
+bool has_err(const Run_result& r, std::string_view sub) {
+  return !r && err(r).find(sub) != std::string::npos;
+}
+
+}  // namespace
+
+int main() {
+  Fixture f;
+
+  // V1: 基础算术（int/float 双路 + 立即数 + K 操作数 + 溢出回绕）
+  {
+    auto r = run(f, "return 1+2*3, 7//2, 7%2, -7//2, -7%-2, 2^10, 10/4, 1.5+2, 100-1");
+    CHECK("V1a 算术族", r && is_i(r, 0, 7) && is_i(r, 1, 3) && is_i(r, 2, 1) &&
+                           is_i(r, 3, -4) && is_i(r, 4, -1) && is_f(r, 5, 1024.0) &&
+                           is_f(r, 6, 2.5) && is_f(r, 7, 3.5) && is_i(r, 8, 99));
+    auto r2 = run(f, "local x = 10 return x+1, x-127, x*2, x//3, x%3, -x");
+    CHECK("V1b 立即数/寄存器混合", r2 && is_i(r2, 0, 11) && is_i(r2, 1, -117) &&
+                                     is_i(r2, 2, 20) && is_i(r2, 3, 3) &&
+                                     is_i(r2, 4, 1) && is_i(r2, 5, -10));
+    auto r3 = run(f, "local m = 9223372036854775807 local o = 1 local mn = m + o return mn, mn - o");
+    CHECK("V1c intop 回绕（运行时）", r3 &&
+                              is_i(r3, 0, std::numeric_limits<std::int64_t>::min()) &&
+                              is_i(r3, 1, std::numeric_limits<std::int64_t>::max()));
+    auto r5 = run(f, "local a = 3 local b = 2.0 return a // b, 2^0.5 * 2^0.5 > 1.9");
+    CHECK("V1d 混合 float", r5 && is_f(r5, 0, 1.0) && truthy(r5, 1, true));
+  }
+
+  // V2: 字符串算术强转（经字符串元表）+ 两类失败消息（参考钉死）
+  {
+    auto r = run(f, "return \"5\"+1, \"3\"*\"4\", \"10\"-2, \"1.5\"+0.5")  ;
+    CHECK("V2a 串算术强转", r && is_i(r, 0, 6) && is_i(r, 1, 12) && is_i(r, 2, 8) &&
+                              is_f(r, 3, 2.0));
+    auto e = run(f, "return \"a\" + 1");
+    CHECK("V2b 非数值串（串元表 trymt 消息）",
+          !e && err(e) == "vmtest:0: attempt to add a 'string' with a 'number'");
+    auto e2 = run(f, "return 1 + \"a\"");
+    CHECK("V2c 反向", !e2 && err(e2) == "vmtest:0: attempt to add a 'number' with a 'string'");
+    auto e3 = run(f, "local t = {} return t + 1");
+    CHECK("V2d 表算术（opinterror + varinfo local）",
+          !e3 && err(e3) == "vmtest:0: attempt to perform arithmetic on a table value (local 't')");
+  }
+
+  // V3: 比较与报错
+  {
+    auto r = run(f, "return 1<2, 2.5<=2.5, \"a\"<\"b\", \"ab\"<\"ac\", 1<=1.0, 2>1, 2>=3")  ;
+    CHECK("V3a 比较族", r && nres(r) == 7 && truthy(r, 0, true) && truthy(r, 1, true) &&
+                          truthy(r, 2, true) && truthy(r, 3, true) && truthy(r, 4, true) &&
+                          truthy(r, 5, true) && truthy(r, 6, false));
+    auto e = run(f, "return 1 < \"a\"");
+    CHECK("V3b 混合比较", !e && err(e) == "vmtest:0: attempt to compare number with string");
+    auto e2 = run(f, "return {} < {}");
+    CHECK("V3c 同型不可比", !e2 && err(e2) == "vmtest:0: attempt to compare two table values");
+    auto e3 = run(f, "local x = {} return x < 1");
+    CHECK("V3d compare table with number",
+          !e3 && err(e3) == "vmtest:0: attempt to compare table with number");
+  }
+
+  // V4: 表（0-based 数组）+ # + 键类
+  {
+    auto r = run(f, "local t = {10,20,30} return t[0], t[1], t[2], #t, t[3]")  ;
+    CHECK("V4a 构造器 0-based", r && is_i(r, 0, 10) && is_i(r, 1, 20) && is_i(r, 2, 30) &&
+                                  is_i(r, 3, 3) && res(r, 4) != nullptr && is_nil(&r->results[4]));
+    auto r2 = run(f, "local t = {} t[0]=1 t.x=2 t[\"y\"]=3 t[256]=4 return t[0], t.x, t.y, t[256], #t")  ;
+    CHECK("V4b 各键类读写", r2 && is_i(r2, 0, 1) && is_i(r2, 1, 2) && is_i(r2, 2, 3) &&
+                              is_i(r2, 3, 4) && is_i(r2, 4, 1));
+    auto e = run(f, "local t = {} t[nil] = 1");
+    CHECK("V4c nil 键", !e && err(e) == "vmtest:0: table index is nil");
+    auto e2 = run(f, "local t = {} t[0/0] = 1");
+    CHECK("V4d NaN 键", !e2 && err(e2) == "vmtest:0: table index is NaN");
+  }
+
+  // V5: 闭包/上值
+  {
+    auto r = run(f, R"(
+      local function counter()
+        local n = 0
+        return function() n = n + 1 return n end
+      end
+      local c1 = counter()
+      local c2 = counter()
+      c1(); c1()
+      return c1(), c2()
+    )");
+    CHECK("V5a 上值闭包计数器", r && is_i(r, 0, 3) && is_i(r, 1, 1));
+    auto r2 = run(f, R"(
+      local fs = {}
+      for i = 0, 2 do
+        local j = i
+        fs[i] = function() return j end
+      end
+      return fs[0](), fs[1](), fs[2]()
+    )");
+    CHECK("V5b 循环捕获（CLOSE 关闭）", r2 && is_i(r2, 0, 0) && is_i(r2, 1, 1) && is_i(r2, 2, 2));
+    auto r3 = run(f, "local x = 1 local function f() x = x + 1 end f(); f() return x");
+    CHECK("V5c 上值写回", r3 && is_i(r3, 0, 3));
+  }
+
+  // V6: varargs（隐藏 + 命名 0-based + n + VATAB）
+  {
+    auto r = run(f, "local function v(...) return ... end return v(1,2,3)");
+    CHECK("V6a ... 透传", r && nres(r) == 3 && is_i(r, 0, 1) && is_i(r, 1, 2) && is_i(r, 2, 3));
+    auto r3 = run(f, "local function v(...) local a,b = ... return a,b end return v(7,8,9)");
+    CHECK("V6b ... 定长解包", r3 && is_i(r3, 0, 7) && is_i(r3, 1, 8));
+    auto r4 = run(f, "local function g(...r) return r[0], r[1], r.n, #r end return g(7,8)");
+    CHECK("V6c 命名 vararg 0-based + n", r4 && is_i(r4, 0, 7) && is_i(r4, 1, 8) &&
+                                           is_i(r4, 2, 2) && is_i(r4, 3, 2));
+    auto r5 = run(f, "local function g(...r) local x = r return x[0], x.n end return g(9)");
+    CHECK("V6d 裸读转表（VATAB）", r5 && is_i(r5, 0, 9) && is_i(r5, 1, 1));
+    auto r6 = run(f, "local function g(...) return {1, ...} end local t = g(2,3) return t[0],t[1],t[2]");
+    CHECK("V6e ... 入构造器", r6 && is_i(r6, 0, 1) && is_i(r6, 1, 2) && is_i(r6, 2, 3));
+    auto r7 = run(f, "local function g(...) return g2(...) end return g(5)");
+    CHECK("V6f ... 调 nil 报错", has_err(r7, "attempt to call a nil value"));
+    auto r8 = run(f, "local function g(...) return ... end return g()");
+    CHECK("V6g 零 vararg", r8 && nres(r8) == 0);
+  }
+
+  // V7: 数值 for
+  {
+    auto r = run(f, "local s = 0 for i = 0, 4, 2 do s = s + i end return s");
+    CHECK("V7a int for 步长", r && is_i(r, 0, 6));
+    auto r2 = run(f, "local s = 0 for i = 3, 1, -1 do s = s + i end return s");
+    CHECK("V7b 负步", r2 && is_i(r2, 0, 6));
+    auto r3 = run(f, "local s = 0 for i = 1.0, 2.5, 0.5 do s = s + i end return s");
+    CHECK("V7c float for", r3 && is_f(r3, 0, 7.0));
+    auto r4 = run(f, "local n = 0 for i = 1, 0 do n = n + 1 end return n");
+    CHECK("V7d 空循环", r4 && is_i(r4, 0, 0));
+    auto e = run(f, "for i = 1, 10, 0 do end");
+    CHECK("V7e 零步", !e && err(e) == "vmtest:0: 'for' step is zero");
+    auto e2 = run(f, "for i = 1, \"x\" do end");
+    CHECK("V7f 非法界", !e2 && err(e2) == "vmtest:0: bad 'for' limit (number expected, got string)");
+    auto r5 = run(f, "local s = 0 for i = \"1\", \"3\" do s = s + i end return s");
+    CHECK("V7g 界串强转（转 float）", r5 && is_f(r5, 0, 6.0));
+    auto r6 = run(f, "local m = 0 for i = 1, 3 do for j = 1, 3 do m = m + i*j end end return m");
+    CHECK("V7h 嵌套 for", r6 && is_i(r6, 0, 36));
+  }
+
+  // V8: 泛型 for
+  {
+    auto r = run(f, R"(
+      local vals = {5, 6, 7}
+      local i = -1
+      local function it()
+        i = i + 1
+        local v = vals[i]
+        if v == nil then return nil end
+        return v
+      end
+      local s = 0
+      for v in it do s = s + v end
+      return s
+    )");
+    CHECK("V8a 泛型 for 求和", r && is_i(r, 0, 18));
+    auto r2 = run(f, R"(
+      local function w() local n = 0
+        return function() n = n + 1 if n > 3 then return nil end return n, n*2 end
+      end
+      local s, t = 0, 0
+      for a, b in w() do s = s + a; t = t + b end
+      return s, t
+    )");
+    CHECK("V8b 多变量泛型 for", r2 && is_i(r2, 0, 6) && is_i(r2, 1, 12));
+  }
+
+  // V9: pcall
+  {
+    auto r = run(f, "return pcall(function() return 1, 2 end)");
+    CHECK("V9a pcall 成功", r && nres(r) == 3 && truthy(r, 0, true) && is_i(r, 1, 1) && is_i(r, 2, 2));
+    auto r2 = run(f, "return pcall(error, \"boom\")");
+    CHECK("V9b pcall 捕获 error", r2 && nres(r2) == 2 && truthy(r2, 0, false) &&
+                                    is_s(r2, 1, "vmtest:0: boom"));
+    auto r3 = run(f, "return pcall(function() error({code = 42}) end)");
+    CHECK("V9c 非串错误值透传", r3 && nres(r3) == 2 && truthy(r3, 0, false) && is_t(r3, 1));
+    auto r4 = run(f, "return pcall(function() local t = {} return t.x.y end)");
+    CHECK("V9d 索引 nil", r4 && truthy(r4, 0, false) &&
+                            VM::string_view_of(r4->results[1]).find("attempt to index a nil value") != std::string::npos);
+    auto r5 = run(f, "local ok = pcall(function() return 1 end) return ok");
+    CHECK("V9e 无错 pcall", r5 && truthy(r5, 0, true));
+  }
+
+  // V10: error()
+  {
+    auto e = run(f, "error(\"kaboom\")");
+    CHECK("V10a error 串带位置", !e && err(e) == "vmtest:0: kaboom");
+    auto e2 = run(f, "error(42)");
+    CHECK("V10b error 数字透传", !e2 && err(e2) == "<non-string err>");
+  }
+
+  // V11: ERRNNIL
+  {
+    auto e = run(f, "global x = 1\nglobal x = 2\nreturn x", "vmtest", true);
+    CHECK("V11 global 重复定义运行时报错",
+          !e && err(e) == "vmtest:1: global 'x' already defined");
+  }
+
+  // V12: __index/__newindex
+  {
+    auto r3 = run(f, "local t = {} setmt(t, {__index = function() return 7 end}) return t.anything");
+    CHECK("V12a __index 函数", r3 && is_i(r3, 0, 7));
+    auto r4 = run(f, "local t = {} setmt(t, {__index = {v = 8}}) return t.v");
+    CHECK("V12b __index 表链", r4 && is_i(r4, 0, 8));
+    auto r5 = run(f, "local s = nil local t1 = {} setmt(t1, {__newindex = function(t, k, v) s = k .. \"=\" .. v end}) t1.foo = 1 return s");
+    CHECK("V12c __newindex 拦截", r5 && is_s(r5, 0, "foo=1"));
+    auto r6 = run(f, "local t = {} setmt(t, {__index = {a = {}}}) t.a.b = 1 return 1");
+    CHECK("V12d __index 链上写（rawset 语义）", r6 && is_i(r6, 0, 1));
+  }
+
+  // V13: __len/__eq/__lt/__concat/__call
+  {
+    auto r = run(f, "local t = {} setmt(t, {__len = function() return 99 end}) return #t");
+    CHECK("V13a __len", r && is_i(r, 0, 99));
+    auto r2 = run(f, "local a = {} setmt(a, {__eq = function() return true end}) return a == a, a == {}");
+    CHECK("V13b __eq", r2 && truthy(r2, 0, true) && truthy(r2, 1, true));
+    auto r3 = run(f, "local x = {} setmt(x, {__lt = function(p, q) return true end}) return x < 1");
+    CHECK("V13c __lt", r3 && truthy(r3, 0, true));
+    auto r4 = run(f, "local c = {} setmt(c, {__concat = function() return \"!\" end}) return c .. \"?\"");
+    CHECK("V13d __concat（元方法返回值即结果）", r4 && is_s(r4, 0, "!"));
+    auto r5 = run(f, "local o = {} setmt(o, {__call = function(self, a) return a * 2 end}) return o(21)");
+    CHECK("V13e __call", r5 && is_i(r5, 0, 42));
+    auto e = run(f, "local o = {} o()");
+    CHECK("V13f 不可调用", !e && err(e) == "vmtest:0: attempt to call a table value (local 'o')");
+  }
+
+  // V14: 尾调用 O(1) 原生栈
+  {
+    auto r = run(f, "local function g(n) if n == 0 then return \"done\" end return g(n-1) end return g(100000)");
+    CHECK("V14a 尾递归 10 万层", r && is_s(r, 0, "done"));
+    auto r2 = run(f, "local i = 0 local function g() i = i + 1 if i >= 50000 then return i end return g() end return g()");
+    CHECK("V14b 计数尾调", r2 && is_i(r2, 0, 50000));
+  }
+
+  // V15: 非尾深递归 → stack overflow
+  {
+    auto e = run(f, "local function g(n) if n == 0 then return 0 end return 1 + g(n-1) end return g(2000000)");
+    CHECK("V15 深递归栈溢出", has_err(e, "stack overflow"));
+  }
+
+  // V16: 多返回值/多重赋值/SETLIST
+  {
+    auto r = run(f, "local function m() return 1, 2, 3 end local a, b = m() local c = {m()} return a, b, c[0], c[1], c[2]");
+    CHECK("V16a 截断/构造器全收", r && is_i(r, 0, 1) && is_i(r, 1, 2) &&
+                                    is_i(r, 2, 1) && is_i(r, 3, 2) && is_i(r, 4, 3));
+    auto r2 = run(f, "local function m() return 1, 2, 3 end local a, b, c, d = m() return a, b, c, d");
+    CHECK("V16b 不足补 nil", r2 && nres(r2) == 4 && is_i(r2, 2, 3) && is_nil(&r2->results[3]));
+    auto r3 = run(f, "local a, b = 1 return a, b");
+    CHECK("V16c 值不足补 nil", r3 && nres(r3) == 2 && is_i(r3, 0, 1) && is_nil(&r3->results[1]));
+    auto r4 = run(f, "local t = {} local s = 0 for i = 0, 60 do t[i] = i; s = s + i end return s");
+    CHECK("V16d 60 项散写读", r4 && is_i(r4, 0, 1830));
+    auto r5 = run(f, "local x = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17} return x[0], x[16], #x");
+    CHECK("V16e SETLIST 单批", r5 && is_i(r5, 0, 1) && is_i(r5, 1, 17) && is_i(r5, 2, 17));
+    auto r6 = run(f, "local function m() return 1,2,3 end local t = {0, m(), 9} return t[0], t[1], t[2], t[3], t[4], #t");
+    CHECK("V16f 中间 multret 截断为 1", r6 && is_i(r6, 0, 0) && is_i(r6, 1, 1) &&
+                                          is_i(r6, 2, 9) && is_i(r6, 5, 3));
+  }
+
+  // V17: concat
+  {
+    auto r = run(f, "return \"a\"..\"b\"..\"c\", 1 .. 2, \"x\" .. 1.5, #(\"\" .. 12345)");
+    CHECK("V17a concat 数字强转", r && is_s(r, 0, "abc") && is_s(r, 1, "12") &&
+                                    is_s(r, 2, "x1.5") && is_i(r, 3, 5));
+    auto e = run(f, "return \"a\" .. {}");
+    CHECK("V17b concat 表", !e && err(e) == "vmtest:0: attempt to concatenate a table value");
+    auto r2 = run(f, "local s = \"\" for i = 0, 100 do s = s .. \"ab\" end return #s");
+    CHECK("V17c 循环 concat 202", r2 && is_i(r2, 0, 202));
+  }
+
+  // V18: 一元/长度/布尔
+  {
+    auto r = run(f, "return -7, not nil, not 0, #\"hello\", #{1,2}, ~5, ~-1");
+    CHECK("V18a 一元族", r && is_i(r, 0, -7) && truthy(r, 1, true) && truthy(r, 2, false) &&
+                           is_i(r, 3, 5) && is_i(r, 4, 2) && is_i(r, 5, -6) && is_i(r, 6, 0));
+    auto e = run(f, "return #5");
+    CHECK("V18b 数字取长", !e && err(e) == "vmtest:0: attempt to get length of a number value");
+  }
+
+  // V19: 布尔短路/控制流
+  {
+    auto r = run(f, "local t = {} local x = nil and t.field return x");
+    CHECK("V19a and 短路不索引", r && nres(r) == 1 && is_nil(&r->results[0]));
+    auto r2 = run(f, "local v = nil or \"d\" local w = 1 and 2 return v, w");
+    CHECK("V19b or/and 值语义", r2 && is_s(r2, 0, "d") && is_i(r2, 1, 2));
+    auto r3 = run(f, "local s = \"\" if false then s = \"no\" elseif 1 == 1 then s = \"yes\" else s = \"?\" end return s");
+    CHECK("V19c if/elseif/else", r3 && is_s(r3, 0, "yes"));
+    auto r4 = run(f, "local n = 0 while n < 3 do n = n + 1 end repeat n = n - 1 until n == 0 return n");
+    CHECK("V19d while/repeat", r4 && is_i(r4, 0, 0));
+    auto r5 = run(f, "local n = 0 for i = 0, 10 do if i == 5 then break end n = n + 1 end return n");
+    CHECK("V19e break", r5 && is_i(r5, 0, 5));
+  }
+
+  // V20: 串比较含 '\0'
+  {
+    auto r = run(f, "return \"ab\" < \"abc\", \"a\\0b\" < \"a\\0c\", \"a\\0\" < \"a\\0\\0\", \"a\\0b\" == \"a\\0b\"");
+    CHECK("V20 NUL 分段比较", r && truthy(r, 0, true) && truthy(r, 1, true) &&
+                                truthy(r, 2, true) && truthy(r, 3, true));
+  }
+
+  // V21: 除零语义
+  {
+    auto e = run(f, "return 1 // 0");
+    CHECK("V21a idiv 零", !e && err(e) == "vmtest:0: attempt to divide by zero");
+    auto e2 = run(f, "return 1 % 0");
+    CHECK("V21b mod 零", !e2 && err(e2) == "vmtest:0: attempt to perform 'n%0'");
+    auto r = run(f, "return 1.0 // 0 > 0, 1.0 / 0 == 1.0 / 0");
+    CHECK("V21c 浮点除零不报错", r && truthy(r, 0, true) && truthy(r, 1, true));
+    auto e3 = run(f, "return 1.5 % 0");
+    CHECK("V21d 浮点 mod 零", has_err(e3, "attempt to perform 'n%0'"));
+  }
+
+  // V22: 位运算/逻辑移位
+  {
+    auto r = run(f, "return 5 & 3, 5 | 3, 5 ~ 3, 1 << 63 >> 63, -1 >> 1, 1 << 64, -1 >> 64");
+    CHECK("V22a 位运算/逻辑移位", r && is_i(r, 0, 1) && is_i(r, 1, 7) && is_i(r, 2, 6) &&
+                                    is_i(r, 3, 1) &&
+                                    is_i(r, 4, 0x7fffffffffffffffLL) && is_i(r, 5, 0) &&
+                                    is_i(r, 6, 0));
+    auto e = run(f, "return 1.5 & 1");
+    CHECK("V22b 非整浮点位运算", !e && err(e) == "vmtest:0: number has no integer representation");
+    auto r2 = run(f, "local x = 1 return 1 << x, x >> 0");
+    CHECK("V22c SHLI/SHRI", r2 && is_i(r2, 0, 2) && is_i(r2, 1, 1));
+  }
+
+  // V23: 全局读写（GETTABUP/SETTABUP）
+  {
+    auto r = run(f, "g1 = 5 g2 = g1 + 1 return g2");
+    CHECK("V23a 全局读写", r && is_i(r, 0, 6));
+    auto r2 = run(f, "return type(glob_undef)");
+    CHECK("V23b 未定义全局 nil", r2 && is_s(r2, 0, "nil"));
+  }
+
+  // V24: 相等语义
+  {
+    auto r = run(f, "return 1 == 1.0, 0.5 ~= 1, \"1\" == 1, nil == false, {} == {}");
+    CHECK("V24 相等族", r && truthy(r, 0, true) && truthy(r, 1, true) && truthy(r, 2, false) &&
+                          truthy(r, 3, false) && truthy(r, 4, false));
+  }
+
+  // V25: SELF 方法
+  {
+    auto r = run(f, "local obj = {v = 10} function obj.get(self, mul) return self.v * mul end return obj:get(2)");
+    CHECK("V25 方法调用", r && is_i(r, 0, 20));
+  }
+
+  // V26: goto
+  {
+    auto r = run(f, "local s = 0 for i = 0, 5 do if i % 2 == 0 then goto cont end s = s + i ::cont:: end return s");
+    CHECK("V26 goto continue", r && is_i(r, 0, 9));
+  }
+
+  // V27: 严格模式 global
+  {
+    auto r = run(f, "global x27 = 1 return x27 + 1", "vmtest", true);
+    CHECK("V27 严格 global 声明+读", r && is_i(r, 0, 2));
+    auto e = run(f, "undeclared_g = 1", "vmtest", true);
+    CHECK("V27b 严格拒隐式全局（编译期）", !e && err(e).find("COMPILE:") == 0);
+  }
+
+  // V28: 嵌套 pcall
+  {
+    auto r = run(f, "return pcall(function() return pcall(function() error(\"deep\") end) end)");
+    CHECK("V28 嵌套 pcall", r && nres(r) >= 2 && truthy(r, 0, true) && truthy(r, 1, false));
+  }
+
+  // V29: __index 环
+  {
+    auto e = run(f, "local mt = {} setmt(mt, mt) mt.__index = mt local t = {} setmt(t, mt) return t.x");
+    CHECK("V29 __index 环", !e && err(e) == "vmtest:0: '__index' chain too long; possible loop");
+  }
+
+  // V30: 作用域/块
+  {
+    auto r = run(f, "local function mk() local x = 1 do local y = 2 x = y end return x end return mk()");
+    CHECK("V30 块作用域", r && is_i(r, 0, 2));
+  }
+
+  // V31: 无 vararg 函数里 ... 编译失败（前端已拦）——机制缺席对照
+  {
+    auto e = run(f, "local function f() return ... end");
+    CHECK("V31 非 vararg ... 编译错", !e && err(e).find("COMPILE:") == 0);
+  }
+
+  // V32: 长串 + 转义
+  {
+    auto r = run(f, "local s = [[line1\nline2]] return #s, s == \"line1\\nline2\"");
+    CHECK("V32 长串", r && is_i(r, 0, 11) && truthy(r, 1, true));
+  }
+
+  std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);
+  return g_passed == g_total ? 0 : 1;
+}
