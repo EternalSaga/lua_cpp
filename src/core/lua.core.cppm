@@ -88,6 +88,8 @@ inline constexpr std::uint8_t VUSERDATA = variant(TUSERDATA, 0);
 inline constexpr std::uint8_t VTHREAD = variant(TTHREAD, 0);
 // 值 tt
 inline constexpr std::uint8_t VNIL = variant(TNIL, 0);
+inline constexpr std::uint8_t VEMPTY = variant(TNIL, 1);  // 哈希空槽（lobject.h:186）
+inline constexpr std::uint8_t TDEADKEY = 11;  // LUA_NUMTYPES+2：被清除的弱键
 inline constexpr std::uint8_t VFALSE = variant(TBOOLEAN, 0);
 inline constexpr std::uint8_t VTRUE = variant(TBOOLEAN, 1);
 inline constexpr std::uint8_t VNUMINT = variant(TNUMBER, 0);
@@ -156,7 +158,13 @@ inline void set_gc(Value* o, GCObject* x) {
   o->tt = tt::ctb(x->tt);
 }
 inline GCObject* gc_value(const Value* o) { return o->payload.gc; }
+inline GCObject* gc_value_n(const Value* o) {  // gcvalueN：非回收物返回 null
+  return o->is_collectable() ? o->payload.gc : nullptr;
+}
 inline bool is_nil(const Value* o) { return o->tt == tt::VNIL; }
+/// tagisempty：VNIL 与 VEMPTY 都算空（lobject.h:204）
+inline bool is_empty(const Value* o) { return tt::novariant(o->tt) == tt::TNIL; }
+inline void set_empty(Value* o) { o->tt = tt::VEMPTY; }
 inline bool is_table(const Value* o) {
   return o->tt == tt::ctb(tt::VTABLE);
 }

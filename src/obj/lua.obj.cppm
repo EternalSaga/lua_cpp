@@ -24,21 +24,30 @@ inline constexpr std::size_t size_strshr(std::size_t len) {  // sizestrshr
   return sizeof(TString) + len + 1;
 }
 
-/// 哈希部分节点。M1a 简化布局（空槽 = key 为 nil）；
-/// M2 换 ltable.h 的紧凑 Node（key 拆 tag+payload）+ 0-based rehash 规则。
+/// 哈希部分节点。空槽判定看 value（lobject.h 语义：isempty(gval(n))），
+/// key 可被清成 DEADKEY 而占位不断链（clearkey，lgc.c:209）。
+/// M2 换 ltable.h 的紧凑 Node + 0-based rehash 规则。
 struct Node {
   Value key;
   Value value;
+  bool value_empty() const { return is_empty(&value); }
+  GCObject* key_gc() const { return gc_value_n(&key); }
+  GCObject* value_gc() const { return gc_value_n(&value); }
+  void set_key_dead() { key.tt = tt::TDEADKEY; }  // 指针留槽但不再被追
+  bool key_is_dead() const { return key.tt == tt::TDEADKEY; }
 };
 
 /// 表（lobject.h:778）。数组部分 + 2 的幂哈希部分，索引 0-based（宪法 1）。
 struct Table : GCObject {
   Table* metatable = nullptr;
-  GCObject* gclist = nullptr;  // 灰名单链接（lgc.c getgclist）
+  GCObject* gclist = nullptr;  // 灰/弱名单链接（lgc.c getgclist）
   Value* array = nullptr;      // asize 项
   std::uint32_t asize = 0;
   Node* node = nullptr;        // nsize 项（2 的幂）
   std::uint32_t nsize = 0;
+  /// 弱表模式（getmode 返回值语义）：bit0 弱值，bit1 弱键。
+  /// M1b 直接置位；'__mode' 元表字符串解析随 ltm 落地。
+  std::uint8_t mode = 0;
 };
 
 // GCObject ↔ 具体类型（C 的 obj2gco/gco2t 族）

@@ -236,6 +236,143 @@ int main() {
     CHECK("T10b 注销后回收", f.c.object_count() == 0);
   }
 
-  std::print("== M1a GC: {}/{} ==\n", g_passed, g_total);
+  // ===== M1b：弱表 / ephemeron =====
+
+  // T11: 弱值表——值只被弱表引用则收；值另有根则活
+  {
+    Fixture f;
+    auto* t = f.c.new_table(0, 4);
+    f.c.set_mode(t, Collector::WEAK_VALUE);
+    f.c.add_root(t);
+    auto* g1 = f.c.new_table(1);  // 只被弱表引用
+    Value k1;
+    set_int(&k1, 1);
+    f.c.test_put(t, 0, k1, gcv(g1));
+    auto* g2 = f.c.new_table(1);  // 另有根
+    f.c.add_root(g2);
+    Value k2;
+    set_int(&k2, 2);
+    f.c.test_put(t, 1, k2, gcv(g2));
+    f.c.full_gc();
+    CHECK("T11a 弱值无根 → 收且条目清除",
+          !f.c.in_allgc(g1) && f.c.slot_empty(t, 0));
+    CHECK("T11b 弱值另有根 → 存活条目完整",
+          f.c.in_allgc(g2) && !f.c.slot_empty(t, 1));
+  }
+
+  // T12: 弱键（ephemeron）——键无根则键值俱往
+  {
+    Fixture f;
+    auto* t = f.c.new_table(0, 4);
+    f.c.set_mode(t, Collector::WEAK_KEY);
+    f.c.add_root(t);
+    auto* k = f.c.new_table(1);  // 弱键，无根
+    auto* v = f.c.new_table(1);  // 值只被这个条目引用
+    f.c.test_put(t, 0, gcv(k), gcv(v));
+    f.c.full_gc();
+    CHECK("T12a 键死 → 值不经键标记，俱收",
+          !f.c.in_allgc(k) && !f.c.in_allgc(v));
+    CHECK("T12b 条目清除，死键留槽不断链",
+          f.c.slot_empty(t, 0) && f.c.key_dead(t, 0));
+  }
+
+  // T13: ephemeron 本质——值仅因键活着而活着
+  {
+    Fixture f;
+    auto* t = f.c.new_table(0, 4);
+    f.c.set_mode(t, Collector::WEAK_KEY);
+    f.c.add_root(t);
+    auto* k = f.c.new_table(1);
+    f.c.add_root(k);  // 键有根
+    auto* v = f.c.new_table(1);  // 值只靠"键活着"过
+    f.c.test_put(t, 0, gcv(k), gcv(v));
+    f.c.full_gc();
+    CHECK("T13 键活 → 值经 ephemeron 标记而活",
+          f.c.in_allgc(k) && f.c.in_allgc(v) && !f.c.slot_empty(t, 0));
+  }
+
+  // T14: ephemeron 链跨表收敛（强制走 converge_ephemerons 定点循环）
+  // 时序：t1/t2 已黑 → 传播期写入触发后向屏障退回 grayagain →
+  // 原子期先访 t2（键 Y 尚白 → hasww → 入 ephemeron 链）→ 访 t1 标 Y →
+  // converge 轮重访 t2 → 标 Z。没有收敛循环 Z 必死。
+  {
+    Fixture f;
+    auto* t1 = f.c.new_table(0, 4);
+    auto* t2 = f.c.new_table(0, 4);
+    f.c.set_mode(t1, Collector::WEAK_KEY);
+    f.c.set_mode(t2, Collector::WEAK_KEY);
+    // 根顺序决定 grayagain 出链序（LIFO）：t2 先被遍历 → 键 Y 尚白 →
+    // hasww → 入 ephemeron 链 → 只有 converge 定点循环能救活 Z
+    f.c.add_root(t2);
+    f.c.add_root(t1);
+    f.c.full_gc();  // t1/t2 黑
+    f.c.single_step();
+    f.c.single_step();  // 新周期，t1/t2 黑
+    auto* x = f.c.new_table(0);
+    auto* y = f.c.new_table(0);
+    auto* z = f.c.new_table(0);
+    f.c.add_root(x);  // 只有 X 有根
+    f.c.test_put(t1, 0, gcv(x), gcv(y));  // t1: X→Y，屏障退回灰
+    f.c.test_put(t2, 0, gcv(y), gcv(z));  // t2: Y→Z（grayagain: t2→t1）
+    f.run_to_pause();
+    CHECK("T14 ephemeron 链 X→Y→Z 收敛保活（converge 定点）",
+          f.c.in_allgc(x) && f.c.in_allgc(y) && f.c.in_allgc(z));
+    CHECK("T14b 定点循环确实被需要（≥1 轮重传播，非顺序巧合）",
+          f.c.converge_rounds() >= 1);
+  }
+
+  // T15: 全弱表——任一侧死则条目清除（活键也留不住死值的条目）
+  {
+    Fixture f;
+    auto* t = f.c.new_table(0, 4);
+    f.c.set_mode(t, Collector::WEAK_ALL);
+    f.c.add_root(t);
+    auto* k = f.c.new_table(1);
+    f.c.add_root(k);  // 键有根
+    auto* v = f.c.new_table(1);  // 值无根
+    f.c.test_put(t, 0, gcv(k), gcv(v));
+    f.c.full_gc();
+    CHECK("T15 全弱：值死 → 条目清除，键对象本身存活",
+          f.c.in_allgc(k) && !f.c.in_allgc(v) && f.c.slot_empty(t, 0));
+  }
+
+  // T16: 字符串是"值"——弱值表永不清串（iscleared 顺手标记）
+  {
+    Fixture f;
+    auto* t = f.c.new_table(0, 4);
+    f.c.set_mode(t, Collector::WEAK_VALUE);
+    f.c.add_root(t);
+    auto* s = f.c.new_string("interned-like");  // 无根
+    Value k;
+    set_int(&k, 7);
+    f.c.test_put(t, 0, k, gcv(s));
+    f.c.full_gc();
+    CHECK("T16 弱值表的串值不被清除（C 语义：strings are values）",
+          f.c.in_allgc(s) && !f.c.slot_empty(t, 0));
+  }
+
+  // T17: 含弱表的完整增量周期，每步跑不变式校验（弱表豁免，强表严格）
+  {
+    Fixture f;
+    auto* strong = f.c.new_table(2);
+    auto* weak = f.c.new_table(0, 4);
+    f.c.set_mode(weak, Collector::WEAK_KEY);
+    f.c.add_root(strong);
+    f.c.add_root(weak);
+    auto* payload = f.c.new_table(1);
+    f.c.set_array(strong, 0, gcv(payload));  // 强引用
+    Value k;
+    set_int(&k, 1);
+    f.c.test_put(weak, 0, k, gcv(payload));  // 弱引用同一对象
+    int steps = 0;
+    do {
+      f.c.single_step();
+      f.c.check_invariant();
+    } while (f.c.state() != gc::State::Pause && ++steps < 10000);
+    CHECK("T17 弱表周期不变式无违例，强引用保活",
+          f.c.in_allgc(payload) && f.c.object_count() == 3);
+  }
+
+  std::print("== M1 GC: {}/{} ==\n", g_passed, g_total);
   return g_passed == g_total ? 0 : 1;
 }

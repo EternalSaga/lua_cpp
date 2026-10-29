@@ -117,15 +117,19 @@ lua.cli    解释器主程序
 > 等价物）、挂起期 GC 根保活——全部实证。
 > **结论：可以开工 M1（GC 照抄）。**
 
-> **M1 进度：M1a ✅（三色增量核心，gc_tests 19/19，asan 干净）。**
-> 已落地：对象模型（`lua.obj`：GCObject 头/TString/Table，tt 标签位布局
-> 忠实 `lobject.h`）、分配记账 + debt、restart/propagate/atomic/sweep 状态机、
-> 前向+后向屏障（含无屏障 bug 复现对照组）、三色不变式校验模式、
-> OOM→Raise 构造函数后门（半成品入链可安全回收，照 `luaH_new` 的字段初始化
-> 顺序）。**M1 剩余**：分代（age 位 + minor/major）、弱表/ephemeron
-> （`traverseephemeron`/`convergeephemerons`/`clearby*`）、finalizer 链
-> （finobj/tobefnz）、OOM 紧急 GC 重试、`luaO_codeparam` 非线性参数、
-> ltests 完整移植。
+> **M1 进度：M1a ✅ + M1b ✅（gc_tests 29/29，asan/ubsan 干净）。**
+> M1a 三色增量核心：对象模型（`lua.obj`，tt 位布局忠实 `lobject.h`）、
+> 分配记账 + debt、restart/propagate/atomic/sweep 状态机、前向+后向屏障
+> （含无屏障 bug 复现对照组）、三色不变式校验模式、OOM→Raise 构造函数后门
+> （半成品入链可安全回收，照 `luaH_new` 字段初始化顺序）。
+> M1b 弱表/ephemeron：`traverseweakvalue`/`traverseephemeron`（hasww/hasclears
+> 分流 + 交替方向）、`convergeephemerons` 定点循环（T14b 计数器证明被真实需要）、
+> `clearbykeys`/`clearbyvalues`、死键留槽不断链、"串是值永不清除"语义。
+> **asan 战果 ×1**：分配路径自动步进 GC 会在"新对象未挂根"窗口把它收掉
+> （main.cpp 演示实测 UAF）——修正为 C 的契约：`luaC_newobj` 不触发步进，
+> `condGC` 只在锚定点调用。此契约进 M5 VM 设计要点。
+> **M1 剩余**：分代（age 位 + minor/major）、finalizer 链（finobj/tobefnz）、
+> OOM 紧急 GC 重试、`luaO_codeparam` 非线性参数、ltests 完整移植。
 
 ## 5. 测试策略
 
