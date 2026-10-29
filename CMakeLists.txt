@@ -1,0 +1,30 @@
+cmake_minimum_required(VERSION 3.30)
+project(lua_cpp LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+add_compile_options(-Wall -Wextra)
+
+option(LUACPP_SANITIZERS "ASan + UBSan" OFF)
+if(LUACPP_SANITIZERS)
+  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+
+# 模块粒度宁粗勿细（PLAN §3）；标准库走各 .cppm 的 GMF #include，无 import std
+add_library(lua_core STATIC)
+target_sources(lua_core PUBLIC FILE_SET CXX_MODULES FILES
+  src/core/lua.core.cppm
+  src/err/lua.err.cppm
+  src/gc/lua.gc.cppm
+)
+
+add_executable(luacpp src/main.cpp)
+target_link_libraries(luacpp PRIVATE lua_core)
+
+# M5 spike：宪法 3/4/5 共存验证（PLAN §4，先于 M1）
+add_executable(m5_spike spikes/m5/m5_spike.cpp)
+target_link_libraries(m5_spike PRIVATE lua_core)

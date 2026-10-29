@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# 用法: ./build.sh        常规构建 + 冒烟
+#       ./build.sh asan   ASan+UBSan 构建 + 冒烟
+set -euo pipefail
+cd "$(dirname "$0")"
+
+BUILD=build
+EXTRA=()
+if [[ "${1:-}" == asan ]]; then
+  BUILD=build-asan
+  EXTRA=(-DLUACPP_SANITIZERS=ON)
+fi
+
+cmake -S . -B "$BUILD" -G Ninja \
+  -DCMAKE_CXX_COMPILER=clang++ \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  "${EXTRA[@]}"
+cmake --build "$BUILD"
+echo "=== M0 冒烟 ==="
+"./$BUILD/luacpp"
+echo "=== M5 spike ==="
+"./$BUILD/m5_spike"

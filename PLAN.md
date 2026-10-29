@@ -1,0 +1,194 @@
+# lua_cpp — 用 C++23 重写 Lua 5.5.1，彻底的 0-based 方言
+
+> 纯实验项目。目标不是"又一个 Lua 移植"，而是回答三个问题：
+> ① 一个从零开始就 0-based 的动态语言长什么样；
+> ② 现代 C++（modules / coroutines / ranges / concepts / expected / 严格 RAII）
+>    用在一个带 tracing GC 的虚拟机上，边界应该画在哪里；
+> ③ 如果第一天就为 JIT 留好接缝，架构要付出什么。
+
+参考实现：`../lua-5.5.1`（C 源码，32k 行）。官方测试套件从 lua/lua GitHub 仓库
+5.5 tag 拉取，放入 `vendor/lua-tests/`（tarball 不含 tests/）。
+
+---
+
+## 0. 非目标（明确不做）
+
+- ❌ 与官方 Lua 的 C ABI / 字节码 / 源码兼容（这是方言，不是移植）
+- ❌ 并发 GC、多线程 lua_State（ZGC 的并发机制明确排除，理由见 ADR-0003）
+- ❌ 第一阶段做 JIT（JIT 是 M9 独立项目，今天只留接缝）
+- ❌ 性能对齐 LuaJIT（目标：解释器不慢于官方 Lua 20% 以上）
+
+## 1. 宪法（所有代码评审按此执行，无豁免）
+
+1. **0-based 一切数据索引**：表、字符串、C 栈槽、错误消息里的数据位置。
+   行号/列号保留 1-based（编辑器惯例，见 DIALECT.md 开放问题）。
+2. **GC 对象没有所有权**。RAII 永不拥有 GC 对象；RAII 只拥有
+   ①根句柄（析构 = 注销根，与对象存活无关）②非 GC 资源（内存池、文件、
+   lua_State、parser 中间结构）。`__gc`/`__close` 走 GC 终结队列，不用析构器实现。
+3. **协程帧纪律**：跨挂起点（`co_await`/`co_yield`）的局部变量不得持有 GC 指针；
+   协程根注册在 **promise 成员**里——理由（M5 spike 实证修正）：`destroy()`
+   挂起帧时挂起点在作用域的局部析构**会**运行（标准："控制视为离开函数"），
+   但 GC 无法枚举散落帧堆的局部变量是否存活，promise 是唯一固定可发现的根集；
+   每次恢复后重新 load 栈指针（M5 spike 实证：栈搬移后旧指针悬垂）。
+4. **错误双通道，一个转换点**。
+   - **Raise 通道（构造函数后门）**：构造函数与深层分配点允许抛 `lua::Raise`——
+     全项目唯一允许的异常类型，语义 = `luaD_throw`（ldo.c:125）。抛出前错误值
+     必须已压栈（`seterrorobj` 模式；OOM 复用预分配 `memerrmsg`）；`Raise` 载荷
+     只有槽索引 + `DeoptReason`，永不携带 GC 指针。**只在保护边界 catch**
+     （pcall/resume/API 边界/`lua_close`），VM 中途 catch 非法。
+   - **expected 通道**：保护边界之间一切显式失败 API 返回 `std::expected`。
+   - 保护边界是唯一 Raise→expected 转换点（对应 `luaD_rawrunprotected`）。
+     理由：分配失败可发生在任意深处（Lua 用 longjmp 正是为此），expected 穿
+     签名是有色函数地狱；C++ 异常严格优于 longjmp——展开跑析构器。
+   - **健全性前提**：GC 对象先入 allgc 链再完成构造，构造函数抛 = 对象由 GC
+     回收（不 double-free 不泄漏）。此后门仅在 GC 所有权语义下成立。析构器
+     一律 `noexcept`（终结器仍走 GC 队列）。挂起帧永不"展开"，只会被显式
+     销毁或恢复（宪法 3 不受影响）。
+5. **C 函数永不 yield**。穿透 C 边界的 yield（`lua_yieldk` 机制）整个删除。
+   yield 只发生在解释器循环（它本身是 C++ 协程）里。
+6. **GC 逐行照抄 `lgc.c`**：三色增量 + 分代 + ephemeron 弱表，非移动。
+   算法不动，只升级表达（位域颜色 → 强类型枚举，手工 gclist → RAII intrusive list）。
+7. **FFI 类型化 + 属性化 + 零拷贝**（`pure`/`nothrow`/`leaf`/`reentrant`），
+   禁止翻栈，禁止隐式拷贝与 table 跨界，见 §6 与 ADR-0008。
+8. **解释器是参考实现**。未来任何 native 代码必须能在任意 safepoint deopt
+   回解释器状态并得到相同结果。
+
+## 2. 核心技术决策（论证过程见 docs/adr/）
+
+| 决策 | 选择 | 被否掉的替代 | ADR |
+|---|---|---|---|
+| 索引基 | 0-based 方言，测试套件机械转换 | 保留 1-based | 0001 |
+| 协程 | 每个 Lua 协程 = 一个 C++ 协程；VM 循环是协程体；CallInfo 链手动管理 | 每次 Lua 调用一个协程帧（调用开销 ×3~10） | 0002 |
+| GC | 照抄 lgc.c，非移动，handle 架构（V8/JNI 式） | ZGC 式并发/relocation（load barrier 杀热循环，测试套件失效） | 0003 |
+| RAII 边界 | 管根和资源，不管对象 | `unique_ptr<Table>` 式所有权（类别错误） | 0004 |
+| 错误 | 双通道：Raise（构造函数后门，= luaD_throw 语义）+ expected，保护边界唯一转换点；`__close` 可恢复展开状态机（CIST_CLSRET 等价物） | 全 expected（有色函数地狱）；全异常（挂起帧析构不运行，语义不成立） | 0005 |
+| 热循环 | 特权豁免区：裸 `Value` 栈槽直接操作（栈槽即根集） | 全 handle 化（热路径间接层不可接受） | 0004 |
+| FFI | 类型化 extern 声明 + 属性，slot 0 起；**零拷贝硬指标**（见 ADR-0008） | 保留 lua_CFunction 栈协议 | 0006 |
+| 值模型 | `Value`=32B，≤16B 数学类型/句柄非装箱 | 16B Value + 结构体装箱（LuaJIT 式 GC 压力） | 0008 |
+
+## 3. 模块架构（C++23 named modules，粒度宁粗勿细）
+
+```
+lua.core   Value/Type/GCObject 头/Color/ArrayIndex/SlotIndex/limits
+lua.gc     Heap/Root<>/根链表/写屏障/增量+分代状态机
+lua.obj    TString/UTable(0-based 混合哈希)/Closure/Proto/UpVal/mtag
+lua.lex    词法（ranges 友好，零拷贝 view）
+lua.parse  语法 → AST（纯 RAII 区，无 GC 对象；lparser.c 的展示窗）
+lua.code   codegen → Instr（RK 编码按 0-based 重推）
+lua.bin    chunk 载入/导出（新魔数，格式自定）
+lua.err    Error/Expected/DeoptReason/可恢复展开状态机
+lua.vm     协程解释器/CallInfo/保护调用/栈管理
+lua.api    新 FFI：类型化 extern + 属性系统 + 注册表
+lua.libs   标准库（base/string/utf8/table/math/io/os/debug/coroutine）
+lua.cli    解释器主程序
+```
+
+依赖方向严格单向：`core ← gc ← obj ← {lex,parse,code,bin,err} ← vm ← {api,libs} ← cli`。
+`lex/parse/code` 不依赖 `gc`（AST 是 RAII 世界，编译完成才生成 Proto 进 GC 堆）。
+
+## 4. 里程碑
+
+| # | 内容 | 退出标准 | 预估 |
+|---|---|---|---|
+| **M0** | 骨架：工具链验证、模块骨架、宪法/ADR 落地 | `./build.sh` 绿 + 冒烟（modules/coroutine/expected/ranges/concepts 全过） | 本次 ✅ |
+| **M1** | 对象模型 + 分配器 + **GC 照抄**（增量+分代+ephemeron）+ 根句柄架构 | GC 单测：step/pause/原子阶段/弱表收敛；分配失败注入（ltests 移植） | 3 周 |
+| **M2** | TString（内部化/短串/长串）+ UTable（0-based 混合哈希，rehash 边界规则重推） | 差分 fuzz：同语义 1-based 脚本 vs 0-based 脚本结果一致 | 2 周 |
+| **M3** | 词法 + 语法 → AST（RAII 展示区，`std::expected` 报错） | 官方全部语法用例 parse 通过 | 2 周 |
+| **M4** | codegen + 字节码格式 + loader/dumper | `luacpp -l` 输出可读；自举编译 M6 所需脚本 | 2 周 |
+| **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧/`__close` 中 yield 全部正确 | 4 周 |
+| **M6** | 标准库：base/string/utf8/table/math → io/os → debug/coroutine | 各库单测 | 3 周 |
+| **M7** | 新 FFI + CLI（REPL、参数处理）+ **零拷贝验收基准进 CI**（ADR-0008：FFI 调用 ≤5ns+callee、Vec3 往返零分配、string_view 零拷贝） | 嵌入示例：宿主注册 typed extern 并被脚本调用；microbench 达标 | 2 周 |
+| **M8** | 测试套件转换（`tools/dialect_trans.py`，用官方 lua 跑转换脚本）+ 全量绿 | 官方套件（转换后）100% 通过；`api/` 部分按新 FFI 重写 | 3 周 |
+| **M9** | （独立项目）baseline copy-and-patch JIT，x86-64 先行 | deopt 一致性 fuzz：随机在 safepoint 强降，结果不变 | 另立项 |
+
+总计约 5 个月全职。M5 是唯一可能推翻架构的里程碑——**开工顺序上先给 M5 做
+一周 spike**（协程体 + 挂起帧销毁 + `__close` 展开的最小闭环），验证宪法 3/4/5
+条能共存，再回头做 M1。
+
+> **M5 spike：✅ 已完成（`spikes/m5/`，12/12 通过，asan/ubsan 干净）。**
+> 宪法 3/4/5 判定共存。三个实证修正/确认进了文档：
+> ① `destroy()` 挂起帧**会**运行挂起点在作用域的局部析构（此前"只跑 promise
+> 析构"的说法是错的，已修 PLAN 宪法 3 / ADR-0002 / ADR-0004）；根进 promise 的
+> 理由改为"GC 唯一可枚举的固定根集"。
+> ② try 块内 `co_yield` 现行标准已合法（C++20 禁令被移除，clang 22/GCC 15
+> 实测接受），但设计仍不用它——理由改为语义雷区与可审计性（ADR-0005 附录）。
+> ③ 栈跨挂起搬移、裸指针悬垂、`__close` 中 yield 后继续展开（CIST_CLSRET
+> 等价物）、挂起期 GC 根保活——全部实证。
+> **结论：可以开工 M1（GC 照抄）。**
+
+## 5. 测试策略
+
+- **差分测试**：同一逻辑脚本，1-based 原版（官方 lua 跑）与 0-based 转换版
+  （lua_cpp 跑）输出必须逐字节一致。这是对抗 0-based off-by-one 的唯一可靠武器，
+  尤其针对 M2 的 rehash 规则和 M4 的 RK 编码。
+- **套件转换**：`tools/dialect_trans.py` 基于 AST 的源到源转换（`for i=1,n` →
+  `for i=0,n-1`、`t[1]` → `t[0]`、string 库位置参数等），用官方 lua 5.5 解释器
+  执行转换脚本本身。机械转换覆盖不了的白名单进 `tests/manual-review/` 人工改。
+- **GC 压力**：移植 `ltests.c`（内存分配失败注入、`gcpause`、`gc1st`），
+  测试套件的 `gc/` 目录原样转换后必须全绿（这验证宪法 6：GC 行为与官方一致）。
+- **单测 harness**：自研最小宏（`CHECK`/`REQUIRE`），不引外部依赖。
+
+## 6. FFI 设计草图（M7 定稿，现在定调）——零拷贝是硬指标（ADR-0008）
+
+定位：游戏引擎脚本层。每帧 10⁵–10⁶ 次跨界调用，**零拷贝是验收指标**：
+FFI 调用 = 栈槽 load 参数 + 一次间接 call，预算 ≤5ns + callee 本体。
+
+1. **值类型非装箱**：`Value` = 32B（16B 内联 payload）。float2/3/4、quat、
+   color、引擎句柄直接存栈槽、按宿主 ABI 传值。>16B 结构体走引擎 arena +
+   借用句柄，无隐式拷贝。
+2. **借用视图**：`std::string_view`/`std::span` 参数直指脚本字符串/buffer
+   字节（GC 非移动 → 调用期内指针稳定）。`Borrowed<T>` 一次性类型，
+   存不过调用期（clang-tidy 执法）。
+3. **类型化 buffer**：`FloatBuffer`/`StructArray<T>`，`verts[i].pos` 即
+   `base + i*stride` 直接 load（0-based 红利），无每元素对象。
+4. **回调**：`function<sig>` 类型化引用 → 稳定 native trampoline，
+   引擎热循环零 push/pop。
+5. **表永不跨界**：无隐式 table↔struct 转换；显式 `to_table()` 是标注的
+   慢路径逃生门。绑定由 API 生成器从宿主头文件生成。
+6. **热重载**：句柄身份独立于 Proto，脚本重载后引擎对象引用存活。
+
+```cpp
+// 宿主侧注册：类型化、属性化、无栈可翻、无拷贝
+lua::Extern("load_asset", &load_asset)
+    .Args({lua::Borrowed<lua::StrView>})
+    .Returns(lua::Handle<Asset>)
+    .Attrs{.nothrow = false, .leaf = true};
+```
+
+- `pure` → 未来 JIT 可 CSE/提升；`nothrow` → 无错误边；`leaf` → 不重入 VM。
+- 需要重入 Lua 的宿主函数必须显式声明为 `reentrant`，JIT 见之即 deopt。
+- 栈视图：脚本函数参数从 slot 0 开始，只读视图 + 显式 `varargs` 对象。
+
+## 7. JIT 接缝（今天付最小成本，M9 兑现）
+
+1. `Error` 载荷含 `DeoptReason { None, GuardFail, Yield, Error, StackFull, Hook, ... }`。
+2. GC 非移动 → M1 起对 `Table`/`TString`/`Proto` 热字段 `static_assert(offsetof(...))`，
+   偏移从此是 ABI。
+3. 栈槽之上不加抽象层（宪法 3/热循环豁免区），native 帧可直接寻址。
+4. VM 循环回边收敛到单一处（未来 safepoint 轮询点）。
+5. 解释器状态 = (CI 链, 栈槽) 二元组，任何时刻可序列化/重建（deopt 的可行性前提，
+   M5 的退出标准之一）。
+
+## 8. 风险登记册
+
+| 风险 | 等级 | 缓解 |
+|---|---|---|
+| M5 可恢复展开状态机写不对（偶发 UAF） | **高** | 先 spike；asan + GC 校验模式（每次 step 后全堆标记一致性检查） |
+| 0-based rehash/RK 的 off-by-one | 高 | 差分 fuzz（§5），不靠人肉 |
+| clang modules 编译时间失控 | 中 | 模块宁粗勿细；pimpl 隔离模板重灾区 |
+| 挂起帧局部变量藏 GC 指针 | 中 | M1 起用自定义 clang-tidy 检查：协程体内禁止 GC 指针类型局部变量跨挂起点 |
+| 32B `Value` 使 VM 栈流量翻倍，纯计算吞吐回退 | 中 | M5 基准对比 16B 原型；回滚条款：16B + slot-pair（ADR-0008） |
+| 官方 `api/` 测试与新 FFI 冲突面太大 | 中 | 已授权破坏语义；该目录按新 FFI 重写，不追求转换率 |
+| Raise 逃逸到非保护边界（析构器/FFI/宿主回调） | 中 | FFI 边界 catch-all 转错误值；clang-tidy 检查禁止边界外 `catch(Raise)`；析构器 noexcept 约定 |
+| std::generator/expected 与协程 promise 组合的边角 bug | 低 | M0 冒烟已覆盖基本组合；M5 spike 覆盖深水区 |
+
+## 9. 工具链
+
+- clang 22 + libstdc++ 15（`std::expected`/`std::generator`/ranges 齐备）
+- **没有 `import std`**：libstdc++ 不提供标准库模块。标准库一律在 global module
+  fragment（GMF）里 `#include`；header units（`import <vector>;`）C++23 已弃用，
+  禁止。后果：modules 编译防火墙只护住自家代码，标准库头成本保留——接受，
+  别为 `import std` 换 libc++（那是另一个泥潭）。
+- CMake ≥ 3.30（原生 `FILE_SET CXX_MODULES`）+ Ninja
+- `-std=c++23 -Wall -Wextra`（M1 起 `-Werror`）；`./build.sh asan` 跑 sanitizer
+- 平台：x86-64 为主，aarch64 预留（M9 前不写第二套后端）
