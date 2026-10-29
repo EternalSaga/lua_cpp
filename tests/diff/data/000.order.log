@@ -1,0 +1,142 @@
+new
+len
+pairs
+s s:s11 s:s4
+s b:0 i:5
+s f:-0x1.aaaaaaaaaaaabp+1 s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+s s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx s:s12
+pairs
+s s: s:s11
+s s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx s:s9
+s f:0x1.fffffffffffffp+1023 i:4
+pairs
+s b:0 i:7
+pairs
+len
+s b:0 s:s11
+new
+pairs
+s s:s9 s:s5
+s s:s0 s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+s b:0 s:s7
+s s:s9 i:2
+s f:-0x1.aaaaaaaaaaaabp+1 s:
+s f:0x1.8p+0 i:9
+new
+new
+s s: i:1
+s s:s8 i:8
+s s:s0 s:s3
+s f:0x1.4p+0 s:s4
+s s:s0 i:1
+s s:s4 i:10
+len
+s s:s10 n
+s f:0x1.fffffffffffffp+1023 i:8
+pairs
+s s:s12 n
+len
+new
+s s:s7 n
+s s:s9 i:4
+len
+s b:1 s:s10
+s s:s13 i:7
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy s:s1
+s s:s1 n
+s s:s6 s:s12
+s s:s6 s:s9
+s s:s4 i:100
+s s:s6 i:100
+s s:s6 s:s3
+s s:s11 i:-97
+len
+s s:s8 s:
+s f:0x1.8p+0 s:s1
+pairs
+s s:s4 i:11
+g s:s7
+s s:s8 i:11
+s s:s0 s:s2
+s s: n
+s f:0x1.8p+0 n
+s f:-0x1.aaaaaaaaaaaabp+1 i:2
+s f:0x1.fffffffffffffp+1023 i:8
+s f:0x1.fffffffffffffp+1023 n
+pairs
+s s:s3 b:1
+s s:s7 i:-1
+s s:s7 i:-97
+len
+pairs
+s s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx i:8
+s f:0x1.4p+0 s:s9
+pairs
+pairs
+len
+s f:0x1.8p+0 s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+s s:s8 i:-2
+s s:s10 i:9
+s s:s6 s:s11
+s f:0x1.4p+0 i:5
+s s:s8 s:s8
+s s:s12 s:s10
+s s:s8 s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+g s:s11
+pairs
+len
+len
+len
+s s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx i:6
+pairs
+pairs
+g s:s4
+pairs
+s s:s4 n
+len
+s s:s9 s:s4
+s f:-0x1.aaaaaaaaaaaabp+1 i:11
+g s:
+s b:0 i:11
+s f:0x1.fffffffffffffp+1023 s:s0
+len
+s s:s9 i:6
+s s:s7 s:s4
+pairs
+len
+len
+s s:s8 s:s8
+s s:s7 i:7
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy n
+s s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx b:1
+s f:0x1.fffffffffffffp+1023 n
+s s:s2 i:9
+pairs
+pairs
+s f:0x1.4p+0 s:s3
+s s:s13 i:7
+s s:s1 i:-2
+pairs
+s s:s11 s:s7
+g s:s13
+new
+s s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx s:s9
+len
+pairs
+s s: s:s12
+pairs
+pairs
+s s: i:-1
+s s:s0 i:0
+s s:s5 i:2
+s s:s5 i:11
+g f:-0x1.aaaaaaaaaaaabp+1
+s s:s3 n
+pairs
+pairs
+s f:0x1.4p+0 n
+len
+g s:s11
+s s:s1 i:100
+len
+

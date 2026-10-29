@@ -159,6 +159,18 @@ lua.cli    解释器主程序
 > （dragon4+fast_float）、UTable 0-based 混合哈希 + rehash 规则重推、
 > lstrlib 位置站点改造（ADR-0009 纪律清单）。
 
+> **M2b 进度：差分 harness 阶段 A ✅（tools/build_ref.sh + reftable/）。**
+> 参考树只读复制到 /tmp/opencode/lua551 构建 liblua.a；refdriver 以固定
+> seed 直连 `lua_newstate(f,ud,seed)` 执行操作 DSL（new/s/g/pairs/len，
+> 键域 i/s/b/f——指针键因地址依赖排除），输出逐字节可拍观测。
+> **阶段 A 验证（24 语料全绿）**：同 seed 双跑逐字节一致（固定 seed 确定性
+> 成立，差分策略地基坐实）；异 seed 下成员/取值稳定、pairs 序与 `#t` 漂移
+> 符合设计。**harness 首轮即抓到一条真实语义陷阱**：`#t` 有洞表是"任一合法
+> border"且 `hash_search` 消费 seed——mixed 模式跨侧 `#t` 合法地不可比
+> （整数键平移改变哈希部分探测序列），对拍矩阵据此定型：order 模式全量
+> 逐字节；mixed 模式只拍成员/取值（k→k-1 映射）。语料固化于
+> tests/diff/data/（M2b UTable 的 ourdriver 接入即用）。
+
 ## 5. 测试策略
 
 - **差分测试**：同一逻辑脚本，1-based 原版（官方 lua 跑）与 0-based 转换版
