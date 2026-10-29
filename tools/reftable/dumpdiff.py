@@ -70,5 +70,21 @@ with tempfile.TemporaryDirectory() as td:
         if b"version mismatch" not in out or rc == 0:
             fail(f"参考 lua 未拒本侧 chunk: rc={rc} {out[:200]!r}")
 
+    # 方向二 b：解析器生成的方言 chunk（luacpp -o）→ 参考 lua 必拒
+    # （端到端互斥：证明真实编译产物带 0xD5 头，而不只是 fixture）
+    luacpp = os.path.join(
+        os.environ.get("OURDIR", os.path.join(HERE, "..", "..", "build")),
+        "luacpp")
+    for f in files[:10]:
+        bc2 = os.path.join(td, "our2.bc")
+        rc, out = run([luacpp, "--lua55-compat", "-o", bc2, f])
+        if rc != 0:
+            fail(f"luacpp 编译失败 {f}: {out[:200]!r}")
+            continue
+        count += 1
+        rc, out = run([LUA, bc2])
+        if b"version mismatch" not in out or rc == 0:
+            fail(f"参考未拒解析器产物 {f}: rc={rc} {out[:200]!r}")
+
 print(f"=== dumpdiff: {count - fails}/{count} 通过 ===")
 sys.exit(1 if fails else 0)
