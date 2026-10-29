@@ -103,7 +103,12 @@ using ReallocFn =
 
 class Collector {
  public:
-  explicit Collector(RootTable& roots) : roots_(roots) { set_nil(&registry_); }
+  /// seed = G->seed（lua_newstate 第三参，lstate.c:359）：hash 起点，经
+  /// 桶位→pairs 顺序**可观测**——差分 harness 双方喂同一固定值（ADR-0009）。
+  explicit Collector(RootTable& roots, std::uint32_t seed = 0x55aa1234u)
+      : roots_(roots), seed_(seed) {
+    set_nil(&registry_);
+  }
   ~Collector() { free_all(); }
   Collector(const Collector&) = delete;
 
@@ -202,15 +207,40 @@ class Collector {
     return t->node[i].key_is_dead();
   }
 
+  /// luaS_newlstr（lstring.c:248）：≤LUAI_MAXSHORTLEN 走 internshrstr
+  /// （桶链查找 + 死串复活），否则建正则长串（数据头后内联，一次分配）。
   obj::TString* new_string(std::string_view s) {
-    auto* ts = static_cast<obj::TString*>(
-        new_object(tt::VSHRSTR, obj::size_strshr(s.size())));
-    ts->hash = 0;  // 裸分配不走成员初始化器，字段必须显式初始化
-    ts->len = static_cast<std::uint32_t>(s.size());
+    if (s.size() <= MAXSHORTLEN) return internshrstr(s.data(), s.size());
+    auto* ts = createlngstrobj(s.size());
     std::memcpy(ts->data(), s.data(), s.size());
-    ts->data()[s.size()] = '\0';
     return ts;  // 同上：不在分配路径触发 GC
   }
+
+  /// luaS_hash（lstring.c:53）逐位照抄——**可观测规格，禁换**（ADR-0009：
+  /// hash→桶位→luaH_next 物理序 = pairs 顺序；差分 harness 双方喂同一 seed）。
+  /// uint32 回绕算术与 C 的 unsigned int 一致。
+  static std::uint32_t hash_shr(const char* str, std::size_t l,
+                                std::uint32_t seed) {
+    std::uint32_t h = seed ^ static_cast<std::uint32_t>(l);
+    for (std::size_t i = l; i > 0; i--)
+      h ^= ((h << 5) + (h >> 2) +
+            static_cast<std::uint32_t>(static_cast<std::uint8_t>(str[i - 1])));
+    return h;
+  }
+
+  /// luaS_hashlongstr（lstring.c:61）：长串惰性全量哈希一次（5.5.1 无采样，
+  /// "采样"是 5.1 旧事）。起点 hash=seed（createstrobj 置入）。
+  std::uint32_t hash_long(obj::TString* ts) {
+    if (ts->extra == 0) {  // 未算过
+      ts->hash = hash_shr(ts->contents, ts->u.lnglen, ts->hash);
+      ts->extra = 1;  // "has hash"
+    }
+    return ts->hash;
+  }
+
+  std::uint32_t seed() const { return seed_; }
+  std::size_t strt_size() const { return strt_.size(); }
+  std::size_t strt_nuse() const { return strt_nuse_; }
 
   // ---------- 写屏障（lgc.c luaC_barrier_ / luaC_barrierback_） ----------
   // 前向：黑 o 指向白 v → 立即标记 v（恢复不变式）
@@ -291,7 +321,7 @@ class Collector {
         sweep_step(State::SweepEnd, nullptr, fast);
         return GCSWEEPMAX;
       case State::SweepEnd:
-        // checkSizes（串表收缩，M2）
+        check_sizes();  // checkSizes（lgc.c:935）：串表稀疏则减半
         state_ = State::CallFin;
         return GCSWEEPMAX;
       case State::CallFin:  // 每步调一个终结器
@@ -405,6 +435,17 @@ class Collector {
   bool is_dead(const GCObject* o) const {
     return o->marked & otherwhite();
   }
+  /// 串表一致性：逐链走查，节点数 == nuse，且每节点 hash%size == 所在桶
+  bool strt_check() const {
+    std::size_t count = 0;
+    for (std::size_t b = 0; b < strt_.size(); b++)
+      for (auto* ts = strt_[b]; ts != nullptr; ts = ts->u.hnext) {
+        if (ts->hash % strt_.size() != b) return false;
+        if (!ts->is_shr()) return false;  // 长串不入串表
+        ++count;
+      }
+    return count == strt_nuse_;
+  }
   bool obj_is_white(const GCObject* o) const { return iswhite(o); }
   std::size_t converge_rounds() const { return converge_rounds_; }
   bool obj_is_black(const GCObject* o) const { return isblack(o); }
@@ -460,6 +501,98 @@ class Collector {
     o->marked = (o->marked & ~color::AGEBITS) | a;
   }
   static bool isold(GCObject* o) { return getage(o) > G_SURVIVAL; }
+  // changewhite（lgc.h:102）：翻转两个白位（死串复活用）
+  static void changewhite(GCObject* o) { o->marked ^= color::WHITEBITS; }
+
+  // ---------- 字符串机器（lstring.c 忠实移植） ----------
+  // STRCACHE（luaS_new 的按 C 指针缓存）不移植：纯性能件、不可观测，
+  // 且其 clearcache 只服务 API 串——M6 若接宿主字符串再议。
+  // memerrmsg/fixedgc：错误消息预分配随 lerr 落地。
+
+  /// internshrstr（lstring.c:214）：桶链查找，命中死串则复活
+  obj::TString* internshrstr(const char* str, std::size_t l) {
+    std::uint32_t h = hash_shr(str, l, seed_);
+    std::size_t idx = h % strt_.size();  // lmod
+    for (auto* ts = strt_[idx]; ts != nullptr; ts = ts->u.hnext) {
+      if (l == static_cast<std::size_t>(static_cast<std::uint8_t>(ts->shrlen)) &&
+          std::memcmp(str, ts->data(), l) == 0) {
+        if (is_dead(ts)) changewhite(ts);  // 已死未清（翻白后清扫前）→ 复活
+        return ts;
+      }
+    }
+    if (strt_nuse_ >= strt_.size()) {  // 负载满 → growstrtab
+      if (strt_.size() <= MAXSTRTB / 2) resize_strt(strt_.size() * 2);
+      idx = h % strt_.size();  // 新尺寸重定位桶
+    }
+    auto* ts = static_cast<obj::TString*>(
+        new_object(tt::VSHRSTR, obj::size_strshr(l)));
+    ts->hash = h;
+    ts->extra = 0;
+    ts->shrlen = static_cast<std::int8_t>(l);
+    ts->data()[l] = '\0';  // 先写终止符再 memcpy（lstring.c:239 顺序）
+    std::memcpy(ts->data(), str, l);
+    ts->u.hnext = strt_[idx];
+    strt_[idx] = ts;
+    strt_nuse_++;
+    return ts;
+  }
+
+  /// luaS_createlngstrobj（lstring.c:178）：hash 预置 seed（惰性哈希起点），
+  /// contents 指头后内联数据；调用方 memcpy 填充。
+  obj::TString* createlngstrobj(std::size_t l) {
+    auto* ts = static_cast<obj::TString*>(
+        new_object(tt::VLNGSTR, obj::size_strlng(l)));
+    ts->hash = seed_;
+    ts->extra = 0;
+    ts->shrlen = obj::LSTRREG;
+    ts->u.lnglen = l;
+    ts->contents = reinterpret_cast<char*>(ts) + offsetof(obj::TString, falloc);
+    ts->contents[l] = '\0';
+    return ts;
+  }
+
+  /// tablerehash（lstring.c:72）：清空新槽位，把 [0,osize) 的链逐串迁到
+  /// 新桶（nsize 可小于 osize——收缩前先"去占据"）
+  void tablerehash(std::size_t osize, std::size_t nsize) {
+    for (std::size_t i = osize; i < nsize; i++) strt_[i] = nullptr;
+    for (std::size_t i = 0; i < osize; i++) {
+      auto* p = strt_[i];
+      strt_[i] = nullptr;
+      while (p != nullptr) {
+        auto* hnext = p->u.hnext;
+        std::size_t h = p->hash % nsize;
+        p->u.hnext = strt_[h];
+        strt_[h] = p;
+        p = hnext;
+      }
+    }
+  }
+
+  /// luaS_resize（lstring.c:96）：收缩先去占据；扩容先 resize 再重排。
+  /// C 的 realloc 失败保原表——vector 增长走宿主分配器（同 gray 名单纪律），
+  /// nsize==0 视同失败保原表（防 lmod 除零）。
+  void resize_strt(std::size_t nsize) {
+    std::size_t osize = strt_.size();
+    if (nsize == 0 || nsize == osize) return;
+    if (nsize < osize) tablerehash(osize, nsize);
+    strt_.resize(nsize, nullptr);
+    if (nsize > osize) tablerehash(osize, nsize);
+  }
+
+  /// luaS_remove（lstring.c:192）：free 时从桶链摘除（strt 是索引非根集）
+  void remove_from_strt(obj::TString* ts) {
+    std::size_t idx = ts->hash % strt_.size();
+    obj::TString** p = &strt_[idx];
+    while (*p != ts) p = &(*p)->u.hnext;
+    *p = (*p)->u.hnext;
+    strt_nuse_--;
+  }
+
+  /// checkSizes（lgc.c:935）：串表稀疏（nuse < size/4）则减半
+  void check_sizes() {
+    if (!emergency_ && strt_nuse_ < strt_.size() / 4)
+      resize_strt(strt_.size() / 2);
+  }
 
   [[noreturn]] void raise_oom() {
     // 宪法 4：分配失败是非局部退出，抛唯一异常类型 Raise。
@@ -477,9 +610,11 @@ class Collector {
                static_cast<std::int64_t>(t->nsize) * sizeof(obj::Node);
       }
       case tt::VSHRSTR:
+        return static_cast<std::int64_t>(
+            obj::size_strshr(obj::gco2ts(o)->len()));
       case tt::VLNGSTR:
         return static_cast<std::int64_t>(
-            obj::size_strshr(obj::gco2ts(o)->len));
+            obj::size_strlng(obj::gco2ts(o)->u.lnglen));  // objsize:149
       default:
         return 0;
     }
@@ -721,7 +856,7 @@ class Collector {
     clear_by_keys(allweak_);
     clear_by_values(weak_, origweak);  // 清复活弱表的值
     clear_by_values(allweak_, origall);
-    // （luaS_clearcache：串缓存，M2）
+    // （luaS_clearcache：STRCACHE 未移植——纯性能件，见字符串机器注释）
     currentwhite_ = otherwhite();  // 翻白：未标记者变死
     assert(gray_ == nullptr);
   }
@@ -761,7 +896,14 @@ class Collector {
       }
       case tt::VSHRSTR: {
         auto* ts = obj::gco2ts(o);
-        reallocate(o, obj::size_strshr(ts->len), 0);
+        remove_from_strt(ts);  // luaS_remove：strt 是索引非根集，free 时摘链
+        reallocate(o, obj::size_strshr(ts->len()), 0);
+        return;
+      }
+      case tt::VLNGSTR: {
+        auto* ts = obj::gco2ts(o);
+        // 数据头后内联（LSTRREG），单块释放；外部串（LSTRMEM）经 falloc，M6
+        reallocate(o, obj::size_strlng(ts->u.lnglen), 0);
         return;
       }
       default:
@@ -1211,6 +1353,15 @@ class Collector {
   std::vector<Value> main_stack_;
   std::vector<GCObject*> extra_roots_;
   std::unordered_map<GCObject*, Finalizer> finalizers_;  // mock __gc 回调
+  // 串表（lstate.h stringtable）：interning 索引，桶链走 u.hnext；
+  // 宿主分配器（同灰名单纪律——非 GC 对象）。C 的 nuse==INT_MAX→fullgc
+  // 保险丝在 size_t 计数下不可达，未移植。
+  static constexpr std::size_t MINSTRTABSIZE = 128;  // lstring.c:37
+  static constexpr std::size_t MAXSTRTB = 1u << 29;  // luaM_limitN 近似
+  static constexpr std::size_t MAXSHORTLEN = 40;     // LUAI_MAXSHORTLEN
+  std::vector<obj::TString*> strt_{MINSTRTABSIZE, nullptr};
+  std::size_t strt_nuse_ = 0;
+  std::uint32_t seed_;
 };
 
 }  // namespace lua::gc

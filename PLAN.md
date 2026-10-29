@@ -146,6 +146,19 @@ lua.cli    解释器主程序
 > **M1 剩余（非阻塞，留待后续里程碑）**：`luaO_codeparam` 非线性 GC 参数（现用
 > 线性近似，已注释）、ltests 完整移植（SIGALRM 注入等，M8 随官方测试套件）。
 
+> **M2 进度：M2a ✅（TString 核心，str_tests 10/10，asan 干净）。**
+> `obj::TString` 重写为 5.5.1 忠实布局（`shrlen` 有符号字节长/`LSTRREG` 标记、
+> 短串数据内联于 `&contents`、长串 `contents` 指头后内联、falloc/ud 参与布局
+> 待 M6 外部串）；`luaS_hash` **逐位照抄**（金标准向量由 lstring.c 函数体
+> sed 原文提取 + gcc 编译生成，非转写）；interning 串表（MINSTRTABSIZE=128、
+> 桶链 `u.hnext`、负载满倍增、`checkSizes` 稀疏减半、free 摘链、**死串复活**
+> `isdead→changewhite`）；长串惰性哈希（extra 0→1，起点 seed）；`seed` 经
+> Collector 构造入参（差分 harness 双方喂同一固定值，ADR-0009 判据修正的
+> 验收机制）。STRCACHE 不移植（纯性能件，不可观测）。
+> **M2 剩余**：差分 fuzz harness（链接参考 liblua）、浮点 I/O
+> （dragon4+fast_float）、UTable 0-based 混合哈希 + rehash 规则重推、
+> lstrlib 位置站点改造（ADR-0009 纪律清单）。
+
 ## 5. 测试策略
 
 - **差分测试**：同一逻辑脚本，1-based 原版（官方 lua 跑）与 0-based 转换版

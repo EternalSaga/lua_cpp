@@ -33,3 +33,5 @@ target_link_libraries(m5_spike PRIVATE lua_core)
 # 单元测试（自研最小 harness，无外部依赖，PLAN §5）
 add_executable(gc_tests tests/unit/gc_test.cpp)
 target_link_libraries(gc_tests PRIVATE lua_core)
+add_executable(str_tests tests/unit/str_test.cpp)
+target_link_libraries(str_tests PRIVATE lua_core)
