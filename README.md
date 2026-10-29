@@ -47,6 +47,8 @@ M5a（VM 底座：`lua.state`/`lua.ltm`/`lua.vm`/`lua.load` 四模块——execu
 可恢复展开状态机（pcall = C 函数 try/catch）+ ltm 元方法/字符串元表（"5"+1）
 + varinfo 命名回溯 + 错误位置 0-based；GETVARG/命名 vararg 表 0-based 方言
 改造）✅ — `vm_tests` 93/93 端到端（Parser→Proto→load→run），常规 + asan
-双构建全绿，七网回归全过。下一步：M5b（GC 接线 closure/upval tracer +
-TBC/`__close` + `__name`/`__gc`）。
+双构建全绿，七网回归全过；**第八张网 vmdiff**（VM 运行时差分对拍，基无关
++ 无 stdlib 程序喂参考 lua 与本 VM 逐字节比，含 9 类元方法）战役 6000+ 例
+regular + asan 零差异，又抓出 7 个真 bug。下一步：M5b（GC 接线 closure/
+upval tracer + TBC/`__close` + `__name`/`__gc`）。
 参考实现在 `../lua-5.5.1`；官方测试套件 `tools/fetch_tests.sh`。

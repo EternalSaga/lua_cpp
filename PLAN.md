@@ -335,12 +335,27 @@ lua.cli    解释器主程序
 > 变体取 level-1 Lua 帧位置、非串错误值原样透传。
 > 教训再固化：**参考宏名会遮蔽 lopcodes 同名宏**（KB/KC/RKC 在 lvm.c 本地
 > 重定义）——移植 VM 操作数必须逐条对 lvm.c 的本地宏，不能信 lopcodes.h。
+>
+> **第八张网 vmdiff（VM 运行时差分）✅**：M5a 落地后建，喂参考 lua 与本 VM
+> 同一份基无关 + 无 stdlib 程序逐字节对拍返回值/错误（错误行号映射 -1）。
+> 又抓出 7 个真 bug（concaterror 操作数选择、finishget/finishset/GETI 传局部
+> 拷贝致 varinfo 丢后缀、float mod 误报 n%0、call_tm 栈重分配悬垂、
+> to_integer_ns 越界 cast UB、字符串元表缺 __index 占位）。战役 6000+ 例
+> （含 9 类元方法）regular + asan 零差异。**教训：3000 行 VM 仅 93 手测远不够，
+> 差分网才是命根子——M5a 的 14 个 bug 里 7 个是 vmdiff 抓的。**
 
 ## 5. 测试策略
 
 - **差分测试**：同一逻辑脚本，1-based 原版（官方 lua 跑）与 0-based 转换版
   （lua_cpp 跑）输出必须逐字节一致。这是对抗 0-based off-by-one 的唯一可靠武器，
   尤其针对 M2 的 rehash 规则和 M4 的 RK 编码。
+- **八张差分网**（`tools/reftable/`，逐层对参考）：difftest（pairs 顺序/成员）、
+  floatdiff（数字 I/O 位相同）、strdiff（字符串位置）、lexdiff（词法）、
+  parsediff（语法）、dumpdiff（字节码格式互斥）、codediff（codegen 指令流）、
+  **vmdiff（VM 运行时）**。vmdiff 喂参考 lua 与本 VM 同一份**基无关 + 无 stdlib**
+  程序（禁位置列表/#t/串位置/pairs/stdlib 全局），逐字节比返回值/错误；错误位置
+  参考 1-based → 映射 -1 对齐本侧 0-based；元方法经 setmt/rawset 桥对拍。战役
+  规模 6000+ 例零差异（regular + asan）。
 - **套件转换**：`tools/dialect_trans.py` 基于 AST 的源到源转换（`for i=1,n` →
   `for i=0,n-1`、`t[1]` → `t[0]`、string 库位置参数等），用官方 lua 5.5 解释器
   执行转换脚本本身。机械转换覆盖不了的白名单进 `tests/manual-review/` 人工改。
