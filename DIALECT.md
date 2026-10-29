@@ -41,8 +41,21 @@
 |---|---|---|
 | `attempt to …` 中的表/串位置 | 1-based | 0-based |
 | `debug.getlocal/setlocal` 变量索引 | 1-based | 0-based |
+| `debug.getinfo.currentline` 等行号 | 1-based | **0-based**（C 函数哨兵用 -1，行号域为 `[-1, ∞)`） |
 | `debug.sethook` 计数 | 无索引语义 | 不变 |
-| 报错格式 `file:LINE:COL: msg` | LINE/COL 1-based | **保持 1-based**（见 Q1） |
+| 报错格式 `file:LINE:COL: msg` | LINE/COL 1-based | **LINE/COL 均 0-based**（语言语义层无例外；终端点击跳转是 CLI 格式化器的展示选项，见 §3.1） |
+
+### 3.1 为什么行列也 0-based（Q1 定稿）
+
+决定性理由不是"彻底"，是**内部一致性**：本方言的字符串位置已定为 0-based
+（§2），而列号就是"字符在行内的位置"——列若保持 1-based，脚本从错误列切源码
+就得写 `line:sub(col-1)`，列与 `sub` 的基不一致，是专门的 off-by-one 制造器。
+列必须 0-based；"列 0 行 1"则是同一报错串里两套基，最糟。行号只能跟走。
+
+外部惯例没那么硬：LSP 协议本身 0-based，vim/emacs 内部 0-based（仅显示 +1）。
+真正 1-based 的只有 `file:line:col` 终端可点击文本的解析约定——这是 CLI 报错
+**格式化器**的展示层问题：默认按方言输出 0-based；提供 `--diagnostics=1based`
+选项供编辑器点击跳转，不改变任何脚本可见语义。
 
 ## 4. C 栈 / FFI
 
@@ -59,10 +72,9 @@
 
 ## 6. 开放问题（M8 前必须关闭）
 
-- **Q1 行号/列号是否也 0-based？** 当前决定：保持 1-based。理由：行号不是数据
-  索引，是编辑器/编译器全球惯例（gcc/rustc/vim/LSP 全部 1-based），0-based 行号
-  会让每一条报错与外部工具错位。若最终追求"彻底"，改 0-based 的成本集中在
-  测试套件的期望字符串与 `debug` 库，可控。**待用户拍板。**
+- **Q1 行号/列号是否也 0-based？** ✅ 已关闭（2026-10-29）：**行列均 0-based，
+  语言语义层无例外**，决定性论证是字符串位置已 0-based 带来的内部一致性，
+  详见 §3.1。
 - **Q2 `string.find` 返回半开区间**是否波及 `gsub` 的替换位置回调？
   当前决定：波及，保持一致。
 - **Q3 `#t` 对含 `t[0]=nil` 的表**：border 语义对称平移，无新问题，但转换工具
