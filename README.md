@@ -35,5 +35,11 @@ M3b（解析器：lparser.c→AST——arena + 平凡析构节点 + 全部解析
 方言第三根基柱拍板：默认严格禁隐式全局（ADR-0011 已接受，DIALECT §6）。
 M4a（字节码格式层：指令集机械提取 + ldump/lundump/luac-printer 三移植 +
 版本 0xD5 双向互斥，ADR-0007 定稿）✅ — `dump_tests` 31/31、`dumpdiff`
-36/36。下一步：M4b（lcode 移植 + 第七张网指令级对拍 codediff）。
+36/36。
+M4b（codegen：lcode.c 全移植为 `lua.code`，FuncState/expdesc/kcache/
+折叠/MMBIN/lineinfo/CLOSE 交换/ERRNNIL 织入 `lua.parse` 与参考锁步；
+luacpp CLI 默认严格 + `--lua55-compat`；第七张网 codediff 指令级对拍
+1174 例零差异——官方 34 文件全指令流逐字节一致，另含 dump 往返与严格
+变体自洽）✅ — `parse_tests` 45/45，parsediff 白名单 0 触发（codegen
+限额错误已真实对拍）。下一步：M4c（loader/dumper 端到端 + 自举）。
 参考实现在 `../lua-5.5.1`；官方测试套件 `tools/fetch_tests.sh`。

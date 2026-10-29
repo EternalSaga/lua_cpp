@@ -1,31 +1,30 @@
-// lparser.c（Lua 5.5.1）→ AST 的移植（M3b，ADR-0010）。
+// lparser.c（Lua 5.5.1）的移植（M3b AST + M4b codegen，ADR-0010/0007）。
 //
-// 保留（可观测面——luac -p 差分对拍）：
-//   * 全部语法产生式与错误消息（error_expected/check_match/"unexpected
-//     symbol"/"syntax error"/"function arguments expected"…）；
-//   * 解析期语义检查：const/close 属性与赋值只读检查、goto/label 的
-//     块级解析（closegoto/solvegotos/undefgoto/jumpscopeerror 逐点照抄，
-//     错误时序天然对齐）、checkrepeated、"variable not declared"
-//     （global 声明激活的严格模式，含 preambular/-1/-2 三态扫描）、
-//     "_ENV is global"、"cannot use '...' outside a vararg function"、
-//     "break outside loop"、MAXVARS（200 局部变量/函数）、C 栈深度
-//     （"C stack overflow"，luaG_runerror 通道 → "[C]:-1: "）。
-//   * 作用域内部变量（"(for state)"/"(vararg table)"/"self"）作为真实
-//     条目参与 nactvar 深度与 jumpscopeerror 命名。
-// 剥离（codegen，M4 再做）：寄存器/跳转表/常量池/upvalue 索引、
-//   <const> 编译期折叠（RDKCTC，对解析期错误无影响）、CLOSE/TBC、
-//   check_conflict、adjust_assign 的寄存器部分、构造器条目上限、
-//   "control structure too long"。
-// 方言：行号 0-based；linedefined 哨兵 -1（主 chunk；参考用 0，方言里
-//   0 是合法行号）→ "too many local variables … in main function"。
-// leaveblock 次序（可观测）：nactvar 逻辑收缩 → createlabel(break) →
-//   solvegotos（jumpscopeerror 要读"已移除但物理仍在"的 actvar 条目——
-//   参考靠 over-allocate 数组的残留值，此处物理收缩推迟到其后）→
-//   undefgoto → 物理收缩。
+// 与参考逐点对齐（可观测面 = luac -p 差分 + 第七张网指令级对拍）：
+//   * 全部语法产生式、错误消息与错误时序（error_expected/check_match/
+//     "unexpected symbol"/"syntax error"/"function arguments expected"…）；
+//   * 解析期语义检查：const/close 属性与赋值只读检查、goto/label 块级
+//     解析（closegoto/solvegotos/undefgoto/jumpscopeerror 逐点照抄）、
+//     checkrepeated、"variable not declared"（global 三态扫描，含
+//     preambular/-1/-2）、"_ENV is global"、"cannot use '...' outside a
+//     vararg function"、"break outside loop"、C 栈深度（ERRRAW 通道）；
+//   * codegen（lua.code）：FuncState 栈、expdesc、寄存器分配、常量池
+//     顺序、lineinfo（lastline 快照）、locvars（startpc/endpc）、upvalue
+//     创建顺序、跳转表与 CLOSE 交换、ERRNNIL（global 声明初始化）、
+//     构造器 SETLIST 分批、for 循环内部变量、tailcall、luaK_finish。
+// 方言：行号 0-based；linedefined 哨兵 -1（主 chunk）→ "…in main
+//   function"；默认严格开关 default_strict（ADR-0011，初始 info -2）。
+// leaveblock 次序（可观测）：CLOSE → freereg → removevars →
+//   createlabel(break) → solvegotos（jumpscopeerror 读"已移除但物理仍在"
+//   的 actvar 条目）→ undefgoto → 物理收缩。
+// 错误通道：解析错误 = expected；codegen 限额/跳转越界 = CodegenError
+//   异常（参考 longjmp 等价物），parse_chunk 边界捕获转换。
 module;
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <set>
 #include <expected>
 #include <optional>
@@ -38,6 +37,8 @@ export module lua.parse;
 
 import lua.lex;
 import lua.ast;
+import lua.code;
+import lua.proto;
 
 export namespace lua::parse {
 
@@ -67,97 +68,99 @@ using ast::Kind;
 using ast::Stmt;
 using ast::UnOp;
 using ast::VarargKind;
+using code::ExpDesc;
+using code::ExpKind;
+using code::FuncState;
+using code::VarDesc;
 using lex::SyntaxError;
-
-// 变量 kind（镜像 lobject.h VDK/RDK/GDK；RDKCTC=4 折叠不实现）
-inline constexpr std::uint8_t kVdkReg = 0, kRdkConst = 1, kRdkVavar = 2,
-                            kRdkToClose = 3, kGdkReg = 5, kGdkConst = 6;
-inline bool in_reg(std::uint8_t kind) { return kind <= kRdkToClose; }
-inline bool is_global_kind(std::uint8_t kind) { return kind >= kGdkReg; }
+using proto::Constant;
+using proto::Instruction;
+using proto::Proto;
 
 class Parser {
  public:
   struct Options {
-    // 调研 ADR-0011：默认严格（禁隐式全局）。false = 参考 5.5 默认
-    // （preambular 宽松，首个具名 global 声明才激活严格模式）。
+    // 方言默认严格（ADR-0011）；false = 参考 5.5 默认（preambular 宽松）
     bool default_strict = false;
-    // 收集全部未声明名（不报错）——M8 dialect_trans.py 的输入。
+    // 收集全部未声明名（不报错）——M8 dialect_trans.py 的输入
     bool collect_undeclared = false;
   };
 
   Parser(std::string_view source, std::string_view chunkname, Arena& arena,
          Options opts)
-      : lx_(source, chunkname), ar_(arena), opts_(opts) {}
-  // 类内默认实参不能用刚声明的 NSDMI（C++ 解析限制）——重载代替
+      : lx_(source, chunkname), ar_(arena), opts_(opts),
+        chunkname_(chunkname) {}
   Parser(std::string_view source, std::string_view chunkname, Arena& arena)
       : Parser(source, chunkname, arena, Options{}) {}
 
   std::set<std::string>& undeclared() { return undeclared_; }
+  // 编译产物（parse_chunk 成功后有效；move 语义）
+  std::unique_ptr<Proto> take_proto() { return std::move(main_proto_); }
 
   std::expected<Chunk*, SyntaxError> parse_chunk() {
-    open_func(-1, true);  // mainfunc：vararg；linedefined=-1 方言哨兵
-    funcs_.back().upvals.emplace_back("_ENV", kVdkReg);
-    LUA_TRYV(advance());  // luaX_next：读第一个 token
-    LUA_TRY(body, statlist());
-    if (t() != lex::TK_EOS) return err_expected(lex::TK_EOS);
-    LUA_TRYV(leave_block());  // 主块尾：undefgoto 检查点
-    pop_func();
-    auto* chunk = ar_.make<Chunk>();
-    chunk->body = body;
-    return chunk;
+    try {
+      return parse_chunk_impl();
+    } catch (const code::CodegenError& e) {
+      return std::unexpected(e.err);
+    }
   }
 
  private:
-  // ---------- 内部状态 ----------
-  struct Var {
-    std::string_view name;  // collective 时为空
-    bool collective = false;
-    std::uint8_t kind = kVdkReg;
-  };
+  // ---------- 内部状态（lparser.c 镜像） ----------
   struct LabelDesc {
     std::string_view name;
-    std::int64_t line;
-    int nactvar;
+    int pc = 0;
+    std::int64_t line = 0;
+    int nactvar = 0;
+    std::uint8_t close = 0;
   };
   struct BlockCnt {
     BlockCnt* prev;
     int firstlabel, firstgoto;
     int nactvar;
     std::uint8_t isloop;  // 0 普通 1 循环 2 循环+待接 break
+    std::uint8_t upval = 0;
+    std::uint8_t insidetbc = 0;
   };
-  struct FuncState {
-    FuncState* prev;
-    int firstlocal;  // actvar_ 基址
-    int nactvar;
-    int linedefined;
-    bool is_vararg;
-    std::vector<std::pair<std::string_view, std::uint8_t>> upvals;
+  struct LHSAssign {
+    LHSAssign* prev;
+    ExpDesc v;
+    Expr* node;  // AST
   };
 
-  // 表达式 + 左值解析信息（transient，不进 AST——ADR-0010 决定 2）
-  struct E {
+  // 表达式结果：AST 节点 + expdesc（参考 expr(ls, &v) 的 C++ 形态）
+  struct Ex {
     Expr* node = nullptr;
-    enum R : std::uint8_t { Other, Local, Upval, Global, GlobalRo } r = Other;
-    std::uint8_t vkind = kVdkReg;
-    std::string_view name;
-    bool is_var = false;  // vkisvar：可作赋值左值
+    ExpDesc d;
+  };
+  struct ExplistR {
+    ast::Vec<Expr*> nodes;
+    ExpDesc last;
+    int n = 0;
   };
 
-  static constexpr int kMaxVars = 200;    // MAXVARS（lparser.c:34）
-  static constexpr int kMaxCCalls = 200;  // LUAI_MAXCCALLS（ldo.h:63）
+  static constexpr int kMaxVars = 200;         // MAXVARS（lparser.c:34）
+  static constexpr int kMaxCCalls = 200;       // LUAI_MAXCCALLS（ldo.h:63）
+  static constexpr int kMaxUpval = 255;        // MAXUPVAL
+  static constexpr int kMaxCnst = 1073741823;  // MAX_CNST = INT_MAX/2
+  static constexpr int kShrtMax = 32767;       // SHRT_MAX（growvector 限额）
   int ccalls_base_ = 0;  // parsediff 校准：参考进 parser 时的 nCcalls 起点
 
   lex::Lexer lx_;
   Arena& ar_;
   Options opts_;
+  std::string chunkname_;
   std::set<std::string> undeclared_;
+  std::unique_ptr<Proto> main_proto_;
   std::deque<FuncState> funcs_;
   std::deque<BlockCnt> blocks_;
-  std::vector<Var> actvar_;
+  std::vector<VarDesc> actvar_;
   std::vector<LabelDesc> labels_, gotos_;
-  std::vector<int> func_firstlabel_;  // checkrepeated 扫描基址
-  BlockCnt* bl_ = nullptr;
   int depth_ = 0;
+
+  FuncState& cur() { return funcs_.back(); }
+  // 每函数块链（参考 fs->bl——嵌套函数不破坏外层链）
+  BlockCnt* bl() { return static_cast<BlockCnt*>(cur().bl); }
 
   // ---------- 错误通道 ----------
   std::unexpected<SyntaxError> serr(std::string msg) {
@@ -170,19 +173,10 @@ class Parser {
   std::unexpected<SyntaxError> err_expected(int token) {
     return serr(lex::token_str(token) + " expected");
   }
-  std::unexpected<SyntaxError> errorlimit(std::string_view what, int limit) {
-    const auto& fs = funcs_.back();
-    std::string where =
-        fs.linedefined == -1
-            ? "main function"
-            : "function at line " + std::to_string(fs.linedefined);
-    return serr("too many " + std::string(what) + " (limit is " +
-                std::to_string(limit) + ") in " + where);
-  }
   std::unexpected<SyntaxError> cstack_overflow() {
     // luaG_runerror 通道：无 chunk:line: 前缀（对端表现为 ERRRAW）
     SyntaxError e;
-    e.line = -1;  // 哨兵：ourparse 走 ERRRAW
+    e.line = -1;
     e.body = "C stack overflow";
     e.message = "C stack overflow";
     return std::unexpected(std::move(e));
@@ -229,277 +223,485 @@ class Parser {
   bool enter_level() { return ++depth_ + ccalls_base_ < kMaxCCalls; }
   void leave_level() { depth_--; }
 
-  // ---------- 函数/块/变量 ----------
-  void open_func(int linedefined, bool vararg) {
+  // ---------- expdesc 小工具（lparser.c 照抄） ----------
+  static void init_exp(ExpDesc& e, ExpKind k, int i) {
+    e.f = e.t = code::kNoJump;
+    e.k = k;
+    e.u.info = i;
+  }
+  static void codestring(ExpDesc& e, std::string_view s) {
+    e.f = e.t = code::kNoJump;
+    e.k = ExpKind::VKSTR;
+    e.u.strval = s;
+  }
+
+  // ---------- 函数框架（open/close/addprototype/codeclosure 照抄） ----------
+  Proto* addprototype() {
+    FuncState& fs = cur();
+    if (fs.np >= proto::kMaxArgBx)
+      code::cg_run(lx_, "too many functions (limit is " +
+                            std::to_string(proto::kMaxArgBx) + ")");
+    auto sub = std::make_unique<Proto>();
+    Proto* raw = sub.get();
+    fs.f->p.push_back(std::move(sub));
+    fs.np++;
+    return raw;
+  }
+  void open_func(Proto* f) {
     funcs_.emplace_back();
-    auto& fs = funcs_.back();
+    FuncState& fs = funcs_.back();
+    fs.f = f;
     fs.prev = funcs_.size() > 1 ? &funcs_[funcs_.size() - 2] : nullptr;
+    fs.lx = &lx_;
+    fs.actvar = &actvar_;
     fs.firstlocal = static_cast<int>(actvar_.size());
-    fs.nactvar = 0;
-    fs.linedefined = linedefined;
-    fs.is_vararg = vararg;
-    func_firstlabel_.push_back(static_cast<int>(labels_.size()));
+    fs.firstlabel = static_cast<int>(labels_.size());
+    fs.previousline = f->linedefined;
+    f->source = chunkname_;
+    f->maxstacksize = 2;  // 寄存器 0/1 恒有效
+    fs.bl = nullptr;
     enter_block(0);
   }
-  void pop_func() {
-    func_firstlabel_.pop_back();
+  std::expected<void, SyntaxError> close_func() {
+    FuncState& fs = cur();
+    code::luaK_ret(fs, code::nvarstack(fs), 0);
+    LUA_TRYV(leave_block());
+    code::luaK_finish(fs);
+    Proto* f = fs.f;
+    f->code.resize(static_cast<std::size_t>(fs.pc));
+    f->lineinfo.resize(static_cast<std::size_t>(fs.pc));
+    f->abslineinfo.resize(static_cast<std::size_t>(fs.nabslineinfo));
+    f->k.resize(static_cast<std::size_t>(fs.nk));
+    f->p.resize(static_cast<std::size_t>(fs.np));
+    f->locvars.resize(static_cast<std::size_t>(fs.ndebugvars));
+    f->upvalues.resize(static_cast<std::size_t>(fs.nups));
     funcs_.pop_back();
-  }
-  void enter_block(std::uint8_t isloop) {
-    auto& fs = funcs_.back();
-    blocks_.push_back(BlockCnt{
-        bl_, static_cast<int>(labels_.size()),
-        static_cast<int>(gotos_.size()), fs.nactvar, isloop});
-    bl_ = &blocks_.back();
-  }
-  std::expected<void, SyntaxError> leave_block() {
-    auto& fs = funcs_.back();
-    BlockCnt* bl = bl_;
-    fs.nactvar = bl->nactvar;  // removevars 的逻辑部分
-    if (bl->isloop == 2)       // 待接的 break 落到块尾
-      create_label("break", 0, false);
-    LUA_TRYV(solve_gotos(bl));
-    if (bl->prev == nullptr &&
-        bl->firstgoto < static_cast<int>(gotos_.size())) {
-      const auto& gt = gotos_[bl->firstgoto];
-      return semerror("no visible label '" + std::string(gt.name) +
-                  "' for <goto> at line " + std::to_string(gt.line));
-    }
-    actvar_.resize(fs.firstlocal + bl->nactvar);  // 物理收缩（读取之后）
-    bl_ = bl->prev;
-    blocks_.pop_back();
     return {};
   }
-  int new_var(std::string_view name, std::uint8_t kind,
-              bool collective = false) {
-    auto& fs = funcs_.back();
-    actvar_.push_back(Var{ar_.dup(name), collective, kind});  // dup：token
-    return static_cast<int>(actvar_.size()) - 1 - fs.firstlocal;  // 文本会
-  }                                                             // 被覆写
-  std::expected<void, SyntaxError> adjust_localvars(int n) {
-    auto& fs = funcs_.back();
-    for (int i = 0; i < n; i++) {
-      fs.nactvar++;
-      int regs = 0;  // reglevel：寄存器内变量数（global 声明不占）
-      for (int k = 0; k < fs.nactvar; k++)
-        if (in_reg(actvar_[fs.firstlocal + k].kind)) regs++;
-      if (regs > kMaxVars) return errorlimit("local variables", kMaxVars);
+  void setvararg() {
+    cur().f->flag |= proto::kPfVaHid;
+    code::luaK_code_abc(cur(), proto::OP_VARARGPREP, 0, 0, 0);
+  }
+  void codeclosure(ExpDesc& v) {
+    FuncState& fs = *cur().prev;  // 外层函数
+    init_exp(v, ExpKind::VRELOC,
+             code::luaK_code_abx(fs, proto::OP_CLOSURE, 0, fs.np - 1));
+    code::luaK_exp2nextreg(fs, v);  // 钉在最后可用寄存器
+  }
+
+  // ---------- 变量（lparser.c 照抄） ----------
+  VarDesc& getlocalvardesc(FuncState& fs, int vidx) {
+    return actvar_[fs.firstlocal + vidx];
+  }
+  int new_varkind(std::string_view name, std::uint8_t kind,
+                  bool collective = false) {
+    FuncState& fs = cur();
+    if (static_cast<int>(actvar_.size()) >= kShrtMax)
+      code::cg_run(lx_, "too many variable declarations (limit is " +
+                            std::to_string(kShrtMax) + ")");
+    actvar_.push_back(VarDesc{});
+    VarDesc& v = actvar_.back();
+    v.kind = kind;
+    v.name = ar_.dup(name);  // dup：token 文本会被覆写
+    v.collective = collective;
+    return static_cast<int>(actvar_.size()) - 1 - fs.firstlocal;
+  }
+  int new_localvar(std::string_view name) {
+    return new_varkind(name, code::kVdkReg);
+  }
+  int new_localvarliteral(std::string_view v) { return new_localvar(v); }
+
+  int registerlocalvar(FuncState& fs, std::string_view varname) {
+    if (fs.ndebugvars >= kShrtMax)
+      code::cg_run(lx_, "too many local variables (limit is " +
+                            std::to_string(kShrtMax) + ")");
+    auto& lv = fs.f->locvars.emplace_back();
+    lv.varname = std::string(varname);
+    lv.startpc = fs.pc;
+    return fs.ndebugvars++;
+  }
+  proto::LocVar* localdebuginfo(FuncState& fs, int vidx) {
+    VarDesc& vd = getlocalvardesc(fs, vidx);
+    if (!code::varinreg(vd)) return nullptr;  // const 无调试信息
+    return &fs.f->locvars[vd.pidx];
+  }
+  void init_var(FuncState& fs, ExpDesc& e, int vidx) {
+    init_exp(e, ExpKind::VLOCAL, 0);
+    e.u.var.vidx = static_cast<std::int16_t>(vidx);
+    e.u.var.ridx = getlocalvardesc(fs, vidx).ridx;
+  }
+  std::expected<void, SyntaxError> adjust_localvars(int nvars) {
+    FuncState& fs = cur();
+    int regl = code::nvarstack(fs);
+    for (int i = 0; i < nvars; i++) {
+      const int vidx = fs.nactvar++;
+      VarDesc& var = getlocalvardesc(fs, vidx);
+      var.ridx = static_cast<std::uint8_t>(regl++);
+      var.pidx = static_cast<std::int16_t>(registerlocalvar(fs, var.name));
+      code::luaY_checklimit(fs, regl, kMaxVars, "local variables");
     }
     return {};
+  }
+  void removevars(FuncState& fs, int tolevel) {
+    while (fs.nactvar > tolevel) {
+      auto* var = localdebuginfo(fs, --fs.nactvar);
+      if (var) var->endpc = fs.pc;
+    }
+  }
+  void markupval(FuncState& fs, int level) {
+    auto* blk = static_cast<BlockCnt*>(fs.bl);
+    while (blk->nactvar > level) blk = blk->prev;
+    blk->upval = 1;
+    fs.needclose = 1;
+  }
+  void marktobeclosed() {
+    bl()->upval = 1;
+    bl()->insidetbc = 1;
+    cur().needclose = 1;
+  }
+
+  // ---------- upvalue（lparser.c 照抄） ----------
+  int searchupvalue(FuncState& fs, std::string_view name) {
+    for (int i = 0; i < fs.nups; i++)
+      if (fs.f->upvalues[i].name == name) return i;
+    return -1;
+  }
+  int allocupvalue(FuncState& fs) {
+    code::luaY_checklimit(fs, fs.nups + 1, kMaxUpval, "upvalues");
+    fs.f->upvalues.emplace_back();
+    fs.nups++;
+    return fs.nups - 1;
+  }
+  int newupvalue(FuncState& fs, std::string_view name, ExpDesc& v) {
+    const int idx = allocupvalue(fs);
+    FuncState* prev = fs.prev;
+    proto::Upvaldesc& up = fs.f->upvalues[idx];
+    if (v.k == ExpKind::VLOCAL) {
+      up.instack = 1;
+      up.idx = v.u.var.ridx;
+      up.kind = getlocalvardesc(*prev, v.u.var.vidx).kind;
+    } else {
+      up.instack = 0;
+      up.idx = static_cast<std::uint8_t>(v.u.info);
+      up.kind = prev->f->upvalues[v.u.info].kind;
+    }
+    up.name = std::string(name);
+    return idx;
   }
 
   // ---------- 变量解析（searchvar/singlevaraux/buildvar 照抄） ----------
-  struct Res {
-    enum K : std::uint8_t { Local, Upval, GlobalDecl, GlobalPlain } k =
-        GlobalPlain;
-    std::uint8_t vkind = kVdkReg;
-    int declidx = -1;  // GlobalDecl：actvar_ 绝对下标
-  };
-  bool searchvar(const FuncState& fs, std::string_view n, Res& res, int& info) {
+  // var.u.info 三态：-1 preambular；-2 严格且无 collective；>=0 collective 下标
+  int searchvar(FuncState& fs, std::string_view n, ExpDesc& var) {
     for (int i = fs.nactvar - 1; i >= 0; i--) {
-      const Var& vd = actvar_[fs.firstlocal + i];
-      if (is_global_kind(vd.kind)) {
+      VarDesc& vd = getlocalvardesc(fs, i);
+      if (code::varglobal(vd.kind)) {
         if (vd.collective) {
-          if (info < 0) info = fs.firstlocal + i;
+          if (var.u.info < 0) var.u.info = fs.firstlocal + i;
         } else if (vd.name == n) {
-          res = Res{Res::GlobalDecl, 0, fs.firstlocal + i};
-          return true;
-        } else if (info == -1) {
-          info = -2;  // 使 preambular 失效
+          init_exp(var, ExpKind::VGLOBAL, fs.firstlocal + i);
+          return static_cast<int>(var.k);
+        } else if (var.u.info == -1) {
+          var.u.info = -2;  // 使 preambular 失效
         }
       } else if (vd.name == n) {
-        res = Res{Res::Local, vd.kind, fs.firstlocal + i};
-        return true;
+        if (vd.kind == code::kRdkCtc)
+          init_exp(var, ExpKind::VCONST, fs.firstlocal + i);
+        else {
+          init_var(fs, var, i);
+          if (vd.kind == code::kRdkVavar) var.k = ExpKind::VVARGVAR;
+        }
+        return static_cast<int>(var.k);
       }
     }
-    return false;
+    return -1;
   }
-  bool search_upval(const FuncState& fs, std::string_view n, Res& res) {
-    for (const auto& [name, kind] : fs.upvals)
-      if (name == n) {
-        res = Res{Res::Upval, kind, -1};
-        return true;
+  void singlevaraux(FuncState& fs, std::string_view n, ExpDesc& var,
+                    bool base) {
+    const int v = searchvar(fs, n, var);
+    if (v >= 0) {
+      if (!base) {
+        if (var.k == ExpKind::VVARGVAR) code::luaK_vapar2local(fs, var);
+        if (var.k == ExpKind::VLOCAL) markupval(fs, var.u.var.vidx);
       }
-    return false;
-  }
-  Res singlevaraux(const FuncState* fs, std::string_view n, int& info) {
-    Res res;
-    if (searchvar(*fs, n, res, info)) return res;
-    if (search_upval(*fs, n, res)) return res;
-    if (fs->prev != nullptr) {
-      auto r = singlevaraux(fs->prev, n, info);
-      if (r.k == Res::Local || r.k == Res::Upval) {
-        const_cast<FuncState*>(fs)->upvals.emplace_back(ar_.dup(n), r.vkind);
-        r.k = Res::Upval;
-        return r;
+    } else {
+      int idx = searchupvalue(fs, n);
+      if (idx < 0) {
+        if (fs.prev != nullptr) singlevaraux(*fs.prev, n, var, false);
+        if (var.k == ExpKind::VLOCAL || var.k == ExpKind::VUPVAL)
+          idx = newupvalue(fs, n, var);
+        else
+          return;  // global 或 constant
       }
-      return r;  // global：原样上抛
+      init_exp(var, ExpKind::VUPVAL, idx);
     }
-    return Res{Res::GlobalPlain, 0, -1};
   }
-  Res singlevaraux(std::string_view n, int& info) {
-    return singlevaraux(&funcs_.back(), n, info);
-  }
-  // buildglobal 的解析期部分：_ENV 不能是 global 声明
-  std::expected<void, SyntaxError> check_env(std::string_view varname) {
-    int info = -1;
-    if (singlevaraux("_ENV", info).k == Res::GlobalDecl)
+  std::expected<void, SyntaxError> buildglobal(std::string_view varname,
+                                               ExpDesc& var) {
+    FuncState& fs = cur();
+    ExpDesc key;
+    init_exp(var, ExpKind::VGLOBAL, -1);
+    singlevaraux(fs, "_ENV", var, true);
+    if (var.k == ExpKind::VGLOBAL)
       return semerror("_ENV is global when accessing variable '" +
-                  std::string(varname) + "'");
+                      std::string(varname) + "'");
+    code::luaK_exp2anyregup(fs, var);
+    codestring(key, varname);
+    code::luaK_indexed(fs, var, key);
     return {};
   }
-  // buildvar：info==-2 → "variable 'x' not declared"
-  std::expected<E, SyntaxError> buildvar(std::string_view name) {
-    int info = opts_.default_strict ? -2 : -1;  // ADR-0011 调研开关
-    auto r = singlevaraux(name, info);
-    E e;
-    e.name = ar_.dup(name);  // 持久：check_readonly 在后续 token 下报错用
-    switch (r.k) {
-      case Res::Local:
-        e.r = E::Local;
-        e.vkind = r.vkind;
-        e.is_var = true;
-        break;
-      case Res::Upval:
-        e.r = E::Upval;
-        e.vkind = r.vkind;
-        e.is_var = true;
-        break;
-      case Res::GlobalDecl:
-        LUA_TRYV(check_env(name));
-        e.r = actvar_[r.declidx].kind == kGdkConst ? E::GlobalRo : E::Global;
-        e.is_var = true;
-        break;
-      case Res::GlobalPlain:
-        if (info == -2) {
-          if (opts_.collect_undeclared) {
-            undeclared_.insert(std::string(name));  // 视为已声明继续
-            break;
-          }
-          return semerror("variable '" + std::string(name) + "' not declared");
-        }
-        LUA_TRYV(check_env(name));
-        e.r = E::Global;
-        e.is_var = true;
-        break;
+  std::expected<void, SyntaxError> buildvar(std::string_view varname,
+                                            ExpDesc& var) {
+    FuncState& fs = cur();
+    init_exp(var, ExpKind::VGLOBAL, opts_.default_strict ? -2 : -1);
+    singlevaraux(fs, varname, var, true);
+    if (var.k == ExpKind::VGLOBAL) {
+      const int info = var.u.info;
+      if (info == -2 && !opts_.collect_undeclared)
+        return semerror("variable '" + std::string(varname) +
+                        "' not declared");
+      if (info == -2) undeclared_.insert(std::string(varname));
+      LUA_TRYV(buildglobal(varname, var));
+      if (info != -1 && info != -2 && actvar_[info].kind == code::kGdkConst)
+        var.u.ind.ro = 1;  // 只读全局
     }
-    return e;
+    return {};
   }
 
-  // ---------- check_readonly（lparser.c:300 的解析期子集） ----------
-  std::expected<void, SyntaxError> check_readonly(const E& e) {
-    std::string_view ro;
-    switch (e.r) {
-      case E::Local:
-      case E::Upval:
-        if (e.vkind != kVdkReg) ro = e.name;
+  // ---------- check_readonly（lparser.c:283 照抄） ----------
+  std::expected<void, SyntaxError> check_readonly(ExpDesc& e) {
+    FuncState& fs = cur();
+    std::string varname;  // 非空 = const 违规
+    switch (e.k) {
+      case ExpKind::VCONST:
+        varname = std::string(actvar_[e.u.info].name);
         break;
-      case E::GlobalRo:
-        ro = e.name;
+      case ExpKind::VLOCAL:
+      case ExpKind::VVARGVAR: {
+        VarDesc& vd = getlocalvardesc(fs, e.u.var.vidx);
+        if (vd.kind != code::kVdkReg) varname = std::string(vd.name);
+        break;
+      }
+      case ExpKind::VUPVAL: {
+        auto& up = fs.f->upvalues[e.u.info];
+        if (up.kind != code::kVdkReg && up.name) varname = *up.name;
+        break;
+      }
+      case ExpKind::VVARGIND:
+        fs.f->flag |= proto::kPfVaTab;  // needvatab
+        e.k = ExpKind::VINDEXED;
+        [[fallthrough]];
+      case ExpKind::VINDEXUP:
+      case ExpKind::VINDEXSTR:
+      case ExpKind::VINDEXED:
+        if (e.u.ind.ro) varname = fs.f->k[e.u.ind.keystr].s;
         break;
       default:
-        break;  // Index/Other：ro 不传播（luaK_indexed 覆写 ind）
+        return {};  // VINDEXI：整数索引不可能只读
     }
-    if (!ro.empty())
-      return semerror("attempt to assign to const variable '" + std::string(ro) +
-                  "'");
+    if (!varname.empty())
+      return semerror("attempt to assign to const variable '" + varname + "'");
     return {};
   }
 
-  // ---------- label/goto ----------
-  void create_label(std::string_view name, std::int64_t line, bool last) {
-    auto& fs = funcs_.back();
-    labels_.push_back(LabelDesc{ar_.dup(name), line, fs.nactvar});
-    if (last) labels_.back().nactvar = bl_->nactvar;
+  // ---------- label/goto（lparser.c 照抄） ----------
+  int newlabelentry(std::vector<LabelDesc>& l, std::string_view name,
+                    std::int64_t ln, int pc) {
+    if (static_cast<int>(l.size()) >= kShrtMax)
+      code::cg_run(lx_, "too many labels/gotos (limit is " +
+                            std::to_string(kShrtMax) + ")");
+    l.push_back(LabelDesc{ar_.dup(name), pc, ln, cur().nactvar, 0});
+    return static_cast<int>(l.size()) - 1;
   }
-  std::optional<int> findlabel(std::string_view name, int ilb) {
+  int newgotoentry(std::string_view name, std::int64_t ln) {
+    FuncState& fs = cur();
+    const int pc = code::luaK_jump(fs);
+    code::luaK_code_abc(fs, proto::OP_CLOSE, 0, 1, 0);  // 死代码占位符
+    return newlabelentry(gotos_, name, ln, pc);
+  }
+  void create_label(std::string_view name, std::int64_t ln, bool last) {
+    const int l =
+        newlabelentry(labels_, name, ln, code::luaK_getlabel(cur()));
+    if (last) labels_[l].nactvar = bl()->nactvar;  // 局部视为已出 scope
+  }
+  int findlabel(std::string_view name, int ilb) {
     for (; ilb < static_cast<int>(labels_.size()); ilb++)
       if (labels_[ilb].name == name) return ilb;
-    return std::nullopt;
+    return -1;
+  }
+  std::unexpected<SyntaxError> jumpscopeerror(const LabelDesc& gt) {
+    VarDesc& vd = getlocalvardesc(cur(), gt.nactvar);
+    const std::string varname =
+        (vd.collective || vd.name.empty()) ? "*" : std::string(vd.name);
+    return semerror("<goto " + std::string(gt.name) + "> at line " +
+                    std::to_string(gt.line) + " jumps into the scope of '" +
+                    varname + "'");
+  }
+  std::expected<void, SyntaxError> closegoto(int g, int label_idx, int bup) {
+    FuncState& fs = cur();
+    LabelDesc& gt = gotos_[g];
+    const LabelDesc lab = labels_[label_idx];
+    if (gt.nactvar < lab.nactvar) return jumpscopeerror(gt);
+    if (gt.close || (lab.nactvar < gt.nactvar && bup)) {
+      const int stklevel = code::reglevel(fs, lab.nactvar);
+      // CLOSE 挪到跳转之前：交换两条指令
+      fs.f->code[gt.pc + 1] = fs.f->code[gt.pc];
+      fs.f->code[gt.pc] =
+          proto::create_abc(proto::OP_CLOSE, stklevel, 0, 0, 0);
+      gt.pc++;
+    }
+    code::luaK_patchlist(fs, gt.pc, lab.pc);
+    gotos_.erase(gotos_.begin() + g);
+    return {};
   }
   std::expected<void, SyntaxError> solve_gotos(BlockCnt* bl) {
+    FuncState& fs = cur();
+    const int outlevel = code::reglevel(fs, bl->nactvar);
     int igt = bl->firstgoto;
     while (igt < static_cast<int>(gotos_.size())) {
-      const auto gt = gotos_[igt];
-      if (auto lb = findlabel(gt.name, bl->firstlabel); lb) {
-        const auto& lab = labels_[*lb];
-        if (gt.nactvar < lab.nactvar) {  // 跳进变量 scope
-          const Var& v = actvar_[funcs_.back().firstlocal + gt.nactvar];
-          std::string varname =
-              (v.collective || v.name.empty()) ? "*" : std::string(v.name);
-          return semerror("<goto " + std::string(gt.name) + "> at line " +
-                      std::to_string(gt.line) + " jumps into the scope of '" +
-                      varname + "'");
-        }
-        gotos_.erase(gotos_.begin() + igt);  // 关闭并移除（igt 处即下一个）
+      const LabelDesc gt = gotos_[igt];
+      const int lb = findlabel(gt.name, bl->firstlabel);
+      if (lb >= 0) {
+        LUA_TRYV(closegoto(igt, lb, bl->upval));
       } else {
+        if (bl->upval && code::reglevel(fs, gt.nactvar) > outlevel)
+          gotos_[igt].close = 1;
         gotos_[igt].nactvar = bl->nactvar;  // 导出到外层块
         igt++;
       }
     }
-    labels_.resize(bl->firstlabel);  // 移除本块 label
+    labels_.resize(static_cast<std::size_t>(bl->firstlabel));
     return {};
   }
   std::expected<void, SyntaxError> checkrepeated(std::string_view name) {
-    for (int i = func_firstlabel_.back(); i < static_cast<int>(labels_.size());
-         i++)
+    const int ilb = cur().firstlabel;
+    for (int i = ilb; i < static_cast<int>(labels_.size()); i++)
       if (labels_[i].name == name)
         return semerror("label '" + std::string(name) +
-                    "' already defined on line " +
-                    std::to_string(labels_[i].line));
+                        "' already defined on line " +
+                        std::to_string(labels_[i].line));
     return {};
   }
 
-  // ---------- 表达式 ----------
-  std::expected<Expr*, SyntaxError> expr() { return subexpr(0); }
+  // ---------- 块 ----------
+  void enter_block(std::uint8_t isloop) {
+    FuncState& fs = cur();
+    auto* outer = bl();
+    blocks_.push_back(BlockCnt{
+        outer, static_cast<int>(labels_.size()),
+        static_cast<int>(gotos_.size()), fs.nactvar, isloop, 0,
+        static_cast<std::uint8_t>(outer != nullptr && outer->insidetbc)});
+    fs.bl = &blocks_.back();
+  }
+  std::expected<void, SyntaxError> leave_block() {
+    FuncState& fs = cur();
+    auto* blk = bl();
+    const int stklevel = code::reglevel(fs, blk->nactvar);
+    if (blk->prev != nullptr && blk->upval)
+      code::luaK_code_abc(fs, proto::OP_CLOSE, stklevel, 0, 0);
+    fs.freereg = static_cast<std::uint8_t>(stklevel);
+    removevars(fs, blk->nactvar);
+    if (blk->isloop == 2) create_label("break", 0, false);
+    LUA_TRYV(solve_gotos(blk));
+    if (blk->prev == nullptr &&
+        blk->firstgoto < static_cast<int>(gotos_.size())) {
+      const auto& gt = gotos_[blk->firstgoto];
+      return semerror("no visible label '" + std::string(gt.name) +
+                      "' for <goto> at line " + std::to_string(gt.line));
+    }
+    actvar_.resize(static_cast<std::size_t>(fs.firstlocal + blk->nactvar));
+    fs.bl = blk->prev;
+    blocks_.pop_back();
+    return {};
+  }
 
-  static std::optional<BinOp> getbinopr(int op) {
+  // ---------- 表达式（lparser.c 照抄 + AST） ----------
+  std::expected<Ex, SyntaxError> expr() {
+    Ex v;
+    LUA_TRYV(subexpr(0, v));
+    return v;
+  }
+
+  static std::optional<code::BinOpr> getbinopr(int op) {
     switch (op) {
-      case '+': return BinOp::Add;
-      case '-': return BinOp::Sub;
-      case '*': return BinOp::Mul;
-      case '%': return BinOp::Mod;
-      case '^': return BinOp::Pow;
-      case '/': return BinOp::Div;
-      case lex::TK_IDIV: return BinOp::Idiv;
-      case '&': return BinOp::Band;
-      case '|': return BinOp::Bor;
-      case '~': return BinOp::Bxor;
-      case lex::TK_SHL: return BinOp::Shl;
-      case lex::TK_SHR: return BinOp::Shr;
-      case lex::TK_CONCAT: return BinOp::Concat;
-      case lex::TK_NE: return BinOp::Ne;
-      case lex::TK_EQ: return BinOp::Eq;
-      case '<': return BinOp::Lt;
-      case lex::TK_LE: return BinOp::Le;
-      case '>': return BinOp::Gt;
-      case lex::TK_GE: return BinOp::Ge;
-      case lex::TK_AND: return BinOp::And;
-      case lex::TK_OR: return BinOp::Or;
+      case '+': return code::OAdd;
+      case '-': return code::OSub;
+      case '*': return code::OMul;
+      case '%': return code::OMod;
+      case '^': return code::OPow;
+      case '/': return code::ODiv;
+      case lex::TK_IDIV: return code::OIdiv;
+      case '&': return code::OBand;
+      case '|': return code::OBor;
+      case '~': return code::OBxor;
+      case lex::TK_SHL: return code::OShl;
+      case lex::TK_SHR: return code::OShr;
+      case lex::TK_CONCAT: return code::OConcat;
+      case lex::TK_NE: return code::ONe;
+      case lex::TK_EQ: return code::OEq;
+      case '<': return code::OLt;
+      case lex::TK_LE: return code::OLe;
+      case '>': return code::OGt;
+      case lex::TK_GE: return code::OGe;
+      case lex::TK_AND: return code::OAnd;
+      case lex::TK_OR: return code::OOr;
+      default: return std::nullopt;
+    }
+  }
+  static std::optional<code::UnOpr> getunopr(int op) {
+    switch (op) {
+      case lex::TK_NOT: return code::UNot;
+      case '-': return code::UMinus;
+      case '~': return code::UBnot;
+      case '#': return code::ULen;
       default: return std::nullopt;
     }
   }
   struct Prio {
     int left, right;
   };
-  static Prio prio(BinOp op) {
+  static Prio prio(code::BinOpr op) {
     switch (op) {
-      case BinOp::Add: case BinOp::Sub: return {10, 10};
-      case BinOp::Mul: case BinOp::Mod: case BinOp::Div: case BinOp::Idiv:
+      case code::OAdd: case code::OSub: return {10, 10};
+      case code::OMul: case code::OMod: case code::ODiv: case code::OIdiv:
         return {11, 11};
-      case BinOp::Pow: return {14, 13};
-      case BinOp::Band: return {6, 6};
-      case BinOp::Bor: return {4, 4};
-      case BinOp::Bxor: return {5, 5};
-      case BinOp::Shl: case BinOp::Shr: return {7, 7};
-      case BinOp::Concat: return {9, 8};
-      case BinOp::Ne: case BinOp::Eq: case BinOp::Lt: case BinOp::Le:
-      case BinOp::Gt: case BinOp::Ge:
+      case code::OPow: return {14, 13};
+      case code::OBand: return {6, 6};
+      case code::OBor: return {4, 4};
+      case code::OBxor: return {5, 5};
+      case code::OShl: case code::OShr: return {7, 7};
+      case code::OConcat: return {9, 8};
+      case code::OEq: case code::OLt: case code::OLe: case code::ONe:
+      case code::OGt: case code::OGe:
         return {3, 3};
-      case BinOp::And: return {2, 2};
-      case BinOp::Or: return {1, 1};
+      case code::OAnd: return {2, 2};
+      case code::OOr: return {1, 1};
     }
     return {0, 0};
+  }
+  static BinOp ast_binop(code::BinOpr op) {
+    switch (op) {
+      case code::OAdd: return BinOp::Add; case code::OSub: return BinOp::Sub;
+      case code::OMul: return BinOp::Mul; case code::OMod: return BinOp::Mod;
+      case code::OPow: return BinOp::Pow; case code::ODiv: return BinOp::Div;
+      case code::OIdiv: return BinOp::Idiv; case code::OBand: return BinOp::Band;
+      case code::OBor: return BinOp::Bor; case code::OBxor: return BinOp::Bxor;
+      case code::OShl: return BinOp::Shl; case code::OShr: return BinOp::Shr;
+      case code::OConcat: return BinOp::Concat; case code::ONe: return BinOp::Ne;
+      case code::OEq: return BinOp::Eq; case code::OLt: return BinOp::Lt;
+      case code::OLe: return BinOp::Le; case code::OGt: return BinOp::Gt;
+      case code::OGe: return BinOp::Ge; case code::OAnd: return BinOp::And;
+      case code::OOr: return BinOp::Or;
+    }
+    return BinOp::Add;
+  }
+  static UnOp ast_unop(code::UnOpr op) {
+    switch (op) {
+      case code::UMinus: return UnOp::Minus;
+      case code::UBnot: return UnOp::Bnot;
+      case code::UNot: return UnOp::Not;
+      case code::ULen: return UnOp::Len;
+    }
+    return UnOp::Not;
   }
 
   template <class T = Expr>
@@ -511,337 +713,489 @@ class Parser {
     return p;
   }
 
-  std::expected<Expr*, SyntaxError> subexpr(int limit) {
+  std::expected<void, SyntaxError> subexpr(int limit, Ex& v) {
     if (!enter_level()) return cstack_overflow();
     const std::uint32_t start = end_off();
-    Expr* lhs = nullptr;
-    switch (t()) {
-      case lex::TK_NOT: case '-': case '~': case '#': {
-        const UnOp op = t() == lex::TK_NOT ? UnOp::Not
-                      : t() == '-'         ? UnOp::Minus
-                      : t() == '~'         ? UnOp::Bnot
-                                           : UnOp::Len;
-        LUA_TRYV(advance());
-        LUA_TRY(e, subexpr(12));  // UNARY_PRIORITY
-        auto* u = node<ast::UnE>(Kind::Un, start);
-        u->op = op;
-        u->e = e;
-        u->span.end = end_off();
-        lhs = u;
-        break;
-      }
-      default: LUA_TRY(e, simpleexp()); lhs = e;
-    }
-    for (;;) {
-      auto op = getbinopr(t());
-      if (!op || prio(*op).left <= limit) break;
+    auto uop = getunopr(t());
+    if (uop) {
+      const std::int64_t ln = line();
       LUA_TRYV(advance());
-      LUA_TRY(rhs, subexpr(prio(*op).right));
+      LUA_TRYV(subexpr(12, v));  // UNARY_PRIORITY
+      code::luaK_prefix(cur(), *uop, v.d, static_cast<int>(ln));
+      auto* u = node<ast::UnE>(Kind::Un, start);
+      u->op = ast_unop(*uop);
+      u->e = v.node;
+      u->span.end = end_off();
+      v.node = u;
+    } else {
+      LUA_TRYV(simpleexp(v));
+    }
+    auto op = getbinopr(t());
+    while (op && prio(*op).left > limit) {
+      Ex v2;
+      const std::int64_t ln = line();
+      const BinOp aop = ast_binop(*op);
+      LUA_TRYV(advance());
+      code::luaK_infix(cur(), *op, v.d);
+      LUA_TRYV(subexpr(prio(*op).right, v2));
+      code::luaK_posfix(cur(), *op, v.d, v2.d, static_cast<int>(ln));
       auto* b = node<ast::BinE>(Kind::Bin, start);
-      b->op = *op;
-      b->l = lhs;
-      b->r = rhs;
+      b->op = aop;
+      b->l = v.node;
+      b->r = v2.node;
       b->span.end = end_off();
-      lhs = b;
+      v.node = b;
+      op = getbinopr(t());
     }
     leave_level();
-    return lhs;
+    return {};
   }
 
-  std::expected<Expr*, SyntaxError> simpleexp() {
+  std::expected<void, SyntaxError> simpleexp(Ex& v) {
     const std::uint32_t start = end_off();
     switch (t()) {
       case lex::TK_FLT: {
+        init_exp(v.d, ExpKind::VKFLT, 0);
+        v.d.u.nval = lx_.t().n;
         auto* e = node<ast::FltE>(Kind::Flt, start);
         e->v = lx_.t().n;
         LUA_TRYV(advance());
         e->span.end = end_off();
-        return e;
+        v.node = e;
+        return {};
       }
       case lex::TK_INT: {
+        init_exp(v.d, ExpKind::VKINT, 0);
+        v.d.u.ival = lx_.t().i;
         auto* e = node<ast::IntE>(Kind::Int, start);
         e->v = lx_.t().i;
         LUA_TRYV(advance());
         e->span.end = end_off();
-        return e;
+        v.node = e;
+        return {};
       }
       case lex::TK_STRING: {
+        const std::string_view sv = ar_.dup(lx_.t().text);
+        codestring(v.d, sv);
         auto* e = node<ast::StrE>(Kind::Str, start);
-        e->v = ar_.dup(lx_.t().text);
+        e->v = sv;
         LUA_TRYV(advance());
         e->span.end = end_off();
-        return e;
+        v.node = e;
+        return {};
       }
       case lex::TK_NIL:
+        init_exp(v.d, ExpKind::VNil, 0);
         LUA_TRYV(advance());
-        return node(Kind::Nil, start);
+        v.node = node(Kind::Nil, start);
+        return {};
       case lex::TK_TRUE:
+        init_exp(v.d, ExpKind::VTrue, 0);
         LUA_TRYV(advance());
-        return node(Kind::True, start);
+        v.node = node(Kind::True, start);
+        return {};
       case lex::TK_FALSE:
+        init_exp(v.d, ExpKind::VFalse, 0);
         LUA_TRYV(advance());
-        return node(Kind::False, start);
-      case lex::TK_DOTS:
-        if (!funcs_.back().is_vararg)
+        v.node = node(Kind::False, start);
+        return {};
+      case lex::TK_DOTS: {
+        FuncState& fs = cur();
+        if (!proto::is_vararg(*fs.f))
           return serr("cannot use '...' outside a vararg function");
+        init_exp(v.d, ExpKind::VVARARG,
+                 code::luaK_code_abc(fs, proto::OP_VARARG, 0, fs.f->numparams,
+                                     1));
         LUA_TRYV(advance());
-        return node(Kind::Vararg, start);
-      case '{': return constructor();
+        v.node = node(Kind::Vararg, start);
+        return {};
+      }
+      case '{':
+        return constructor(v);
       case lex::TK_FUNCTION: {
         LUA_TRYV(advance());
-        return function_body(line(), false, end_off());
+        return body(v, false, static_cast<int>(line()), end_off());
       }
-      default: {
-        LUA_TRY(e, suffixedexp());
-        return e.node;
-      }
+      default:
+        return suffixedexp(v);
     }
   }
 
-  std::expected<E, SyntaxError> primaryexp() {
+  std::expected<void, SyntaxError> primaryexp(Ex& v) {
     const std::uint32_t start = end_off();
     switch (t()) {
       case '(': {
-        const std::int64_t l = line();
+        const std::int64_t ln = line();
         LUA_TRYV(advance());
-        LUA_TRY(e, expr());
-        LUA_TRYV(check_match(')', '(', l));
+        LUA_TRYV(subexpr(0, v));
+        LUA_TRYV(check_match(')', '(', ln));
+        code::luaK_dischargevars(cur(), v.d);
         auto* p = node<ast::ParenE>(Kind::Paren, start);
-        p->e = e;
+        p->e = v.node;
         p->span.end = end_off();
-        return E{p, E::Other, kVdkReg, {}, false};
+        v.node = p;
+        return {};
       }
       case lex::TK_NAME: {
         // 参考 singlevar：先消费 NAME 再 buildvar——错误 near 是下一个
         // token（可观测）
         LUA_TRY(name, str_checkname());
-        LUA_TRY(e, buildvar(name));
+        LUA_TRYV(buildvar(name, v.d));
         auto* n = node<ast::NameE>(Kind::Name, start);
         n->name = ar_.dup(name);
         n->span.end = end_off();
-        e.node = n;
-        return e;
+        v.node = n;
+        return {};
       }
-      default: return serr("unexpected symbol");
+      default:
+        return serr("unexpected symbol");
     }
   }
 
-  std::expected<E, SyntaxError> suffixedexp() {
-    LUA_TRY(v, primaryexp());
+  std::expected<std::string_view, SyntaxError> fieldsel(Ex& v) {
+    FuncState& fs = cur();
+    const std::uint32_t start = v.node->span.start;
+    ExpDesc key;
+    code::luaK_exp2anyregup(fs, v.d);
+    LUA_TRYV(advance());  // 点或冒号
+    LUA_TRY(name, str_checkname());
+    codestring(key, name);
+    code::luaK_indexed(fs, v.d, key);
+    auto* k = node<ast::StrE>(Kind::Str, end_off());
+    k->v = ar_.dup(name);
+    k->span.end = end_off();
+    auto* x = node<ast::IndexE>(Kind::Index, start);
+    x->obj = v.node;
+    x->key = k;
+    x->span.end = end_off();
+    v.node = x;
+    return name;
+  }
+
+  std::expected<void, SyntaxError> yindex(Ex& out) {
+    LUA_TRYV(advance());  // '['
+    LUA_TRYV(subexpr(0, out));
+    code::luaK_exp2val(cur(), out.d);
+    LUA_TRYV(checknext(']'));
+    return {};
+  }
+
+  std::expected<void, SyntaxError> suffixedexp(Ex& v) {
+    FuncState& fs = cur();
+    LUA_TRYV(primaryexp(v));
     for (;;) {
       const std::uint32_t start = v.node->span.start;
       switch (t()) {
-        case '.': {
-          LUA_TRYV(advance());
-          LUA_TRY(name, str_checkname());
-          auto* key = node<ast::StrE>(Kind::Str, end_off());
-          key->v = ar_.dup(name);
-          key->span.end = end_off();
-          auto* x = node<ast::IndexE>(Kind::Index, start);
-          x->obj = v.node;
-          x->key = key;
-          x->span.end = end_off();
-          v.node = x;
-          v.r = E::Other;
-          v.is_var = true;
+        case '.':
+          LUA_TRYV(fieldsel(v));
           break;
-        }
         case '[': {
-          LUA_TRYV(advance());
-          LUA_TRY(key, expr());
-          LUA_TRYV(checknext(']'));
+          code::luaK_exp2anyregup(fs, v.d);
+          Ex key;
+          LUA_TRYV(yindex(key));
+          code::luaK_indexed(fs, v.d, key.d);
           auto* x = node<ast::IndexE>(Kind::Index, start);
           x->obj = v.node;
-          x->key = key;
+          x->key = key.node;
           x->span.end = end_off();
           v.node = x;
-          v.r = E::Other;
-          v.is_var = true;
           break;
         }
         case ':': {
+          ExpDesc key;
           LUA_TRYV(advance());
           LUA_TRY(name, str_checkname());
+          codestring(key, name);
+          code::luaK_self(fs, v.d, key);
           auto* call = node<ast::CallE>(Kind::Call, start);
           call->fn = v.node;
           call->method = ar_.dup(name);
-          LUA_TRYV(funcargs(call));
+          LUA_TRYV(funcargs(call, v));
           v.node = call;
-          v.r = E::Other;
-          v.is_var = false;
           break;
         }
         case '(': case lex::TK_STRING: case '{': {
+          code::luaK_exp2nextreg(fs, v.d);
           auto* call = node<ast::CallE>(Kind::Call, start);
           call->fn = v.node;
-          LUA_TRYV(funcargs(call));
+          LUA_TRYV(funcargs(call, v));
           v.node = call;
-          v.r = E::Other;
-          v.is_var = false;
           break;
         }
         default:
-          return v;
+          return {};
       }
     }
   }
 
-  std::expected<void, SyntaxError> funcargs(ast::CallE* call) {
+  std::expected<void, SyntaxError> funcargs(ast::CallE* call, Ex& v) {
+    FuncState& fs = cur();
+    ExpDesc args;
+    int base, nparams;
+    const std::int64_t ln = line();
     switch (t()) {
       case '(': {
-        const std::int64_t l = line();
         LUA_TRYV(advance());
-        if (t() != ')') {
-          LUA_TRY(args, explist_vec());
-          call->args = args;
+        if (t() == ')') {
+          args.k = ExpKind::VVoid;  // 空参数表
+        } else {
+          ExplistR r;
+          LUA_TRYV(explist(r));
+          call->args = r.nodes;
+          args = r.last;
+          if (code::hasmultret(args.k)) code::luaK_setmultret(fs, args);
         }
-        LUA_TRYV(check_match(')', '(', l));
+        LUA_TRYV(check_match(')', '(', ln));
         break;
       }
       case '{': {
-        LUA_TRY(tab, constructor());
-        call->args.push(ar_, tab);
+        Ex tab;
+        LUA_TRYV(constructor(tab));
+        call->args.push(ar_, tab.node);
+        args = tab.d;
         break;
       }
       case lex::TK_STRING: {
+        const std::string_view sv = ar_.dup(lx_.t().text);
+        codestring(args, sv);
         auto* s = node<ast::StrE>(Kind::Str, end_off());
-        s->v = ar_.dup(lx_.t().text);
+        s->v = sv;
         LUA_TRYV(advance());
         s->span.end = end_off();
         call->args.push(ar_, s);
         break;
       }
-      default: return serr("function arguments expected");
+      default:
+        return serr("function arguments expected");
     }
+    assert(v.d.k == ExpKind::VNONRELOC);
+    base = v.d.u.info;
+    if (code::hasmultret(args.k))
+      nparams = code::kMultRet;
+    else {
+      if (args.k != ExpKind::VVoid) code::luaK_exp2nextreg(fs, args);
+      nparams = fs.freereg - (base + 1);
+    }
+    init_exp(v.d, ExpKind::VCALL,
+             code::luaK_code_abc(fs, proto::OP_CALL, base, nparams + 1, 2));
+    code::luaK_fixline(fs, static_cast<int>(ln));
+    fs.freereg = static_cast<std::uint8_t>(base + 1);
     call->span.end = end_off();
     return {};
   }
 
-  std::expected<ast::Vec<Expr*>, SyntaxError> explist_vec() {
-    ast::Vec<Expr*> v;
-    LUA_TRY(e, expr());
-    v.push(ar_, e);
+  std::expected<int, SyntaxError> explist(ExplistR& r) {
+    Ex v;
+    LUA_TRYV(subexpr(0, v));
+    r.nodes.push(ar_, v.node);
+    r.last = v.d;
+    int n = 1;
     for (;;) {
       LUA_TRY(c, testnext(','));
       if (!c) break;
-      LUA_TRY(e2, expr());
-      v.push(ar_, e2);
+      code::luaK_exp2nextreg(cur(), r.last);
+      Ex v2;
+      LUA_TRYV(subexpr(0, v2));
+      r.nodes.push(ar_, v2.node);
+      r.last = v2.d;
+      n++;
     }
-    return v;
+    r.n = n;
+    return n;
   }
 
-  std::expected<Expr*, SyntaxError> constructor() {
+  // ---------- 构造器（lparser.c 照抄） ----------
+  struct ConsControl {
+    ExpDesc v;
+    ExpDesc* t;
+    int nh = 0, na = 0, tostore = 0, maxtostore = 0;
+    ast::TableE* tab;  // AST
+  };
+  static int maxtostore(FuncState& fs) {
+    const int numfreeregs = proto::kMaxFstack - fs.freereg;
+    if (numfreeregs >= 160) return numfreeregs / 5;
+    if (numfreeregs >= 80) return 10;
+    return 1;
+  }
+  void closelistfield(ConsControl& cc) {
+    assert(cc.tostore > 0);
+    code::luaK_exp2nextreg(cur(), cc.v);
+    cc.v.k = ExpKind::VVoid;
+    if (cc.tostore >= cc.maxtostore) {
+      code::luaK_setlist(cur(), cc.t->u.info, cc.na, cc.tostore);
+      cc.na += cc.tostore;
+      cc.tostore = 0;
+    }
+  }
+  void lastlistfield(ConsControl& cc) {
+    if (cc.tostore == 0) return;
+    if (code::hasmultret(cc.v.k)) {
+      code::luaK_setmultret(cur(), cc.v);
+      code::luaK_setlist(cur(), cc.t->u.info, cc.na, code::kMultRet);
+      cc.na--;
+    } else {
+      if (cc.v.k != ExpKind::VVoid) code::luaK_exp2nextreg(cur(), cc.v);
+      code::luaK_setlist(cur(), cc.t->u.info, cc.na, cc.tostore);
+    }
+    cc.na += cc.tostore;
+  }
+  std::expected<void, SyntaxError> listfield(ConsControl& cc) {
+    Ex v;
+    LUA_TRYV(subexpr(0, v));
+    cc.tab->list.push(ar_, v.node);
+    cc.v = v.d;
+    cc.tostore++;
+    return {};
+  }
+  std::expected<void, SyntaxError> recfield(ConsControl& cc) {
+    FuncState& fs = cur();
+    const std::uint8_t reg = fs.freereg;
+    ExpDesc tab, key;
+    Expr* knode = nullptr;
+    if (t() == lex::TK_NAME) {
+      const std::uint32_t ks = end_off();
+      LUA_TRY(name, str_checkname());
+      codestring(key, name);
+      auto* k = node<ast::StrE>(Kind::Str, ks);
+      k->v = ar_.dup(name);
+      k->span.end = end_off();
+      knode = k;
+    } else {
+      Ex ke;
+      LUA_TRYV(yindex(ke));
+      key = ke.d;
+      knode = ke.node;
+    }
+    cc.nh++;
+    LUA_TRYV(checknext('='));
+    tab = *cc.t;
+    code::luaK_indexed(fs, tab, key);
+    Ex ve;
+    LUA_TRYV(subexpr(0, ve));
+    code::luaK_storevar(fs, tab, ve.d);
+    fs.freereg = reg;
+    cc.tab->rec.push(ar_, ast::RecField{knode, ve.node});
+    return {};
+  }
+  std::expected<void, SyntaxError> field(ConsControl& cc) {
+    switch (t()) {
+      case lex::TK_NAME: {
+        LUA_TRY(lk, lx_.peek());
+        if (lk != '=') return listfield(cc);
+        return recfield(cc);
+      }
+      case '[':
+        return recfield(cc);
+      default:
+        return listfield(cc);
+    }
+  }
+  std::expected<void, SyntaxError> constructor(Ex& v) {
+    FuncState& fs = cur();
     const std::uint32_t start = end_off();
-    const std::int64_t l = line();
-    auto* tab = node<ast::TableE>(Kind::Table, start);
+    const std::int64_t ln = line();
+    const int pc = code::luaK_code_vabc(fs, proto::OP_NEWTABLE, 0, 0, 0, 0);
+    code::luaK_code(fs, 0);  // extra arg 占位
+    ConsControl cc;
+    cc.tab = node<ast::TableE>(Kind::Table, start);
+    cc.t = &v.d;
+    init_exp(v.d, ExpKind::VNONRELOC, fs.freereg);  // 表在栈顶
+    code::luaK_reserveregs(fs, 1);
+    init_exp(cc.v, ExpKind::VVoid, 0);
     LUA_TRYV(checknext('{'));
+    cc.maxtostore = maxtostore(fs);
     for (;;) {
       if (t() == '}') break;
-      bool rec = false;
-      if (t() == lex::TK_NAME) {
-        LUA_TRY(lk, lx_.peek());
-        rec = lk == '=';
-      } else if (t() == '[') {
-        rec = true;
+      if (cc.v.k != ExpKind::VVoid) closelistfield(cc);
+      LUA_TRYV(field(cc));
+      code::luaY_checklimit(fs, cc.tostore + cc.na + cc.nh, kMaxCnst,
+                            "items in a constructor");
+      LUA_TRY(c1, testnext(','));
+      bool more = c1;
+      if (!more) {
+        LUA_TRY(c2, testnext(';'));
+        more = c2;
       }
-      if (rec) {
-        Expr* key = nullptr;
-        if (t() == lex::TK_NAME) {
-          LUA_TRY(name, str_checkname());
-          auto* k = node<ast::StrE>(Kind::Str, end_off());
-          k->v = ar_.dup(name);
-          k->span.end = end_off();
-          key = k;
-        } else {
-          LUA_TRYV(advance());  // '['
-          LUA_TRY(k, expr());
-          LUA_TRYV(checknext(']'));
-          key = k;
-        }
-        LUA_TRYV(checknext('='));
-        LUA_TRY(val, expr());
-        tab->rec.push(ar_, ast::RecField{key, val});
-      } else {
-        LUA_TRY(e, expr());
-        tab->list.push(ar_, e);
-      }
-      LUA_TRY(more, sepnext());
       if (!more) break;
     }
-    LUA_TRYV(check_match('}', '{', l));
-    tab->span.end = end_off();
-    return tab;
-  }
-  std::expected<bool, SyntaxError> sepnext() {
-    LUA_TRY(c, testnext(','));
-    if (c) return true;
-    return testnext(';');
+    LUA_TRYV(check_match('}', '{', ln));
+    lastlistfield(cc);
+    code::luaK_settablesize(fs, pc, v.d.u.info, cc.na, cc.nh);
+    cc.tab->span.end = end_off();
+    v.node = cc.tab;
+    return {};
   }
 
-  // ---------- 函数体 ----------
-  std::expected<FuncE*, SyntaxError> function_body(std::int64_t line,
-                                                   bool ismethod,
-                                                   std::uint32_t start) {
-    // body -> '(' parlist ')' block END
+  // ---------- 函数体（body/parlist 照抄 + AST） ----------
+  std::expected<void, SyntaxError> body(Ex& e, bool ismethod, int ln,
+                                        std::uint32_t start) {
+    Proto* nproto = addprototype();
+    nproto->linedefined = ln;
+    open_func(nproto);
     auto* fn = node<FuncE>(Kind::Func, start);
-    auto* body = ar_.make<FuncBody>();
-    fn->body = body;
-    open_func(static_cast<int>(line), false);
+    auto* fbody = ar_.make<FuncBody>();
+    fn->body = fbody;
     LUA_TRYV(checknext('('));
     if (ismethod) {
-      new_var("self", kVdkReg);
+      new_localvarliteral("self");
       LUA_TRYV(adjust_localvars(1));
     }
-    LUA_TRYV(parlist(body));
+    LUA_TRYV(parlist(fbody));
     LUA_TRYV(checknext(')'));
     LUA_TRY(b, statlist());
-    body->body = b;
-    LUA_TRYV(check_match(lex::TK_END, lex::TK_FUNCTION, line));
-    LUA_TRYV(leave_block());
-    pop_func();
+    fbody->body = b;
+    nproto->lastlinedefined = static_cast<int>(line());
+    LUA_TRYV(check_match(lex::TK_END, lex::TK_FUNCTION, ln));
+    codeclosure(e.d);
+    LUA_TRYV(close_func());
     fn->span.end = end_off();
-    return fn;
+    e.node = fn;
+    return {};
   }
-
-  std::expected<void, SyntaxError> parlist(FuncBody* body) {
+  std::expected<void, SyntaxError> parlist(FuncBody* fbody) {
+    FuncState& fs = cur();
+    Proto* f = fs.f;
     int nparams = 0;
-    bool dots = false;
+    bool varargk = false;
     if (t() != ')') {
       for (;;) {
         switch (t()) {
           case lex::TK_NAME: {
             LUA_TRY(name, str_checkname());
-            body->params.push(ar_, ar_.dup(name));
-            new_var(name, kVdkReg);
+            fbody->params.push(ar_, ar_.dup(name));
+            new_localvar(name);
             nparams++;
             break;
           }
           case lex::TK_DOTS: {
-            dots = true;
+            varargk = true;
             LUA_TRYV(advance());
             if (t() == lex::TK_NAME) {
               LUA_TRY(name, str_checkname());
-              body->vararg = VarargKind::Named;
-              body->vararg_name = ar_.dup(name);
-              new_var(name, kRdkVavar);
+              fbody->vararg = VarargKind::Named;
+              fbody->vararg_name = ar_.dup(name);
+              new_varkind(name, code::kRdkVavar);
             } else {
-              body->vararg = VarargKind::Hidden;
-              new_var("(vararg table)", kVdkReg);
+              fbody->vararg = VarargKind::Hidden;
+              new_localvarliteral("(vararg table)");
             }
             break;
           }
-          default: return serr("<name> or '...' expected");
+          default:
+            return serr("<name> or '...' expected");
         }
-        if (dots) break;
+        if (varargk) break;
         LUA_TRY(comma, testnext(','));
         if (!comma) break;
       }
     }
     LUA_TRYV(adjust_localvars(nparams));
-    if (dots) {
-      funcs_.back().is_vararg = true;  // setvararg
+    f->numparams = static_cast<std::uint8_t>(fs.nactvar);
+    if (varargk) {
+      setvararg();
       LUA_TRYV(adjust_localvars(1));
     }
+    code::luaK_reserveregs(fs, fs.nactvar);
     return {};
   }
 
@@ -854,7 +1208,7 @@ class Parser {
       const bool is_return = t() == lex::TK_RETURN;
       LUA_TRY(s, statement());
       if (s) blk->stats.push(ar_, s);
-      if (is_return) break;  // return 必须是最后一条
+      if (is_return) break;
     }
     blk->span.end = end_off();
     return blk;
@@ -870,7 +1224,6 @@ class Parser {
         return false;
     }
   }
-
   std::expected<BlockStmt*, SyntaxError> block() {
     enter_block(0);
     LUA_TRY(b, statlist());
@@ -878,9 +1231,427 @@ class Parser {
     return b;
   }
 
-  std::expected<Stmt*, SyntaxError> statement();  // 前向：定义在类内后段
+  std::expected<Stmt*, SyntaxError> statement();
 
-  // 属性（getvarattribute）
+  std::expected<Stmt*, SyntaxError> dostat(std::int64_t ln) {
+    const std::uint32_t start = end_off();
+    LUA_TRYV(advance());
+    LUA_TRY(b, block());
+    LUA_TRYV(check_match(lex::TK_END, lex::TK_DO, ln));
+    auto* s = node<ast::DoStmt>(Kind::Do, start);
+    s->body = b;
+    s->span.end = end_off();
+    return s;
+  }
+
+  std::expected<int, SyntaxError> cond(Expr** node_out) {
+    Ex v;
+    LUA_TRYV(subexpr(0, v));
+    *node_out = v.node;
+    if (v.d.k == ExpKind::VNil) v.d.k = ExpKind::VFalse;
+    code::luaK_goiftrue(cur(), v.d);
+    return v.d.f;
+  }
+
+  std::expected<Stmt*, SyntaxError> ifstat(std::int64_t ln) {
+    const std::uint32_t start = end_off();
+    auto* s = node<ast::IfStmt>(Kind::If, start);
+    int escapelist = code::kNoJump;
+    for (;;) {  // test_then_block
+      LUA_TRYV(advance());
+      Expr* cnode = nullptr;
+      LUA_TRY(condtrue, cond(&cnode));
+      LUA_TRYV(checknext(lex::TK_THEN));
+      LUA_TRY(b, block());
+      s->clauses.push(ar_, ast::IfClause{cnode, b});
+      if (t() == lex::TK_ELSE || t() == lex::TK_ELSEIF)
+        code::luaK_concat(cur(), &escapelist, code::luaK_jump(cur()));
+      code::luaK_patchtohere(cur(), condtrue);
+      if (t() != lex::TK_ELSEIF) break;
+    }
+    LUA_TRY(haselse, testnext(lex::TK_ELSE));
+    if (haselse) {
+      LUA_TRY(eb, block());
+      s->elsebody = eb;
+    }
+    LUA_TRYV(check_match(lex::TK_END, lex::TK_IF, ln));
+    code::luaK_patchtohere(cur(), escapelist);
+    s->span.end = end_off();
+    return s;
+  }
+
+  std::expected<Stmt*, SyntaxError> whilestat(std::int64_t ln) {
+    const std::uint32_t start = end_off();
+    FuncState& fs = cur();
+    LUA_TRYV(advance());
+    const int whileinit = code::luaK_getlabel(fs);
+    Expr* cnode = nullptr;
+    LUA_TRY(condexit, cond(&cnode));
+    enter_block(1);
+    LUA_TRYV(checknext(lex::TK_DO));
+    LUA_TRY(b, block());
+    code::luaK_jumpto(fs, whileinit);
+    LUA_TRYV(check_match(lex::TK_END, lex::TK_WHILE, ln));
+    LUA_TRYV(leave_block());
+    code::luaK_patchtohere(fs, condexit);
+    auto* s = node<ast::WhileStmt>(Kind::While, start);
+    s->cond = cnode;
+    s->body = b;
+    s->span.end = end_off();
+    return s;
+  }
+
+  std::expected<Stmt*, SyntaxError> repeatstat(std::int64_t ln) {
+    const std::uint32_t start = end_off();
+    FuncState& fs = cur();
+    const int repeat_init = code::luaK_getlabel(fs);
+    enter_block(1);  // 循环块
+    enter_block(0);  // scope 块
+    BlockCnt* bl2 = bl();
+    LUA_TRYV(advance());
+    LUA_TRY(b, statlist());
+    LUA_TRYV(check_match(lex::TK_UNTIL, lex::TK_REPEAT, ln));
+    Expr* cnode = nullptr;
+    LUA_TRY(condexit, cond(&cnode));
+    int exitcond = condexit;
+    if (bl2->upval) {
+      const int exit = code::luaK_jump(fs);
+      code::luaK_patchtohere(fs, exitcond);
+      code::luaK_code_abc(fs, proto::OP_CLOSE,
+                          code::reglevel(fs, bl2->nactvar), 0, 0);
+      exitcond = code::luaK_jump(fs);
+      code::luaK_patchtohere(fs, exit);
+    }
+    code::luaK_patchlist(fs, exitcond, repeat_init);
+    LUA_TRYV(leave_block());
+    LUA_TRYV(leave_block());
+    auto* s = node<ast::RepeatStmt>(Kind::Repeat, start);
+    s->body = b;
+    s->cond = cnode;
+    s->span.end = end_off();
+    return s;
+  }
+
+  void fixforjump(int pc, int dest, bool back) {
+    Instruction* jmp = &cur().f->code[pc];
+    int offset = dest - (pc + 1);
+    if (back) offset = -offset;
+    if (offset > proto::kMaxArgBx)
+      code::cg_syntax(lx_, "control structure too long");
+    proto::set_bx(*jmp, offset);
+  }
+  std::expected<BlockStmt*, SyntaxError> forbody(int base, int ln, int nvars,
+                                                 int isgen) {
+    FuncState& fs = cur();
+    LUA_TRYV(checknext(lex::TK_DO));
+    const int prep = code::luaK_code_abx(
+        fs, isgen ? proto::OP_TFORPREP : proto::OP_FORPREP, base, 0);
+    fs.freereg--;  // forprep 弹出一个寄存器
+    enter_block(0);
+    LUA_TRYV(adjust_localvars(nvars));
+    code::luaK_reserveregs(fs, nvars);
+    LUA_TRY(b, block());
+    LUA_TRYV(leave_block());
+    fixforjump(prep, code::luaK_getlabel(fs), false);
+    if (isgen) {
+      code::luaK_code_abc(fs, proto::OP_TFORCALL, base, 0, nvars);
+      code::luaK_fixline(fs, ln);
+    }
+    const int endfor = code::luaK_code_abx(
+        fs, isgen ? proto::OP_TFORLOOP : proto::OP_FORLOOP, base, 0);
+    fixforjump(endfor, prep + 1, true);
+    code::luaK_fixline(fs, ln);
+    return b;
+  }
+
+  std::expected<Stmt*, SyntaxError> forstat(std::int64_t ln) {
+    const std::uint32_t start = end_off();
+    enter_block(1);
+    LUA_TRYV(advance());
+    LUA_TRY(name, str_checkname());
+    Stmt* s = nullptr;
+    if (t() == '=') {
+      LUA_TRY(f, fornum(name, ln, start));
+      s = f;
+    } else if (t() == ',' || t() == lex::TK_IN) {
+      LUA_TRY(f, forlist(name, start));
+      s = f;
+    } else {
+      return serr("'=' or 'in' expected");
+    }
+    LUA_TRYV(check_match(lex::TK_END, lex::TK_FOR, ln));
+    LUA_TRYV(leave_block());
+    s->span.end = end_off();
+    return s;
+  }
+  std::expected<Expr*, SyntaxError> exp1() {  // expr + exp2nextreg
+    Ex v;
+    LUA_TRYV(subexpr(0, v));
+    code::luaK_exp2nextreg(cur(), v.d);
+    assert(v.d.k == ExpKind::VNONRELOC);
+    return v.node;
+  }
+  std::expected<Stmt*, SyntaxError> fornum(std::string_view name,
+                                           std::int64_t ln,
+                                           std::uint32_t start) {
+    FuncState& fs = cur();
+    const int base = fs.freereg;
+    new_localvarliteral("(for state)");
+    new_localvarliteral("(for state)");
+    new_varkind(name, code::kRdkConst);
+    LUA_TRYV(checknext('='));
+    LUA_TRY(from, exp1());
+    LUA_TRYV(checknext(','));
+    LUA_TRY(limit, exp1());
+    Expr* step = nullptr;
+    LUA_TRY(hasstep, testnext(','));
+    if (hasstep) {
+      LUA_TRY(e2, exp1());
+      step = e2;
+    } else {
+      code::luaK_int(fs, fs.freereg, 1);
+      code::luaK_reserveregs(fs, 1);
+    }
+    LUA_TRYV(adjust_localvars(2));
+    LUA_TRY(b, forbody(base, static_cast<int>(ln), 1, 0));
+    auto* s = node<ast::NumForStmt>(Kind::NumFor, start);
+    s->name = ar_.dup(name);
+    s->from = from;
+    s->limit = limit;
+    s->step = step;
+    s->body = b;
+    return s;
+  }
+  std::expected<Stmt*, SyntaxError> forlist(std::string_view indexname,
+                                            std::uint32_t start) {
+    FuncState& fs = cur();
+    const int base = fs.freereg;
+    new_localvarliteral("(for state)");
+    new_localvarliteral("(for state)");
+    new_localvarliteral("(for state)");
+    new_varkind(indexname, code::kRdkConst);
+    ast::Vec<std::string_view> names;
+    names.push(ar_, ar_.dup(indexname));
+    int nvars = 4;
+    for (;;) {
+      LUA_TRY(c, testnext(','));
+      if (!c) break;
+      LUA_TRY(n, str_checkname());
+      new_localvar(n);
+      names.push(ar_, ar_.dup(n));
+      nvars++;
+    }
+    LUA_TRYV(checknext(lex::TK_IN));
+    const std::int64_t ln = line();
+    ExplistR r;
+    LUA_TRY(n, explist(r));
+    adjust_assign(4, n, r.last);
+    LUA_TRYV(adjust_localvars(3));
+    marktobeclosed();
+    code::luaK_checkstack(fs, 2);
+    LUA_TRY(b, forbody(base, static_cast<int>(ln), nvars - 3, 1));
+    auto* s = node<ast::GenForStmt>(Kind::GenFor, start);
+    s->names = names;
+    s->exprs = r.nodes;
+    s->body = b;
+    return s;
+  }
+
+  std::expected<Stmt*, SyntaxError> retstat() {
+    const std::uint32_t start = end_off();
+    FuncState& fs = cur();
+    LUA_TRYV(advance());  // skip 'return'（参考在 statement 里 next）
+    auto* s = node<ast::ReturnStmt>(Kind::Return, start);
+    ExpDesc e;
+    int nret;
+    int first = code::nvarstack(fs);
+    if (block_follow(true) || t() == ';') {
+      nret = 0;
+    } else {
+      ExplistR r;
+      LUA_TRY(n, explist(r));
+      e = r.last;
+      s->exprs = r.nodes;
+      nret = n;
+      if (code::hasmultret(e.k)) {
+        code::luaK_setmultret(fs, e);
+        if (e.k == ExpKind::VCALL && nret == 1 && !bl()->insidetbc) {
+          proto::set_op(fs.f->code[e.u.info], proto::OP_TAILCALL);
+          assert(proto::get_a(fs.f->code[e.u.info]) == code::nvarstack(fs));
+        }
+        nret = code::kMultRet;
+      } else {
+        if (nret == 1) {
+          first = code::luaK_exp2anyreg(fs, e);
+        } else {
+          code::luaK_exp2nextreg(fs, e);
+          assert(nret == fs.freereg - first);
+        }
+      }
+    }
+    code::luaK_ret(fs, first, nret);
+    LUA_TRYV(testnext(';'));
+    s->span.end = end_off();
+    return s;
+  }
+
+  std::expected<Stmt*, SyntaxError> gotostat(std::int64_t ln) {
+    const std::uint32_t start = end_off();
+    LUA_TRYV(advance());
+    LUA_TRY(name, str_checkname());
+    newgotoentry(name, ln);
+    auto* s = node<ast::GotoStmt>(Kind::Goto, start);
+    s->name = ar_.dup(name);
+    s->span.end = end_off();
+    return s;
+  }
+
+  std::expected<Stmt*, SyntaxError> breakstat(std::int64_t ln) {
+    const std::uint32_t start = end_off();
+    BlockCnt* target = nullptr;
+    for (auto* b = bl(); b != nullptr; b = b->prev)
+      if (b->isloop) {
+        target = b;
+        break;
+      }
+    if (target == nullptr) return serr("break outside loop");
+    target->isloop = 2;
+    LUA_TRYV(advance());
+    newgotoentry("break", ln);
+    auto* s = node<ast::BreakStmt>(Kind::Break, start);
+    s->span.end = end_off();
+    return s;
+  }
+
+  std::expected<Stmt*, SyntaxError> labelstat(std::int64_t ln) {
+    const std::uint32_t start = end_off();
+    LUA_TRYV(advance());  // 第一个 '::'
+    LUA_TRY(name, str_checkname());
+    LUA_TRYV(checknext(lex::TK_DBCOLON));  // 第二个 '::'
+    while (t() == ';' || t() == lex::TK_DBCOLON) LUA_TRYV(statement());
+    LUA_TRYV(checkrepeated(name));
+    create_label(name, ln, block_follow(false));
+    auto* s = node<ast::LabelStmt>(Kind::Label, start);
+    s->name = ar_.dup(name);
+    s->span.end = end_off();
+    return s;
+  }
+
+  // adjust_assign / storevartop / check_conflict（lparser.c 照抄）
+  void adjust_assign(int nvars, int nexps, ExpDesc& e) {
+    FuncState& fs = cur();
+    const int needed = nvars - nexps;
+    code::luaK_checkstack(fs, needed);
+    if (code::hasmultret(e.k)) {
+      int extra = needed + 1;
+      if (extra < 0) extra = 0;
+      code::luaK_setreturns(fs, e, extra);
+    } else {
+      if (e.k != ExpKind::VVoid) code::luaK_exp2nextreg(fs, e);
+      if (needed > 0) code::luaK_nil(fs, fs.freereg, needed);
+    }
+    if (needed > 0)
+      code::luaK_reserveregs(fs, needed);
+    else
+      fs.freereg = static_cast<std::uint8_t>(fs.freereg + needed);
+  }
+  void storevartop(ExpDesc& var) {
+    ExpDesc e;
+    init_exp(e, ExpKind::VNONRELOC, cur().freereg - 1);
+    code::luaK_storevar(cur(), var, e);
+  }
+  void check_conflict(LHSAssign& lh, ExpDesc& v) {
+    FuncState& fs = cur();
+    const std::uint8_t extra = fs.freereg;
+    int conflict = 0;
+    for (LHSAssign* p = &lh; p != nullptr; p = p->prev) {
+      if (code::vkisindexed(p->v.k)) {
+        if (p->v.k == ExpKind::VINDEXUP) {
+          if (v.k == ExpKind::VUPVAL && p->v.u.ind.t == v.u.info) {
+            conflict = 1;
+            p->v.k = ExpKind::VINDEXSTR;
+            p->v.u.ind.t = extra;
+          }
+        } else {
+          if (v.k == ExpKind::VLOCAL && p->v.u.ind.t == v.u.var.ridx) {
+            conflict = 1;
+            p->v.u.ind.t = extra;
+          }
+          if (p->v.k == ExpKind::VINDEXED && v.k == ExpKind::VLOCAL &&
+              p->v.u.ind.idx == v.u.var.ridx) {
+            conflict = 1;
+            p->v.u.ind.idx = extra;
+          }
+        }
+      }
+    }
+    if (conflict) {
+      if (v.k == ExpKind::VLOCAL)
+        code::luaK_code_abc(fs, proto::OP_MOVE, extra, v.u.var.ridx, 0);
+      else
+        code::luaK_code_abc(fs, proto::OP_GETUPVAL, extra, v.u.info, 0);
+      code::luaK_reserveregs(fs, 1);
+    }
+  }
+
+  std::expected<Stmt*, SyntaxError> exprstat() {
+    const std::uint32_t start = end_off();
+    FuncState& fs = cur();
+    Ex lh;
+    LUA_TRYV(suffixedexp(lh));
+    if (t() == '=' || t() == ',') {
+      LHSAssign v{nullptr, lh.d, lh.node};
+      ast::Vec<Expr*> targets, exprs;
+      LUA_TRYV(restassign(v, 1, targets, exprs));
+      auto* s = node<ast::AssignStmt>(Kind::Assign, start);
+      s->targets = targets;
+      s->exprs = exprs;
+      s->span.end = end_off();
+      return s;
+    }
+    if (lh.d.k != ExpKind::VCALL) return serr("syntax error");
+    proto::set_c(fs.f->code[lh.d.u.info], 1);  // 调用语句丢弃结果
+    auto* s = node<ast::ExprStmt>(Kind::ExprStmt, start);
+    s->e = lh.node;
+    s->span.end = end_off();
+    return s;
+  }
+  std::expected<void, SyntaxError> restassign(LHSAssign& lh, int nvars,
+                                              ast::Vec<Expr*>& targets,
+                                              ast::Vec<Expr*>& exprs) {
+    FuncState& fs = cur();
+    if (!code::vkisvar(lh.v.k)) return serr("syntax error");
+    LUA_TRYV(check_readonly(lh.v));
+    LUA_TRY(comma, testnext(','));
+    if (comma) {
+      targets.push(ar_, lh.node);
+      Ex nv;
+      LUA_TRYV(suffixedexp(nv));
+      LHSAssign n{&lh, nv.d, nv.node};
+      if (!code::vkisindexed(n.v.k)) check_conflict(lh, n.v);
+      if (!enter_level()) return cstack_overflow();
+      auto r = restassign(n, nvars + 1, targets, exprs);
+      leave_level();
+      LUA_TRYV(r);
+    } else {
+      targets.push(ar_, lh.node);
+      LUA_TRYV(checknext('='));
+      ExplistR r;
+      LUA_TRY(n, explist(r));
+      exprs = r.nodes;
+      if (n != nvars) {
+        adjust_assign(nvars, n, r.last);
+      } else {
+        code::luaK_setoneret(fs, r.last);
+        code::luaK_storevar(fs, lh.v, r.last);
+        return {};  // 参考 "avoid default"
+      }
+    }
+    storevartop(lh.v);  // default：值数 > 变量数时逐个落栈
+    return {};
+  }
+
+  // 属性（getvarattribute 照抄；Attr 供 AST）
   std::expected<Attr, SyntaxError> getvarattribute(Attr def) {
     LUA_TRY(lt, testnext('<'));
     if (!lt) return def;
@@ -894,272 +1665,177 @@ class Parser {
     LUA_TRY(a, getvarattribute(def));
     if (a == Attr::Close)
       return semerror("global variables cannot be to-be-closed");
-    return static_cast<std::uint8_t>(a == Attr::Const ? kGdkConst : kGdkReg);
+    return static_cast<std::uint8_t>(a == Attr::Const ? code::kGdkConst
+                                                      : code::kGdkReg);
   }
-
-  // ----- 各语句 -----
-  std::expected<Stmt*, SyntaxError> dostat(std::int64_t line) {
-    const std::uint32_t start = end_off();
-    LUA_TRYV(advance());
-    LUA_TRY(b, block());
-    LUA_TRYV(check_match(lex::TK_END, lex::TK_DO, line));
-    auto* s = node<ast::DoStmt>(Kind::Do, start);
-    s->body = b;
-    s->span.end = end_off();
-    return s;
-  }
-
-  std::expected<Stmt*, SyntaxError> ifstat(std::int64_t line) {
-    const std::uint32_t start = end_off();
-    auto* s = node<ast::IfStmt>(Kind::If, start);
-    for (;;) {  // test_then_block
-      LUA_TRYV(advance());  // IF / ELSEIF
-      LUA_TRY(cond, expr());
-      LUA_TRYV(checknext(lex::TK_THEN));
-      LUA_TRY(b, block());
-      s->clauses.push(ar_, ast::IfClause{cond, b});
-      if (t() != lex::TK_ELSEIF) break;
+  void checktoclose(int level) {
+    if (level != -1) {
+      marktobeclosed();
+      code::luaK_code_abc(cur(), proto::OP_TBC,
+                          code::reglevel(cur(), level), 0, 0);
     }
-    LUA_TRY(haselse, testnext(lex::TK_ELSE));
-    if (haselse) {
-      LUA_TRY(eb, block());
-      s->elsebody = eb;
-    }
-    LUA_TRYV(check_match(lex::TK_END, lex::TK_IF, line));
-    s->span.end = end_off();
-    return s;
   }
 
-  std::expected<Stmt*, SyntaxError> whilestat(std::int64_t line) {
+  std::expected<Stmt*, SyntaxError> localstat() {
     const std::uint32_t start = end_off();
-    LUA_TRYV(advance());
-    LUA_TRY(cond, expr());
-    enter_block(1);
-    LUA_TRYV(checknext(lex::TK_DO));
-    LUA_TRY(b, block());
-    LUA_TRYV(check_match(lex::TK_END, lex::TK_WHILE, line));
-    LUA_TRYV(leave_block());
-    auto* s = node<ast::WhileStmt>(Kind::While, start);
-    s->cond = cond;
-    s->body = b;
-    s->span.end = end_off();
-    return s;
-  }
-
-  std::expected<Stmt*, SyntaxError> repeatstat(std::int64_t line) {
-    const std::uint32_t start = end_off();
-    enter_block(1);  // 循环块
-    enter_block(0);  // scope 块
-    LUA_TRYV(advance());
-    LUA_TRY(b, statlist());
-    LUA_TRYV(check_match(lex::TK_UNTIL, lex::TK_REPEAT, line));
-    LUA_TRY(cond, expr());
-    LUA_TRYV(leave_block());
-    LUA_TRYV(leave_block());
-    auto* s = node<ast::RepeatStmt>(Kind::Repeat, start);
-    s->body = b;
-    s->cond = cond;
-    s->span.end = end_off();
-    return s;
-  }
-
-  std::expected<Stmt*, SyntaxError> forstat(std::int64_t line) {
-    const std::uint32_t start = end_off();
-    enter_block(1);
-    LUA_TRYV(advance());
-    LUA_TRY(name, str_checkname());
-    Stmt* s = nullptr;
-    if (t() == '=') {
-      LUA_TRY(f, fornum(name, line, start));
-      s = f;
-    } else if (t() == ',' || t() == lex::TK_IN) {
-      LUA_TRY(f, forlist(name, start));
-      s = f;
-    } else {
-      return serr("'=' or 'in' expected");
-    }
-    LUA_TRYV(check_match(lex::TK_END, lex::TK_FOR, line));
-    LUA_TRYV(leave_block());
-    s->span.end = end_off();
-    return s;
-  }
-  std::expected<Stmt*, SyntaxError> fornum(std::string_view name,
-                                           std::int64_t line,
-                                           std::uint32_t start) {
-    new_var("(for state)", kVdkReg);
-    new_var("(for state)", kVdkReg);
-    new_var(name, kRdkConst);  // 控制变量只读
-    LUA_TRYV(checknext('='));
-    LUA_TRY(from, expr());
-    LUA_TRYV(checknext(','));
-    LUA_TRY(limit, expr());
-    Expr* step = nullptr;
-    LUA_TRY(hasstep, testnext(','));
-    if (hasstep) {
-      LUA_TRY(e2, expr());
-      step = e2;
-    }
-    LUA_TRYV(adjust_localvars(2));
-    // forbody
-    LUA_TRYV(checknext(lex::TK_DO));
-    enter_block(0);
-    LUA_TRYV(adjust_localvars(1));
-    LUA_TRY(b, block());
-    LUA_TRYV(leave_block());
-    auto* s = node<ast::NumForStmt>(Kind::NumFor, start);
-    s->name = ar_.dup(name);
-    s->from = from;
-    s->limit = limit;
-    s->step = step;
-    s->body = b;
-    return s;
-  }
-  std::expected<Stmt*, SyntaxError> forlist(std::string_view name,
-                                            std::uint32_t start) {
-    new_var("(for state)", kVdkReg);
-    new_var("(for state)", kVdkReg);
-    new_var("(for state)", kVdkReg);
-    new_var(name, kRdkConst);
-    ast::Vec<std::string_view> names;
-    names.push(ar_, ar_.dup(name));
-    int nvars = 4;
-    for (;;) {
-      LUA_TRY(c, testnext(','));
-      if (!c) break;
-      LUA_TRY(n, str_checkname());
-      new_var(n, kVdkReg);
-      names.push(ar_, ar_.dup(n));
-      nvars++;
-    }
-    LUA_TRYV(checknext(lex::TK_IN));
-    LUA_TRY(exprs, explist_vec());
-    LUA_TRYV(adjust_localvars(3));
-    LUA_TRYV(checknext(lex::TK_DO));
-    enter_block(0);
-    LUA_TRYV(adjust_localvars(nvars - 3));
-    LUA_TRY(b, block());
-    LUA_TRYV(leave_block());
-    auto* s = node<ast::GenForStmt>(Kind::GenFor, start);
-    s->names = names;
-    s->exprs = exprs;
-    s->body = b;
-    return s;
-  }
-
-  std::expected<Stmt*, SyntaxError> retstat() {
-    const std::uint32_t start = end_off();
-    LUA_TRYV(advance());  // skip 'return'（参考在 statement 里 next）
-    auto* s = node<ast::ReturnStmt>(Kind::Return, start);
-    if (!block_follow(true) && t() != ';') {
-      LUA_TRY(e, explist_vec());
-      s->exprs = e;
-    }
-    LUA_TRYV(testnext(';'));
-    s->span.end = end_off();
-    return s;
-  }
-
-  std::expected<Stmt*, SyntaxError> gotostat(std::int64_t line) {
-    const std::uint32_t start = end_off();
-    LUA_TRYV(advance());  // skip 'goto'
-    LUA_TRY(name, str_checkname());
-    gotos_.push_back(LabelDesc{ar_.dup(name), line, funcs_.back().nactvar});
-    auto* s = node<ast::GotoStmt>(Kind::Goto, start);
-    s->name = ar_.dup(name);
-    s->span.end = end_off();
-    return s;
-  }
-
-  std::expected<Stmt*, SyntaxError> breakstat(std::int64_t line) {
-    const std::uint32_t start = end_off();
-    BlockCnt* target = nullptr;
-    for (auto* b = bl_; b != nullptr; b = b->prev)
-      if (b->isloop) {
-        target = b;
-        break;
-      }
-    if (target == nullptr) return serr("break outside loop");
-    target->isloop = 2;
-    LUA_TRYV(advance());  // skip 'break'
-    gotos_.push_back(
-        LabelDesc{ar_.dup("break"), line, funcs_.back().nactvar});
-    auto* s = node<ast::BreakStmt>(Kind::Break, start);
-    s->span.end = end_off();
-    return s;
-  }
-
-  std::expected<Stmt*, SyntaxError> labelstat(std::int64_t line) {
-    const std::uint32_t start = end_off();
-    LUA_TRYV(advance());  // skip '::'
-    LUA_TRY(name, str_checkname());
-    LUA_TRYV(checknext(lex::TK_DBCOLON));
-    while (t() == ';' || t() == lex::TK_DBCOLON) LUA_TRYV(statement());
-    LUA_TRYV(checkrepeated(name));
-    create_label(name, line, block_follow(false));
-    auto* s = node<ast::LabelStmt>(Kind::Label, start);
-    s->name = ar_.dup(name);
-    s->span.end = end_off();
-    return s;
-  }
-
-  std::expected<Stmt*, SyntaxError> exprstat() {
-    const std::uint32_t start = end_off();
-    LUA_TRY(lh, suffixedexp());
-    if (t() == '=' || t() == ',') {
-      ast::Vec<Expr*> targets;
-      LUA_TRY(exprs, restassign(lh, targets));
-      auto* s = node<ast::AssignStmt>(Kind::Assign, start);
-      s->targets = targets;
-      s->exprs = exprs;
-      s->span.end = end_off();
-      return s;
-    }
-    if (lh.node->kind != Kind::Call) return serr("syntax error");
-    auto* s = node<ast::ExprStmt>(Kind::ExprStmt, start);
-    s->e = lh.node;
-    s->span.end = end_off();
-    return s;
-  }
-  std::expected<ast::Vec<Expr*>, SyntaxError> restassign(
-      E lh, ast::Vec<Expr*>& targets) {
-    if (!lh.is_var) return serr("syntax error");
-    LUA_TRYV(check_readonly(lh));
-    targets.push(ar_, lh.node);
-    LUA_TRY(comma, testnext(','));
-    if (comma) {
-      LUA_TRY(nv, suffixedexp());
-      if (!enter_level()) return cstack_overflow();
-      auto r = restassign(nv, targets);
-      leave_level();
-      return r;
-    }
-    LUA_TRYV(checknext('='));
-    return explist_vec();
-  }
-
-  std::expected<Stmt*, SyntaxError> localstat(std::int64_t line) {
-    const std::uint32_t start = end_off();
+    FuncState& fs = cur();
     LUA_TRYV(advance());  // skip 'local'
-    if (t() == lex::TK_FUNCTION) {
-      LUA_TRYV(advance());
-      return localfunc();
-    }
-    LUA_TRY(defattr, getvarattribute(Attr::Reg));
+    LUA_TRY(isfn, testnext(lex::TK_FUNCTION));
+    if (isfn) return localfunc();
+    int toclose = -1;
     auto* s = node<ast::LocalStmt>(Kind::Local, start);
     int nvars = 0;
-    bool toclose = false;
+    int vidx = 0;
+    LUA_TRY(defattr, getvarattribute(Attr::Reg));
     for (;;) {
       LUA_TRY(name, str_checkname());
       LUA_TRY(attr, getvarattribute(defattr));
-      const std::uint8_t kind = attr == Attr::Const   ? kRdkConst
-                                : attr == Attr::Close ? kRdkToClose
-                                                      : kVdkReg;
-      new_var(name, kind);
-      if (attr == Attr::Close) {
-        if (toclose)
+      const std::uint8_t kind = attr == Attr::Const   ? code::kRdkConst
+                                : attr == Attr::Close ? code::kRdkToClose
+                                                      : code::kVdkReg;
+      vidx = new_varkind(name, kind);
+      if (kind == code::kRdkToClose) {
+        if (toclose != -1)
           return semerror("multiple to-be-closed variables in local list");
-        toclose = true;
+        toclose = fs.nactvar + nvars;
       }
+      s->decls.push(ar_, Decl{ar_.dup(name), attr});
+      nvars++;
+      LUA_TRY(c, testnext(','));
+      if (!c) break;
+    }
+    ExpDesc e;
+    int nexps;
+    LUA_TRY(eq, testnext('='));
+    if (eq) {
+      ExplistR r;
+      LUA_TRY(n, explist(r));
+      s->init = r.nodes;
+      e = r.last;
+      nexps = n;
+    } else {
+      e.k = ExpKind::VVoid;
+      nexps = 0;
+    }
+    VarDesc& var = getlocalvardesc(fs, vidx);
+    Constant cv;
+    if (nvars == nexps && var.kind == code::kRdkConst &&
+        code::luaK_exp2const(fs, e, &cv)) {
+      var.val = cv;
+      var.kind = code::kRdkCtc;
+      LUA_TRYV(adjust_localvars(nvars - 1));
+      fs.nactvar++;
+    } else {
+      adjust_assign(nvars, nexps, e);
+      LUA_TRYV(adjust_localvars(nvars));
+    }
+    checktoclose(toclose);
+    s->span.end = end_off();
+    return s;
+  }
+
+  std::expected<Stmt*, SyntaxError> localfunc() {
+    const std::uint32_t start = end_off();
+    FuncState& fs = cur();
+    LUA_TRY(name, str_checkname());
+    const int fvar = fs.nactvar;
+    new_localvar(name);
+    LUA_TRYV(adjust_localvars(1));  // 先入 scope（可递归）
+    Ex b;
+    LUA_TRYV(body(b, false, static_cast<int>(line()), start));
+    if (auto* lv = localdebuginfo(fs, fvar)) lv->startpc = fs.pc;
+    auto* s = node<ast::LocalFuncStmt>(Kind::LocalFunc, start);
+    s->name = ar_.dup(name);
+    s->fn = static_cast<FuncE*>(b.node);
+    s->span.end = end_off();
+    return s;
+  }
+
+  std::expected<Stmt*, SyntaxError> funcstat(std::int64_t ln) {
+    const std::uint32_t start = end_off();
+    FuncState& fs = cur();
+    LUA_TRYV(advance());
+    // funcname -> NAME {fieldsel} [':' NAME]
+    ast::Vec<std::string_view> path;
+    Ex v;
+    LUA_TRY(name, str_checkname());
+    LUA_TRYV(buildvar(name, v.d));
+    {
+      auto* n = node<ast::NameE>(Kind::Name, start);
+      n->name = ar_.dup(name);
+      n->span.end = end_off();
+      v.node = n;
+    }
+    path.push(ar_, ar_.dup(name));
+    bool simple = true;
+    while (t() == '.') {
+      LUA_TRY(fn, fieldsel(v));
+      path.push(ar_, ar_.dup(fn));
+      simple = false;
+    }
+    bool ismethod = false;
+    std::string_view method;
+    if (t() == ':') {
+      LUA_TRY(fn, fieldsel(v));
+      ismethod = true;
+      method = fn;
+      simple = false;
+    }
+    if (simple) LUA_TRYV(check_readonly(v.d));
+    Ex b;
+    LUA_TRYV(body(b, ismethod, static_cast<int>(ln), start));
+    code::luaK_storevar(fs, v.d, b.d);
+    code::luaK_fixline(fs, static_cast<int>(ln));
+    auto* s = node<ast::FuncStmt>(Kind::FuncStat, start);
+    s->path = path;
+    s->ismethod = ismethod;
+    s->method = ismethod ? ar_.dup(method) : std::string_view{};
+    s->fn = static_cast<FuncE*>(b.node);
+    s->span.end = end_off();
+    return s;
+  }
+
+  // ---------- global 语句（initglobal/checkglobal 照抄） ----------
+  std::expected<void, SyntaxError> checkglobal(std::string_view varname,
+                                               int ln) {
+    ExpDesc var;
+    LUA_TRYV(buildglobal(varname, var));
+    code::luaK_codecheckglobal(cur(), var, var.u.ind.keystr, ln);
+    return {};
+  }
+  std::expected<void, SyntaxError> initglobal(int nvars, int firstidx, int n,
+                                              int ln,
+                                              ast::Vec<Expr*>& out) {
+    if (n == nvars) {
+      ExplistR r;
+      LUA_TRY(ne, explist(r));
+      adjust_assign(nvars, ne, r.last);
+      out = r.nodes;
+      return {};
+    }
+    FuncState& fs = cur();
+    const std::string_view varname = getlocalvardesc(fs, firstidx + n).name;
+    ExpDesc var;
+    LUA_TRYV(buildglobal(varname, var));
+    if (!enter_level()) return cstack_overflow();
+    LUA_TRYV(initglobal(nvars, firstidx, n + 1, ln, out));
+    leave_level();
+    LUA_TRYV(checkglobal(varname, ln));
+    storevartop(var);
+    return {};
+  }
+  std::expected<void, SyntaxError> globalnames(std::uint8_t defkind,
+                                               ast::GlobalStmt* s) {
+    FuncState& fs = cur();
+    int nvars = 0;
+    int lastidx = 0;
+    const Attr defattr = defkind == code::kGdkConst ? Attr::Const : Attr::Reg;
+    for (;;) {
+      LUA_TRY(name, str_checkname());
+      LUA_TRY(attr, getvarattribute(defattr));
+      const std::uint8_t kind =
+          attr == Attr::Const ? code::kGdkConst : code::kGdkReg;
+      lastidx = new_varkind(name, kind);
       s->decls.push(ar_, Decl{ar_.dup(name), attr});
       nvars++;
       LUA_TRY(c, testnext(','));
@@ -1167,155 +1843,114 @@ class Parser {
     }
     LUA_TRY(eq, testnext('='));
     if (eq) {
-      LUA_TRY(init, explist_vec());
-      s->init = init;
+      LUA_TRYV(initglobal(nvars, lastidx - nvars + 1, 0,
+                          static_cast<int>(line()), s->init));
     }
-    LUA_TRYV(adjust_localvars(nvars));
-    s->span.end = end_off();
-    return s;
+    fs.nactvar = static_cast<int>(fs.nactvar + nvars);
+    return {};
   }
-
-  std::expected<Stmt*, SyntaxError> localfunc() {
+  std::expected<Stmt*, SyntaxError> globalstatfunc(std::int64_t ln) {
     const std::uint32_t start = end_off();
-    LUA_TRY(name, str_checkname());
-    new_var(name, kVdkReg);
-    LUA_TRYV(adjust_localvars(1));  // 先入 scope（可递归）
-    LUA_TRY(fn, function_body(line(), false, start));
-    auto* s = node<ast::LocalFuncStmt>(Kind::LocalFunc, start);
-    s->name = ar_.dup(name);
-    s->fn = fn;
-    s->span.end = end_off();
-    return s;
-  }
-
-  std::expected<Stmt*, SyntaxError> funcstat(std::int64_t line) {
-    const std::uint32_t start = end_off();
-    LUA_TRYV(advance());  // skip 'function'
-    // funcname -> NAME {fieldsel} [':' NAME]
-    ast::Vec<std::string_view> path;
-    LUA_TRY(name, str_checkname());
-    LUA_TRY(basev, buildvar(name));
-    path.push(ar_, ar_.dup(name));
-    bool simple = true;
-    while (t() == '.') {
-      LUA_TRYV(advance());
-      LUA_TRY(n, str_checkname());
-      path.push(ar_, ar_.dup(n));
-      simple = false;
-    }
-    bool ismethod = false;
-    std::string_view method;
-    if (t() == ':') {
-      LUA_TRYV(advance());
-      LUA_TRY(n, str_checkname());
-      ismethod = true;
-      method = n;
-      simple = false;
-    }
-    if (simple) LUA_TRYV(check_readonly(basev));
-    LUA_TRY(fn, function_body(line, ismethod, start));
-    auto* s = node<ast::FuncStmt>(Kind::FuncStat, start);
-    s->path = path;
-    s->ismethod = ismethod;
-    s->method = ismethod ? ar_.dup(method) : std::string_view{};
-    s->fn = fn;
-    s->span.end = end_off();
-    return s;
-  }
-
-  std::expected<Stmt*, SyntaxError> globalstatfunc(std::int64_t line) {
-    const std::uint32_t start = end_off();
+    FuncState& fs = cur();
     LUA_TRYV(advance());  // skip 'global'
-    if (t() == lex::TK_FUNCTION) {
-      LUA_TRYV(advance());
-      LUA_TRY(name, str_checkname());
-      new_var(name, kGdkReg);
-      funcs_.back().nactvar++;  // 先入 scope（可递归）
-      LUA_TRYV(check_env(name));
-      LUA_TRY(fn, function_body(this->line(), false, start));
-      LUA_TRYV(check_env(name));  // checkglobal
+    LUA_TRY(isfn, testnext(lex::TK_FUNCTION));
+    if (isfn) {
+      // globalfunc -> GLOBAL FUNCTION NAME body
+      LUA_TRY(fname, str_checkname());
+      new_varkind(fname, code::kGdkReg);
+      fs.nactvar++;
+      ExpDesc var;
+      LUA_TRYV(buildglobal(fname, var));
+      Ex b;
+      LUA_TRYV(body(b, false, static_cast<int>(line()), start));
+      LUA_TRYV(checkglobal(fname, static_cast<int>(ln)));
+      code::luaK_storevar(fs, var, b.d);
+      code::luaK_fixline(fs, static_cast<int>(ln));
       auto* s = node<ast::GlobalFuncStmt>(Kind::GlobalFunc, start);
-      s->name = ar_.dup(name);
-      s->fn = fn;
+      s->name = ar_.dup(fname);
+      s->fn = static_cast<FuncE*>(b.node);
       s->span.end = end_off();
       return s;
     }
-    // globalstat -> GLOBAL attrib '*' | GLOBAL attrib NAME attrib {,...}
     LUA_TRY(defkind, getglobalattr());
     auto* s = node<ast::GlobalStmt>(Kind::Global, start);
     LUA_TRY(star, testnext('*'));
     if (star) {
-      new_var("", defkind, true);
-      funcs_.back().nactvar++;
+      new_varkind("", defkind, true);
+      fs.nactvar++;
       s->collective = true;
       s->span.end = end_off();
       return s;
     }
-    // globalnames
-    const Attr defattr = defkind == kGdkConst ? Attr::Const : Attr::Reg;
-    int nvars = 0;
-    const size_t first_new = actvar_.size();
-    for (;;) {
-      LUA_TRY(name, str_checkname());
-      LUA_TRY(kind, getglobalattr(defattr));  // 逐变量属性，前缀作默认
-      new_var(name, kind);
-      s->decls.push(ar_, Decl{ar_.dup(name), kind == kGdkConst
-                                                         ? Attr::Const
-                                                         : Attr::Reg});
-      nvars++;
-      LUA_TRY(c, testnext(','));
-      if (!c) break;
-    }
-    LUA_TRY(eq, testnext('='));
-    if (eq) {
-      for (int i = 0; i < nvars; i++)
-        LUA_TRYV(check_env(actvar_[first_new + i].name));  // initglobal 入口
-      LUA_TRY(init, explist_vec());
-      for (int i = nvars - 1; i >= 0; i--)
-        LUA_TRYV(check_env(actvar_[first_new + i].name));  // checkglobal
-      s->init = init;
-    }
-    funcs_.back().nactvar += nvars;  // 声明激活（init 之后）
+    LUA_TRYV(globalnames(defkind, s));
     s->span.end = end_off();
     return s;
   }
+
+  // ---------- 编译入口（mainfunc 照抄） ----------
+  std::expected<Chunk*, SyntaxError> parse_chunk_impl() {
+    main_proto_ = std::make_unique<Proto>();
+    main_proto_->linedefined = -1;  // 方言主 chunk 哨兵
+    open_func(main_proto_.get());
+    setvararg();  // 主函数恒 vararg
+    {
+      FuncState& fs = cur();
+      const int idx = allocupvalue(fs);
+      auto& env = fs.f->upvalues[idx];
+      env.instack = 1;
+      env.idx = 0;
+      env.kind = code::kVdkReg;
+      env.name = "_ENV";
+    }
+    LUA_TRYV(advance());  // luaX_next：读第一个 token
+    LUA_TRY(blk, statlist());
+    if (t() != lex::TK_EOS) return err_expected(lex::TK_EOS);
+    LUA_TRYV(close_func());
+    auto* chunk = ar_.make<Chunk>();
+    chunk->body = blk;
+    return chunk;
+  }
 };
 
+// （testnext 的条件位置一律先 LUA_TRY 取值——advance 的词法错误只可能
+// 来自未闭合长串等，已在 token 消费点暴露，与参考 luaX_next 一致。）
 inline std::expected<Stmt*, SyntaxError> Parser::statement() {
-    const std::int64_t line = this->line();
-    if (!enter_level()) return cstack_overflow();
-    std::expected<Stmt*, SyntaxError> result = static_cast<Stmt*>(nullptr);
-    switch (t()) {
-      case ';':
-        LUA_TRYV(advance());
-        break;
-      case lex::TK_IF: result = ifstat(line); break;
-      case lex::TK_WHILE: result = whilestat(line); break;
-      case lex::TK_DO: result = dostat(line); break;
-      case lex::TK_FOR: result = forstat(line); break;
-      case lex::TK_REPEAT: result = repeatstat(line); break;
-      case lex::TK_FUNCTION: result = funcstat(line); break;
-      case lex::TK_LOCAL: result = localstat(line); break;
-      case lex::TK_DBCOLON: result = labelstat(line); break;
-      case lex::TK_RETURN: result = retstat(); break;
-      case lex::TK_BREAK: result = breakstat(line); break;
-      case lex::TK_GOTO: result = gotostat(line); break;
-      case lex::TK_NAME:
-        if (lx_.t().text == "global") {  // Dialect: D2 compat 上下文识别
-          LUA_TRY(lk, lx_.peek());
-          if (lk == '<' || lk == lex::TK_NAME || lk == '*' ||
-              lk == lex::TK_FUNCTION) {
-            result = globalstatfunc(line);
-            break;
-          }
-        }
-        result = exprstat();
-        break;
-      default: result = exprstat(); break;
-    }
-    leave_level();
-    return result;
-  }
+  const std::int64_t ln = this->line();
+  if (!enter_level()) return cstack_overflow();
+  std::expected<Stmt*, SyntaxError> result = static_cast<Stmt*>(nullptr);
+  switch (t()) {
+    case ';':
+      LUA_TRYV(advance());
+      break;
+    case lex::TK_IF: result = ifstat(ln); break;
+    case lex::TK_WHILE: result = whilestat(ln); break;
+    case lex::TK_DO: result = dostat(ln); break;
+    case lex::TK_FOR: result = forstat(ln); break;
+    case lex::TK_REPEAT: result = repeatstat(ln); break;
+    case lex::TK_FUNCTION: result = funcstat(ln); break;
+    case lex::TK_LOCAL: result = localstat(); break;
+    case lex::TK_DBCOLON: result = labelstat(ln); break;
+    case lex::TK_RETURN: result = retstat(); break;
 
+    case lex::TK_BREAK: result = breakstat(ln); break;
+    case lex::TK_GOTO: result = gotostat(ln); break;
+    case lex::TK_NAME:
+      if (lx_.t().text == "global") {  // Dialect: D2 compat 上下文识别
+        LUA_TRY(lk, lx_.peek());
+        if (lk == '<' || lk == lex::TK_NAME || lk == '*' ||
+            lk == lex::TK_FUNCTION) {
+          result = globalstatfunc(ln);
+          break;
+        }
+      }
+      result = exprstat();
+      break;
+    default: result = exprstat(); break;
+  }
+  if (result)
+    cur().freereg = static_cast<std::uint8_t>(code::nvarstack(cur()));
+  leave_level();
+  return result;
+}
 
 }  // namespace lua::parse

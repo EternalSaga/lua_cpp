@@ -27,6 +27,7 @@ target_sources(lua_core PUBLIC FILE_SET CXX_MODULES FILES
   src/parse/lua.parse.cppm
   src/proto/lua.proto.cppm
   src/code/lua.dump.cppm
+  src/code/lua.code.cppm
   src/gc/lua.gc.cppm
 )
 

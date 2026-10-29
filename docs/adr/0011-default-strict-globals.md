@@ -116,6 +116,8 @@ Lua 5.5 参考已经内置了这套机制（`global` 语句 + 严格模式），
   声明表已知的 `_ENV.name` 访问降级为槽访问 + `_G` 写守卫**。
   ⇒ `default_strict` 的 CLI 默认翻转就在 M4（luacpp 方言优先，
   `--lua55-compat` 兼容模式跑对拍网）；字节码指令集不动。
+  **M4b 已落地**：luacpp 默认严格，对拍网跑 `--lua55-compat`；
+  严格变体经同行 `global *; ` 前置验证与 compat 指令流全等。
 - **方言 chunk 与参考 chunk 互斥**：dump 头版本号取独立值，参考 lua
   报 "wrong version number" 拒收方言产物，反之亦然（防混跑事故；
   dump 字节流本就不兼容——行号 0-based）。

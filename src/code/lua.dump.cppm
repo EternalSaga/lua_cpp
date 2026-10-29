@@ -544,15 +544,18 @@ class Printer {
       auto com = [&] { out_ += "\t; "; };
       auto s = [](int v) { return std::to_string(v); };
       switch (op) {
-        case proto::OP_MOVE: case proto::OP_GETI: case proto::OP_GETVARG:
+        case proto::OP_MOVE:
+          out_ += s(a) + " " + s(b);  // 参考 MOVE 只打 A B（luac.c:360）
+          break;
+        case proto::OP_GETI: case proto::OP_GETVARG:
         case proto::OP_ADD: case proto::OP_SUB: case proto::OP_MUL:
         case proto::OP_MOD: case proto::OP_POW: case proto::OP_DIV:
         case proto::OP_IDIV: case proto::OP_BAND: case proto::OP_BOR:
         case proto::OP_BXOR: case proto::OP_SHL: case proto::OP_SHR:
+          out_ += s(a) + " " + s(b) + " " + s(c);
+          break;
         case proto::OP_TFORCALL:
-          // GETI/GETVARG 参考打 a b c；算术参考打 a b c——MOVE 是 a b：
-          out_ += op == proto::OP_MOVE ? s(a) + " " + s(b)
-                                       : s(a) + " " + s(b) + " " + s(c);
+          out_ += s(a) + " " + s(c);  // 参考打 A C（B 恒 0，luac.c:630）
           break;
         case proto::OP_GETUPVAL: case proto::OP_SETUPVAL:
           out_ += s(a) + " " + s(b);

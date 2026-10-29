@@ -16,8 +16,10 @@ cmake -S . -B "$BUILD" -G Ninja \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   "${EXTRA[@]}"
 cmake --build "$BUILD"
-echo "=== M0 冒烟 ==="
-"./$BUILD/luacpp"
+echo "=== luacpp 冒烟 ==="
+printf 'local t = {1, 2}\nreturn #t\n' > "$BUILD/smoke.lua"
+"./$BUILD/luacpp" --lua55-compat -p "$BUILD/smoke.lua"
+"./$BUILD/luacpp" --lua55-compat -l -ll "$BUILD/smoke.lua" >/dev/null
 echo "=== M5 spike ==="
 "./$BUILD/m5_spike"
 echo "=== M1a gc_tests ==="

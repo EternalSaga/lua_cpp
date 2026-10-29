@@ -69,3 +69,12 @@ C++20 曾禁止协程在 try 块内挂起；**现行标准已移除该禁令**�
   异常开销模型要求热路径避免"以异常当控制流"——守卫失败走 expected/DeoptReason，
   只有真错误才 Raise。
 - 工具链验证：M0 冒烟测试覆盖"构造函数抛 → 保护边界转 expected"闭环。
+
+## 注记（M4b）：编译器内部 longjmp 等价物
+
+lcode.c 的 luaK_* 深层调用链用 longjmp 报限额/跳转越界错误；逐层穿
+`expected` 会把移植代码搅成宏海。裁决：`lua.code` 内部抛
+`CodegenError{SyntaxError}`（**编译器私有异常，等价参考 luaX_THROW**），
+在 `parse_chunk` 边界捕获转 `expected`，永不逃逸出编译器公共面。
+公共 API 仍是 expected；运行时帧仍是双通道——本注记只豁免编译器内部
+一段，与"以异常当控制流"的禁令不冲突（限额错误确属真错误）。

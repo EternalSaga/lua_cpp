@@ -1,78 +1,113 @@
-// M0 冒烟测试：modules + coroutines + expected + ranges + concepts + Raise 双通道
-// 一次跑通，验证工具链能扛住 M5 的深水区。
-// 注意：没有 import std——标准库走 GMF 式 #include（PLAN §9）。
-#include <expected>
-#include <generator>
-#include <print>
-#include <ranges>
+// luacpp — 方言编译器 CLI（M4b，ADR-0007/0011）。
+//
+//   luacpp [-p] [-l|-ll] [-o out] [--lua55-compat] file...
+//
+// 默认严格（ADR-0011：禁隐式全局）；--lua55-compat 恢复参考 5.5 语义
+// （差分网跑这个）。-l 反汇编（方言 0-based pc/行）；-ll 含调试段；
+// -o 输出方言字节码（版本 0xD5，与参考 chunk 互斥）。
+// 错误渲染：`luacpp: <file>:<line>: <body>`——行号 0-based（方言）。
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
 
-import lua.core;
-import lua.err;
-import lua.gc;
+import lua.ast;
+import lua.dump;
+import lua.parse;
+import lua.proto;
 
-/// 协程冒烟：解释器循环在 M5 就是这个形状（每个 Lua 协程一个协程体）。
-static std::generator<int> slots(int n) {
-  for (lua::ArrayIndex i; i.raw() < n; ++i) co_yield i.raw();  // 0-based，当然
+namespace {
+int usage() {
+  std::fprintf(
+      stderr,
+      "usage: luacpp [-p] [-l|-ll] [-o out] [--lua55-compat] file...\n");
+  return 2;
 }
-
-int main() {
-  std::print("lua_cpp {} based on Lua {}.{}\n", lua::dialect,
-             lua::version_major, lua::version_minor);
-
-  // concepts：0-based 是编译期事实，不是运行期约定
-  static_assert(lua::ZeroBasedIndex<lua::ArrayIndex>);
-  static_assert(lua::ZeroBasedIndex<lua::SlotIndex>);
-  std::print("concepts: 0-based 焊入类型系统 = true\n");
-
-  // 根注册表 + 句柄：作用域结束只注销根，对象安然无恙（宪法 2）
-  lua::gc::RootTable roots;
-  int survivor = 42;
-  {
-    lua::gc::Root root{roots, &survivor};
-    std::print("gc: 根持有中 = {}\n", roots.root_count());
+// luaL_loadfilex 语义：跳 BOM；首行 '#' 则跳过并补一个 '\n'（行号保留，
+// lauxlib.c:838 skipcomment + buff 补行）
+void loadfile_semantics(std::string& src) {
+  if (src.starts_with("\xEF\xBB\xBF")) src.erase(0, 3);
+  if (!src.empty() && src[0] == '#') {
+    const auto nl = src.find('\n');
+    src = (nl == std::string::npos) ? std::string("\n")
+                                    : std::string("\n") + src.substr(nl + 1);
   }
-  std::print("gc: 作用域后根 = {}, 对象存活且值为 {}\n", roots.root_count(),
-             survivor);
+}
+}  // namespace
 
-  // 真实 GC（M1a）：建对象图，跑一轮 full，验证回收 + 根保活
-  lua::gc::Collector gc{roots};
-  auto* t = gc.new_table(2);
-  auto* s = gc.new_string("0-based");
-  lua::Value sv;
-  lua::set_gc(&sv, s);
-  gc.set_array(t, 0, sv);  // t[0] → s（0-based）
-  gc.add_root(t);          // 只有 t 是根，s 靠 t 保活
-  std::size_t before = gc.object_count();
-  gc.full_gc();
-  std::print("gc: full_gc 前 {} 对象 → 后 {}；t 存活={}, s 靠 t 保活={}\n",
-             before, gc.object_count(), gc.in_allgc(t), gc.in_allgc(s));
-
-  // Raise 双通道（宪法 4）：分配失败抛 Raise，保护边界转 expected
-  auto boundary = [&](std::size_t asize) -> lua::Expected<int> {
-    try {
-      auto* tbl = gc.new_table(static_cast<std::uint32_t>(asize));
-      (void)tbl;
-      return 1;
-    } catch (const lua::Raise& r) {
-      return std::unexpected(lua::Error{.value = r.err_value, .deopt = r.reason});
+int main(int argc, char** argv) {
+  bool listing = false, full = false, compat = false;
+  std::string out;
+  std::vector<std::string> files;
+  for (int i = 1; i < argc; i++) {
+    const std::string a = argv[i];
+    if (a == "-p") {
+      continue;  // 仅语法检查：无额外动作，成功即静默
+    } else if (a == "-l") {
+      listing = true;
+    } else if (a == "-ll") {
+      listing = true;
+      full = true;
+    } else if (a == "-o") {
+      if (++i == argc) return usage();
+      out = argv[i];
+    } else if (a == "--lua55-compat") {
+      compat = true;
+    } else if (a == "--strict") {
+      compat = false;  // 方言默认，显式亦可
+    } else if (!a.empty() && a[0] == '-' && a != "-") {
+      return usage();
+    } else {
+      files.emplace_back(a);
     }
-  };
-  auto small = boundary(4);
-  std::print("双通道: 正常分配 ok={}, 错误载荷 deopt={}\n", small.has_value(),
-             small.has_value() ? 0 : 1);
+  }
+  if (files.empty()) return usage();
+  if (!out.empty() && files.size() > 1) {
+    std::fprintf(stderr, "luacpp: cannot output a file from multiple inputs\n");
+    return 1;
+  }
 
-  // ADR-0008：Vec3 非装箱——16B payload 内联，零拷贝零分配（游戏脚本硬需求）
-  lua::Value v;
-  float* f = v.payload.f4;
-  f[0] = 1.0f; f[1] = 2.0f; f[2] = 3.0f;  // 引擎返回 position() 即写入栈槽
-  std::print("值模型: sizeof(Value)={}, Vec3 内联=({}, {}, {}) 零拷贝\n",
-             sizeof(lua::Value), f[0], f[1], f[2]);
+  for (const auto& f : files) {
+    std::ifstream in(f, std::ios::binary);
+    if (!in) {
+      std::fprintf(stderr, "luacpp: cannot open %s\n", f.c_str());
+      return 1;
+    }
+    std::string text{(std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>()};
+    loadfile_semantics(text);
 
-  // coroutine + ranges
-  auto even = slots(10) | std::views::filter([](int i) { return i % 2 == 0; });
-  int sum = 0;
-  for (int i : even) sum += i;
-  std::print("coroutine+ranges: 0..9 偶数和 = {} (0-based)\n", sum);
+    lua::ast::Arena arena;
+    lua::parse::Parser::Options opts;
+    opts.default_strict = !compat;  // 方言默认严格（ADR-0011）
+    lua::parse::Parser p(text, "@" + f, arena, opts);
+    auto chunk = p.parse_chunk();
+    if (!chunk) {
+      const auto& e = chunk.error();
+      if (e.line < 0)  // luaG_runerror 通道：无位置前缀
+        std::fprintf(stderr, "luacpp: %s\n", e.body.c_str());
+      else
+        std::fprintf(stderr, "luacpp: %s:%lld: %s\n", f.c_str(),
+                     static_cast<long long>(e.line), e.body.c_str());
+      return 1;
+    }
+    auto proto = p.take_proto();
 
-  std::print("M0 冒烟通过：modules/coroutines/expected/ranges/concepts\n");
+    if (listing)
+      std::fputs(lua::dump::print(*proto, full).c_str(), stdout);
+    if (!out.empty()) {
+      std::vector<std::uint8_t> bytes;
+      lua::dump::write(bytes, *proto, /*strip=*/false);
+      std::ofstream o(out, std::ios::binary);
+      o.write(reinterpret_cast<const char*>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+      if (!o) {
+        std::fprintf(stderr, "luacpp: cannot write %s\n", out.c_str());
+        return 1;
+      }
+    }
+  }
+  return 0;
 }
