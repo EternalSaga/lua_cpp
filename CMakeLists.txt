@@ -51,6 +51,8 @@ add_executable(parse_tests tests/unit/parse_test.cpp)
 target_link_libraries(parse_tests PRIVATE lua_core)
 add_executable(dump_tests tests/unit/dump_test.cpp)
 target_link_libraries(dump_tests PRIVATE lua_core)
+add_executable(code_tests tests/unit/code_test.cpp)
+target_link_libraries(code_tests PRIVATE lua_core)
 
 # 差分 harness 本侧驱动（tools/reftable/difftest.py 调用）
 add_executable(ourdriver tools/reftable/ourdriver.cpp)
