@@ -25,6 +25,8 @@ target_sources(lua_core PUBLIC FILE_SET CXX_MODULES FILES
   src/lex/lua.lex.cppm
   src/ast/lua.ast.cppm
   src/parse/lua.parse.cppm
+  src/proto/lua.proto.cppm
+  src/code/lua.dump.cppm
   src/gc/lua.gc.cppm
 )
 
@@ -46,6 +48,8 @@ add_executable(lex_tests tests/unit/lex_test.cpp)
 target_link_libraries(lex_tests PRIVATE lua_core)
 add_executable(parse_tests tests/unit/parse_test.cpp)
 target_link_libraries(parse_tests PRIVATE lua_core)
+add_executable(dump_tests tests/unit/dump_test.cpp)
+target_link_libraries(dump_tests PRIVATE lua_core)
 
 # 差分 harness 本侧驱动（tools/reftable/difftest.py 调用）
 add_executable(ourdriver tools/reftable/ourdriver.cpp)
@@ -66,3 +70,7 @@ target_link_libraries(ourtok PRIVATE lua_core)
 # 语法差分本侧驱动（tools/reftable/parsediff.py 调用）
 add_executable(ourparse tools/reftable/ourparse.cpp)
 target_link_libraries(ourparse PRIVATE lua_core)
+
+# 字节码互斥/往返检查驱动（tools/reftable/dumpdiff.py 调用）
+add_executable(ourdump tools/reftable/ourdump.cpp)
+target_link_libraries(ourdump PRIVATE lua_core)

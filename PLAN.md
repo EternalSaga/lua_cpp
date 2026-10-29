@@ -95,7 +95,7 @@ lua.cli    解释器主程序
 | **M1** | 对象模型 + 分配器 + **GC 照抄**（增量+分代+ephemeron）+ 根句柄架构 | GC 单测：step/pause/原子阶段/弱表收敛；分配失败注入（ltests 移植） | 3 周 ✅ |
 | **M2** | **差分 fuzz harness 先行**（第一周，链接参考 liblua 对拍，双方固定 seed）+ TString（interning/短串/长串，**hash 逐位照抄**——pairs/#t 可观测，ADR-0009 判据修正）+ 浮点 I/O（**算法移植 ✅**，引擎暂 snprintf/strtod，dragon4+fast_float 延 M7 且须过同一 floatdiff）+ UTable（0-based 混合哈希，rehash 边界规则重推；lstrlib 位置站点按 ADR-0009 纪律改造） | 差分 fuzz：同语义 1-based 脚本 vs 0-based 脚本结果一致；浮点 I/O 位相同 fuzz 通过 ✅；**pairs 顺序对拍（固定 seed）+ string 位置专项 fuzz 绿**（均 ✅，匹配器站点随 M6 复用同一对换算器） | 2 周 ✅ |
 | **M3** | 词法 + 语法 → AST（RAII 展示区，`std::expected` 报错）——**M3a 词法 ✅ + M3b 解析器 ✅**（lexdiff 16024 例 + parsediff 16882 例零白名单；lex_tests 27/27、parse_tests 45/45；ADR-0010 定案） | 官方全部语法用例 parse 通过（`luac -p` 差分）✅ **达成**（34 官方文件 + 全部错误用例逐字节一致） | 2 周 ✅ |
-| **M4** | codegen + 字节码格式 + loader/dumper | `luacpp -l` 输出可读；自举编译 M6 所需脚本 | 2 周 |
+| **M4** | codegen + 字节码格式 + loader/dumper——**M4a 字节码格式层 ✅**（ADR-0007；dump_tests 31/31 + dumpdiff 36/36 互斥） | `luacpp -l` 输出可读；自举编译 M6 所需脚本 | 2 周 |
 | **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧/`__close` 中 yield 全部正确 | 4 周 |
 | **M6** | 标准库：base/string/utf8/table/math → io/os → debug/coroutine | 各库单测 | 3 周 |
 | **M7** | 新 FFI + CLI（REPL、参数处理）+ **零拷贝验收基准进 CI**（ADR-0008：FFI 调用 ≤5ns+callee、Vec3 往返零分配、string_view 零拷贝） | 嵌入示例：宿主注册 typed extern 并被脚本调用；microbench 达标 | 2 周 |
@@ -264,6 +264,21 @@ lua.cli    解释器主程序
 > 双份（两编译器均拒——ill-formed，记忆修正）。
 > 负对照三突变（last-optimization 关闭/严格模式失效/C 栈基线偏移）全部
 > 秒抓。parse_tests 45/45（sexp 快照 + 全部语义错误消息钉死）。
+>
+> **M4a 进度：字节码格式层 ✅。** `lua.proto`（32 位指令六格式 + 85 opcode
+> 机械提取 gen_opcodes.py + Proto RAII + get_func_line/abslineinfo 照抄）
+> 与 `lua.dump`（ldump/lundump/luac-printer 三移植：MSB varint/zigzag/
+> 字符串去重/对齐/探针自检照抄；方言三点=版本 0xD5 双向互斥、linedefined
+> zigzag（主 chunk -1）、行号 0-based；错误消息族逐条照抄）。反汇编器 =
+> luac -l 逐字符同格式方言化五点（pc 0-based/行哨兵 >=0/main 判据 -1/
+> locals 去 +1/跳转注释 -1）。ADR-0007 定稿；DIALECT §5 同步（"新魔数/
+> RK 重推"草记作废）。`dump_tests` 31/31（往返/strip/去重/14 种错误消息/
+> get_line 机制/反汇编 golden/互斥正向）+ `dumpdiff.py` 36/36（官方 34
+> 文件参考产物→本侧必拒 + fixture 自洽 + 参考拒本侧）。
+> 教训固化：**往返测试测不出对称编码错误**（create_sj 漏 excess-K 偏置
+> 全绿，golden 抓的；UBSan 抓 extraargc 溢出）——机制测试必须配绝对值
+> 锚点。下一步 M4b：lcode.c 移植（expdesc 状态机从 AST 生成）+ 第七张网
+> codediff（`luac -l -l` 指令级对拍）+ luacpp CLI。
 
 ## 5. 测试策略
 

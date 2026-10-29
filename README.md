@@ -32,6 +32,8 @@ M3a（词法器：llex.c 忠实移植 + 行号 0-based + 第五张网 lexdiff—
 M3b（解析器：lparser.c→AST——arena + 平凡析构节点 + 全部解析期语义
 检查；第六张网 parsediff 16882 例零白名单，官方套件全过）✅ —
 `parse_tests` 45/45。**M3 退出标准达成。** 前端架构定案见 ADR-0010。
-下一步：M4（codegen + 字节码格式 + loader/dumper——AST 吃进 M2 的
-Table/TString/GC 机器）。
+方言第三根基柱拍板：默认严格禁隐式全局（ADR-0011 已接受，DIALECT §6）。
+M4a（字节码格式层：指令集机械提取 + ldump/lundump/luac-printer 三移植 +
+版本 0xD5 双向互斥，ADR-0007 定稿）✅ — `dump_tests` 31/31、`dumpdiff`
+36/36。下一步：M4b（lcode 移植 + 第七张网指令级对拍 codediff）。
 参考实现在 `../lua-5.5.1`；官方测试套件 `tools/fetch_tests.sh`。
