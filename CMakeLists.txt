@@ -21,6 +21,7 @@ target_sources(lua_core PUBLIC FILE_SET CXX_MODULES FILES
   src/err/lua.err.cppm
   src/obj/lua.obj.cppm
   src/num/lua.num.cppm
+  src/str/lua.str.cppm
   src/gc/lua.gc.cppm
 )
 
@@ -46,3 +47,7 @@ target_link_libraries(ourdriver PRIVATE lua_core)
 # 浮点 I/O 差分本侧驱动（tools/reftable/floatdiff.py 调用）
 add_executable(ourfloat tools/reftable/ourfloat.cpp)
 target_link_libraries(ourfloat PRIVATE lua_core)
+
+# 字符串位置差分本侧驱动（tools/reftable/strdiff.py 调用）
+add_executable(ourstr tools/reftable/ourstr.cpp)
+target_link_libraries(ourstr PRIVATE lua_core)

@@ -93,7 +93,7 @@ lua.cli    解释器主程序
 |---|---|---|---|
 | **M0** | 骨架：工具链验证、模块骨架、宪法/ADR 落地 | `./build.sh` 绿 + 冒烟（modules/coroutine/expected/ranges/concepts 全过） | 本次 ✅ |
 | **M1** | 对象模型 + 分配器 + **GC 照抄**（增量+分代+ephemeron）+ 根句柄架构 | GC 单测：step/pause/原子阶段/弱表收敛；分配失败注入（ltests 移植） | 3 周 ✅ |
-| **M2** | **差分 fuzz harness 先行**（第一周，链接参考 liblua 对拍，双方固定 seed）+ TString（interning/短串/长串，**hash 逐位照抄**——pairs/#t 可观测，ADR-0009 判据修正）+ 浮点 I/O（**算法移植 ✅**，引擎暂 snprintf/strtod，dragon4+fast_float 延 M7 且须过同一 floatdiff）+ UTable（0-based 混合哈希，rehash 边界规则重推；lstrlib 位置站点按 ADR-0009 纪律改造） | 差分 fuzz：同语义 1-based 脚本 vs 0-based 脚本结果一致；浮点 I/O 位相同 fuzz 通过 ✅；**pairs 顺序对拍（固定 seed）+ string 位置专项 fuzz 绿**（前者 ✅，后者随站点改造） | 2 周 |
+| **M2** | **差分 fuzz harness 先行**（第一周，链接参考 liblua 对拍，双方固定 seed）+ TString（interning/短串/长串，**hash 逐位照抄**——pairs/#t 可观测，ADR-0009 判据修正）+ 浮点 I/O（**算法移植 ✅**，引擎暂 snprintf/strtod，dragon4+fast_float 延 M7 且须过同一 floatdiff）+ UTable（0-based 混合哈希，rehash 边界规则重推；lstrlib 位置站点按 ADR-0009 纪律改造） | 差分 fuzz：同语义 1-based 脚本 vs 0-based 脚本结果一致；浮点 I/O 位相同 fuzz 通过 ✅；**pairs 顺序对拍（固定 seed）+ string 位置专项 fuzz 绿**（均 ✅，匹配器站点随 M6 复用同一对换算器） | 2 周 ✅ |
 | **M3** | 词法 + 语法 → AST（RAII 展示区，`std::expected` 报错） | 官方全部语法用例 parse 通过 | 2 周 |
 | **M4** | codegen + 字节码格式 + loader/dumper | `luacpp -l` 输出可读；自举编译 M6 所需脚本 | 2 周 |
 | **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧/`__close` 中 yield 全部正确 | 4 周 |
@@ -212,6 +212,24 @@ lua.cli    解释器主程序
 > 漂移"极像被测方 bug，先验证工具再怀疑被测）。
 > **M2 剩余**：lstrlib 位置站点改造 + string 位置专项 fuzz；
 > dragon4/fast_float 引擎（M7）；元表接线随 M6。
+
+> **M2d 进度：lstrlib 位置站点（非匹配器面）✅ + strdiff 7200 例全绿 ⇒
+> M2 收官。** `lua.str` 模块：`posrelat0`/`getendpos0` 两个入口换算器
+> （ADR-0009 站点 #1/#2——**posrelatI 的 pos==0 特例消失**、`len+pos+1`
+> 变 `len+pos`、end 空区间哨兵 0→-1）+ sub/byte/find-plain（796/797 出口，
+> 半开区间 `[s,e)` 按 DIALECT §2）。strdiff：6 seed × 1200 例（含内嵌
+> NUL、省略位、全负索引）+ asan 驱动绿。匹配器依赖站点（718/814/815/
+> gmatch/gsub/unpack/utf8lib）随 M6 接入——复用同一对换算器，核心零改动。
+> **fuzz 抓到三枚真分歧**（全部定案入 DIALECT §2"quirk 消除"清单）：
+> ① 参考 `byte(s,0)`（i=0+j 省略）返回空——j 默认取**原始** i 的 1-based
+> 修正 hack 副产品，方言两端一致化后自然消失；② 参考 `sub/byte` 的
+> `j=0` 表空区间 vs 方言"只取首字符"——**M8 转换工具对 end 位 j==0
+> 须特判**（已记 ADR-0009）；③ `string.sub` 的 i 必填（byte 可省）——
+> 生成器约束写反导致参考端 panic，秒抓秒修。
+> **M2 总结**：TString（hash 逐位照抄+interning）✅、差分 harness
+> （A 自洽/B 对拍/浮点/字符串位置四张网）✅、UTable 0-based 重推 ✅、
+> 数字 I/O 算法移植 ✅、位置站点非匹配器面 ✅。遗留（不阻塞）：
+> dragon4/fast_float 引擎（M7，验收=同一 floatdiff）、匹配器站点（M6）。
 
 ## 5. 测试策略
 

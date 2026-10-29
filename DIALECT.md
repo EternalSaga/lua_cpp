@@ -33,6 +33,14 @@
 | `string.unpack` 返回的"下一位置" | 1-based | **0-based 偏移**（= 已消费字节数，与 `find` 半开区间同构） |
 | 模式匹配中 `^` 锚定位置 | 1 | 0 |
 | **`pairs`/`next` 迭代顺序** | 随 hash 分布与 seed（语言层面"未指定"，实现层面确定） | **与参考逐位一致**：`luaS_hash`/表布局/seed 消费照抄，harness 固定 seed 对拍（ADR-0009 判据修正——hash 是可观测规格，禁换） |
+
+**有意的 quirk 消除**（1-based 修正 hack 的副产品，0-based 下自然消失，
+strdiff 语料避开、此处定案）：① `posrelatI` 的 `pos==0→1` 特例——方言
+`0` 即首字符；② 参考 `string.byte(s, 0)`（i=0 且 j 省略）返回**空**——
+j 默认取**原始** i=0 经 `getendpos` 得空区间，而起点被特例修正为 1，
+两端不一致；方言 `byte(s, 0)` 返回首字符 1 字节（j 默认 = i，两端一致）；
+③ 参考 `sub/byte` 的 `j=0` 表"空区间"——方言 `j=0` 是"只取首字符"，
+空区间写作 `j < i`（转换工具对 end 位 `j==0` 须特判，已记 ADR-0009）。
 | **浮点 I/O locale** | 随进程 locale（`strtod`/`snprintf`/`lua_getlocaledecpoint`） | **恒 C locale**（小数点恒 `.`，见下） |
 | `tostring` 浮点格式 | `%.15g` 读回验证，不等则 `%.17g`（5.5 算法） | **同算法同输出**（引擎换 dragon4+fast_float，ADR-0009） |
 
