@@ -5,6 +5,8 @@
 #include <print>
 #include <vector>
 
+#include "mem_validator.h"
+
 import lua.core;
 import lua.err;
 import lua.gc;
@@ -175,8 +177,8 @@ int main() {
     CHECK("T6 后向屏障：t 重访后 fresh 保活", f.c.in_allgc(fresh));
   }
 
-  // T7: 分配失败注入——Raise 而非崩溃；半成品入链但可被 GC 安全回收
-  //（宪法 4 健全性前提：先入链后构造，luaH_new 的字段初始化顺序照抄）
+  // T7: 分配失败注入——Raise 而非崩溃；构造对 GC 原子化后失败零痕迹
+  //（子块先分配、失败自清、表头最后分配——入链后无可失败操作）
   {
     Fixture f(/*limit=*/4096);
     bool raised = false;
@@ -186,10 +188,19 @@ int main() {
       raised = true;
     }
     CHECK("T7a OOM 抛 Raise（构造函数后门）", raised);
-    CHECK("T7b 半成品已入链（GC 负责）", f.c.object_count() == 1);
-    f.c.full_gc();  // 半成品不可达 → 安全回收（字段已空初始化）
-    CHECK("T7c 半成品被回收，无泄漏",
+    CHECK("T7b 失败零痕迹（表头未分配，子块已自清）",
           f.c.object_count() == 0 && f.alloc.live == 0);
+  }
+
+  // T7d: 紧急 GC 重试成功——分配失败 → 紧急回收垃圾 → 重试成功
+  //（lmem.c callerr 路径；紧急收集不跑终结器）
+  {
+    Fixture f(/*limit=*/16200);
+    for (int i = 0; i < 50; i++) (void)f.c.new_table(8);  // 16000B 无根垃圾
+    std::size_t before = f.c.object_count();
+    auto* t = f.c.new_table(8);  // 触发紧急 GC 收垃圾后成功
+    CHECK("T7d 紧急 GC 重试：垃圾让位，分配成功",
+          before == 50 && t != nullptr && f.c.object_count() == 1);
   }
 
   // T8: 字符串回收 + 存活
@@ -371,6 +382,284 @@ int main() {
     } while (f.c.state() != gc::State::Pause && ++steps < 10000);
     CHECK("T17 弱表周期不变式无违例，强引用保活",
           f.c.in_allgc(payload) && f.c.object_count() == 3);
+  }
+
+  // ===== M1c：终结器队列（mock 回调）+ 复活 =====
+
+  // T18: 两阶段回收——带终结器垃圾：第 1 轮终结器跑、对象不死；第 2 轮才收
+  // 注意：回调捕获的局部量必须声明在 Fixture **之前**——~Collector 会跑
+  // 全部待终结器（free_all），回调若触发时局部量已析构即 use-after-scope。
+  {
+    int runs = 0;
+    Fixture f;
+    auto* t = f.c.new_table(1);
+    f.c.set_finalizer(t, [&](Collector&, GCObject*) { ++runs; });
+    // 不挂根 → 垃圾
+    f.c.full_gc();
+    CHECK("T18a 第 1 轮：终结器恰好跑一次，对象本周期不死",
+          runs == 1 && f.c.in_allgc(t));
+    f.c.full_gc();
+    CHECK("T18b 第 2 轮：无复活则回收，终结器不重跑",
+          runs == 1 && !f.c.in_allgc(t));
+  }
+
+  // T19: 复活——终结回调里 add_root，对象在"自己的"第 2 轮存活
+  {
+    int runs = 0;  // 必须先于 Fixture 声明（同 T18 的生命周期约束）
+    Fixture f;
+    auto* t = f.c.new_table(1);
+    f.c.set_finalizer(t, [&](Collector& c, GCObject* o) {
+      ++runs;
+      c.add_root(o);  // mock __gc 里把对象存进根（复活）
+    });
+    f.c.full_gc();  // 终结 + 复活
+    f.c.full_gc();  // 复活后的对象被根保活
+    CHECK("T19 复活：两轮后仍存活且只终结一次",
+          runs == 1 && f.c.in_allgc(t));
+  }
+
+  // T20: 可达对象不终结（留在 finobj 链）
+  {
+    int runs = 0;  // T20 的回调恰在 ~Collector（关闭全终结）时首跑，必须先声明
+    Fixture f;
+    auto* t = f.c.new_table(1);
+    f.c.set_finalizer(t, [&](Collector&, GCObject*) { ++runs; });
+    f.c.add_root(t);
+    f.c.full_gc();
+    CHECK("T20 可达对象不终结，仍在 finobj",
+          runs == 0 && f.c.is_alive(t) && f.c.finobj_count() == 1 &&
+              f.c.is_finalized(t));
+  }
+
+  // T21: 增量终结——CallFin 态每步只跑一个（CWUFIN）
+  {
+    int runs = 0;
+    Fixture f;
+    for (int i = 0; i < 3; i++) {
+      auto* t = f.c.new_table(1);
+      f.c.set_finalizer(t, [&](Collector&, GCObject*) { ++runs; });
+    }
+    f.c.run_until(gc::State::CallFin);  // 标记+清扫完成，停在终结阶段
+    CHECK("T21a 到达 CallFin 时 3 个待终结",
+          runs == 0 && f.c.pending_finalizers() == 3);
+    f.c.single_step();
+    CHECK("T21b 一步恰好一个", runs == 1 && f.c.pending_finalizers() == 2);
+    f.c.run_until(gc::State::Pause);
+    CHECK("T21c 跑完全部终结", runs == 3 && f.c.pending_finalizers() == 0);
+  }
+
+  // ===== M1c：分代 =====
+
+  // T22: 进分代——存量全老全黑
+  {
+    Fixture f;
+    auto* t = f.c.new_table(1);
+    f.c.add_root(t);
+    f.c.full_gc();
+    f.c.set_generational(true);
+    CHECK("T22 进分代：kind=GenMinor，存量 OLD+黑",
+          f.c.kind() == gc::Kind::GenMinor && f.c.age_of(t) == gc::G_OLD &&
+              f.c.obj_is_black(t));
+  }
+
+  // T23: 年龄迁移 NEW→SURVIVAL→OLD1→OLD；无根年轻对象 minor 即死
+  {
+    Fixture f;
+    f.c.stop(false);
+    f.c.set_generational(true);
+    auto* keep = f.c.new_table(1);
+    f.c.add_root(keep);
+    (void)f.c.new_table(1);  // 无根垃圾（NEW）
+    f.c.step();  // minor #1
+    CHECK("T23a minor#1：垃圾死、幸存者 SURVIVAL",
+          f.c.age_of(keep) == gc::G_SURVIVAL && f.c.object_count() == 1);
+    f.c.step();  // minor #2
+    CHECK("T23b minor#2：SURVIVAL→OLD1", f.c.age_of(keep) == gc::G_OLD1);
+    f.c.step();  // minor#3：markold 把 OLD1 推 OLD 并重扫
+    CHECK("T23c minor#3：OLD1→OLD 且仍存活",
+          f.c.age_of(keep) == gc::G_OLD && f.c.in_allgc(keep));
+  }
+
+  // T24: 跨代前向屏障——老黑表写年轻对象 → v 标 OLD0 并存活，计入变老字节。
+  // 基线要够大：GCmajorminor 太小时 addedold 会立刻触发 major 切换（C 语义）
+  {
+    Fixture f;
+    auto* base = f.c.new_table(32);  // ~1KB 基线
+    f.c.add_root(base);
+    f.c.stop(false);
+    auto* old = f.c.new_table(1);
+    f.c.add_root(old);
+    f.c.full_gc();
+    f.c.set_generational(true);  // old → OLD 黑
+    auto* young = f.c.new_table(0);  // NEW 白，无根
+    f.c.set_array(old, 0, gcv(young));  // 前向屏障
+    CHECK("T24a 屏障把 young 记为 OLD0",
+          f.c.age_of(young) == gc::G_OLD0 && f.c.in_allgc(young));
+    f.c.step();  // minor：OLD0→OLD1
+    CHECK("T24b minor 后 young 存活且进 OLD1（跨代引用保活）",
+          f.c.in_allgc(young) && f.c.age_of(young) == gc::G_OLD1);
+  }
+
+  // T25: 后向屏障 age 迁移——TOUCHED1→TOUCHED2→OLD，且键值经重访保活
+  {
+    Fixture f;
+    f.c.stop(false);
+    auto* t = f.c.new_table(0, 4);
+    f.c.add_root(t);
+    f.c.full_gc();
+    f.c.set_generational(true);  // t → OLD 黑
+    auto* k = f.c.new_table(0);  // 年轻键
+    auto* v = f.c.new_table(0);  // 年轻值
+    f.c.test_put(t, 0, gcv(k), gcv(v));  // 后向屏障：t→TOUCHED1 回灰
+    f.c.step();  // minor#1：原子重访 t 标 k,v；correctgraylists 推 TOUCHED2
+    CHECK("T25a minor#1：k/v 经重访保活，t 进 TOUCHED2",
+          f.c.in_allgc(k) && f.c.in_allgc(v) &&
+              f.c.age_of(t) == gc::G_TOUCHED2);
+    f.c.step();  // minor#2：genlink 把 TOUCHED2 转回 OLD
+    CHECK("T25b minor#2：t 回 OLD", f.c.age_of(t) == gc::G_OLD);
+  }
+
+  // T26: minor→major 切换（变老字节超 minormajor%）。
+  // 注意 C 的特例：基线 GCmajorminor 为 0 时 limit=0 → 永不转 major，
+  // 所以先立一个有存活集的基线。
+  {
+    Fixture f;
+    auto* base = f.c.new_table(8);  // 基线存活 ~320B
+    f.c.add_root(base);
+    f.c.full_gc();
+    f.c.stop(false);
+    f.c.set_generational(true);  // GCmajorminor = 存活字节
+    for (int i = 0; i < 10; i++) {
+      auto* t = f.c.new_table(1);
+      f.c.add_root(t);  // 全部存活 → 逐轮变老 → addedold 累积
+    }
+    bool saw_major = false;
+    for (int i = 0; i < 50 && !saw_major; i++) {
+      f.c.step();
+      if (f.c.kind() == gc::Kind::GenMajor) saw_major = true;
+    }
+    CHECK("T26 minor→major 切换（变老超阈值）", saw_major);
+  }
+
+  // T27: 分代模式 full_gc（fullgen）+ 出分代（minor2inc）往返
+  {
+    Fixture f;
+    auto* t = f.c.new_table(2);
+    f.c.add_root(t);
+    f.c.set_generational(true);
+    f.c.full_gc();  // fullgen：minor2inc + entergen
+    CHECK("T27a fullgen 后仍 GenMinor 且存活",
+          f.c.kind() == gc::Kind::GenMinor && f.c.in_allgc(t));
+    f.c.set_generational(false);
+    f.c.run_until(gc::State::Pause);
+    CHECK("T27b 出分代回增量，对象无恙",
+          f.c.kind() == gc::Kind::Inc && f.c.in_allgc(t));
+  }
+
+  // T28: 分代 + 终结器——finobj 链随 sweepgen 年龄流转，垃圾照终结
+  {
+    int runs = 0;  // keep 的回调在 ~Collector 时首跑，先于 Fixture 声明
+    Fixture f;
+    f.c.stop(false);
+    f.c.set_generational(true);
+    auto* doomed = f.c.new_table(1);
+    f.c.set_finalizer(doomed, [&](Collector&, GCObject*) { ++runs; });
+    auto* keep = f.c.new_table(1);
+    f.c.set_finalizer(keep, [&](Collector&, GCObject*) { ++runs; });
+    f.c.add_root(keep);
+    f.c.step();  // minor：doomed → tobefnz → finishgencycle 跑终结
+    CHECK("T28a minor 内完成终结（doomed），keep 不终结",
+          runs == 1 && f.c.is_alive(keep) && f.c.is_finalized(keep));
+    f.c.step();  // 下个 minor：doomed（已无终结器、无根）回收
+    CHECK("T28b 下个 minor 回收已终结的 doomed", !f.c.in_allgc(doomed));
+  }
+
+  // ===== M1c：ltests 风格内存校验器压测 =====
+  // 随机图变更 × 混合模式（增量步/full/分代切换/终结/复活），
+  // 每次分配全表校验 + osize 提示核对 + 0x5A 投毒。
+  {
+    int finruns = 0;
+    std::size_t live_after_close = 1;
+    {
+      RootTable rt;
+      Collector c{rt};  // rt 后声明先析构？否——c 先析构（逆序），rt 仍活着 ✓
+      memval::g_live = 0;
+      memval::g_all.next = nullptr;
+      c.set_allocator([](void* p, std::size_t o, std::size_t n) {
+        return memval::reallocate(p, o, n);
+      });
+      c.stop();
+      std::uint32_t seed = 42;
+      auto rnd = [&](int mod) {
+        seed = seed * 1103515245u + 12345u;
+        return static_cast<int>((seed >> 8) % static_cast<unsigned>(mod));
+      };
+      std::vector<GCObject*> pool;
+      auto prune = [&] {
+        // 注意用 is_alive：带终结器的对象挂在 finobj/tobefnz 链，仍活着
+        std::erase_if(pool, [&](GCObject* o) { return !c.is_alive(o); });
+      };
+      for (int round = 0; round < 240; round++) {
+        switch (rnd(12)) {
+          case 0:
+          case 1: {
+            auto* t = c.new_table(rnd(4), rnd(2) ? 4 : 0);
+            pool.push_back(t);
+            if (rnd(4) == 0) {
+              bool resurrect = rnd(3) == 0;
+              // resurrect 必须按值捕获：它是轮内局部量，回调可能晚数轮才跑
+              c.set_finalizer(t, [&, resurrect](Collector& col, GCObject* o) {
+                ++finruns;
+                if (resurrect) col.add_root(o);
+              });
+            }
+            if (rnd(3) == 0) c.add_root(t);
+            break;
+          }
+          case 2:
+          case 3: {
+            if (pool.size() > 1) {
+              auto* a = obj::gco2t(pool[rnd(pool.size())]);
+              GCObject* b = pool[rnd(pool.size())];
+              if (a->asize) c.set_array(a, rnd(a->asize), gcv(b));
+            }
+            break;
+          }
+          case 4:
+          case 5:
+            c.full_gc();
+            prune();
+            break;
+          case 6:
+            if (c.kind() == gc::Kind::Inc) c.single_step();
+            else c.step();
+            break;
+          case 7:
+            if (c.kind() == gc::Kind::GenMinor) {
+              c.set_generational(false);
+              c.run_until(gc::State::Pause);
+            }
+            break;
+          case 8:
+            if (c.kind() == gc::Kind::Inc) c.set_generational(true);
+            break;
+          case 9:
+            if (c.kind() == gc::Kind::Inc) c.run_until(gc::State::Pause);
+            break;
+          case 10:
+            pool.clear();  // 断根：下轮全成垃圾
+            break;
+          default:
+            break;
+        }
+        prune();  // 任何步/周期都可能回收：每轮结束剔除悬垂池项
+        c.check_invariant();
+      }
+      // 作用域末尾 ~Collector → free_all：终结器收尾 + 全表核对
+    }
+    live_after_close = memval::g_live;
+    CHECK("T30 ltests 校验器压测：零泄漏、零非法块、osize 提示全对",
+          live_after_close == 0 && finruns > 0 && memval::g_checks > 100);
   }
 
   std::print("== M1 GC: {}/{} ==\n", g_passed, g_total);

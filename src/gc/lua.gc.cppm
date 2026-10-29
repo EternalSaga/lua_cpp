@@ -6,6 +6,7 @@ module;
 #include <cstring>
 #include <functional>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 export module lua.gc;
@@ -69,13 +70,32 @@ inline bool isgray(const GCObject* o) {
 
 // ---------- 状态机（lgc.h GCS*） ----------
 enum class State : std::uint8_t {
-  Pause, Propagate, EnterAtomic, Atomic, SweepAllgc, SweepEnd
+  Pause, Propagate, EnterAtomic, Atomic,
+  SweepAllgc, SweepFinobj, SweepTobefnz, SweepEnd, CallFin  // lgc.h 全序
 };
 inline bool keepinvariant(State s) { return s <= State::Atomic; }
-inline bool issweepphase(State s) { return s >= State::SweepAllgc; }
+inline bool issweepphase(State s) {
+  return s >= State::SweepAllgc && s <= State::SweepEnd;
+}
 
-// singlestep 的返回值（lgc.c step2pause/atomicstep）
-enum StepResult : int { Normal = 0, Step2Pause, AtomicStep };
+// singlestep 的返回值（lgc.c step2pause/atomicstep/step2minor/CWUFIN）
+enum StepResult : int {
+  Normal = 0, Step2Pause, AtomicStep, Step2Minor, CWUFIN = 10
+};
+
+// 收集器种类（lgc.c KGC_*）
+enum class Kind : std::uint8_t { Inc, GenMinor, GenMajor };
+
+// 分代年龄（lgc.h G_*，marked 低 3 位）
+enum Age : std::uint8_t {
+  G_NEW = 0,     // 本周期创建
+  G_SURVIVAL = 1,  // 上一周期创建
+  G_OLD0 = 2,    // 本周期被前向屏障判老（仍可指年轻对象）
+  G_OLD1 = 3,    // 第一个完整老周期
+  G_OLD = 4,     // 真老（不再访问）
+  G_TOUCHED1 = 5,  // 本周期被后向屏障触碰
+  G_TOUCHED2 = 6,  // 上一周期触碰
+};
 
 // 分配器：nsize==0 表示释放；失败返回 nullptr（可注入失败，M1 退出标准）
 using ReallocFn =
@@ -92,9 +112,19 @@ class Collector {
 
   // ---------- 分配（lmem.c luaM_realloc_ + lgc.c luaC_newobj） ----------
   void* reallocate(void* ptr, std::size_t osize, std::size_t nsize) {
-    void* np = realloc_fn_ ? realloc_fn_(ptr, osize, nsize)
-                           : default_realloc(ptr, osize, nsize);
-    if (nsize > 0 && np == nullptr) raise_oom();  // 宪法 4：抛 Raise
+    auto do_alloc = [&] {
+      return realloc_fn_ ? realloc_fn_(ptr, osize, nsize)
+                         : default_realloc(ptr, osize, nsize);
+    };
+    void* np = do_alloc();
+    if (nsize > 0 && np == nullptr) {
+      // lmem.c 失败路径：紧急全量 GC（跳过终结器）后重试一次
+      if (!emergency_) {
+        full_gc(/*emergency=*/true);
+        np = do_alloc();
+      }
+      if (np == nullptr) raise_oom();  // 宪法 4：抛 Raise
+    }
     debt_ -= static_cast<std::int64_t>(nsize) -
              static_cast<std::int64_t>(osize);  // lmem.c:187
     return np;
@@ -111,36 +141,38 @@ class Collector {
   }
 
   obj::Table* new_table(std::uint32_t asize = 0, std::uint32_t nsize = 0) {
+    // 构造对 GC 原子化：先分配全部子块（可失败，失败自清），再分配表头
+    // 入链——入链后不再有任何可失败操作。若在"入链后再分配子块"的窗口里
+    // 触发紧急 GC，半成品会被收走而构造者仍持其指针写它（UAF，asan 实证）；
+    // C 靠 luaH_new 入链后不分配、子块在锚定后 resize 来规避，此处等价达成。
+    Value* a = nullptr;
+    obj::Node* nd = nullptr;
+    try {
+      if (asize) a = static_cast<Value*>(reallocate(nullptr, 0, asize * sizeof(Value)));
+      if (nsize)
+        nd = static_cast<obj::Node*>(
+            reallocate(nullptr, 0, nsize * sizeof(obj::Node)));
+    } catch (...) {
+      if (a) reallocate(a, asize * sizeof(Value), 0);
+      if (nd) reallocate(nd, nsize * sizeof(obj::Node), 0);
+      throw;  // Raise 原样上抛（宪法 4）
+    }
     auto* t = static_cast<obj::Table*>(
-        new_object(tt::VTABLE, sizeof(obj::Table)));
-    // 忠实 luaH_new（ltable.c）：入链后先全部空初始化，再做可抛分配——
-    // 构造中途抛 Raise 时对象可被 GC 安全遍历/回收（宪法 4 健全性前提）。
+        new_object(tt::VTABLE, sizeof(obj::Table)));  // 此后无失败点
     t->metatable = nullptr;
     t->gclist = nullptr;
-    t->array = nullptr;
-    t->asize = 0;
-    t->node = nullptr;
-    t->nsize = 0;
     t->mode = 0;
-    if (asize) {
-      auto* a = static_cast<Value*>(reallocate(nullptr, 0, asize * sizeof(Value)));
-      for (std::uint32_t i = 0; i < asize; i++) set_nil(&a[i]);
-      t->array = a;
-      t->asize = asize;
+    for (std::uint32_t i = 0; i < asize; i++) set_nil(&a[i]);
+    t->array = a;
+    t->asize = asize;
+    for (std::uint32_t i = 0; i < nsize; i++) {
+      set_nil(&nd[i].key);
+      set_empty(&nd[i].value);  // 空槽：value 为 empty
     }
-    if (nsize) {
-      auto* nd = static_cast<obj::Node*>(
-          reallocate(nullptr, 0, nsize * sizeof(obj::Node)));
-      for (std::uint32_t i = 0; i < nsize; i++) {
-        set_nil(&nd[i].key);
-        set_empty(&nd[i].value);  // 空槽：value 为 empty
-      }
-      t->node = nd;
-      t->nsize = nsize;
-    }
+    t->node = nd;
+    t->nsize = nsize;
     // 注意：分配路径**不**触发 GC 步进——C 的 luaC_newobj 同样不触发。
     // luaC_condGC 只在对象已锚定（入栈/入表）的安全点调用（M5 VM 负责）。
-    // 在锚定前步进会把刚分配、尚未挂根的不可达对象当垃圾收掉（asan 实证）。
     return t;
   }
 
@@ -205,7 +237,7 @@ class Collector {
   void add_root(GCObject* o) { extra_roots_.push_back(o); }
   void clear_extra_roots() { extra_roots_.clear(); }
 
-  // ---------- GC 驱动 ----------
+  // ---------- GC 驱动（lgc.c 状态机忠实移植） ----------
   void check_gc() {  // luaC_condGC
     if (stopped_) return;
     if (debt_ <= 0) step();
@@ -214,19 +246,25 @@ class Collector {
   bool stopped() const { return stopped_; }
   void set_pause(int percent) { gcpause_ = percent; }
   State state() const { return state_; }
+  Kind kind() const { return kind_; }
 
-  // 一步增量（incstep 的简化：做一份工作后按状态设 debt/pause）
+  // luaC_step：增量走 incstep，分代 minor 走 youngcollection
   void step() {
     if (stopped_) return;
-    int work = 200;  // 工作预算（STEPMUL 简化）
-    do {
-      work -= single_step();
-    } while (work > 0 && state_ != State::Pause);
-    if (state_ == State::Pause) set_pause_debt();
+    switch (kind_) {
+      case Kind::Inc:
+      case Kind::GenMajor:
+        inc_step();
+        break;
+      case Kind::GenMinor:
+        young_collection();
+        set_minor_debt();
+        break;
+    }
   }
 
-  // 状态机单步（lgc.c singlestep:1617，去掉分代/弱表分支）
-  int single_step() {
+  // 状态机单步（lgc.c singlestep:1617）；fast=true 时清扫一步扫完
+  int single_step(bool fast = false) {
     switch (state_) {
       case State::Pause:
         restart_collection();
@@ -240,34 +278,108 @@ class Collector {
         return propagate_one();
       case State::EnterAtomic:
         atomic();
-        entersweep();
-        return AtomicStep;
-      case State::Atomic:  // atomic() 已推进到 sweep
+        if (checkmajorminor()) return Step2Minor;
         entersweep();
         return AtomicStep;
       case State::SweepAllgc:
-        if (sweepgc_ == nullptr) sweepgc_ = &allgc_;
-        sweepgc_ = sweep_list(sweepgc_, GCSWEEPMAX);  // lgc.c sweepstep
-        if (sweepgc_ == nullptr) state_ = State::SweepEnd;
+        sweep_step(State::SweepFinobj, &finobj_, fast);
+        return GCSWEEPMAX;
+      case State::SweepFinobj:
+        sweep_step(State::SweepTobefnz, &tobefnz_, fast);
+        return GCSWEEPMAX;
+      case State::SweepTobefnz:
+        sweep_step(State::SweepEnd, nullptr, fast);
         return GCSWEEPMAX;
       case State::SweepEnd:
-        state_ = State::Pause;
+        // checkSizes（串表收缩，M2）
+        state_ = State::CallFin;
+        return GCSWEEPMAX;
+      case State::CallFin:  // 每步调一个终结器
+        if (tobefnz_ != nullptr && !emergency_) {
+          finalize_one();
+          return CWUFIN;
+        }
+        state_ = State::Pause;  // 终结器跑完，周期结束
         return Step2Pause;
     }
     return 1;
   }
 
-  // 完整一轮（luaC_fullgc）：标记到不动点 + 清除全部。
-  // M1a 简化：从 Pause 态调用（中途调用会过保留活集，测试保证调用点）。
-  void full_gc() {
-    restart_collection();
-    propagate_all();
-    atomic();
-    GCObject** p = &allgc_;
-    while (p != nullptr) p = sweep_list(p, INT64_MAX);
-    state_ = State::Pause;
-    set_pause_debt();
+  // luaC_runtilstate（fast 仅供测试/收尾，与 C 一致）
+  void run_until(State target, bool fast = true, int cap = 1000000) {
+    while (state_ != target) {
+      single_step(fast);
+      assert(--cap > 0 && "run_until diverged");
+    }
   }
+
+  // luaC_fullgc：按种类分派（fullinc / fullgen）
+  void full_gc(bool emergency = false) {
+    bool old = emergency_;
+    emergency_ = emergency;
+    switch (kind_) {
+      case Kind::Inc:
+        full_inc();
+        break;
+      case Kind::GenMajor:
+        kind_ = Kind::Inc;
+        full_inc();
+        kind_ = Kind::GenMajor;
+        break;
+      case Kind::GenMinor:
+        full_gen();
+        break;
+    }
+    emergency_ = old;
+  }
+
+  // luaC_changemode：进分代 = entergen（先跑完一轮增量原子再全员转老），
+  // 出分代 = minor2inc
+  void set_generational(bool on) {
+    if (kind_ == Kind::GenMajor) kind_ = Kind::Inc;  // 名实归一
+    if (on && kind_ != Kind::GenMinor) {
+      enter_gen();
+    } else if (!on && kind_ != Kind::Inc) {
+      minor2inc(Kind::Inc);
+    }
+  }
+
+  // ---------- 终结器（mock：桩掉"调 Lua __gc 闭包"，队列流转全真） ----------
+  using Finalizer = std::function<void(Collector&, GCObject*)>;
+  /// 等价 luaC_checkfinalizer（ltable.c 设 __gc 元表时触发）：
+  /// 对象从 allgc 移入 finobj 链并置 FINALIZEDBIT。
+  void set_finalizer(obj::Table* t, Finalizer fn) {
+    GCObject* o = obj2gco(t);
+    if (tofinalize(o) || closing_) return;  // 已有终结器 / 状态关闭中
+    finalizers_[o] = std::move(fn);
+    if (issweepphase(state_)) {
+      makewhite(o);  // "sweep" 掉它
+      if (sweepgc_ == &o->next)  // sweepgc 正指着它，不能移除
+        sweepgc_ = sweeptolive(&allgc_);
+    } else {
+      correctpointers(o);
+    }
+    GCObject** p = &allgc_;
+    while (*p != o) p = &(*p)->next;  // 出 allgc
+    *p = o->next;
+    o->next = finobj_;  // 入 finobj
+    finobj_ = o;
+    o->marked |= color::FINALIZED;
+  }
+  std::size_t pending_finalizers() const {
+    std::size_t n = 0;
+    for (GCObject* o = tobefnz_; o; o = o->next) n++;
+    return n;
+  }
+  std::size_t finobj_count() const {
+    std::size_t n = 0;
+    for (GCObject* o = finobj_; o; o = o->next) n++;
+    return n;
+  }
+
+  // ---------- 测试观测 ----------
+  Age age_of(GCObject* o) const { return static_cast<Age>(getage(o)); }
+  bool is_finalized(GCObject* o) const { return tofinalize(o); }
 
   // ---------- 测试/验证接口 ----------
   std::size_t object_count() const {
@@ -277,6 +389,16 @@ class Collector {
   }
   bool in_allgc(const GCObject* o) const {
     for (GCObject* p = allgc_; p; p = p->next)
+      if (p == o) return true;
+    return false;
+  }
+  /// 存活判定须扫三条链：对象可能挂在 finobj（带终结器）或 tobefnz（待终结）
+  bool is_alive(const GCObject* o) const {
+    for (GCObject* p = allgc_; p; p = p->next)
+      if (p == o) return true;
+    for (GCObject* p = finobj_; p; p = p->next)
+      if (p == o) return true;
+    for (GCObject* p = tobefnz_; p; p = p->next)
       if (p == o) return true;
     return false;
   }
@@ -332,6 +454,12 @@ class Collector {
     assert(!iswhite(o));
     o->marked |= color::BLACK;
   }
+  // age（lgc.h getage/setage/isold，marked 低 3 位）
+  static std::uint8_t getage(GCObject* o) { return o->marked & color::AGEBITS; }
+  static void setage(GCObject* o, std::uint8_t a) {
+    o->marked = (o->marked & ~color::AGEBITS) | a;
+  }
+  static bool isold(GCObject* o) { return getage(o) > G_SURVIVAL; }
 
   [[noreturn]] void raise_oom() {
     // 宪法 4：分配失败是非局部退出，抛唯一异常类型 Raise。
@@ -449,7 +577,7 @@ class Collector {
       mark_key(&t->node[i]);
       mark_value(&t->node[i].value);
     }
-    // genlink：分代增量，M1c
+    genlink(obj2gco(t));
   }
   int traverse_array(obj::Table* t) {  // traversearray:514，返回是否新标记
     int marked = 0;
@@ -476,7 +604,8 @@ class Collector {
       link_list(obj2gco(t), &grayagain_);  // 原子阶段重访
     else if (hasclears)
       link_list(obj2gco(t), &weak_);  // 稍后清值
-    // else: genlink（M1c）
+    else
+      genlink(obj2gco(t));
   }
   int traverse_ephemeron(obj::Table* t, bool inv) {  // traverseephemeron:541
     bool hasclears = false;  // 有白键 → 需清除
@@ -501,7 +630,8 @@ class Collector {
       link_list(obj2gco(t), &ephemeron_);  // 需再传播
     else if (hasclears)
       link_list(obj2gco(t), &allweak_);  // 可能需清白键
-    // else: genlink（M1c）
+    else
+      genlink(obj2gco(t));
     return marked;
   }
 
@@ -565,6 +695,7 @@ class Collector {
     gray_ = grayagain_ = weak_ = allweak_ = ephemeron_ = nullptr;
     sweepgc_ = nullptr;
     mark_roots();
+    mark_being_fnz();  // 上周期遗留在 tobefnz 的对象必须保活（lgc.c:446）
   }
 
   // ---- 原子阶段（lgc.c atomic:1543；finalizer 段 M1d 补） ----
@@ -582,8 +713,10 @@ class Collector {
     clear_by_values(allweak_, nullptr);
     GCObject* origweak = weak_;
     GCObject* origall = allweak_;
-    // （separatetobefnz/markbeingfnz/复活传播：finalizer，M1d）
-    converge_ephemerons();  // 复活再收敛（无 finalizer 时是空转，保真）
+    separate_to_befnz(false);  // 不可达的带终结对象 → tobefnz（本周期不死）
+    mark_being_fnz();          // 标记它们（将被终结）
+    propagate_all();           // 传播"复活"
+    converge_ephemerons();     // 复活再收敛
     clear_by_keys(ephemeron_);  // 从弱表移除已死键
     clear_by_keys(allweak_);
     clear_by_values(weak_, origweak);  // 清复活弱表的值
@@ -592,7 +725,13 @@ class Collector {
     currentwhite_ = otherwhite();  // 翻白：未标记者变死
     assert(gray_ == nullptr);
   }
-  void entersweep() { state_ = State::SweepAllgc; }
+  // entersweep（lgc.c:1504）：游标先推进到首个活对象，
+  // 避免清扫期新建的对象被跳过
+  void entersweep() {
+    state_ = State::SweepAllgc;
+    assert(sweepgc_ == nullptr);
+    sweepgc_ = sweeptolive(&allgc_);
+  }
 
   // ---- 清除（lgc.c sweeplist:892 / freeobj:836） ----
   GCObject** sweep_list(GCObject** p, std::int64_t count) {
@@ -612,6 +751,7 @@ class Collector {
     return *p == nullptr ? nullptr : p;
   }
   void free_object(GCObject* o) {
+    finalizers_.erase(o);  // 终结回调不随对象陪葬（RAII map）
     switch (o->tt) {
       case tt::VTABLE: {
         auto* t = obj::gco2t(o);
@@ -630,14 +770,23 @@ class Collector {
     reallocate(o, sizeof(obj::Table), 0);  // 表头尺寸上界
   }
 
-  void free_all() {  // luaC_freeallobjects：全释放（lua_close 路径）
-    GCObject* o = allgc_;
-    while (o) {
-      GCObject* next = o->next;
-      free_object(o);
-      o = next;
+  // luaC_freeallobjects（lgc.c:1524）：关闭路径——先跑完全部终结器再释放
+  void free_all() {
+    closing_ = true;               // GCSTPCLS：此后不再接受新终结器
+    if (kind_ != Kind::Inc) minor2inc(Kind::Inc);
+    separate_to_befnz(true);       // 全部带终结对象迁往 tobefnz
+    assert(finobj_ == nullptr);
+    call_all_pending_finalizers();  // mock 回调；复活对象回 allgc 一并释放
+    assert(finobj_ == nullptr);
+    for (GCObject** list : {&allgc_, &finobj_, &tobefnz_}) {
+      GCObject* o = *list;
+      while (o) {
+        GCObject* next = o->next;
+        free_object(o);
+        o = next;
+      }
+      *list = nullptr;
     }
-    allgc_ = nullptr;
   }
 
   // ---- debt（lstate.c luaE_setdebt / lgc.c setpause） ----
@@ -653,20 +802,361 @@ class Collector {
     if (d < 0) d = 0;
     set_debt(d);
   }
+  // setminordebt（lgc.c:1509）：下次 minor 收集在"老字节增长 genminormul%"
+  // 后触发（线性近似，luaO_applyparam 非线性编码留待参数调优里程碑）
+  void set_minor_debt() {
+    set_debt(GCmajorminor_ * genminormul_ / 100);
+  }
 
-  // ---- 屏障实现 ----
+  // incstep（lgc.c:1710）：做够工作单元为止
+  void inc_step() {
+    std::int64_t work2do =
+        static_cast<std::int64_t>(stepmul_) / 100 * (stepsize_ / 8);
+    bool fast = (work2do == 0);  // 特例：快进做完整收集
+    int r;
+    do {
+      r = single_step(fast);
+      if (r == Step2Minor) return;  // 转回 minor，收束
+      if (r == Step2Pause || (r == AtomicStep && !fast)) break;
+      work2do -= r;
+    } while (fast || work2do > 0);
+    if (state_ == State::Pause) set_pause_debt();
+    else set_debt(stepsize_);
+  }
+
+  // sweepstep（lgc.c:1588）：当前列表扫完才推进到下一状态
+  void sweep_step(State next, GCObject** nextlist, bool fast) {
+    if (sweepgc_ != nullptr)
+      sweepgc_ = sweep_list(sweepgc_, fast ? INT64_MAX : GCSWEEPMAX);
+    else {
+      state_ = next;
+      sweepgc_ = nextlist;
+    }
+  }
+
+  // sweeptolive（lgc.c:915）：把游标推进到下一个活对象（或表尾）
+  GCObject** sweeptolive(GCObject** p) {
+    GCObject** old = p;
+    do {
+      p = sweep_list(p, 1);
+    } while (p == old);
+    return p;
+  }
+
+  // fullinc（lgc.c:1770）
+  void full_inc() {
+    if (keepinvariant(state_)) entersweep();  // 把黑全刷回白
+    run_until(State::Pause);                  // 完成进行中的 sweep
+    run_until(State::CallFin);                // 跑到终结器阶段
+    run_until(State::Pause);                  // 跑完终结器
+    set_pause_debt();
+  }
+
+  // ---------- 分代：minor 收集（lgc.c youngcollection:1330） ----------
+  void young_collection() {
+    std::int64_t addedold1 = 0;
+    std::int64_t saved = marked_;  // atomic 会污染 marked_，保护之
+    assert(state_ == State::Propagate);
+    if (firstold1_ != nullptr) {  // 常规 OLD1 对象？
+      mark_old(firstold1_, reallyold_);  // 它们现在真老了
+      firstold1_ = nullptr;
+    }
+    mark_old(finobj_, finobjrold_);
+    mark_old(tobefnz_, nullptr);
+    atomic();  // 全根重标（会丢 marked_ 语义，下面恢复）
+    // 扫育儿室并拿到 survival 段尾指针
+    state_ = State::SweepAllgc;
+    GCObject** psurvival =
+        sweep_gen(&allgc_, survival_, &firstold1_, &addedold1);
+    sweep_gen(psurvival, old1_, &firstold1_, &addedold1);  // 扫 survival 段
+    reallyold_ = old1_;
+    old1_ = *psurvival;   // survival 的幸存者变 OLD1
+    survival_ = allgc_;   // 所有 NEW 变 survival
+    GCObject* dummy = nullptr;  // finobj 链不做 firstold1 优化
+    psurvival = sweep_gen(&finobj_, finobjsur_, &dummy, &addedold1);
+    sweep_gen(psurvival, finobjold1_, &dummy, &addedold1);
+    finobjrold_ = finobjold1_;
+    finobjold1_ = *psurvival;
+    finobjsur_ = finobj_;
+    sweep_gen(&tobefnz_, nullptr, &dummy, &addedold1);
+    marked_ = saved + addedold1;  // 累计"变老字节"
+    if (checkminormajor()) {      // 变老太多 → 转 major（增量）模式
+      minor2inc(Kind::GenMajor);
+      marked_ = 0;  // 首个 major 周期不设暂停（setpause 语义）
+    } else {
+      finishgencycle();
+    }
+  }
+
+  // sweepgen（lgc.c:1253）：minor 清扫——死物释放，活物推进年龄
+  GCObject** sweep_gen(GCObject** p, GCObject* limit, GCObject** pfirstold1,
+                       std::int64_t* paddedold) {
+    static const std::uint8_t nextage[] = {
+        G_SURVIVAL,  // from G_NEW（下面单独处理）
+        G_OLD1,      // from G_SURVIVAL
+        G_OLD1,      // from G_OLD0
+        G_OLD,       // from G_OLD1
+        G_OLD,       // from G_OLD（不变）
+        G_TOUCHED1,  // from G_TOUCHED1（不变，correctgraylist 处理）
+        G_TOUCHED2,  // from G_TOUCHED2（同上）
+    };
+    std::int64_t addedold = 0;
+    std::uint8_t w = white();
+    GCObject* curr;
+    while ((curr = *p) != limit) {
+      if (iswhite(curr)) {  // 死（minor 非增量，白即死）
+        assert(!isold(curr));
+        *p = curr->next;
+        free_object(curr);
+      } else {
+        std::uint8_t a = getage(curr);
+        if (a == G_NEW) {  // 新对象回白，年龄进 survival
+          curr->marked = (curr->marked & ~(color::MASKCOLORS | color::AGEBITS)) |
+                         w | G_SURVIVAL;
+        } else {  // 其余变老，保持颜色
+          assert(a != G_OLD1);  // 已在 markold 推进
+          setage(curr, nextage[a]);
+          if (getage(curr) == G_OLD1) {
+            addedold += objsize(curr);
+            if (*pfirstold1 == nullptr) *pfirstold1 = curr;
+          }
+        }
+        p = &curr->next;
+      }
+    }
+    *paddedold += addedold;
+    return p;
+  }
+
+  // markold（lgc.c:1281）：minor 收集开始时，OLD1 黑对象要重扫一轮
+  void mark_old(GCObject* from, GCObject* to) {
+    for (GCObject* p = from; p != to; p = p->next) {
+      if (getage(p) == G_OLD1) {
+        assert(!iswhite(p));
+        setage(p, G_OLD);  // 现在它们真老了
+        if (isblack(p)) really_mark(p);  // 重进灰名单
+      }
+    }
+  }
+
+  // correctgraylist（lgc.c:1224）：minor 收集后修灰名单
+  GCObject** correct_graylist(GCObject** p) {
+    GCObject* curr;
+    while ((curr = *p) != nullptr) {
+      GCObject** next = &obj::gco2t(curr)->gclist;
+      if (iswhite(curr)) {  // 清扫期变白 → 出链
+        *p = *next;
+        continue;
+      }
+      if (getage(curr) == G_TOUCHED1) {  // 本周期被触碰？
+        assert(isgray(curr));
+        nw2black(curr);           // 涂黑，供下个周期屏障
+        setage(curr, G_TOUCHED2);
+        p = next;  // 留在链上
+        continue;
+      }
+      assert(isold(curr));  // 年轻对象此时必白
+      if (getage(curr) == G_TOUCHED2) setage(curr, G_OLD);
+      nw2black(curr);  // 出链并涂黑
+      *p = *next;
+    }
+    return p;
+  }
+  // correctgraylists（lgc.c:1260）：全部灰链并入 grayagain 后修正
+  void correct_graylists() {
+    GCObject** list = correct_graylist(&grayagain_);
+    *list = weak_;
+    weak_ = nullptr;
+    list = correct_graylist(list);
+    *list = allweak_;
+    allweak_ = nullptr;
+    list = correct_graylist(list);
+    *list = ephemeron_;
+    ephemeron_ = nullptr;
+    correct_graylist(list);
+  }
+
+  // finishgencycle（lgc.c:1300）
+  void finishgencycle() {
+    correct_graylists();
+    state_ = State::Propagate;  // 跳过 restart，minor 常驻 Propagate
+    if (tobefnz_ != nullptr && !emergency_)
+      call_all_pending_finalizers();  // minor 模式一次跑完终结器
+  }
+
+  // checkminormajor（lgc.c:1399）：变老字节超 majormajor% 存活集 → 转 major
+  bool checkminormajor() {
+    std::int64_t limit = GCmajorminor_ * minormajor_ / 100;
+    if (limit == 0) return false;  // 特例：0 表示永不做 major
+    return marked_ >= limit;
+  }
+
+  // checkmajorminor（lgc.c:1470）：major 原子后能否回 minor
+  bool checkmajorminor() {
+    if (kind_ == Kind::GenMajor) {
+      std::int64_t numbytes = gettotalbytes();
+      std::int64_t addedbytes = numbytes - GCmajorminor_;
+      std::int64_t limit = addedbytes * majorminor_ / 100;
+      std::int64_t tobecollected = numbytes - marked_;
+      if (tobecollected > limit) {
+        atomic2_gen();  // 回分代模式
+        set_minor_debt();
+        return true;  // 退出增量收集
+      }
+    }
+    GCmajorminor_ = marked_;  // 记下本轮存活字节，备下轮比较
+    return false;
+  }
+
+  // sweep2old（lgc.c:1132）：进分代时全刷成老
+  void sweep2old(GCObject** p) {
+    while (GCObject* curr = *p) {
+      if (iswhite(curr)) {
+        *p = curr->next;
+        free_object(curr);
+      } else {
+        setage(curr, G_OLD);
+        nw2black(curr);  // 无串/线程/开upval，全黑
+        p = &curr->next;
+      }
+    }
+  }
+
+  // atomic2gen（lgc.c:1389）：增量原子周期后切入分代布局
+  void atomic2_gen() {
+    gray_ = grayagain_ = weak_ = allweak_ = ephemeron_ = nullptr;
+    state_ = State::SweepAllgc;
+    sweep2old(&allgc_);
+    reallyold_ = old1_ = survival_ = allgc_;  // 活物全老
+    firstold1_ = nullptr;
+    sweep2old(&finobj_);
+    finobjrold_ = finobjold1_ = finobjsur_ = finobj_;
+    sweep2old(&tobefnz_);
+    kind_ = Kind::GenMinor;
+    GCmajorminor_ = marked_;  // 老字节基线
+    marked_ = 0;              // 改计"新增老字节"
+    finishgencycle();
+  }
+
+  // entergen（lgc.c:1425）
+  void enter_gen() {
+    run_until(State::Pause);      // 收尾进行中的周期
+    run_until(State::Propagate);  // 起新周期
+    atomic();                     // 全标一轮，保证标记正确+弱表已清
+    atomic2_gen();
+    set_minor_debt();
+  }
+
+  // minor2inc（lgc.c:1307）：退回增量模式（进"扫全部"态清一清黑）
+  void minor2inc(Kind k) {
+    GCmajorminor_ = marked_;
+    kind_ = k;
+    reallyold_ = old1_ = survival_ = nullptr;
+    finobjrold_ = finobjold1_ = finobjsur_ = nullptr;
+    entersweep();
+    set_debt(stepsize_);
+  }
+
+  // fullgen（lgc.c:1457）：分代模式下的 full_gc
+  void full_gen() {
+    minor2inc(Kind::Inc);
+    enter_gen();
+  }
+
+  // ---------- 终结器队列（lgc.c 流转全真，仅 GCTM 的脚本调用桩化） ----------
+  static GCObject** findlast(GCObject** p) {
+    while (*p != nullptr) p = &(*p)->next;
+    return p;
+  }
+  static bool tofinalize(GCObject* o) { return o->marked & color::FINALIZED; }
+
+  // udata2finalize + GCTM 的 mock 版：回链 allgc、清 FINALIZEDBIT、调回调
+  void finalize_one() {
+    GCObject* o = tobefnz_;
+    assert(tobefnz_ != nullptr && tofinalize(o));
+    tobefnz_ = o->next;             // 出 tobefnz
+    o->next = allgc_;               // 回 allgc
+    allgc_ = o;
+    o->marked &= ~color::FINALIZED;  // 恢复"正常"
+    if (issweepphase(state_))
+      makewhite(o);  // "扫掉"它（本周期不再管）
+    else if (getage(o) == G_OLD1)
+      firstold1_ = o;  // 它是链上首个 OLD1
+    auto it = finalizers_.find(o);
+    if (it != finalizers_.end()) {  // mock：native 回调代替 __gc 闭包
+      Finalizer fn = std::move(it->second);
+      finalizers_.erase(it);
+      fn(*this, o);  // 回调可 add_root 复活 o
+    }
+  }
+  void call_all_pending_finalizers() {
+    while (tobefnz_ != nullptr) finalize_one();
+  }
+
+  // separatetobefnz（lgc.c:1010）：finobj 中不可达者迁往 tobefnz
+  void separate_to_befnz(bool all) {
+    GCObject** p = &finobj_;
+    GCObject** lastnext = findlast(&tobefnz_);
+    GCObject* curr;
+    while ((curr = *p) != finobjold1_) {  // finobjold1 后不可能白
+      assert(tofinalize(curr));
+      if (!(iswhite(curr) || all)) {
+        p = &curr->next;  // 可达，跳过
+      } else {
+        if (curr == finobjsur_) finobjsur_ = curr->next;
+        *p = curr->next;              // 出 finobj
+        curr->next = *lastnext;       // 接 tobefnz 尾
+        *lastnext = curr;
+        lastnext = &curr->next;
+      }
+    }
+  }
+  // markbeingfnz（lgc.c:388）：待终结对象本周期不死
+  void mark_being_fnz() {
+    for (GCObject* o = tobefnz_; o != nullptr; o = o->next) mark_object(o);
+  }
+  // checkpointer/correctpointers（lgc.c:1039/1052）
+  void checkpointer(GCObject** p, GCObject* o) {
+    if (o == *p) *p = o->next;
+  }
+  void correctpointers(GCObject* o) {
+    checkpointer(&survival_, o);
+    checkpointer(&old1_, o);
+    checkpointer(&reallyold_, o);
+    checkpointer(&firstold1_, o);
+  }
+
+  // ---- 屏障实现（lgc.c luaC_barrier_:246 / luaC_barrierback_:268） ----
   void barrier_forward(GCObject* o, GCObject* v) {
     if (keepinvariant(state_)) {
       really_mark(v);  // 恢复不变式
+      if (isold(o)) {
+        assert(!isold(v));  // 白对象不可能已是老的
+        setage(v, G_OLD0);  // 跨代前向屏障：v 记 OLD0（不能直接 OLD，
+      }                     // 它可能还指着年轻对象）
     } else if (issweepphase(state_)) {
-      makewhite(o);  // 清除期：把 o 着白避免重复屏障
+      if (kind_ != Kind::GenMinor)
+        makewhite(o);  // 增量清除期：着白避免重复屏障
+                       // （分代 minor 的 sweep 不区分白与死，不能做）
     }
   }
   void barrier_back_(GCObject* o) {
-    // 退回灰：链入 grayagain，原子阶段重访
-    obj::gco2t(o)->gclist = grayagain_;
-    grayagain_ = o;
-    set2gray(o);
+    assert(isblack(o));
+    if (getage(o) == G_TOUCHED2)  // 已在灰名单上？
+      set2gray(o);                // 退回灰以变 touched1
+    else                          // 链入 grayagain 并涂灰
+      link_list(o, &grayagain_);
+    if (isold(o)) setage(o, G_TOUCHED1);  // 本周期被触碰
+  }
+
+  // genlink（lgc.c:470）：TOUCHED1 回 grayagain 等 correctgraylist；
+  // TOUCHED2 不需回链，但必须转回 OLD。增量模式下恒空操作。
+  void genlink(GCObject* o) {
+    assert(isblack(o));
+    if (getage(o) == G_TOUCHED1)
+      link_list(o, &grayagain_);
+    else if (getage(o) == G_TOUCHED2)
+      setage(o, G_OLD);
   }
 
   void fail_inv(const GCObject*) const {
@@ -686,21 +1176,41 @@ class Collector {
   GCObject* weak_ = nullptr;      // 弱值表（atomic 清值）
   GCObject* allweak_ = nullptr;   // 全弱表（清键清值）
   GCObject* ephemeron_ = nullptr; // 弱键表（收敛）
+  // 终结与分代链（lgc.c 注释 28-46 的全套）
+  GCObject* finobj_ = nullptr;     // 带终结器对象
+  GCObject* tobefnz_ = nullptr;    // 待终结
+  GCObject* finobjsur_ = nullptr;  // finobj 的 survival 段
+  GCObject* finobjold1_ = nullptr;
+  GCObject* finobjrold_ = nullptr;
+  GCObject* survival_ = nullptr;   // allgc 的 survival 段头
+  GCObject* old1_ = nullptr;
+  GCObject* reallyold_ = nullptr;
+  GCObject* firstold1_ = nullptr;  // allgc 中首个 OLD1（markold 优化）
   GCObject** sweepgc_ = nullptr;  // 增量 sweep 游标（lgc.c sweepgc）
   // 记账（lstate.h）
   std::int64_t totalbytes_ = 4096;
   std::int64_t debt_ = 0;
   std::int64_t marked_ = 0;
-  int gcpause_ = 250;  // LUAI_GCPAUSE
+  std::int64_t GCmajorminor_ = 0;  // 上轮 major 存活字节（分代基线）
+  int gcpause_ = 250;      // LUAI_GCPAUSE
+  int stepmul_ = 200;      // LUAI_GCMUL
+  int stepsize_ = 200 * 64;  // LUAI_GCSTEPSIZE（按 Table 尺寸近似）
+  int minormajor_ = 70;    // LUAI_MINORMAJOR
+  int majorminor_ = 50;    // LUAI_MAJORMINOR
+  int genminormul_ = 20;   // LUAI_GENMINORMUL
   // 状态
   std::uint8_t currentwhite_ = color::WHITE0;
   State state_ = State::Pause;
+  Kind kind_ = Kind::Inc;
   bool stopped_ = false;
+  bool emergency_ = false;  // gcemergency：跳过终结器与收缩
+  bool closing_ = false;    // GCSTPCLS
   std::size_t converge_rounds_ = 0;  // 测试计量：ephemeron 收敛轮数
   // 根
   Value registry_{};
   std::vector<Value> main_stack_;
   std::vector<GCObject*> extra_roots_;
+  std::unordered_map<GCObject*, Finalizer> finalizers_;  // mock __gc 回调
 };
 
 }  // namespace lua::gc

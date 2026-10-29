@@ -92,7 +92,7 @@ lua.cli    解释器主程序
 | # | 内容 | 退出标准 | 预估 |
 |---|---|---|---|
 | **M0** | 骨架：工具链验证、模块骨架、宪法/ADR 落地 | `./build.sh` 绿 + 冒烟（modules/coroutine/expected/ranges/concepts 全过） | 本次 ✅ |
-| **M1** | 对象模型 + 分配器 + **GC 照抄**（增量+分代+ephemeron）+ 根句柄架构 | GC 单测：step/pause/原子阶段/弱表收敛；分配失败注入（ltests 移植） | 3 周 |
+| **M1** | 对象模型 + 分配器 + **GC 照抄**（增量+分代+ephemeron）+ 根句柄架构 | GC 单测：step/pause/原子阶段/弱表收敛；分配失败注入（ltests 移植） | 3 周 ✅ |
 | **M2** | TString（内部化/短串/长串）+ UTable（0-based 混合哈希，rehash 边界规则重推） | 差分 fuzz：同语义 1-based 脚本 vs 0-based 脚本结果一致 | 2 周 |
 | **M3** | 词法 + 语法 → AST（RAII 展示区，`std::expected` 报错） | 官方全部语法用例 parse 通过 | 2 周 |
 | **M4** | codegen + 字节码格式 + loader/dumper | `luacpp -l` 输出可读；自举编译 M6 所需脚本 | 2 周 |
@@ -117,7 +117,7 @@ lua.cli    解释器主程序
 > 等价物）、挂起期 GC 根保活——全部实证。
 > **结论：可以开工 M1（GC 照抄）。**
 
-> **M1 进度：M1a ✅ + M1b ✅（gc_tests 29/29，asan/ubsan 干净）。**
+> **M1 进度：M1a ✅ + M1b ✅ + M1c ✅（gc_tests 50/50，asan 干净）——M1 金身大成。**
 > M1a 三色增量核心：对象模型（`lua.obj`，tt 位布局忠实 `lobject.h`）、
 > 分配记账 + debt、restart/propagate/atomic/sweep 状态机、前向+后向屏障
 > （含无屏障 bug 复现对照组）、三色不变式校验模式、OOM→Raise 构造函数后门
@@ -125,11 +125,26 @@ lua.cli    解释器主程序
 > M1b 弱表/ephemeron：`traverseweakvalue`/`traverseephemeron`（hasww/hasclears
 > 分流 + 交替方向）、`convergeephemerons` 定点循环（T14b 计数器证明被真实需要）、
 > `clearbykeys`/`clearbyvalues`、死键留槽不断链、"串是值永不清除"语义。
-> **asan 战果 ×1**：分配路径自动步进 GC 会在"新对象未挂根"窗口把它收掉
+> M1c 分代 + 终结队列（按用户妥协方案闭环，仅"调 Lua `__gc` 闭包"桩为 mock
+> native callback）：7 个 age 迁移（NEW/SURVIVAL/OLD0/OLD1/OLD/TOUCHED1/TOUCHED2）
+> 与跨代写屏障（前向→OLD0、后向→TOUCHED1）、`youngcollection`/`sweepgen`/
+> `markold`/`correctgraylist`/`genlink`、`atomic2gen`/`minor2inc`/`entergen`/
+> `fullgen`、`checkminormajor`/`checkmajorminor` 双向切换、finobj/tobefnz 链
+> （`separatetobefnz`/`markbeingfnz`/`finalize_one`）、两阶段清理（不可达扫描→
+> 转移复活→下轮扫荡）、复活对象 age 约束、`free_all` 关闭路径跑完全部终结器、
+> OOM 紧急 GC 重试（`reallocate` 失败→紧急全量→重试一次）、ltests 风格内存
+> 校验器（`tests/unit/mem_validator.h`：全局块链表全表校验 + 0x5A 投毒 +
+> realloc 全有或全无 + osize 提示核对）压测 240 轮混合模式零泄漏。
+> **asan 战果 ×3**：① 分配路径自动步进 GC 会在"新对象未挂根"窗口把它收掉
 > （main.cpp 演示实测 UAF）——修正为 C 的契约：`luaC_newobj` 不触发步进，
-> `condGC` 只在锚定点调用。此契约进 M5 VM 设计要点。
-> **M1 剩余**：分代（age 位 + minor/major）、finalizer 链（finobj/tobefnz）、
-> OOM 紧急 GC 重试、`luaO_codeparam` 非线性参数、ltests 完整移植。
+> `condGC` 只在锚定点调用。此契约进 M5 VM 设计要点。② 紧急 GC 重试若发生在
+> "表头已入链、子块再分配"的窗口，会收走构造者仍持有的半成品（UAF）——修正为
+> 构造对 GC 原子化：子块先分配（失败自清）、表头最后分配入链、入链后无可失败
+> 操作（C 靠 luaH_new 入链后不分配等价达成）。③ 测试回调捕获的局部量必须比
+> Collector 活得久（`~Collector → free_all` 会跑完全部待终结器）——T18–T21/T28
+> 把 `runs` 声明到 `Fixture` 之前。
+> **M1 剩余（非阻塞，留待后续里程碑）**：`luaO_codeparam` 非线性 GC 参数（现用
+> 线性近似，已注释）、ltests 完整移植（SIGALRM 注入等，M8 随官方测试套件）。
 
 ## 5. 测试策略
 

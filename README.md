@@ -20,6 +20,8 @@ GC 逐行照抄 `lgc.c`，FFI 重设计为类型化 extern，JIT 接缝第一天
 
 ## 状态
 
-M1a（三色增量 GC 核心）✅ — `gc_tests` 19/19，asan/ubsan 干净。
+M1（GC 照抄：三色增量 + 弱表/ephemeron + 分代 + 终结队列）✅ — `gc_tests` 50/50，
+asan 干净，ltests 风格内存校验器压测零泄漏。
 M5 spike ✅ — 宪法 3/4/5 共存，12/12。
-参考实现在 `../lua-5.5.1`。M1 剩余：分代 / 弱表·ephemeron / finalizer（见 PLAN §4）。
+下一步：M2（TString 内部化 + 0-based UTable rehash 规则重推 + 差分 fuzz）。
+参考实现在 `../lua-5.5.1`。
