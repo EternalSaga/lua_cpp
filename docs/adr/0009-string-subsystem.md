@@ -10,9 +10,9 @@ C str 算法"的传闻需要对着源码纠偏：
 1. **Lua 自研 C**：`luaS_hash`（逐字节滚动 hash，per-state 随机 seed）、
    interning 串表 + STRCACHE、递归回溯模式匹配器（`match`/`max_expand`/
    `min_expand`，lstrlib.c 约 700 行）、`string.format` 自研格式化器
-   （5.4 起弃用 libc printf 控制流）、`tostringbuffFloat`（`%.7g` →
+   （5.4 起弃用 libc printf 控制流）、`tostringbuffFloat`（`%.15g` →
    `strtod` 读回 → 不等则 `%.17g`）。
-2. **libc 直通**：`snprintf("%.7g"/"%.17g"/"%d")`、`strtod`、
+2. **libc 直通**：`snprintf("%.15g"/"%.17g"/"%d")`、`strtod`、
    **locale 小数点**（`lua_getlocaledecpoint`）——真正的非确定性来源。
 3. **平凡字节操作**：upper/lower（ASCII 表，本就 locale 无关）、reverse、
    byte/char、sub。
@@ -49,7 +49,7 @@ seed 由 `lua_newstate` 调用方传入（lstate.c:359）——差分 harness �
 | interning 串表 | 表结构可换，**canonicalization 必须保留** | `==` 短串指针相等快路径是 JIT（M9）编译字符串比较的前提 |
 | upper/lower | **换** SIMD ASCII（simdutf 或手写） | 参考本就 locale 无关逐字节 `A-Z↔a-z`；字节精确可证。禁用 `std::toupper`（locale 依赖 + 负 char UB） |
 | 模式匹配器 | **照抄**，substrate 现代化（`string_view` 主语、RAII 缓冲、边界 `expected`） | 生态无等价物：`std::regex` 是 ECMAScript 语义（无 `%f`、捕获模型不同），RE2 无回溯⇒捕获语义不同。匹配器**就是规格** |
-| 浮点输出 | **算法是规格，引擎可换**：保留 5.5 的 `%.7g`→读回→`%.17g` 算法；引擎换 dragon4 定精度正确舍入 + fast_float 读回 | glibc `snprintf` 正确舍入（参考就跑在它上面），dragon4 对齐其舍入与 tie half-even 即位相同；附带摆脱 libc/locale，且可内联（JIT 友好度反超 snprintf）。**Ryu/dragonbox shortest 不等价**：`1/3` shortest=`0.3333333333333333`（16 位），Lua=`0.33333333333333331`（17 位） |
+| 浮点输出 | **算法是规格，引擎可换**：保留 5.5 的 `%.15g`→读回→`%.17g` 算法；引擎换 dragon4 定精度正确舍入 + fast_float 读回 | glibc `snprintf` 正确舍入（参考就跑在它上面），dragon4 对齐其舍入与 tie half-even 即位相同；附带摆脱 libc/locale，且可内联（JIT 友好度反超 snprintf）。**Ryu/dragonbox shortest 不等价**：`1/3` shortest=`0.3333333333333333`（16 位），Lua=`0.33333333333333331`（17 位） |
 | 浮点输入 | fast_float（正确舍入，普通十进制与 `strtod` 位相同）+ hex/inf/nan 回退 | 等价可证；**locale 钉死 C**（见 DIALECT.md §2） |
 | utf8lib | simdutf 内核 + Lua 错误语义薄封装 | 报错字节位置、surrogate/overlong 拒绝、`offset` 反向搜索是规格 |
 | concat | 照抄（总长单分配 + memcpy 已最优） | 无更优解 |

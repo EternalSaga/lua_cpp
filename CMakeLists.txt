@@ -20,6 +20,7 @@ target_sources(lua_core PUBLIC FILE_SET CXX_MODULES FILES
   src/core/lua.core.cppm
   src/err/lua.err.cppm
   src/obj/lua.obj.cppm
+  src/num/lua.num.cppm
   src/gc/lua.gc.cppm
 )
 
@@ -35,7 +36,13 @@ add_executable(gc_tests tests/unit/gc_test.cpp)
 target_link_libraries(gc_tests PRIVATE lua_core)
 add_executable(str_tests tests/unit/str_test.cpp)
 target_link_libraries(str_tests PRIVATE lua_core)
+add_executable(num_tests tests/unit/num_test.cpp)
+target_link_libraries(num_tests PRIVATE lua_core)
 
 # 差分 harness 本侧驱动（tools/reftable/difftest.py 调用）
 add_executable(ourdriver tools/reftable/ourdriver.cpp)
 target_link_libraries(ourdriver PRIVATE lua_core)
+
+# 浮点 I/O 差分本侧驱动（tools/reftable/floatdiff.py 调用）
+add_executable(ourfloat tools/reftable/ourfloat.cpp)
+target_link_libraries(ourfloat PRIVATE lua_core)

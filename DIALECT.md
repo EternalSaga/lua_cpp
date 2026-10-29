@@ -34,7 +34,7 @@
 | 模式匹配中 `^` 锚定位置 | 1 | 0 |
 | **`pairs`/`next` 迭代顺序** | 随 hash 分布与 seed（语言层面"未指定"，实现层面确定） | **与参考逐位一致**：`luaS_hash`/表布局/seed 消费照抄，harness 固定 seed 对拍（ADR-0009 判据修正——hash 是可观测规格，禁换） |
 | **浮点 I/O locale** | 随进程 locale（`strtod`/`snprintf`/`lua_getlocaledecpoint`） | **恒 C locale**（小数点恒 `.`，见下） |
-| `tostring` 浮点格式 | `%.7g` 读回验证，不等则 `%.17g`（5.5 算法） | **同算法同输出**（引擎换 dragon4+fast_float，ADR-0009） |
+| `tostring` 浮点格式 | `%.15g` 读回验证，不等则 `%.17g`（5.5 算法） | **同算法同输出**（引擎换 dragon4+fast_float，ADR-0009） |
 
 `string.find` 采用半开区间的理由：与 C++/Rust 的 `[begin, end)` 惯例及
 `std::string_view::substr(pos, len)` 直接互操作；`e - s` 即匹配长度，无需 +1。

@@ -93,7 +93,7 @@ lua.cli    解释器主程序
 |---|---|---|---|
 | **M0** | 骨架：工具链验证、模块骨架、宪法/ADR 落地 | `./build.sh` 绿 + 冒烟（modules/coroutine/expected/ranges/concepts 全过） | 本次 ✅ |
 | **M1** | 对象模型 + 分配器 + **GC 照抄**（增量+分代+ephemeron）+ 根句柄架构 | GC 单测：step/pause/原子阶段/弱表收敛；分配失败注入（ltests 移植） | 3 周 ✅ |
-| **M2** | **差分 fuzz harness 先行**（第一周，链接参考 liblua 对拍，双方固定 seed）+ TString（interning/短串/长串，**hash 逐位照抄**——pairs/#t 可观测，ADR-0009 判据修正）+ 浮点 I/O（dragon4+fast_float，算法保持 5.5）+ UTable（0-based 混合哈希，rehash 边界规则重推；lstrlib 位置站点按 ADR-0009 纪律改造） | 差分 fuzz：同语义 1-based 脚本 vs 0-based 脚本结果一致；浮点 I/O 位相同 fuzz 通过；**pairs 顺序对拍（固定 seed）+ string 位置专项 fuzz 绿** | 2 周 |
+| **M2** | **差分 fuzz harness 先行**（第一周，链接参考 liblua 对拍，双方固定 seed）+ TString（interning/短串/长串，**hash 逐位照抄**——pairs/#t 可观测，ADR-0009 判据修正）+ 浮点 I/O（**算法移植 ✅**，引擎暂 snprintf/strtod，dragon4+fast_float 延 M7 且须过同一 floatdiff）+ UTable（0-based 混合哈希，rehash 边界规则重推；lstrlib 位置站点按 ADR-0009 纪律改造） | 差分 fuzz：同语义 1-based 脚本 vs 0-based 脚本结果一致；浮点 I/O 位相同 fuzz 通过 ✅；**pairs 顺序对拍（固定 seed）+ string 位置专项 fuzz 绿**（前者 ✅，后者随站点改造） | 2 周 |
 | **M3** | 词法 + 语法 → AST（RAII 展示区，`std::expected` 报错） | 官方全部语法用例 parse 通过 | 2 周 |
 | **M4** | codegen + 字节码格式 + loader/dumper | `luacpp -l` 输出可读；自举编译 M6 所需脚本 | 2 周 |
 | **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧/`__close` 中 yield 全部正确 | 4 周 |
@@ -193,6 +193,25 @@ lua.cli    解释器主程序
 > **M2 剩余**：浮点 I/O（dragon4+fast_float）、lstrlib 位置站点改造
 > （ADR-0009 纪律清单）+ string 位置专项 fuzz、`__len`/`__index` 等元表
 > 接线随 M6。
+
+> **M2c 进度：数字 I/O ✅（算法移植逐位对齐，floatdiff 3307×3 seed 全绿）。**
+> `lua.num` 模块：`tostringbuffFloat`（**`%.15g`**→strtod 读回→`%.17g`、
+> 整数外观补 ".0"）+ `luaO_str2num` 全机器（`l_str2int` 手写解析：十六进制
+> 回绕不检查、十进制溢出落浮点；`l_str2d`：`strpbrk(".xXnN")` 模式检测、
+> **5.5 显式拒 inf/nan**；C locale 钉死 ⇒ locale 回退分支恒等不移植）。
+> **引擎薄层**（gfmt/pstrtod）：默认后端 snprintf/strtod——与参考字节相同
+> 是本分（参考就跑在同一 glibc 上）；dragon4+fast_float 属 M7 性能冲刺，
+> 验收 = `floatdiff.py` 原样重跑（算法层零改动即安全，本 fuzz 就是引擎
+> 替换的安全网）。差分面：特殊位型（±0/inf/NaN 族/次正规/DBL_MAX）、
+> 15g 读回成败带、指数扫描、随机位型、解析全谱（空白/符号/hex/溢出/
+> 尾随垃圾/内嵌 NUL/非 ASCII）。`num_tests` 20 例钉住语义（无参考回归）。
+> **本轮教训两枚**：① `LUA_NUMBER_FMT` 读串分支——luaconf 419 行 `%.7g`
+> 是**单精度**分支，默认 double 是 452 行 `%.15g`（floatdiff 秒抓，
+> ADR/DIALECT 同步修正——此前文档被我带偏）；② 驱动 unhex 循环 `i += 2`
+> 配 `s[2*i]` 跳对丢字节——**harness 自身也要 fuzz**（本例症状"结果错位
+> 漂移"极像被测方 bug，先验证工具再怀疑被测）。
+> **M2 剩余**：lstrlib 位置站点改造 + string 位置专项 fuzz；
+> dragon4/fast_float 引擎（M7）；元表接线随 M6。
 
 ## 5. 测试策略
 
