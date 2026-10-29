@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""VM 差分语料生成器（第八张网 vmdiff 专用）。
+
+只产**基无关 + 无 stdlib** 的程序——同一份源码在参考（1-based 表 + 全
+stdlib）与本 VM（0-based 表 + 无 stdlib）上必须逐字节同结果。因此禁用：
+位置列表构造器 {a,b,c}、#t、字符串位置/:sub、pairs/ipairs/next、任何
+stdlib 全局（math/string/table/io/os/utf8/coroutine/_G）、隐式全局写。
+允许：字面量/局部/算术/逻辑/比较/串接/数值 for/while/repeat/if/break/
+闭包/递归/命名与显式键表/定长 vararg 解包/多返回值/goto。
+
+用法：vmgen.py --seed S --n N --out DIR
+"""
+import argparse
+import os
+import random
+
+INTS = ["0", "1", "2", "3", "7", "-1", "-2", "10", "100", "127", "255",
+        "1000", "65535", "2147483647", "4294967296", "9223372036854775807",
+        "0x10", "0Xff", "0o17", "1e17"]
+FLT = ["0.0", "1.0", "1.5", "2.5", "-3.25", "0.5", "1e3", "3.14159",
+       "1e300", "1e-300", "0x1p4", "0x1.8p1", ".5", "2.", "1e15", "1e16"]
+STR = ['"a"', '"hello"', '"x y"', '"\\n"', '"\\t"', '"\\""', "'q'",
+       '"tab"', '[[raw]]', '[[multi\\nline]]', '""', '"foo"', '"bar"',
+       '"%d"', '"42"', '"3.5"', '"' + "s" * 40 + '"', '"' + "s" * 41 + '"']
+BIN = ["+", "-", "*", "//", "%", "^", "/", "&", "|", "~", "<<", ">>", ".."]
+CMP = ["==", "~=", "<", "<=", ">", ">="]
+
+
+class G:
+    def __init__(self, rng):
+        self.rng = rng
+        self.scopes = [[]]      # 每函数层局部名
+        self.consts = set()     # for 控制变量（禁赋值）
+        self.n = 0
+        self.in_loop = 0
+        self.tables = []        # 已知表局部名（供键访问）
+
+    def name(self, p="v"):
+        self.n += 1
+        return f"{p}{self.n}"
+
+    def locals(self):
+        return self.scopes[-1]
+
+    def pick_local(self):
+        for sc in reversed(self.scopes):
+            if sc and self.rng.random() < 0.7:
+                return self.rng.choice(sc)
+        return None
+
+    # ---------- 表达式 ----------
+    def atom(self, depth):
+        r = self.rng.random()
+        loc = self.pick_local()
+        if loc and r < 0.30:
+            return loc
+        if self.tables and r < 0.40:
+            t = self.rng.choice(self.tables)
+            if self.rng.random() < 0.5:
+                return f"{t}.{self.rng.choice(['a','b','c','k','x','missing'])}"
+            return f'{t}[{self.rng.choice(["1","2","5","-1",chr(34)+"k"+chr(34),"0"]) }]'
+        r = self.rng.random()
+        if r < 0.4:
+            return self.rng.choice(INTS)
+        if r < 0.6:
+            return self.rng.choice(FLT)
+        if r < 0.8:
+            return self.rng.choice(STR)
+        return self.rng.choice(["true", "false", "nil"])
+
+    def expr(self, depth=0):
+        if depth > 3 or self.rng.random() < 0.35:
+            return self.atom(depth)
+        r = self.rng.random()
+        if r < 0.42:
+            a, b = self.expr(depth + 1), self.expr(depth + 1)
+            return f"({a} {self.rng.choice(BIN)} {b})"
+        if r < 0.58:
+            a, b = self.expr(depth + 1), self.expr(depth + 1)
+            return f"({a} {self.rng.choice(CMP)} {b})"
+        if r < 0.70:
+            a, b = self.expr(depth + 1), self.expr(depth + 1)
+            return f"({a} {self.rng.choice(['and','or'])} {b})"
+        if r < 0.78:
+            return f"(not {self.expr(depth + 1)})"
+        if r < 0.85:
+            return f"(-{self.expr(depth + 1)})"
+        if r < 0.90:
+            return f"(~{self.expr(depth + 1)})"
+        if r < 0.95:
+            return f"(#{self.rng.choice(STR + ['\"abc\"', '\"\"'])})"
+        # 内联函数调用（立即调用一个只含 return 的字面闭包，避免多行体内联）
+        return f"(function() return {self.expr(depth + 1)} end)()"
+
+    # ---------- 语句 ----------
+    def block(self, depth, ret=False, ind="  "):
+        lines = []
+        nst = self.rng.randint(1, 4) if depth < 2 else self.rng.randint(1, 2)
+        for _ in range(nst):
+            s = self.stmt(depth, ind)
+            if s:
+                lines.append(s)
+        if ret:
+            outs = ", ".join(self.expr(depth) for _ in range(self.rng.randint(1, 3)))
+            lines.append(f"{ind}return {outs}")
+        return "\n".join(lines)
+
+    def stmt(self, depth, ind):
+        r = self.rng.random()
+        if r < 0.28:
+            nm = self.name()
+            e = self.expr(depth)
+            self.locals().append(nm)
+            return f"{ind}local {nm} = {e}"
+        if r < 0.36:
+            # 表（命名/显式键，禁位置列表）
+            nm = self.name("t")
+            fields = []
+            for _ in range(self.rng.randint(0, 3)):
+                k = self.rng.choice(["a", "b", "c", "k", "x"])
+                fields.append(f"{k} = {self.expr(depth + 1)}")
+            self.locals().append(nm)
+            self.tables.append(nm)
+            return f"{ind}local {nm} = {{ {', '.join(fields)} }}"
+        if r < 0.46:
+            # 数值 for 累加
+            acc = self.name("acc")
+            iv = self.name("i")
+            lo = self.rng.choice(["0", "1", "-2"])
+            hi = self.rng.choice(["3", "5", "10", "20"])
+            step = self.rng.choice(["", ", 1", ", 2", ", 3"])
+            self.locals().append(acc)
+            self.consts.add(iv)
+            self.in_loop += 1
+            body = f"{ind}  {acc} = {acc} + ({iv} * {self.expr(depth+1)})"
+            self.in_loop -= 1
+            self.consts.discard(iv)
+            return (f"{ind}local {acc} = 0\n{ind}for {iv} = {lo}, {hi}{step} do\n"
+                    f"{body}\n{ind}end")
+        if r < 0.54:
+            # if/elseif/else
+            c = self.expr(depth + 1)
+            then = self.block(depth + 1, ind=ind + "  ")
+            els = self.block(depth + 1, ind=ind + "  ")
+            return (f"{ind}if {c} then\n{then}\n{ind}else\n{els}\n{ind}end")
+        if r < 0.62:
+            # while（带守卫计数，避免死循环）
+            g = self.name("g")
+            self.locals().append(g)
+            self.in_loop += 1
+            body = f"{ind}  {g} = {g} - 1"
+            self.in_loop -= 1
+            return (f"{ind}local {g} = {self.rng.randint(1,5)}\n"
+                    f"{ind}while {g} > 0 do\n{body}\n{ind}end")
+        if r < 0.70:
+            # 局部函数定义（闭包/递归）
+            fn = self.name("f")
+            arg = self.name("a")
+            self.scopes.append([arg])
+            body = self.block(depth + 1, ret=True, ind=ind + "  ")
+            self.scopes.pop()
+            self.locals().append(fn)
+            return f"{ind}local function {fn}({arg})\n{body}\n{ind}end"
+        if r < 0.78:
+            # vararg 定长解包函数
+            fn = self.name("vf")
+            self.scopes.append([])
+            a, b = self.name("p"), self.name("q")
+            self.scopes[-1] += [a, b]
+            self.locals().append(fn)
+            return (f"{ind}local function {fn}(...)\n{ind}  local {a}, {b} = ...\n"
+                    f"{ind}  return {a}, {b}\n{ind}end")
+        if r < 0.85:
+            # 多重赋值
+            x, y = self.name(), self.name()
+            self.locals().extend([x, y])
+            return f"{ind}local {x}, {y} = {self.expr(depth+1)}, {self.expr(depth+1)}"
+        if r < 0.92:
+            # 给已有局部赋值（非 const）
+            muts = [v for sc in self.scopes for v in sc if v not in self.consts]
+            if muts:
+                v = self.rng.choice(muts)
+                return f"{ind}{v} = {self.expr(depth + 1)}"
+        # 多返回值解包
+        a, b = self.name(), self.name()
+        self.locals().extend([a, b])
+        return f"{ind}local {a}, {b} = {self.expr(depth+1)}, {self.expr(depth+1)}"
+
+    def program(self):
+        body = self.block(0, ret=True)
+        return body + "\n"
+
+
+def gen(seed):
+    rng = random.Random(seed)
+    return G(rng).program()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--seed", type=int, required=True)
+    ap.add_argument("--n", type=int, required=True)
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+    for i in range(a.n):
+        src = gen(a.seed * 1000003 + i)
+        with open(os.path.join(a.out, f"vm_{a.seed}_{i}.lua"), "w") as f:
+            f.write(src)
+
+
+if __name__ == "__main__":
+    main()

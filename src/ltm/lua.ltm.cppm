@@ -304,7 +304,8 @@ inline std::string varinfo(VM& vm, const Value* o) {
 }
 [[noreturn]] inline void concaterror(VM& vm, const Value* p1,
                                      const Value* p2) {
-  typeerror(vm, is_string(p1) ? p2 : p1, "concatenate");
+  // luaG_concaterror（ldebug.c:782）：p1 可串化（串或数）才报 p2，否则报 p1
+  typeerror(vm, (is_string(p1) || is_number(p1)) ? p2 : p1, "concatenate");
 }
 
 // ---------- 元方法调用（luaT_callTMres / callTM / callbinTM） ----------
@@ -316,10 +317,13 @@ inline void raise_top(VM& vm) {
 inline std::uint8_t call_tmres(VM& vm, const Value* f, const Value* p1,
                                const Value* p2, int res) {
   raise_top(vm);
+  const Value fv = *f, a = *p1, b = *p2;  // 先拷贝：ensure 可能重分配栈
   const int func = vm.top;
-  vm.push(*f);
-  vm.push(*p1);
-  vm.push(*p2);
+  vm.ensure(func + 3);
+  vm.s(func) = fv;
+  vm.s(func + 1) = a;
+  vm.s(func + 2) = b;
+  vm.top = func + 3;
   vm.call(func, 2, 1);
   vm.s(res) = vm.s(func);
   vm.top = func;
@@ -328,11 +332,14 @@ inline std::uint8_t call_tmres(VM& vm, const Value* f, const Value* p1,
 inline void call_tm(VM& vm, const Value* f, const Value* p1, const Value* p2,
                     const Value* p3) {
   raise_top(vm);
+  const Value fv = *f, a = *p1, b = *p2, c = *p3;  // 先拷贝（同上）
   const int func = vm.top;
-  vm.push(*f);
-  vm.push(*p1);
-  vm.push(*p2);
-  vm.push(*p3);
+  vm.ensure(func + 4);
+  vm.s(func) = fv;
+  vm.s(func + 1) = a;
+  vm.s(func + 2) = b;
+  vm.s(func + 3) = c;
+  vm.top = func + 4;
   vm.call(func, 3, 0);
   vm.top = func;
 }
@@ -417,25 +424,27 @@ inline void tryfunc_tm(VM& vm, int func) {
 // ---------- __index / __newindex 链（luaV_finishget / finishset） ----------
 inline std::uint8_t finishget(VM& vm, const Value* t0, const Value* key,
                               int val) {
-  Value t = *t0;  // 链上 t 换成元方法值——拷贝推进（参考是指针）
-  bool is_tab = is_table(&t);
+  // t 用**指针**：首迭代 = 原栈槽（varinfo 可按地址回溯变量名），后续
+  // 沿 __index 链换成元表字段（堆指针，varinfo 自然无名，与参考一致）。
+  const Value* t = t0;
+  bool is_tab = is_table(t);
   for (int loop = 0; loop < kMaxTagLoop; loop++) {
     const Value* tm;
     if (!is_tab) {
-      tm = gettmbyobj(vm, &t, TmIndex);
-      if (tm == nullptr) typeerror(vm, &t, "index");
+      tm = gettmbyobj(vm, t, TmIndex);
+      if (tm == nullptr) typeerror(vm, t, "index");
     } else {
-      tm = gettm(vm, obj::gco2t(gc_value(&t))->metatable, TmIndex);
+      tm = gettm(vm, obj::gco2t(gc_value(t))->metatable, TmIndex);
       if (tm == nullptr) {
         set_nil(&vm.s(val));
         return tt::VNIL;
       }
     }
-    if (is_function(tm)) return call_tmres(vm, tm, &t, key, val);
-    t = *tm;
-    is_tab = is_table(&t);
+    if (is_function(tm)) return call_tmres(vm, tm, t, key, val);
+    t = tm;
+    is_tab = is_table(t);
     if (is_tab) {
-      if (const Value* v = vm.gc_.t_get(obj::gco2t(gc_value(&t)), *key);
+      if (const Value* v = vm.gc_.t_get(obj::gco2t(gc_value(t)), *key);
           v != nullptr) {
         vm.s(val) = *v;
         return v->tt;
@@ -448,29 +457,29 @@ inline std::uint8_t finishget(VM& vm, const Value* t0, const Value* key,
 
 inline void finishset(VM& vm, const Value* t0, const Value* key,
                       const Value* val) {
-  Value t = *t0;
-  bool is_tab = is_table(&t);
+  const Value* t = t0;  // 指针：首迭代=原栈槽（varinfo 可追），后=元表字段
+  bool is_tab = is_table(t);
   for (int loop = 0; loop < kMaxTagLoop; loop++) {
     const Value* tm;
     if (is_tab) {
-      auto* h = obj::gco2t(gc_value(&t));
+      auto* h = obj::gco2t(gc_value(t));
       tm = gettm(vm, h->metatable, TmNewindex);
       if (tm == nullptr) {  // 无元方法：rawset（t_set 含 rehash/屏障）
         vm.gc_.t_set(h, *key, *val);
         return;
       }
     } else {
-      tm = gettmbyobj(vm, &t, TmNewindex);
-      if (tm == nullptr) typeerror(vm, &t, "index");
+      tm = gettmbyobj(vm, t, TmNewindex);
+      if (tm == nullptr) typeerror(vm, t, "index");
     }
     if (is_function(tm)) {
-      call_tm(vm, tm, &t, key, val);
+      call_tm(vm, tm, t, key, val);
       return;
     }
-    t = *tm;
-    is_tab = is_table(&t);
+    t = tm;
+    is_tab = is_table(t);
     if (is_tab &&
-        vm.gc_.t_set_existing(obj::gco2t(gc_value(&t)), *key, *val))
+        vm.gc_.t_set_existing(obj::gco2t(gc_value(t)), *key, *val))
       return;  // 键已存在：rawset 完成（参考 luaH_pset HOK）
   }
   vm.error("'__newindex' chain too long; possible loop");
@@ -517,6 +526,7 @@ inline std::int64_t int_arith_rt(VM& vm, int op, std::int64_t v1,
   }
 }
 inline double num_arith_rt(VM& vm, int op, double v1, double v2) {
+  (void)vm;  // 与 int_arith_rt 对称保留；float 算术不报错（参考 luaV_*f 不抛）
   switch (op) {
     case OpAdd: return v1 + v2;
     case OpSub: return v1 - v2;
@@ -526,9 +536,10 @@ inline double num_arith_rt(VM& vm, int op, double v1, double v2) {
     case OpIdiv: return std::floor(v1 / v2);
     case OpUnm: return -v1;
     case OpMod: {
+      // luai_nummod（llimits.h:257）：fmod + 符号调整；**nan 不报错**
+      // （参考 float mod 恒返回，`-2 % 0.0` = -nan）。整数除零才报 n%0。
       double m = std::fmod(v1, v2);
       if (m > 0 ? v2 < 0 : (m < 0 && v2 > 0)) m += v2;
-      if (std::isnan(m)) vm.error("attempt to perform 'n%0'");
       return m;
     }
     default: return 0;
@@ -653,6 +664,16 @@ inline void init(VM& vm) {
     Value k;
     vm.set_str(&k, a.name);
     vm.gc_.t_set(sm, k, f);
+  }
+  // M5a 占位：字符串字段访问返回 nil（参考经 __index=string 库，非方法名
+  // 恒 nil）。空表使 "s".foo → nil 而非报错，贴参考对非方法字段的语义。
+  // M6 落地 string 库后，此处 __index 换成真 string 表（含 len/rep/... 方法）。
+  {
+    Value idx;
+    set_gc(&idx, reinterpret_cast<GCObject*>(vm.gc_.new_table(0, 0)));
+    Value k;
+    vm.set_str(&k, "__index");
+    vm.gc_.t_set(sm, k, idx);
   }
   vm.mt[tt::TSTRING] = sm;
 }

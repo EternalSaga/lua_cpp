@@ -1,0 +1,18 @@
+-- vmdiff 参考侧 runner：读 .lua 文件，跑，按 tostring 规范打印返回值。
+-- chunkname 固定 "@vm" 以匹配 vmdriver；--strict 前缀剥离（参考无方言）。
+local path = assert(...)
+local f = assert(io.open(path, "rb"))
+local src = f:read("a")
+f:close()
+if src:sub(1, 9) == "--strict\n" then src = src:sub(10) end
+local chunk, cerr = load(src, "@vm")
+if not chunk then
+  io.write("COMPILE\t", tostring(cerr), "\n")
+  return
+end
+local res = table.pack(pcall(chunk))
+if res[1] then
+  for i = 2, res.n do io.write("OK\t", tostring(res[i]), "\n") end
+else
+  io.write("ERR\t", tostring(res[2]), "\n")
+end

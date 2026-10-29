@@ -86,3 +86,6 @@ target_link_libraries(ourdump PRIVATE lua_core)
 
 add_executable(vmrun tools/vmrun.cpp)
 target_link_libraries(vmrun PRIVATE lua_core)
+
+add_executable(vmdriver tools/reftable/vmdriver.cpp)
+target_link_libraries(vmdriver PRIVATE lua_core)

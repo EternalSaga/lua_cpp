@@ -441,8 +441,10 @@ int main() {
     CHECK("V21b mod 零", !e2 && err(e2) == "vmtest:0: attempt to perform 'n%0'");
     auto r = run(f, "return 1.0 // 0 > 0, 1.0 / 0 == 1.0 / 0");
     CHECK("V21c 浮点除零不报错", r && truthy(r, 0, true) && truthy(r, 1, true));
-    auto e3 = run(f, "return 1.5 % 0");
-    CHECK("V21d 浮点 mod 零", has_err(e3, "attempt to perform 'n%0'"));
+    auto r3 = run(f, "return 1.5 % 0");  // 参考：float mod 恒返回，1.5%0 = -nan 不报错
+    CHECK("V21d 浮点 mod 零 = nan（不报错）",
+          r3 && nres(r3) == 1 && is_float(&r3->results[0]) &&
+              r3->results[0].payload.n != r3->results[0].payload.n);  // nan != nan
   }
 
   // V22: 位运算/逻辑移位

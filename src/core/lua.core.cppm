@@ -189,9 +189,10 @@ inline bool to_integer_ns(const Value* o, std::int64_t* p) {
   if (o->tt == tt::VNUMFLT) {
     const double n = o->payload.n;
     const double f = __builtin_floor(n);
-    std::int64_t i;
-    if (n == f && (i = static_cast<std::int64_t>(n), static_cast<double>(i) == n)) {
-      *p = i;
+    // lua_numbertointeger（llimits.h）：先判界再转，避免越界 cast UB。
+    // 界 = [-2^63, 2^63)（-9223372036854775808.0 精确，上界 2^63 开区间）。
+    if (n == f && n >= -9223372036854775808.0 && n < 9223372036854775808.0) {
+      *p = static_cast<std::int64_t>(n);
       return true;
     }
   }

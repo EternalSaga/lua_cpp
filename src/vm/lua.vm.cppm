@@ -788,22 +788,16 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
     }
     case P::OP_GETI: {
       const int rb = ci.base + b;
+      Value key;
+      set_int(&key, c);
       if (is_table(&vm.s(rb))) {
-        Value key;
-        set_int(&key, c);
         if (const Value* v = vm.gc_.t_get(obj::gco2t(gc_value(&vm.s(rb))), key);
             v != nullptr) {
           vm.s(ra) = *v;
           return;
         }
-        Value tcopy = vm.s(rb);
-        M::finishget(vm, &tcopy, &key, ra);
-        return;
       }
-      Value tcopy = vm.s(rb);
-      Value key;
-      set_int(&key, c);
-      M::finishget(vm, &tcopy, &key, ra);
+      M::finishget(vm, &vm.s(rb), &key, ra);  // 传栈槽：varinfo 可追变量名
       return;
     }
     case P::OP_GETFIELD: {
