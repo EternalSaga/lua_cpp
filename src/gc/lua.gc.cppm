@@ -1,9 +1,11 @@
 module;
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <climits>
 #include <functional>
 #include <string_view>
 #include <unordered_map>
@@ -152,6 +154,7 @@ class Collector {
     // C 靠 luaH_new 入链后不分配、子块在锚定后 resize 来规避，此处等价达成。
     Value* a = nullptr;
     obj::Node* nd = nullptr;
+    if (nsize) nsize = 1u << ceillog2(nsize);  // setnodevector：向上取整到 2 的幂
     try {
       if (asize) a = static_cast<Value*>(reallocate(nullptr, 0, asize * sizeof(Value)));
       if (nsize)
@@ -173,9 +176,12 @@ class Collector {
     for (std::uint32_t i = 0; i < nsize; i++) {
       set_nil(&nd[i].key);
       set_empty(&nd[i].value);  // 空槽：value 为 empty
+      nd[i].next = 0;
     }
     t->node = nd;
     t->nsize = nsize;
+    t->lastfree = nd + nsize;  // setnodevector：全部位置空闲
+    t->lenhint = 0;
     // 注意：分配路径**不**触发 GC 步进——C 的 luaC_newobj 同样不触发。
     // luaC_condGC 只在对象已锚定（入栈/入表）的安全点调用（M5 VM 负责）。
     return t;
@@ -259,6 +265,107 @@ class Collector {
     assert(i < t->asize);
     t->array[i] = v;
     barrier(obj2gco(t), &t->array[i]);
+  }
+
+  // ---------- UTable 公共操作（0-based；driver/VM 用） ----------
+  /// luaH_set 本质路径：数组命中直写 / 哈希命中改值 / 新键 newkey。
+  /// 屏障用后向（C 对 table 的一贯选择：黑表退灰重访，键值一并覆盖）。
+  void t_set(obj::Table* t, const Value& key0, const Value& v) {
+    Value key = normkey(key0, /*forset=*/true);
+    if (key.tt == tt::VNIL) raise_badkey();  // nil 键
+    if (key.tt == tt::VNUMINT) {
+      const auto k = key.payload.i;
+      if (k >= 0 && static_cast<std::uint64_t>(k) < t->asize) {
+        Value& slot = t->array[k];
+        if (is_nil(&v))
+          set_nil(&slot);  // 数组删除：nil 即空（参考为 tag 置空）
+        else {
+          slot = v;
+          barrier_back(obj2gco(t), &slot);
+        }
+        return;
+      }
+    }
+    if (const Value* old = getgeneric(t, key, false)) {  // 键已存在
+      Value* slot = const_cast<Value*>(old);
+      if (is_nil(&v))
+        set_empty(slot);  // 删除：value 置空、键留槽（deleted 节点）
+      else {
+        *slot = v;
+        barrier_back(obj2gco(t), slot);
+      }
+      return;
+    }
+    if (is_nil(&v)) return;  // 给不存在键写 nil：no-op（luaH_newkey 跳过）
+    newkey(t, key, &v);
+    barrier_back(obj2gco(t), &v);  // 值屏障（C 在 OP_SETTABLE 层做）
+  }
+  /// luaH_get：nullptr = 缺席（nil 与"无"在语义上同为缺席）
+  const Value* t_get(obj::Table* t, const Value& key0) {
+    Value key = normkey(key0, /*forset=*/false);
+    if (key.tt == tt::VNIL) return nullptr;
+    if (key.tt == tt::VNUMINT) {
+      const auto k = key.payload.i;
+      if (k >= 0 && static_cast<std::uint64_t>(k) < t->asize) {
+        const Value& s = t->array[k];
+        return is_nil(&s) ? nullptr : &s;
+      }
+    }
+    const Value* v = getgeneric(t, key, false);
+    return (v == nullptr || is_empty(v)) ? nullptr : v;
+  }
+  /// luaH_next（ltable.c:361）：数组下序 → 哈希物理序；返回 false 终止
+  bool t_next(obj::Table* t, const Value& key0, Value& nk, Value& nv) {
+    std::uint32_t i = findindex(t, key0);
+    for (; i < t->asize; i++)
+      if (!is_nil(&t->array[i])) {
+        set_int(&nk, static_cast<std::int64_t>(i));  // Dialect: pos-site
+        nv = t->array[i];                            // （luaH_next +1 移除）
+        return true;
+      }
+    for (i -= t->asize; i < t->nsize; i++) {
+      obj::Node* n = &t->node[i];
+      if (!is_empty(&n->value)) {
+        nk = n->key;
+        nv = n->value;
+        return true;
+      }
+    }
+    return false;
+  }
+  /// luaH_getn（ltable.c:1301）：border = 元素个数（方言下与 1-based 数值同）
+  std::uint64_t t_len(obj::Table* t) {
+    const std::uint32_t asize = t->asize;
+    if (asize > 0) {
+      const std::uint32_t maxvicinity = 4;
+      std::uint32_t limit = t->lenhint != 0 ? t->lenhint : 1u;
+      auto arr_empty = [&](std::uint32_t n) { return is_nil(&t->array[n - 1]); };
+      if (arr_empty(limit)) {  // t[limit] 空：border 在前
+        for (std::uint32_t i = 0; i < maxvicinity && limit > 1; i++) {
+          limit--;
+          if (!arr_empty(limit)) {
+            t->lenhint = limit;
+            return limit;
+          }
+        }
+        t->lenhint = binsearch(t, 0, limit);  // [0, limit) 二分
+        return t->lenhint;
+      }
+      for (std::uint32_t i = 0; i < maxvicinity && limit < asize; i++) {
+        limit++;
+        if (arr_empty(limit)) {  // t[limit] 空：limit-1 是 border
+          t->lenhint = limit - 1;
+          return limit - 1;
+        }
+      }
+      if (arr_empty(asize)) {
+        t->lenhint = binsearch(t, limit, asize);  // [limit, asize) 二分
+        return t->lenhint;
+      }
+      t->lenhint = asize;  // 数组满：border 在哈希部分或即 asize
+    }
+    if (t->nsize == 0 || hash_key_absent(t, asize)) return asize;
+    return hash_search(t, asize);  // 键 asize 在场 → border 在哈希部分
   }
 
   // ---------- 根 ----------
@@ -592,6 +699,423 @@ class Collector {
   void check_sizes() {
     if (!emergency_ && strt_nuse_ < strt_.size() / 4)
       resize_strt(strt_.size() / 2);
+  }
+
+  // ---------- UTable：0-based 混合哈希（ltable.c 忠实移植） ----------
+  // 方言平移规则（M2 边界规则重推，对拍协议见 ADR-0009 / refdriver.c）：
+  //   * 数组部分持键 0..asize-1（参考 1..asize）；
+  //   * border（#t）双方程均为"元素个数"，数值不变——1-based 的"键 j"
+  //     在 0-based 侧是"键 j-1"，hash_search/binsearch 内部以 count 为轴，
+  //     键查找处做 count→key 换算；
+  //   * 遍历索引（findindex/luaH_next）：数组键 k ↔ 索引 k+1（0 是哨兵），
+  //     哈希节点 j ↔ asize+j+1——ltable.c:368 的 `+1` 泄漏点就此移除；
+  //   * countint/numusearray 按"所需容量 key+1"入 ceillog2 切片；
+  //   * hashint/hashmod/hashpow2/hashboolean 公式原样（施于方言键）——
+  //     物理落位逐位对齐是 pairs 顺序对拍的前提。
+  // 布局简化（记录在案）：Node={Value,Value,int}（参考紧凑 NodeKey）、
+  // 数组用 Value[] 且 nil=空（参考分离 tag 字节 + Limbox lastfree 前置）。
+  static constexpr std::uint64_t MAXASIZE = 1ull << 31;  // 近似，测试不可达
+
+  static std::uint32_t ceillog2(std::uint32_t x) {  // luaO_ceillog2（lobject.c）
+    return x <= 1 ? 0 : 32u - static_cast<std::uint32_t>(__builtin_clz(x - 1));
+  }
+
+  static std::uint32_t hashfloat(double n) {  // l_hashfloat（ltable.c:168）
+    int e;
+    n = std::frexp(n, &e) * -static_cast<double>(INT_MIN);
+    if (!std::isfinite(n)) return 0;  // inf/-inf/NaN
+    const std::int64_t ni = static_cast<std::int64_t>(n);
+    const std::uint32_t u =
+        static_cast<std::uint32_t>(e) + static_cast<std::uint32_t>(ni);
+    return u <= static_cast<std::uint32_t>(INT_MAX) ? u : ~u;
+  }
+
+  /// 浮点整值键归一为整数键（luaH_get/luaH_pset 入口）。**仅 NaN 报错**
+  /// （luaH_newkey：inf 与非整浮点同为合法浮点键）；get 侧 NaN 恒缺席。
+  /// -0.0 → 0（== 忽略符号，与 lua_numbertointeger 一致）。
+  static Value normkey(const Value& k, bool forset) {
+    if (k.tt == tt::VNUMFLT) {
+      const double n = k.payload.n;
+      if (std::isnan(n)) {
+        if (forset) raise_badkey();
+      } else if (std::isfinite(n)) {
+        const auto i = static_cast<std::int64_t>(n);
+        if (static_cast<double>(i) == n) {
+          Value r;
+          set_int(&r, i);
+          return r;
+        }
+      }
+    }
+    return k;
+  }
+
+  [[noreturn]] static void raise_badkey() {  // 消息文本随 lerr 落地（"table
+    throw lua::Raise{lua::SlotIndex{0}, lua::DeoptReason::Error};  // index is NaN"/"invalid key to 'next'"）
+  }
+
+  static bool eqstr_keys(const Value& a, const Value& b) {
+    auto* ta = obj::gco2ts(gc_value(&a));
+    auto* tb = obj::gco2ts(gc_value(&b));
+    return ta->view() == tb->view();
+  }
+
+  obj::Node* mainposition(obj::Table* t, const Value& key) {  // mainpositionTV:188
+    const std::uint32_t mod = (t->nsize - 1u) | 1u;  // hashmod 模（非 2 幂混合）
+    const std::uint32_t pw2 = t->nsize - 1u;         // hashpow2 掩码（lmod）
+    switch (tt::novariant(key.tt)) {
+      case tt::TNUMBER: {
+        if (key.tt == tt::VNUMINT) {
+          const std::uint64_t ui =
+              static_cast<std::uint64_t>(key.payload.i);
+          return t->node +
+                 static_cast<std::uint32_t>(ui % mod);  // hashint 两分支同式
+        }
+        return t->node + (hashfloat(key.payload.n) % mod);  // hashmod
+      }
+      case tt::TSTRING: {
+        auto* ts = obj::gco2ts(gc_value(&key));
+        const std::uint32_t h = ts->is_shr() ? ts->hash : hash_long(ts);
+        return t->node + (h & pw2);  // hashpow2
+      }
+      case tt::TBOOLEAN:  // hashboolean(t,p) = hashpow2(t, p)，p ∈ {0,1}
+        return t->node +
+               ((key.tt == tt::VTRUE ? 1u : 0u) & pw2);
+      default: {  // GC 对象键（含 DEADKEY 残影）：hashpointer，地址依赖
+        const std::uint64_t p = static_cast<std::uint64_t>(
+            reinterpret_cast<std::uintptr_t>(gc_value(&key)) >> 4);
+        return t->node + static_cast<std::uint32_t>(p % mod);
+      }
+    }
+  }
+
+  static bool equalkey(const Value& k1, const obj::Node* n2,
+                       bool deadok) {  // equalkey:252
+    const Value& k2 = n2->key;
+    if (k1.tt != k2.tt) {
+      if (is_string(&k2) && is_string(&k1)) return eqstr_keys(k1, k2);
+      if (deadok && n2->key_is_dead() && k1.is_collectable())
+        return gc_value(&k1) == gc_value(&k2);  // 死键假阳性可容忍（C 注释）
+      return false;
+    }
+    switch (tt::novariant(k1.tt)) {
+      case tt::TNIL:
+      case tt::TBOOLEAN:
+        return true;
+      case tt::TNUMBER:
+        return k1.tt == tt::VNUMINT ? k1.payload.i == k2.payload.i
+                                    : k1.payload.n == k2.payload.n;
+      case tt::TSTRING: {
+        auto* ta = obj::gco2ts(gc_value(&k1));
+        auto* tb = obj::gco2ts(gc_value(&k2));
+        return ta == tb ? true : eqstr_keys(k1, k2);  // 短串指针即内容
+      }
+      default:
+        return gc_value(&k1) == gc_value(&k2);
+    }
+  }
+
+  obj::Node* getnode(obj::Table* t, const Value& key, bool deadok) {
+    if (t->nsize == 0) return nullptr;  // dummynode：恒缺席
+    obj::Node* n = mainposition(t, key);
+    for (;;) {
+      if (equalkey(key, n, deadok)) return n;
+      const int nx = n->next;
+      if (nx == 0) return nullptr;
+      n += nx;
+    }
+  }
+  const Value* getgeneric(obj::Table* t, const Value& key, bool deadok) {
+    obj::Node* n = getnode(t, key, deadok);
+    return n == nullptr ? nullptr : &n->value;
+  }
+
+  /// getfreepos（ltable.c:828）：≥8 节点用 lastfree 反向游标（持久推进），
+  /// 否则线性反向找——落位选择影响物理节点序，必须逐位忠实
+  obj::Node* getfreepos(obj::Table* t) {
+    if (t->nsize >= 8) {  // haslastfree（LIMFORLAST=3）
+      while (t->lastfree > t->node) {
+        obj::Node* free = --t->lastfree;
+        if (free->key_nil()) return free;
+      }
+    } else {
+      std::uint32_t i = t->nsize;
+      while (i--) {
+        obj::Node* free = &t->node[i];
+        if (free->key_nil()) return free;
+      }
+    }
+    return nullptr;
+  }
+
+  /// insertkey（ltable.c:858）：Brent 变体碰撞解决——主位被占则找空位；
+  /// 占位者若不在自己主位则整体挪走（链重接），否则新者挂链尾
+  bool insertkey(obj::Table* t, const Value& key, const Value* value) {
+    if (t->nsize == 0) return false;  // isdummy：共享空节点不可动，直接求扩
+    obj::Node* mp = mainposition(t, key);
+    if (!is_empty(&mp->value)) {  // 主位被占？
+      obj::Node* f = getfreepos(t);
+      if (f == nullptr) return false;
+      obj::Node* othern = mainposition(t, mp->key);
+      if (othern != mp) {  // 占位者不在自己主位 → 它搬去空位
+        while (othern + othern->next != mp) othern += othern->next;  // 找前驱
+        othern->next = static_cast<int>(f - othern);
+        *f = *mp;  // 整节点拷贝（next 一并搬）
+        if (mp->next != 0) {
+          f->next += static_cast<int>(mp - f);
+          mp->next = 0;
+        }
+        set_empty(&mp->value);
+      } else {  // 占位者在主位 → 新者挂到空位、接链
+        if (mp->next != 0)
+          f->next = static_cast<int>((mp + mp->next) - f);
+        mp->next = static_cast<int>(f - mp);
+        mp = f;
+      }
+    }
+    mp->key = key;
+    assert(is_empty(&mp->value));
+    mp->value = *value;
+    return true;
+  }
+
+  /// luaH_newkey（ltable.c:913）：插不进 → rehash → 重放插入
+  void newkey(obj::Table* t, const Value& key, const Value* value) {
+    if (!insertkey(t, key, value)) {
+      rehash(t, key);
+      newcheckedkey(t, key, value);
+    }
+    barrier_back(obj2gco(t), &key);  // C: luaC_barrierback(t, key)
+  }
+
+  /// newcheckedkey（ltable.c:901）：resize 重放专用——数组归属直写
+  void newcheckedkey(obj::Table* t, const Value& key, const Value* value) {
+    if (key.tt == tt::VNUMINT) {
+      const auto k = key.payload.i;
+      if (k >= 0 && static_cast<std::uint64_t>(k) < t->asize) {
+        t->array[k] = *value;  // obj2arr：条目本就在表里，无屏障（C 注释）
+        return;
+      }
+    }
+    const bool done = insertkey(t, key, value);
+    assert(done);  // 新哈希必有空位
+  }
+
+  // ---- rehash 计数族（ltable.c:425-560，0-based 切片重推） ----
+  struct Counters {
+    std::uint32_t total = 0;
+    std::uint32_t na = 0;
+    int deleted = 0;
+    std::uint32_t nums[32] = {};  // MAXABITS+1；nums[lg]：容量需求入 2^lg 切片
+  };
+  static bool arrayXhash(std::uint32_t na_, std::uint32_t nh) {  // ltable.c:435
+    return static_cast<std::size_t>(na_) <= static_cast<std::size_t>(nh) * 3;
+  }
+  /// countint（0-based）：键 k 需容量 k+1，入 ceillog2(k+1) 切片
+  void countint(std::int64_t key, Counters& ct) {
+    if (key >= 0 && static_cast<std::uint64_t>(key) < MAXASIZE) {
+      ct.nums[ceillog2(static_cast<std::uint32_t>(key + 1))]++;
+      ct.na++;
+    }
+  }
+  /// numusearray（0-based 直写版，与参考切片扫描等价）：数组键 k 入
+  /// ceillog2(k+1) 切片
+  void numusearray(obj::Table* t, Counters& ct) {
+    for (std::uint32_t k = 0; k < t->asize; k++)
+      if (!is_nil(&t->array[k])) {
+        ct.nums[ceillog2(k + 1)]++;
+        ct.na++;
+        ct.total++;
+      }
+  }
+  void numusehash(obj::Table* t, Counters& ct) {  // numusehash:521
+    std::uint32_t total = 0;
+    for (std::uint32_t i = 0; i < t->nsize; i++) {
+      obj::Node* n = &t->node[i];
+      if (is_empty(&n->value)) {
+        assert(!n->key_nil());  // rehash 只在无空位时发生：空值必为删除残骸
+        ct.deleted = 1;
+      } else {
+        total++;
+        if (n->key.tt == tt::VNUMINT) countint(n->key.payload.i, ct);
+      }
+    }
+    ct.total += total;
+  }
+  unsigned computesizes(Counters& ct) {  // computesizes:446 原样
+    unsigned a = 0, na = 0, optimal = 0;
+    unsigned twotoi = 1;
+    for (int i = 0; twotoi > 0 && arrayXhash(twotoi, ct.na);
+         i++, twotoi <<= 1) {  // i≤31（2^31 后回绕 0 终止），nums 恒在界内
+      const std::uint32_t nums = ct.nums[i];
+      a += nums;
+      if (nums > 0 && arrayXhash(twotoi, a)) {
+        optimal = twotoi;
+        na = a;
+      }
+    }
+    ct.na = na;
+    return optimal;
+  }
+  /// rehash（ltable.c:761）
+  void rehash(obj::Table* t, const Value& ek) {
+    Counters ct;
+    ct.total = 1;  // 新键
+    if (ek.tt == tt::VNUMINT) countint(ek.payload.i, ct);
+    numusehash(t, ct);
+    std::uint32_t asize;
+    if (ct.na == 0)
+      asize = t->asize;  // 无数组候选：数组部分原样保留
+    else {
+      numusearray(t, ct);
+      asize = computesizes(ct);
+    }
+    std::uint32_t nsize = ct.total - ct.na;  // 非数组键全入哈希
+    if (ct.deleted) nsize += nsize >> 2;  // 插删交替：留 1/4 余量防抖
+    resize(t, asize, nsize);
+  }
+
+  // ---- resize 族（ltable.c:602-748） ----
+  obj::Node* alloc_nodes(std::uint32_t& size) {  // setnodevector 分配半部
+    if (size == 0) return nullptr;
+    size = 1u << ceillog2(size);
+    auto* nd = static_cast<obj::Node*>(
+        reallocate(nullptr, 0, size * sizeof(obj::Node)));
+    for (std::uint32_t i = 0; i < size; i++) {
+      set_nil(&nd[i].key);
+      set_empty(&nd[i].value);
+      nd[i].next = 0;
+    }
+    return nd;
+  }
+  void free_nodes(obj::Node* nd, std::uint32_t size) {
+    if (nd) reallocate(nd, size * sizeof(obj::Node), 0);
+  }
+  void reinsert_old_slice(obj::Table* t, std::uint32_t oldasize,
+                          std::uint32_t newasize) {  // reinsertOldSlice:675
+    for (std::uint32_t i = newasize; i < oldasize; i++)
+      if (!is_nil(&t->array[i])) {
+        Value key;
+        set_int(&key, static_cast<std::int64_t>(i));  // Dialect: pos-site
+                                                      // （+1 移除）
+        insertkey(t, key, &t->array[i]);
+      }
+  }
+  void clear_new_slice(obj::Table* t, std::uint32_t oldasize,
+                       std::uint32_t newasize) {  // clearNewSlice:693
+    for (std::uint32_t i = oldasize; i < newasize; i++) set_nil(&t->array[i]);
+  }
+  void reinsert_hash(obj::Table* t, obj::Node* onode, std::uint32_t onsize) {
+    for (std::uint32_t j = 0; j < onsize; j++)  // reinserthash:637，物理序重放
+      if (!is_empty(&onode[j].value))
+        newcheckedkey(t, onode[j].key, &onode[j].value);
+  }
+  /// luaH_resize（ltable.c:715）：操作次序与 C 严格一致（落位依赖表状态）
+  void resize(obj::Table* t, std::uint32_t newasize, std::uint32_t nhsize) {
+    const std::uint32_t oldasize = t->asize;
+    obj::Node* onode = t->node;
+    const std::uint32_t onsize = t->nsize;
+    // 1. 新哈希部分（setnodevector 进 newt；失败上抛，表原封不动）
+    std::uint32_t nnsize = nhsize;
+    obj::Node* nnode = alloc_nodes(nnsize);
+    // 2. 数组收缩：消失切片重插入新哈希（exchangehashpart 换入换出，
+    //    node+nsize+lastfree 三位一体）
+    if (newasize < oldasize) {
+      obj::Node* sn = t->node;
+      const std::uint32_t ss = t->nsize;
+      obj::Node* sl = t->lastfree;
+      t->node = nnode;
+      t->nsize = nnsize;
+      t->lastfree = nnode == nullptr ? nullptr : nnode + nnsize;
+      reinsert_old_slice(t, oldasize, newasize);
+      nnode = t->node;  // 回抄（reinsert 不改哈希尺寸）
+      nnsize = t->nsize;
+      t->node = sn;
+      t->nsize = ss;
+      t->lastfree = sl;
+    }
+    // 3. 数组 realloc（失败：释放新哈希后上抛，C 的 luaM_error 路径）
+    Value* na = nullptr;
+    try {
+      na = static_cast<Value*>(
+          reallocate(t->array, oldasize * sizeof(Value),
+                     newasize * sizeof(Value)));
+    } catch (...) {
+      free_nodes(nnode, nnsize);
+      throw;
+    }
+    // 4. 装新哈希、清新增切片、重放旧哈希（物理序）、最后释放旧哈希
+    t->node = nnode;
+    t->nsize = nnsize;
+    t->lastfree = nnode == nullptr ? nullptr : nnode + nnsize;
+    t->array = na;
+    t->asize = newasize;
+    if (na != nullptr) t->lenhint = newasize / 2u;  // 初始提示（ltable.c:745）
+    clear_new_slice(t, oldasize, newasize);
+    reinsert_hash(t, onode, onsize);
+    free_nodes(onode, onsize);
+  }
+
+  // ---- 查找 / 遍历 / 长度（luaH_get / luaH_next / luaH_getn） ----
+  bool hash_key_absent(obj::Table* t, std::uint64_t key0) {  // 0-based 整数键
+    Value k;
+    set_int(&k, static_cast<std::int64_t>(key0));
+    const Value* v = getgeneric(t, k, false);
+    return v == nullptr || is_empty(v);
+  }
+  std::uint32_t binsearch(obj::Table* t, std::uint32_t i, std::uint32_t j) {
+    while (j - i > 1u) {
+      const std::uint32_t m = (i + j) / 2;
+      if (is_nil(&t->array[m - 1]))  // count m ↔ 键 m-1（Dialect 换算点）
+        j = m;
+      else
+        i = m;
+    }
+    return i;
+  }
+  /// hash_search（ltable.c:1241）：seed 随机探测逐位照抄——j 保持 count
+  /// 语义（与 1-based border 数值同），键查找处换算 j ↔ 键 j-1
+  std::uint64_t hash_search(obj::Table* t, std::uint32_t asize) {
+    std::uint64_t i = static_cast<std::uint64_t>(asize) + 1;  // 调用者保证键 asize 在场
+    std::uint32_t rnd = seed_;
+    const std::uint32_t n = (asize > 0) ? ceillog2(asize) : 0;
+    const std::uint32_t mask = (1u << n) - 1;
+    const std::uint32_t incr = (rnd & mask) + 1;
+    std::uint64_t j =
+        (incr <= static_cast<std::uint64_t>(INT64_MAX) - i) ? i + incr : i + 1;
+    rnd >>= n;  // 已消费 n 位
+    while (!hash_key_absent(t, j - 1)) {
+      i = j;
+      if (j <= static_cast<std::uint64_t>(INT64_MAX) / 2 - 1) {
+        j = j * 2 + (rnd & 1);  // 试 2j 或 2j+1
+        rnd >>= 1;
+      } else {
+        j = static_cast<std::uint64_t>(INT64_MAX);
+        if (hash_key_absent(t, j - 1))
+          break;  // 缺席，j 即界外
+        else
+          return j;  // 怪例：maxinteger 本身是 border
+      }
+    }
+    while (j - i > 1u) {  // 收尾二分
+      const std::uint64_t m = (i + j) / 2;
+      if (hash_key_absent(t, m - 1))
+        j = m;
+      else
+        i = m;
+    }
+    return i;
+  }
+  std::uint32_t findindex(obj::Table* t, const Value& key) {  // findindex:343
+    if (is_nil(&key)) return 0;  // 遍历起点
+    if (key.tt == tt::VNUMINT) {
+      const auto k = key.payload.i;
+      if (k >= 0 && static_cast<std::uint64_t>(k) < t->asize)
+        return static_cast<std::uint32_t>(k) + 1;  // 遍历索引=键+1（0 哨兵）
+    }
+    if (obj::Node* n = getnode(t, key, true))  // deadok：next 允许死键残影
+      return t->asize + static_cast<std::uint32_t>(n - t->node) + 1;
+    raise_badkey();  // invalid key to 'next'
   }
 
   [[noreturn]] void raise_oom() {

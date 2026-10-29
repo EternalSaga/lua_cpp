@@ -35,3 +35,7 @@ add_executable(gc_tests tests/unit/gc_test.cpp)
 target_link_libraries(gc_tests PRIVATE lua_core)
 add_executable(str_tests tests/unit/str_test.cpp)
 target_link_libraries(str_tests PRIVATE lua_core)
+
+# 差分 harness 本侧驱动（tools/reftable/difftest.py 调用）
+add_executable(ourdriver tools/reftable/ourdriver.cpp)
+target_link_libraries(ourdriver PRIVATE lua_core)

@@ -1,0 +1,142 @@
+new
+s b:1 s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+pairs
+s s:s8 n
+s s:s8 n
+s f:0x1.8p+0 s:s11
+pairs
+pairs
+s s:s6 s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy b:1
+s f:0x1.fffffffffffffp+1023 s:s4
+s s:s13 n
+s b:1 i:10
+pairs
+s b:1 s:s2
+s f:0x1.8p+0 i:-1
+pairs
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy n
+pairs
+g s:s1
+s s:s11 i:2
+s s: n
+pairs
+pairs
+s s:s2 i:11
+s b:1 i:9
+s s:s12 s:s8
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy s:s13
+len
+len
+new
+s s:s1 s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy n
+s s:s7 i:12
+s s:s3 s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+s s:s8 i:5
+s s:s9 n
+len
+s s:s10 s:
+new
+len
+s f:-0x1.aaaaaaaaaaaabp+1 i:1000
+s b:1 n
+s s:s11 i:1000
+len
+g s:s12
+pairs
+s s:s12 i:-1
+pairs
+len
+s s: i:1000
+s s:s7 i:-1
+pairs
+g f:0x1.fffffffffffffp+1023
+s s:s9 b:0
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy s:
+s s:s11 i:7
+s s:s3 i:1
+pairs
+pairs
+s s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx i:-1
+s s:s13 s:s10
+s b:0 n
+s s:s5 i:-2
+g b:0
+s f:0x1.4p+0 i:-3
+new
+s f:0x1.fffffffffffffp+1023 i:-97
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy i:1
+len
+g s:s3
+s s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx i:1000
+s f:-0x1.aaaaaaaaaaaabp+1 i:12
+s f:-0x1.aaaaaaaaaaaabp+1 s:s6
+s s:s2 n
+s f:-0x1.aaaaaaaaaaaabp+1 n
+s s:s11 n
+new
+g s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+len
+s s:s5 i:7
+pairs
+len
+len
+s s:s4 i:6
+len
+s s:s10 s:s4
+s f:-0x1.aaaaaaaaaaaabp+1 s:s0
+s f:-0x1.aaaaaaaaaaaabp+1 i:0
+g s:s10
+s s:s3 i:100
+len
+s s:s4 s:s1
+s s:s9 s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+s s:s3 b:1
+pairs
+pairs
+s b:1 n
+s f:0x1.fffffffffffffp+1023 n
+s s:s6 s:s10
+s s:s3 n
+g s:s9
+g s:s12
+s s:s7 n
+s s: s:s5
+s s:s2 s:s11
+pairs
+s s:s5 s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+s s:s10 s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+pairs
+len
+len
+len
+s s:s6 i:3
+s s:s2 i:0
+s s:s2 i:1
+g s:s8
+pairs
+s s:s11 s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+s s:s3 s:s13
+s f:0x1.fffffffffffffp+1023 s:s10
+s s:s0 i:3
+new
+len
+len
+s s:s9 s:
+s s:s13 i:8
+len
+s s:s13 i:1000
+len
+g s:s2
+s s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx n
+g s:s7
+new
+g s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+pairs
+s s:s5 s:s11
+pairs
+pairs
+s s:s7 s:s5
+s s:s7 s:s10
+

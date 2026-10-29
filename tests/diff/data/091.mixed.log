@@ -1,0 +1,142 @@
+new
+s s:s2 b:0
+s s:s2 n
+s i:12 i:1000
+pairs
+s i:100 s:
+s i:6 i:10
+pairs
+s f:0x1.8p+0 s:s8
+s i:10 s:s6
+pairs
+g f:0x1.4p+0
+len
+g s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+len
+s f:-0x1.aaaaaaaaaaaabp+1 s:s6
+s s:s7 i:100
+s i:12 s:s9
+s i:5 s:s7
+s s:s13 s:s3
+s f:0x1.fffffffffffffp+1023 i:11
+pairs
+s s:s3 s:s5
+len
+s i:0 i:-3
+s s:s2 n
+s s:s7 s:s7
+s i:-2 i:3
+s i:12 i:10
+s s:s7 i:-97
+s f:0x1.fffffffffffffp+1023 i:5
+s s:s2 s:s0
+s i:-1 s:
+pairs
+new
+pairs
+s i:4 i:7
+s s:s5 i:11
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy n
+s i:-2 i:-2
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy b:1
+s s:s7 s:s4
+len
+s i:2 i:7
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy s:s10
+g b:0
+s s:s13 s:s13
+g s:s10
+s s: s:s6
+pairs
+len
+s b:0 n
+s s: i:100
+pairs
+pairs
+pairs
+s i:0 n
+pairs
+s i:8 s:s7
+s i:-97 i:1000
+s i:0 s:s6
+s s:s13 i:7
+s i:8 i:4
+s f:0x1.4p+0 i:4
+s s:s3 i:11
+s i:-97 s:s4
+new
+pairs
+new
+s s:s13 i:-2
+s i:-97 i:-3
+s s:s11 n
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy i:0
+len
+s i:1000 s:s13
+s s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx s:s3
+s i:1000 i:9
+s i:-97 i:3
+s i:7 s:s4
+s i:6 i:7
+s s:s8 n
+s i:1000 i:9
+g f:0x1.8p+0
+s i:-3 s:s10
+s i:11 i:-2
+len
+s s:s11 s:s12
+pairs
+s i:10 i:11
+new
+pairs
+s s:s11 i:-2
+s i:9 s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+pairs
+s s:s1 n
+s i:6 s:s8
+s i:-2 s:s0
+s s:s5 s:s11
+pairs
+s i:4 b:0
+pairs
+g i:0
+s s:s5 i:100
+s i:8 i:3
+len
+pairs
+s i:12 s:s5
+s s:s10 n
+pairs
+len
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy i:1
+s i:6 s:s2
+s s:s6 n
+s i:9 i:2
+pairs
+len
+s i:8 s:s1
+s i:-3 n
+s s:s3 i:5
+g s:
+s i:3 n
+s i:-97 s:s4
+s b:1 s:s11
+s s:s8 i:-3
+g s:s1
+new
+len
+g s:s12
+s b:1 s:s4
+s i:6 i:-2
+s i:1000 n
+g i:0
+s i:-2 i:-1
+g s:s6
+s i:5 i:6
+s i:1000 i:5
+s s:s0 s:s9
+s f:0x1.8p+0 s:s5
+g i:4
+new
+s i:100 i:8
+

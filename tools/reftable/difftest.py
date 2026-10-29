@@ -16,6 +16,8 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 REFDIR = open(os.path.join(HERE, "..", ".refdir")).read().strip()
 REFDRIVER = os.path.join(HERE, "refdriver")
+OURLIB = os.environ.get("OURDIR", os.path.join(HERE, "..", "..", "build"))
+OURDRIVER = os.path.join(OURLIB, "ourdriver")
 DATA = os.path.join(HERE, "..", "..", "tests", "diff", "data")
 SEED = "5EED1234"          # 对拍主 seed（双方共用）
 ALTSEED = "ABCD0001"        # 异 seed（漂移容许性检验）
@@ -40,6 +42,40 @@ def stable_lines(out: str) -> list[str]:
     for ln in out.splitlines():
         (ks if ln.startswith("K ") else rest).append(ln)
     return sorted(ks) + [x for x in rest if not x.startswith("N ")]
+
+
+# ---------- 阶段 B：方言平移 ----------
+def to_dialect(log: str) -> str:
+    """参考日志 → 本侧日志：整数**键** k→k-1（值与 float/串/bool 不动）。"""
+    out = []
+    for ln in log.splitlines():
+        p = ln.split()
+        if p and p[0] in ("s", "g") and len(p) > 1 and p[1].startswith("i:"):
+            p[1] = f"i:{int(p[1][2:]) - 1}"
+        out.append(" ".join(p))
+    return "\n".join(out) + "\n"
+
+
+def from_dialect(out: str) -> str:
+    """本侧输出 → 参考系：K 行整数键 x→x+1（V 行值是数据，不平移）。"""
+    res = []
+    for ln in out.splitlines():
+        if ln.startswith("K i:"):
+            res.append(f"K i:{int(ln[4:]) + 1}")
+        else:
+            res.append(ln)
+    return "\n".join(res) + "\n"
+
+
+def compare(mode: str, ref: str, our: str):
+    """order：全量逐字节。mixed：V 行逐行 + K 行多重集（N 行不可比，跳过）。"""
+    if mode == "order":
+        return ref == our
+    rk = sorted(l for l in ref.splitlines() if l.startswith("K "))
+    ok = sorted(l for l in our.splitlines() if l.startswith("K "))
+    rv = [l for l in ref.splitlines() if l.startswith("V ")]
+    ov = [l for l in our.splitlines() if l.startswith("V ")]
+    return rk == ok and rv == ov
 
 
 def main() -> int:
@@ -67,11 +103,28 @@ def main() -> int:
             print(f"FAIL[{i}:{mode}] 异 seed 稳定面漂移（成员/len/V 行）")
             fails += 1
             continue
+        # B: 跨侧对拍（本侧 Collector/UTable，方言平移后）
+        dlog = to_dialect(log)
+        our = from_dialect(run_driver(OURDRIVER, SEED, dlog))
+        open(base + ".log.our", "w").write(our)
+        if not compare(mode, out1, our):
+            print(f"FAIL[{i}:{mode}] 跨侧对拍不一致")
+            rl, ol = out1.splitlines(), our.splitlines()
+            for ln in range(max(len(rl), len(ol))):
+                a = rl[ln] if ln < len(rl) else "<eof>"
+                b = ol[ln] if ln < len(ol) else "<eof>"
+                if a != b or mode == "mixed":
+                    if a != b:
+                        print(f"  L{ln}: ref|{a}\n       our|{b}")
+                        if ln > 40:
+                            break
+            fails += 1
+            continue
         ndrift = sum(1 for a, b in zip(out1.splitlines(), out3.splitlines())
                      if a != b)
         print(f"ok[{i:03d}:{mode}] lines={len(out1.splitlines())} "
-              f"seed漂移行={ndrift}（pairs 序随 seed，预期>0）")
-    print(f"== difftest 阶段A: {'全部通过' if fails == 0 else str(fails) + ' 失败'} ==")
+              f"seed漂移行={ndrift} 跨侧对拍=一致")
+    print(f"== difftest A+B: {'全部通过' if fails == 0 else str(fails) + ' 失败'} ==")
     return 1 if fails else 0
 
 

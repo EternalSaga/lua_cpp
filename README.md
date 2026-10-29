@@ -20,8 +20,10 @@ GC 逐行照抄 `lgc.c`，FFI 重设计为类型化 extern，JIT 接缝第一天
 
 ## 状态
 
-M1（GC 照抄：三色增量 + 弱表/ephemeron + 分代 + 终结队列）✅ — `gc_tests` 50/50，
-asan 干净，ltests 风格内存校验器压测零泄漏。
+M1（GC 照抄：三色增量 + 弱表/ephemeron + 分代 + 终结队列）✅ — `gc_tests` 50/50。
+M2 进行中 ✅ — TString（hash 逐位照抄 + interning，`str_tests` 10/10）；
+UTable 0-based 混合哈希 + 差分 harness（参考 liblua 固定 seed 对拍，
+96 语料 order 模式逐字节一致）。下一步：浮点 I/O（dragon4+fast_float）与
+lstrlib 位置站点改造。
 M5 spike ✅ — 宪法 3/4/5 共存，12/12。
-下一步：M2（TString 内部化 + 0-based UTable rehash 规则重推 + 差分 fuzz）。
 参考实现在 `../lua-5.5.1`。

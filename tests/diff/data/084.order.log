@@ -1,0 +1,142 @@
+new
+pairs
+pairs
+s s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+g s:s6
+s f:-0x1.aaaaaaaaaaaabp+1 i:12
+g f:0x1.4p+0
+pairs
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy i:6
+s s:s5 s:s8
+len
+pairs
+g s:s1
+pairs
+s s:s2 n
+pairs
+s s:s8 s:s9
+len
+pairs
+pairs
+s s:s7 s:s6
+s f:0x1.8p+0 n
+s s:s13 s:s6
+g f:0x1.fffffffffffffp+1023
+s s:s13 i:-97
+new
+s s:s11 s:s3
+pairs
+s s:s6 i:8
+s s:s8 s:
+s b:1 s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+g s:s9
+s s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx i:10
+s s:s3 s:s12
+s s:s2 s:s6
+g f:0x1.4p+0
+s s:s13 n
+s f:0x1.8p+0 n
+s b:0 n
+g f:0x1.8p+0
+s s:s3 n
+s f:-0x1.aaaaaaaaaaaabp+1 i:1000
+pairs
+s s:s2 i:8
+s f:0x1.4p+0 s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+s s:s12 i:-1
+s s:s8 i:5
+s s:s2 i:9
+s s:s8 s:s2
+g s:s0
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy n
+len
+s s:s3 b:1
+pairs
+s s:s13 i:11
+s s:s12 s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+s s:s1 s:s2
+s s: i:8
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy i:5
+s s:s1 s:s9
+pairs
+s s:s5 s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+pairs
+len
+s s:s5 s:s6
+s b:0 i:4
+len
+s s:s8 i:-97
+g s:s7
+s s:s12 s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+s s:s2 i:9
+s s:s6 i:1
+s s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx s:s6
+g s:s7
+len
+pairs
+g s:s10
+s b:0 n
+len
+pairs
+len
+s b:1 n
+s b:0 i:1000
+s s:s3 i:2
+s s:s2 s:s0
+g f:0x1.fffffffffffffp+1023
+s s:s5 i:3
+pairs
+s f:0x1.4p+0 i:2
+s s:s3 i:10
+s s:s9 i:12
+s s:s4 i:1000
+s s:s3 n
+s s:s8 s:s5
+len
+g s:s13
+s s:s6 i:3
+len
+len
+g s:s12
+len
+s s:s2 i:9
+s s:s6 i:-97
+len
+len
+s s:s6 i:-1
+pairs
+new
+s s:s1 i:-2
+len
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy s:s10
+pairs
+len
+s s:s6 i:-2
+s s:s7 i:2
+s s:s6 i:7
+g s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+s s:s1 s:s3
+s s:s1 s:s9
+pairs
+g s:
+len
+len
+s f:0x1.4p+0 s:s4
+new
+pairs
+g f:0x1.fffffffffffffp+1023
+s f:-0x1.aaaaaaaaaaaabp+1 n
+s s:s0 i:-97
+g s:s1
+s f:-0x1.aaaaaaaaaaaabp+1 b:0
+pairs
+s s:s13 b:1
+len
+g s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+pairs
+s s:s4 i:100
+g s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+s f:0x1.4p+0 s:
+s s:s6 i:1000
+len
+

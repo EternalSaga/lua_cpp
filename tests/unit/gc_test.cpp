@@ -193,10 +193,12 @@ int main() {
   }
 
   // T7d: 紧急 GC 重试成功——分配失败 → 紧急回收垃圾 → 重试成功
-  //（lmem.c callerr 路径；紧急收集不跑终结器）
+  //（lmem.c callerr 路径；紧急收集不跑终结器）。预算动态测量：对象尺寸
+  // 随布局演进（M2 Node 加 next），不硬编码字节数。
   {
-    Fixture f(/*limit=*/16200);
-    for (int i = 0; i < 50; i++) (void)f.c.new_table(8);  // 16000B 无根垃圾
+    Fixture f;
+    for (int i = 0; i < 50; i++) (void)f.c.new_table(8);  // 无根垃圾
+    f.alloc.limit = f.alloc.live + 100;  // 余量不足一个表（数组 256B 必败）
     std::size_t before = f.c.object_count();
     auto* t = f.c.new_table(8);  // 触发紧急 GC 收垃圾后成功
     CHECK("T7d 紧急 GC 重试：垃圾让位，分配成功",

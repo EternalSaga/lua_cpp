@@ -1,0 +1,142 @@
+new
+len
+s s:s12 i:-2
+len
+new
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy i:1
+s f:0x1.fffffffffffffp+1023 n
+s s:s3 s:s8
+len
+s s:s4 i:5
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy i:0
+pairs
+s s:s2 n
+s s:s2 s:s5
+s f:0x1.fffffffffffffp+1023 i:-1
+s s:s0 n
+s s:s9 s:s11
+s s:s12 b:1
+s s:s2 s:
+len
+s f:-0x1.aaaaaaaaaaaabp+1 i:100
+s s:s13 s:s1
+s s:s0 n
+s s:s7 n
+len
+len
+s s:s11 n
+s f:0x1.8p+0 s:s11
+g s:s13
+s s:s2 i:2
+new
+pairs
+s s:s6 s:s2
+s f:-0x1.aaaaaaaaaaaabp+1 i:-1
+s s:s13 i:7
+g f:0x1.8p+0
+s s:s8 s:s2
+len
+len
+len
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy i:9
+len
+s s: i:0
+s s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx i:0
+new
+len
+s s:s7 i:10
+g f:0x1.4p+0
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy i:9
+pairs
+s s:s9 i:1
+len
+pairs
+s s:s10 s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+s s:s0 i:-1
+s s:s12 s:s9
+s s:s6 s:s6
+s s:s5 s:s4
+g f:0x1.4p+0
+s f:0x1.4p+0 i:-1
+s f:0x1.4p+0 s:s7
+s s: s:s4
+len
+s s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+pairs
+s s:s8 i:5
+s s:s6 n
+len
+s s:s8 s:s7
+len
+s s:s11 i:9
+g s:s0
+g s:s8
+pairs
+len
+s s:s5 s:s8
+s s:s8 n
+s s:s10 i:5
+s s:s7 n
+pairs
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+g s:s2
+len
+len
+s s:s13 s:s7
+s s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx i:3
+pairs
+s s:s13 n
+pairs
+g s:s13
+len
+pairs
+len
+s f:0x1.4p+0 n
+pairs
+new
+s s:s12 i:2
+s s:s11 i:4
+s s:s7 s:s8
+g s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+g f:0x1.4p+0
+s s: s:s12
+s s:s9 i:-3
+pairs
+s s:s7 s:s9
+s s:s8 i:-1
+s s:s3 n
+s f:0x1.8p+0 s:s8
+s s: s:s5
+s s:s6 i:10
+s s:s4 s:
+g s:s9
+s s:s9 s:s6
+new
+s f:0x1.fffffffffffffp+1023 n
+s s:s1 i:-3
+len
+pairs
+s b:1 b:1
+new
+pairs
+s f:0x1.8p+0 s:s2
+s f:-0x1.aaaaaaaaaaaabp+1 n
+len
+pairs
+pairs
+g s:s11
+s s:s13 i:6
+s s:s6 n
+s f:0x1.fffffffffffffp+1023 s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+s s:s8 s:s10
+s s:s5 s:s8
+g s:s3
+new
+s s:s5 i:11
+pairs
+s s:s12 n
+s s:s3 i:-1
+len
+s s:s6 n
+s s: s:s0
+

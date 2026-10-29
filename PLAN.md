@@ -159,7 +159,7 @@ lua.cli    解释器主程序
 > （dragon4+fast_float）、UTable 0-based 混合哈希 + rehash 规则重推、
 > lstrlib 位置站点改造（ADR-0009 纪律清单）。
 
-> **M2b 进度：差分 harness 阶段 A ✅（tools/build_ref.sh + reftable/）。**
+> **M2b-1：差分 harness 阶段 A ✅（tools/build_ref.sh + reftable/）。**
 > 参考树只读复制到 /tmp/opencode/lua551 构建 liblua.a；refdriver 以固定
 > seed 直连 `lua_newstate(f,ud,seed)` 执行操作 DSL（new/s/g/pairs/len，
 > 键域 i/s/b/f——指针键因地址依赖排除），输出逐字节可拍观测。
@@ -170,6 +170,29 @@ lua.cli    解释器主程序
 > （整数键平移改变哈希部分探测序列），对拍矩阵据此定型：order 模式全量
 > 逐字节；mixed 模式只拍成员/取值（k→k-1 映射）。语料固化于
 > tests/diff/data/（M2b UTable 的 ourdriver 接入即用）。
+>
+> **M2b-2：UTable 0-based 混合哈希 ✅ + 差分对拍阶段 B ✅（96 语料全绿，
+> asan 驱动同绿）。** ltable.c 机器全套移植：mainposition（hashint 的
+> `% (size-1|1)` 非 2 幂混合、hashfloat=frexp、hashstr=hashpow2、
+> hashboolean）、equalkey（短串指针即内容/长串内容比/死键残影）、getgeneric
+> 链走、**insertkey Brent 变体**（占位者搬家/挂链接线——物理落位逐位对齐是
+> pairs 顺序对拍的前提）、getfreepos（≥8 节点 lastfree 反向游标）、
+> rehash 计数族（**0-based 重推**：countint/numusearray 按"所需容量 key+1"
+> 入 ceillog2 切片；computesizes/arrayXhash(na≤3nh)/deleted+¼ 原样）、
+> luaH_resize 次序严格一致（收缩重放消失切片→realloc→清新增切片→物理序
+> 重放哈希→释放旧哈希）、luaH_next/findindex（**+1 泄漏点移除**：数组键 k
+> ↔ 遍历索引 k+1）、luaH_getn 全家（lenhint 邻域试探/二分/hash_search 的
+> seed 随机探测逐位照抄，count 语义轴 + 键换算 j↔j-1）。
+> 方言平移定型：数组持键 0..asize-1；border=#t 元素个数（平移不变量）；
+> 浮点整值键归一、仅 NaN 报错（inf 合法）。ourdriver + difftest 阶段 B：
+> order 模式全量逐字节（含 pairs 序与 #t）、mixed 模式成员/取值（k→k-1
+> 映射）——96 语料（48+48）一次转绿。
+> **本阶段 bug 两枚**（均 harness 秒抓）：normkey 把非整浮点误判 NaN 报错
+> （raise 放错分支）；T7d 硬编码对象尺寸预算随 Node 布局演进失效（改动态
+> 测量）。
+> **M2 剩余**：浮点 I/O（dragon4+fast_float）、lstrlib 位置站点改造
+> （ADR-0009 纪律清单）+ string 位置专项 fuzz、`__len`/`__index` 等元表
+> 接线随 M6。
 
 ## 5. 测试策略
 

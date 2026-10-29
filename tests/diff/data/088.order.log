@@ -1,0 +1,142 @@
+new
+g s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+s s:s13 s:s8
+s f:-0x1.aaaaaaaaaaaabp+1 i:0
+s s:s8 s:s5
+s f:0x1.4p+0 s:s9
+len
+s s:s11 i:9
+s s:s12 s:s11
+s s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx i:11
+new
+s s:s4 b:1
+s s:s3 i:2
+s s:s1 i:-1
+s f:0x1.fffffffffffffp+1023 i:9
+len
+s s:s9 i:11
+s s:s10 i:-1
+pairs
+s s:s0 i:0
+new
+pairs
+new
+new
+pairs
+pairs
+new
+s s:s6 n
+s s:s10 b:0
+s s:s0 i:12
+len
+s s:s7 n
+s f:0x1.4p+0 s:s0
+s s:s0 n
+s b:0 s:s7
+s s:s4 i:4
+s f:-0x1.aaaaaaaaaaaabp+1 n
+pairs
+len
+s s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx s:s4
+s s:s12 n
+s s:s0 n
+s s:s11 b:0
+s s:s10 i:-3
+pairs
+pairs
+s f:0x1.fffffffffffffp+1023 i:10
+len
+s s:s10 s:s4
+s s:s5 s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+pairs
+pairs
+pairs
+s s:s9 n
+g s:s10
+s f:0x1.fffffffffffffp+1023 i:6
+s s:s5 n
+s s:s9 i:-1
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy n
+pairs
+g s:s11
+s s:s13 s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+s s:s3 s:s5
+pairs
+pairs
+s s: s:s1
+s s:s1 i:4
+len
+s s:s5 i:-1
+pairs
+s b:0 i:1000
+pairs
+g f:0x1.fffffffffffffp+1023
+s s: i:12
+s f:0x1.8p+0 s:s5
+s s:s5 n
+len
+g s:s0
+s s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx s:s1
+len
+g s:s8
+new
+s f:-0x1.aaaaaaaaaaaabp+1 i:5
+s s:s13 s:s8
+len
+g s:s2
+s s:s10 i:-2
+len
+s f:0x1.8p+0 i:0
+pairs
+s s:s5 i:1000
+len
+pairs
+pairs
+s s:s7 s:s11
+s s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+s s:s0 b:1
+s s:s13 n
+pairs
+s s:s12 n
+len
+s s:s7 i:5
+s s:s9 s:s6
+g s:
+s s:s3 s:s13
+s s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy i:6
+s b:0 s:s7
+g s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+pairs
+len
+pairs
+len
+len
+s b:0 i:5
+s b:0 n
+s s: s:s7
+pairs
+s s:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx s:
+s s:s2 i:-2
+s f:0x1.8p+0 i:8
+s s:s13 b:1
+len
+g s:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+pairs
+len
+s f:-0x1.aaaaaaaaaaaabp+1 s:s1
+g b:1
+s f:0x1.4p+0 i:1
+s s:s5 i:9
+pairs
+s s:s12 b:0
+s f:0x1.4p+0 i:-1
+s s:s0 i:11
+pairs
+s s:s0 i:12
+s b:0 i:2
+len
+s s:s13 s:s11
+s s:s8 i:-2
+s s:s5 i:8
+pairs
+

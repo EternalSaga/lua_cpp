@@ -57,11 +57,16 @@ inline constexpr std::size_t size_strlng(std::size_t len) {  // luaS_sizelngstr(
 
 /// 哈希部分节点。空槽判定看 value（lobject.h 语义：isempty(gval(n))），
 /// key 可被清成 DEADKEY 而占位不断链（clearkey，lgc.c:209）。
-/// M2 换 ltable.h 的紧凑 Node + 0-based rehash 规则。
+/// `next` = gnext（ltable.h:15，Brent 变体链，相对索引，0=链尾）——
+/// pairs 顺序 = 物理节点序，链接影响插入落位，必须逐位忠实（M2 UTable）。
+/// 布局简化（记录在案）：参考是紧凑 NodeKey union；本处 32B Value 直存，
+/// 尺寸/缓存优化留 M5/M7。
 struct Node {
   Value key;
   Value value;
+  int next = 0;
   bool value_empty() const { return is_empty(&value); }
+  bool key_nil() const { return key.tt == tt::VNIL; }  // keyisnil（从未占用）
   GCObject* key_gc() const { return gc_value_n(&key); }
   GCObject* value_gc() const { return gc_value_n(&value); }
   void set_key_dead() { key.tt = tt::TDEADKEY; }  // 指针留槽但不再被追
@@ -74,8 +79,10 @@ struct Table : GCObject {
   GCObject* gclist = nullptr;  // 灰/弱名单链接（lgc.c getgclist）
   Value* array = nullptr;      // asize 项
   std::uint32_t asize = 0;
-  Node* node = nullptr;        // nsize 项（2 的幂）
+  Node* node = nullptr;        // nsize 项（2 的幂；nsize==0 ⇔ 参考的 dummynode）
   std::uint32_t nsize = 0;
+  Node* lastfree = nullptr;    // getfreepos 游标（参考存 Limbox；nsize≥8 才启用）
+  std::uint32_t lenhint = 0;   // #t 的 border 提示（lenhint，ltable.c:1297）
   /// 弱表模式（getmode 返回值语义）：bit0 弱值，bit1 弱键。
   /// M1b 直接置位；'__mode' 元表字符串解析随 ltm 落地。
   std::uint8_t mode = 0;
