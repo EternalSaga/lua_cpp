@@ -61,21 +61,107 @@ concept ZeroBasedIndex = requires(T x, std::ptrdiff_t d) {
 static_assert(ZeroBasedIndex<ArrayIndex>);
 static_assert(ZeroBasedIndex<SlotIndex>);
 
-enum class Type : std::uint8_t {
-  Nil, Boolean, Int, Float, Float4,  // Float4：非装箱数学类型（ADR-0008）
-  String, Table, Function, UserData, Thread, LightUserData,
-  Dead,  // 对齐 lobject.h，M1 补全
+// ---------- 类型标签：忠实 lobject.h 的位布局 ----------
+// bits 0-3 类型 / bits 4-5 variant / bit 6 collectable。
+struct GCObject;  // 前向声明；完整定义见下（lobject.h CommonHeader）
+
+namespace tt {
+enum Base : std::uint8_t {  // lua.h
+  TNIL = 0, TBOOLEAN = 1, TLIGHTUSERDATA = 2, TNUMBER = 3, TSTRING = 4,
+  TTABLE = 5, TFUNCTION = 6, TUSERDATA = 7, TTHREAD = 8,
 };
+inline constexpr std::uint8_t ISCOLLECTABLE = 1 << 6;
+constexpr std::uint8_t variant(std::uint8_t t, std::uint8_t v) {
+  return static_cast<std::uint8_t>(t | (v << 4));
+}
+constexpr std::uint8_t ctb(std::uint8_t t) {  // mark a tag collectable
+  return static_cast<std::uint8_t>(t | ISCOLLECTABLE);
+}
+constexpr std::uint8_t novariant(std::uint8_t t) { return t & 0x0F; }
+constexpr std::uint8_t withvariant(std::uint8_t t) { return t & 0x3F; }
+
+// 对象头 tt（不含 collectable 位）
+inline constexpr std::uint8_t VSHRSTR = variant(TSTRING, 0);
+inline constexpr std::uint8_t VLNGSTR = variant(TSTRING, 1);
+inline constexpr std::uint8_t VTABLE = variant(TTABLE, 0);
+inline constexpr std::uint8_t VUSERDATA = variant(TUSERDATA, 0);
+inline constexpr std::uint8_t VTHREAD = variant(TTHREAD, 0);
+// 值 tt
+inline constexpr std::uint8_t VNIL = variant(TNIL, 0);
+inline constexpr std::uint8_t VFALSE = variant(TBOOLEAN, 0);
+inline constexpr std::uint8_t VTRUE = variant(TBOOLEAN, 1);
+inline constexpr std::uint8_t VNUMINT = variant(TNUMBER, 0);
+inline constexpr std::uint8_t VNUMFLT = variant(TNUMBER, 1);
+}  // namespace tt
+
+/// 所有可回收对象的公共头（lobject.h CommonHeader）。
+/// 布局即 ABI：JIT 与 GC 都按此硬编码偏移（PLAN §7.2）。
+struct GCObject {
+  GCObject* next;
+  std::uint8_t tt;      // 对象类型标签（不含 collectable 位）
+  std::uint8_t marked;  // 颜色 + 分代年龄，见 color
+};
+static_assert(sizeof(GCObject) == 16, "GCObject 头即 ABI");  // 8+1+1+pad
+
+// ---------- 颜色位：忠实 lgc.h 的 marked 字段布局 ----------
+namespace color {
+inline constexpr std::uint8_t WHITE0 = 1 << 3;
+inline constexpr std::uint8_t WHITE1 = 1 << 4;
+inline constexpr std::uint8_t BLACK = 1 << 5;
+inline constexpr std::uint8_t FINALIZED = 1 << 6;
+inline constexpr std::uint8_t WHITEBITS = WHITE0 | WHITE1;
+inline constexpr std::uint8_t MASKCOLORS = BLACK | WHITEBITS;
+// 分代年龄占 bits 0-2（M1 后续增量启用）
+inline constexpr std::uint8_t AGEBITS = 7;
+}  // namespace color
 
 /// 值模型（ADR-0008，游戏脚本的硬需求）：16B payload 内联存放
 /// float2/3/4、quaternion、颜色、引擎句柄、指针、GCObject*——
 /// 跨界零拷贝、零装箱、零分配。>16B 结构体走引擎 arena + 借用句柄。
 /// 代价（栈流量 ×2）与回滚条款见 ADR-0008 / 风险登记册。
 struct alignas(16) Value {
-  std::uint64_t payload[2] = {};
-  Type tag = Type::Nil;
+  union Payload {
+    GCObject* gc;
+    void* p;
+    std::int64_t i;
+    double n;
+    float f4[4];
+    std::uint64_t raw[2];
+    constexpr Payload() : raw{0, 0} {}
+  } payload;
+  std::uint8_t tt = tt::VNIL;
+
+  bool is_collectable() const { return tt & tt::ISCOLLECTABLE; }
+  GCObject* gc() const { return payload.gc; }
 };
 static_assert(sizeof(Value) == 32, "Value 尺寸即 ABI（JIT 接缝 + 内联结构体）");
 static_assert(std::is_trivially_copyable_v<Value>);
+
+// ---------- 值的 set / 检查（lobject.h 宏的 inline 版）----------
+inline void set_nil(Value* o) { o->tt = tt::VNIL; }
+inline void set_bool(Value* o, bool b) {
+  o->tt = b ? tt::VTRUE : tt::VFALSE;
+}
+inline void set_int(Value* o, std::int64_t v) {
+  o->payload.i = v;
+  o->tt = tt::VNUMINT;
+}
+inline void set_flt(Value* o, double v) {
+  o->payload.n = v;
+  o->tt = tt::VNUMFLT;
+}
+/// 存可回收对象：值 tt = ctb(对象 tt)，与对象头一致（righttt 不变式）。
+inline void set_gc(Value* o, GCObject* x) {
+  o->payload.gc = x;
+  o->tt = tt::ctb(x->tt);
+}
+inline GCObject* gc_value(const Value* o) { return o->payload.gc; }
+inline bool is_nil(const Value* o) { return o->tt == tt::VNIL; }
+inline bool is_table(const Value* o) {
+  return o->tt == tt::ctb(tt::VTABLE);
+}
+inline bool is_string(const Value* o) {
+  return tt::novariant(o->tt) == tt::TSTRING;
+}
 
 }  // namespace lua

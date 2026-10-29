@@ -60,7 +60,7 @@ class MiniHeap {
     return raw;
   }
   void clear() { all_.clear(); }  // 场景隔离
-  void collect(lua::gc::Heap& roots, const std::vector<Value>& stack) {
+  void collect(lua::gc::RootTable& roots, const std::vector<Value>& stack) {
     for (auto& o : all_) o->marked = false;
     for (const Value& v : stack)
       if (v.obj) v.obj->marked = true;  // 栈槽即根集
@@ -147,7 +147,7 @@ struct Thread {
   int resume_value = 0;
   CoHandle h = nullptr;
   MiniHeap* mh = nullptr;
-  lua::gc::Heap* roots = nullptr;
+  lua::gc::RootTable* roots = nullptr;
   const void* captured = nullptr;  // S2：挂起前捕获的裸指针
   const void* after = nullptr;
   bool local_dtor_ran = false;     // S3
@@ -283,7 +283,7 @@ static void proto_setup() {
   };
 }
 
-static Thread& fresh(Thread& t, MiniHeap& mh, lua::gc::Heap& roots) {
+static Thread& fresh(Thread& t, MiniHeap& mh, lua::gc::RootTable& roots) {
   t = Thread{};
   t.mh = &mh;
   t.roots = &roots;
@@ -306,7 +306,7 @@ static YieldMsg resume(Thread& t, int v) {
 int main() {
   proto_setup();
   MiniHeap mh;
-  lua::gc::Heap roots(1 << 20);
+  lua::gc::RootTable roots;
   Thread t;
 
   std::print("== M5 spike：宪法 3/4/5 共存验证 ==\n");

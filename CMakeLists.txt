@@ -19,6 +19,7 @@ add_library(lua_core STATIC)
 target_sources(lua_core PUBLIC FILE_SET CXX_MODULES FILES
   src/core/lua.core.cppm
   src/err/lua.err.cppm
+  src/obj/lua.obj.cppm
   src/gc/lua.gc.cppm
 )
 
@@ -28,3 +29,7 @@ target_link_libraries(luacpp PRIVATE lua_core)
 # M5 spike：宪法 3/4/5 共存验证（PLAN §4，先于 M1）
 add_executable(m5_spike spikes/m5/m5_spike.cpp)
 target_link_libraries(m5_spike PRIVATE lua_core)
+
+# 单元测试（自研最小 harness，无外部依赖，PLAN §5）
+add_executable(gc_tests tests/unit/gc_test.cpp)
+target_link_libraries(gc_tests PRIVATE lua_core)

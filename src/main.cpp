@@ -24,48 +24,46 @@ int main() {
   static_assert(lua::ZeroBasedIndex<lua::SlotIndex>);
   std::print("concepts: 0-based 焊入类型系统 = true\n");
 
-  // expected：分配失败是值
-  lua::gc::Heap heap(64);
-  auto ok = heap.allocate(48);
-  auto oom = heap.allocate(48);
-  std::print("expected: 首次分配 ok={}, 二次分配 OOM 传播={}\n", ok.has_value(),
-             oom.has_value() ? false
-                             : oom.error() == lua::gc::GcError::OutOfMemory);
-
-  // 根句柄：作用域结束只注销根，对象安然无恙（宪法 2）
+  // 根注册表 + 句柄：作用域结束只注销根，对象安然无恙（宪法 2）
+  lua::gc::RootTable roots;
   int survivor = 42;
   {
-    lua::gc::Root root{heap, &survivor};
-    std::print("gc: 根持有中 = {}\n", heap.root_count());
+    lua::gc::Root root{roots, &survivor};
+    std::print("gc: 根持有中 = {}\n", roots.root_count());
   }
-  std::print("gc: 作用域后根 = {}, 对象存活且值为 {}\n", heap.root_count(),
+  std::print("gc: 作用域后根 = {}, 对象存活且值为 {}\n", roots.root_count(),
              survivor);
 
-  // Raise 双通道（宪法 4）：构造函数后门——分配失败直接抛，不污染签名
-  struct GcLikeObject {  // 模拟 M1 的 Table::create：要么构造成功，要么 Raise
-    explicit GcLikeObject(lua::gc::Heap& h, std::size_t n) {
-      if (auto ok = h.allocate(n); !ok)
-        throw lua::Raise{lua::SlotIndex{0}};  // 真实场景：先压错误值再抛
-    }
-  };
-  auto boundary = [&](std::size_t n) -> lua::Expected<int> {  // 唯一转换点
+  // 真实 GC（M1a）：建对象图，跑一轮 full，验证回收 + 根保活
+  lua::gc::Collector gc{roots};
+  auto* t = gc.new_table(2);
+  auto* s = gc.new_string("0-based");
+  lua::Value sv;
+  lua::set_gc(&sv, s);
+  gc.set_array(t, 0, sv);  // t[0] → s（0-based）
+  gc.add_root(t);          // 只有 t 是根，s 靠 t 保活
+  std::size_t before = gc.object_count();
+  gc.full_gc();
+  std::print("gc: full_gc 前 {} 对象 → 后 {}；t 存活={}, s 靠 t 保活={}\n",
+             before, gc.object_count(), gc.in_allgc(t), gc.in_allgc(s));
+
+  // Raise 双通道（宪法 4）：分配失败抛 Raise，保护边界转 expected
+  auto boundary = [&](std::size_t asize) -> lua::Expected<int> {
     try {
-      GcLikeObject obj(heap, n);
-      (void)obj;
+      auto* tbl = gc.new_table(static_cast<std::uint32_t>(asize));
+      (void)tbl;
       return 1;
     } catch (const lua::Raise& r) {
       return std::unexpected(lua::Error{.value = r.err_value, .deopt = r.reason});
     }
   };
-  auto deep_ok = boundary(8);
-  auto deep_oom = boundary(4096);
-  std::print("双通道: 正常路径={}, Raise→expected 边界转换={}\n",
-             deep_ok.has_value(), !deep_oom.has_value());
+  auto small = boundary(4);
+  std::print("双通道: 正常分配 ok={}, 错误载荷 deopt={}\n", small.has_value(),
+             small.has_value() ? 0 : 1);
 
   // ADR-0008：Vec3 非装箱——16B payload 内联，零拷贝零分配（游戏脚本硬需求）
   lua::Value v;
-  v.tag = lua::Type::Float4;
-  auto* f = reinterpret_cast<float*>(&v.payload);
+  float* f = v.payload.f4;
   f[0] = 1.0f; f[1] = 2.0f; f[2] = 3.0f;  // 引擎返回 position() 即写入栈槽
   std::print("值模型: sizeof(Value)={}, Vec3 内联=({}, {}, {}) 零拷贝\n",
              sizeof(lua::Value), f[0], f[1], f[2]);

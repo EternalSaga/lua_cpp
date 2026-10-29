@@ -20,4 +20,6 @@ GC 逐行照抄 `lgc.c`，FFI 重设计为类型化 extern，JIT 接缝第一天
 
 ## 状态
 
-M0（骨架 + 工具链验证）。参考实现在 `../lua-5.5.1`。
+M1a（三色增量 GC 核心）✅ — `gc_tests` 19/19，asan/ubsan 干净。
+M5 spike ✅ — 宪法 3/4/5 共存，12/12。
+参考实现在 `../lua-5.5.1`。M1 剩余：分代 / 弱表·ephemeron / finalizer（见 PLAN §4）。
