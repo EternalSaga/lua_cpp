@@ -47,7 +47,11 @@ def map_ref_line(ln: str) -> str:
 
 
 def run(drv: str, inp: str) -> list[str]:
-    r = subprocess.run([drv], input=inp.encode("latin-1"),
+    cmd = [drv]
+    if os.environ.get("PARSE_STRICT") == "1" and "ourparse" in drv or \
+            os.environ.get("PARSE_STRICT") == "1" and "parsedriver" in drv:
+        cmd.append("--strict")
+    r = subprocess.run(cmd, input=inp.encode("latin-1"),
                        capture_output=True, timeout=600)
     if r.returncode != 0:
         raise RuntimeError(f"{drv} rc={r.returncode}: {r.stderr[:300]}")

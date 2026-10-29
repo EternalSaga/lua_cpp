@@ -26,7 +26,12 @@ static void hexout(const unsigned char* p, std::size_t n) {
 }
 
 int main(int argc, char** argv) {
-  const bool sexp = argc > 1 && std::strcmp(argv[1], "--sexp") == 0;
+  bool sexp = false, strict = false, collect = false;
+  for (int i = 1; i < argc; i++) {
+    if (!std::strcmp(argv[i], "--sexp")) sexp = true;
+    else if (!std::strcmp(argv[i], "--strict")) strict = true;
+    else if (!std::strcmp(argv[i], "--collect")) collect = true;
+  }
   char* line = nullptr;
   std::size_t cap = 0;
   while (::getline(&line, &cap, stdin) >= 0) {
@@ -42,8 +47,15 @@ int main(int argc, char** argv) {
     const std::string src = unhex(sp2 + 1);
     std::printf("= %s\n", line + 2);
     lua::ast::Arena arena;
-    lua::parse::Parser p(src, chunk, arena);
-    if (auto c = p.parse_chunk(); c) {
+    lua::parse::Parser::Options opts;
+    opts.default_strict = strict;
+    opts.collect_undeclared = collect;
+    lua::parse::Parser p(src, chunk, arena, opts);
+    auto pc = p.parse_chunk();
+    if (collect) {
+      for (auto& n : p.undeclared()) std::printf("N %s\n", n.c_str());
+    }
+    if (auto c = std::move(pc); c) {
       if (sexp) {
         lua::ast::Printer pr;
         std::printf("S %s\n", pr.to_sexp(**c).c_str());

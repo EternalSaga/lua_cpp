@@ -33,7 +33,8 @@ static char* unhex(const char* s, size_t* len) {
   return b;
 }
 
-int main(void) {
+int main(int argc, char** argv) {
+  const int strict = argc > 1 && strcmp(argv[1], "--strict") == 0;
   lua_State* L = lua_newstate(alloc_f, NULL, 0x5EED1234u);
   char* line = NULL;
   size_t cap = 0;
@@ -49,7 +50,21 @@ int main(void) {
     char* chunk = unhex(sp1 + 1, &lc);
     char* src = unhex(sp2 + 1, &sc);  /* 只认完整 hex 对，行尾 \n 自然丢弃 */
     printf("= %s\n", sp1 + 1);
-    int rc = luaL_loadbufferx(L, src, sc, chunk, "t");
+    /* 参考无"默认严格"，但机制现成：首个具名 global 声明即激活严格模式。
+     * 同行前置探针声明（不移动行号）；探针名避开语料。 */
+    static const char probe[] = "global __strict_probe__; ";  /* 分号终结声明，防与源码首 token 粘连 */
+    char* sbuf = NULL;
+    const char* load_src = src;
+    size_t load_len = sc;
+    if (strict) {
+      size_t pl = strlen(probe);
+      sbuf = malloc(pl + sc);
+      memcpy(sbuf, probe, pl);
+      memcpy(sbuf + pl, src, sc);
+      load_src = sbuf; load_len = pl + sc;
+    }
+    int rc = luaL_loadbufferx(L, load_src, load_len, chunk, "t");
+    free(sbuf);
     if (rc == LUA_OK) {
       printf("OK\n");
       lua_pop(L, 1);

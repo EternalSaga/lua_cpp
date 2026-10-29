@@ -26,6 +26,7 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <set>
 #include <expected>
 #include <optional>
 #include <string>
@@ -76,8 +77,22 @@ inline bool is_global_kind(std::uint8_t kind) { return kind >= kGdkReg; }
 
 class Parser {
  public:
+  struct Options {
+    // 调研 ADR-0011：默认严格（禁隐式全局）。false = 参考 5.5 默认
+    // （preambular 宽松，首个具名 global 声明才激活严格模式）。
+    bool default_strict = false;
+    // 收集全部未声明名（不报错）——M8 dialect_trans.py 的输入。
+    bool collect_undeclared = false;
+  };
+
+  Parser(std::string_view source, std::string_view chunkname, Arena& arena,
+         Options opts)
+      : lx_(source, chunkname), ar_(arena), opts_(opts) {}
+  // 类内默认实参不能用刚声明的 NSDMI（C++ 解析限制）——重载代替
   Parser(std::string_view source, std::string_view chunkname, Arena& arena)
-      : lx_(source, chunkname), ar_(arena) {}
+      : Parser(source, chunkname, arena, Options{}) {}
+
+  std::set<std::string>& undeclared() { return undeclared_; }
 
   std::expected<Chunk*, SyntaxError> parse_chunk() {
     open_func(-1, true);  // mainfunc：vararg；linedefined=-1 方言哨兵
@@ -134,6 +149,8 @@ class Parser {
 
   lex::Lexer lx_;
   Arena& ar_;
+  Options opts_;
+  std::set<std::string> undeclared_;
   std::deque<FuncState> funcs_;
   std::deque<BlockCnt> blocks_;
   std::vector<Var> actvar_;
@@ -333,7 +350,7 @@ class Parser {
   }
   // buildvar：info==-2 → "variable 'x' not declared"
   std::expected<E, SyntaxError> buildvar(std::string_view name) {
-    int info = -1;
+    int info = opts_.default_strict ? -2 : -1;  // ADR-0011 调研开关
     auto r = singlevaraux(name, info);
     E e;
     e.name = ar_.dup(name);  // 持久：check_readonly 在后续 token 下报错用
@@ -354,8 +371,13 @@ class Parser {
         e.is_var = true;
         break;
       case Res::GlobalPlain:
-        if (info == -2)
+        if (info == -2) {
+          if (opts_.collect_undeclared) {
+            undeclared_.insert(std::string(name));  // 视为已声明继续
+            break;
+          }
           return semerror("variable '" + std::string(name) + "' not declared");
+        }
         LUA_TRYV(check_env(name));
         e.r = E::Global;
         e.is_var = true;
