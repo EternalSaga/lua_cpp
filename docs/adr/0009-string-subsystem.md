@@ -25,16 +25,27 @@ C++ 生态对其中若干项有"更优实现"，但本项目的差分测试（�
 
 ### 判据：可观测性边界
 
-> **内部行为**（hash 值、interning 策略、缓冲增长、内存布局）→ 自由替换；
+> **内部行为**（interning 表结构、缓冲增长、内存布局）→ 自由替换；
 > **可观测行为**（`tostring`/`tonumber`/`string.format` 输出、匹配结果与
-> 捕获、错误消息）→ 必须与参考逐字节一致，替换须给出等价性论证并以差分
-> fuzz 把关。
+> 捕获、错误消息、**`pairs`/`next` 迭代顺序与 `#t`**）→ 必须与参考逐字节
+> 一致，替换须给出等价性论证并以差分 fuzz 把关。
+
+**判据修正（2026-10-29，用户指出陷阱 #1）**：hash 值**不是**内部行为。
+`luaH_next`（ltable.c:361）按数组部分下序 + 哈希部分**物理节点序**遍历，
+而字符串键桶位 = `hashpow2(t, ts->hash)`（ltable.c:115）——`pairs` 顺序
+直接暴露哈希函数分布；`hash_search`（ltable.c:1241，`#t` 的边界搜索）还
+逐位消费 `G(L)->seed` 做随机探测——seed 连有洞表的 `#t` 结果都影响。
+故 **`luaS_hash`、长串惰性哈希、seed 消费序列、mainposition/rehash 布局
+全部是可观测规格，逐位照抄**。（核实：5.5.1 长串**无采样**，
+`luaS_hashlongstr` 全量哈希惰性算一次存 `ts->hash`；"采样"是 5.1 旧事。）
+seed 由 `lua_newstate` 调用方传入（lstate.c:359）——差分 harness 给双方
+喂同一固定 seed，迭代顺序即可逐字节对拍。
 
 ### 替换矩阵
 
 | 项 | 决策 | 依据 |
 |---|---|---|
-| `luaS_hash` | **换** wyhash/xxHash3 类单遍乘法 hash | 不可观测（参考本身随机 seed，跨进程都不一致）；逐字节滚动 hash 是纯内部债 |
+| `luaS_hash` | **逐位照抄，M2 禁换**（原判"换 xxHash3"已撤销，见判据修正） | hash 经桶位→`luaH_next` 物理序暴露于 `pairs`，seed 消费暴露于 `#t`；换 hash ⇒ 差分测试海量假阳性。xxHash3 降级为 **M9 性能冲刺备选**（届时须作为显式方言偏离，并同步放弃 pairs 顺序对拍或在 harness 里归一化） |
 | interning 串表 | 表结构可换，**canonicalization 必须保留** | `==` 短串指针相等快路径是 JIT（M9）编译字符串比较的前提 |
 | upper/lower | **换** SIMD ASCII（simdutf 或手写） | 参考本就 locale 无关逐字节 `A-Z↔a-z`；字节精确可证。禁用 `std::toupper`（locale 依赖 + 负 char UB） |
 | 模式匹配器 | **照抄**，substrate 现代化（`string_view` 主语、RAII 缓冲、边界 `expected`） | 生态无等价物：`std::regex` 是 ECMAScript 语义（无 `%f`、捕获模型不同），RE2 无回溯⇒捕获语义不同。匹配器**就是规格** |
@@ -55,8 +66,36 @@ JIT 编译 Lua 字节码；字符串库全部是固定 ABI 的 native helper，J
 2. **interning canonicalization 不可丢**：JIT 把短串 `==` 编成指针比较。
 3. **非移动 GC**（ADR-0003）⇒ 字符串指针跨 deopt 稳定。
 
+## lstrlib/utf8lib 0-based 改造纪律（陷阱 #2，站点已对 5.5.1 全数核实）
+
+**地形结论：改造面收敛，不撒在 1900 行里。** 匹配器核心（`match`/
+`max_expand`/`min_expand`/`singlematch`/`classend`）是纯指针运算，**零改动**；
+全部 ±1 集中在**两个入口换算器 + 约 10 个出口站点**：
+
+- **入口（重写一次，全局受益）**：`posrelatI`（lstrlib.c:56，含
+  `pos==0→1` 的 1-based 特例——0-based 下该特例**消失**，`i==0` 即首字符）；
+  `getendpos`（闭区间端点，`len+pos+1`→`len+pos`）；`u_posrelat`
+  （lutf8lib.c:38）。
+- **出口（逐点审计，差分位置 fuzz 把关）**：`str_find` 普通路径
+  （lstrlib.c:796/797：start 去 `+1`；end 公式 `s2-s+lp` 数值恰为半开端点，
+  原样保留）；`str_find` 模式路径（814/815：`res-s` 即半开 end）；位置捕获
+  `()`（718：去 `+1`）；`unpack` 下一位置（1849：`pos+1`→`pos`，与 find
+  半开同构）；`str_byte` 内层 `s[posi+i-1]`→`s[posi+i]`；`str_sub`
+  `s+start-1`→`s+start`；`gmatch` 的 `posrelatI(...)-1` 归零；utf8lib 的
+  105/137/218/226/245（`posi+1` 系）；**`luaH_next` 的 `cast_int(i)+1`**
+  （ltable.c:368，表遍历的 1-based 泄漏点，属 M2 UTable 侧）。
+- **纪律**：位置语义只允许在 API 边界换算，匹配器/内部缓冲一律裸偏移；
+  每个出口站点在代码里以 `// Dialect: pos-site <编号>` 注释锚定，审计清单
+  即本节；`string.pack/unpack` 5.5.1 仍在（1856 注册表），其 `pos` 参数与
+  返回的下一位置同属此面。
+- **验证**：M2 建 string 位置专项 fuzz（随机 s/p/init/操作序列，对拍参考
+  的转换输出）——off-by-one 靠人眼 review 必漏，靠 fuzz 必现。
+
 ## 被否方案
 
+- **xxHash3/wyhash 替换 `luaS_hash`**（本 ADR 初版决定，2026-10-29 被用户
+  否决）：`pairs` 迭代顺序与 `#t` 直接暴露哈希分布，换 hash 打穿差分命根子，
+  产生海量假阳性。见判据修正。
 - **`std::regex`/RE2 替换匹配器**：语义不等价（见矩阵）。
 - **Ryu/dragonbox shortest 替换 `tostring`**：输出漂移，打穿差分测试；
   若想要 shortest 那是**方言变更**而非优化，须走 DIALECT.md 流程——本 ADR
@@ -72,6 +111,9 @@ JIT 编译 Lua 字节码；字符串库全部是固定 ABI 的 native helper，J
 
 - **差分 fuzz harness 提前到 M2 第一周**：从 M2 退出标准升格为以上全部
   替换的安全网（浮点 I/O 对拍直接链接参考 liblua——参考树 `make` 即得）。
+- **harness 双方喂同一固定 seed**（`lua_newstate` 第三参，lstate.c:359）：
+  `pairs`/`next` 顺序与 `#t`（有洞表）纳入对拍面——这是 hash/表布局/seed
+  消费逐位照抄的验收机制，也是它们的**存在理由**。
 - 匹配器对对抗性模式（`a*a*a*b`）指数回溯：与参考同罪，非回归；将来可给
   无捕获 `find` 加 Thompson NFA 线性快路径，fuzz 把关，M2 不做。
 - 依赖引入：fast_float（系统已有）、dragon4（自研 ~300 行）、simdutf

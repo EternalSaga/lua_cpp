@@ -93,7 +93,7 @@ lua.cli    解释器主程序
 |---|---|---|---|
 | **M0** | 骨架：工具链验证、模块骨架、宪法/ADR 落地 | `./build.sh` 绿 + 冒烟（modules/coroutine/expected/ranges/concepts 全过） | 本次 ✅ |
 | **M1** | 对象模型 + 分配器 + **GC 照抄**（增量+分代+ephemeron）+ 根句柄架构 | GC 单测：step/pause/原子阶段/弱表收敛；分配失败注入（ltests 移植） | 3 周 ✅ |
-| **M2** | **差分 fuzz harness 先行**（第一周，链接参考 liblua 对拍）+ TString（interning/短串/长串，换 hash，ADR-0009 替换矩阵）+ 浮点 I/O（dragon4+fast_float，算法保持 5.5）+ UTable（0-based 混合哈希，rehash 边界规则重推） | 差分 fuzz：同语义 1-based 脚本 vs 0-based 脚本结果一致；浮点 I/O 位相同 fuzz 通过 | 2 周 |
+| **M2** | **差分 fuzz harness 先行**（第一周，链接参考 liblua 对拍，双方固定 seed）+ TString（interning/短串/长串，**hash 逐位照抄**——pairs/#t 可观测，ADR-0009 判据修正）+ 浮点 I/O（dragon4+fast_float，算法保持 5.5）+ UTable（0-based 混合哈希，rehash 边界规则重推；lstrlib 位置站点按 ADR-0009 纪律改造） | 差分 fuzz：同语义 1-based 脚本 vs 0-based 脚本结果一致；浮点 I/O 位相同 fuzz 通过；**pairs 顺序对拍（固定 seed）+ string 位置专项 fuzz 绿** | 2 周 |
 | **M3** | 词法 + 语法 → AST（RAII 展示区，`std::expected` 报错） | 官方全部语法用例 parse 通过 | 2 周 |
 | **M4** | codegen + 字节码格式 + loader/dumper | `luacpp -l` 输出可读；自举编译 M6 所需脚本 | 2 周 |
 | **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧/`__close` 中 yield 全部正确 | 4 周 |
@@ -205,6 +205,8 @@ lua::Extern("load_asset", &load_asset)
 |---|---|---|
 | M5 可恢复展开状态机写不对（偶发 UAF） | **高** | 先 spike；asan + GC 校验模式（每次 step 后全堆标记一致性检查） |
 | 0-based rehash/RK 的 off-by-one | 高 | 差分 fuzz（§5），不靠人肉 |
+| **换 hash 打穿 pairs/#t 顺序对拍**（hash 是可观测规格非内部债） | 高 | `luaS_hash`/seed 消费逐位照抄（ADR-0009 判据修正）；xxHash3 仅 M9 备选且须显式方言偏离 |
+| **lstrlib/utf8lib 位置站点漏改 ±1** | 高 | 站点清单锚定（ADR-0009 纪律节）+ string 位置专项 fuzz；匹配器核心零改动 |
 | clang modules 编译时间失控 | 中 | 模块宁粗勿细；pimpl 隔离模板重灾区 |
 | 挂起帧局部变量藏 GC 指针 | 中 | M1 起用自定义 clang-tidy 检查：协程体内禁止 GC 指针类型局部变量跨挂起点 |
 | 32B `Value` 使 VM 栈流量翻倍，纯计算吞吐回退 | 中 | M5 基准对比 16B 原型；回滚条款：16B + slot-pair（ADR-0008） |
