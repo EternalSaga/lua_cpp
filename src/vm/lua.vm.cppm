@@ -192,11 +192,11 @@ inline bool equalobj(VM& vm, const Value* t1, const Value* t2, bool raw = false)
       if (tm == nullptr)
         tm = M::gettm(vm, obj::gco2t(gc_value(t2))->metatable, M::TmEq);
       if (tm == nullptr) return false;
-      const int res = vm.top;
+      const int res = vm.top();
       vm.ensure(res + 1);
       const std::uint8_t tag = M::call_tmres(vm, tm, t1, t2, res);
       const bool r = tag != tt::VFALSE;
-      vm.top = res;
+      vm.top() = res;
       return r;
     }
     default:  // 函数（轻 C/闭包）/线程/上值/userdata：指针同一
@@ -272,7 +272,7 @@ inline void tostring_inplace(VM& vm, int slot) {
 inline void concat(VM& vm, int total) {
   if (total == 1) return;
   do {
-    const int top = vm.top;
+    const int top = vm.top();
     int n = 2;
     const int i1 = top - 2, i2 = top - 1;
     // isemptystr：短串且长度 0（参考 isemptystr，先判类型再取长）
@@ -293,7 +293,7 @@ inline void concat(VM& vm, int total) {
     if (!(is_string(&vm.s(i1)) || is_number(&vm.s(i1))) || !tostring(i2)) {
       M::tryconcat_tm(vm);  // 结果写 p1=top-2；栈可能搬移（索引免疫）
       total -= 1;           // n=2：n-1 个操作数并成 1 个结果
-      vm.top -= 1;
+      vm.top() -= 1;
     } else if (isemptystr(i2)) {
       tostring(i1);  // 结果 = top-2（就地转串）
     } else if (isemptystr(i1)) {
@@ -304,7 +304,7 @@ inline void concat(VM& vm, int total) {
         const std::size_t l =
             obj::gco2ts(gc_value(&vm.s(top - n - 1)))->view().size();
         if (l >= std::numeric_limits<std::size_t>::max() - 64 - tl) {
-          vm.top = top - total;
+          vm.top() = top - total;
           vm.error("string length overflow");
         }
         tl += l;
@@ -318,7 +318,7 @@ inline void concat(VM& vm, int total) {
       vm.s(top - n) = res;
     }
     total -= n - 1;
-    vm.top -= n - 1;
+    vm.top() -= n - 1;
   } while (total > 1);
 }
 
@@ -415,7 +415,7 @@ inline bool floatforloop(VM& vm, int ra) {
 
 // ---------- vararg（luaT_adjustvarargs / getvarargs / getvararg） ----------
 inline void adjustvarargs(VM& vm, CallInfo& ci, const P::Proto& p) {
-  const int totalargs = vm.top - ci.func - 1;
+  const int totalargs = vm.top() - ci.func - 1;
   const int nfix = p.numparams;
   const int nextra = totalargs - nfix;
   if (p.flag & P::kPfVaTab) {  // 命名 vararg 表（方言：数组 0-based）
@@ -433,9 +433,9 @@ inline void adjustvarargs(VM& vm, CallInfo& ci, const P::Proto& p) {
   } else {  // VAHID：隐藏参数布局（buildhiddenargs）
     ci.nextraargs = nextra;
     vm.ensure(ci.top + nfix + 2);
-    vm.s(vm.top++) = vm.s(ci.func);  // 函数拷到顶
+    vm.s(vm.top()++) = vm.s(ci.func);  // 函数拷到顶
     for (int i = 1; i <= nfix; i++) {
-      vm.s(vm.top++) = vm.s(ci.func + i);
+      vm.s(vm.top()++) = vm.s(ci.func + i);
       set_nil(&vm.s(ci.func + i));
     }
     ci.func += totalargs + 1;
@@ -464,7 +464,7 @@ inline void getvarargs(VM& vm, CallInfo& ci, int where, int wanted,
   if (wanted < 0) {
     touse = wanted = nargs;
     vm.ensure(where + nargs + 1);
-    vm.top = where + nargs;
+    vm.top() = where + nargs;
   } else {
     touse = nargs > wanted ? wanted : nargs;
   }
@@ -518,34 +518,34 @@ inline void pushclosure(VM& vm, const RProto& p, Closure& enccl, int base,
 // ---------- 调用机制（precall/poscall/moveresults/execute） ----------
 inline void moveresults(VM& vm, int res, int nres, int wanted) {
   if (wanted == kMultRet) {
-    const int first = vm.top - nres;
+    const int first = vm.top() - nres;
     for (int i = 0; i < nres; i++) vm.s(res + i) = vm.s(first + i);
-    vm.top = res + nres;
+    vm.top() = res + nres;
     return;
   }
   if (wanted == 0) {
-    vm.top = res;
+    vm.top() = res;
     return;
   }
   if (wanted == 1) {
     if (nres == 0)
       set_nil(&vm.s(res));
     else
-      vm.s(res) = vm.s(vm.top - nres);
-    vm.top = res + 1;
+      vm.s(res) = vm.s(vm.top() - nres);
+    vm.top() = res + 1;
     return;
   }
-  const int first = vm.top - nres;
+  const int first = vm.top() - nres;
   const int n = nres < wanted ? nres : wanted;
   for (int i = 0; i < n; i++) vm.s(res + i) = vm.s(first + i);
   for (int i = n; i < wanted; i++) set_nil(&vm.s(res + i));
-  vm.top = res + wanted;
+  vm.top() = res + wanted;
 }
 
 inline void poscall(VM& vm, int nres) {
-  CallInfo& ci = vm.cis.back();
+  CallInfo& ci = vm.cis().back();
   moveresults(vm, ci.func, nres, ci.nresults);
-  vm.cis.pop_back();
+  vm.cis().pop_back();
 }
 
 inline void precall(VM& vm, int func, int nresults) {
@@ -553,7 +553,7 @@ inline void precall(VM& vm, int func, int nresults) {
     Value& fv = vm.s(func);
     if (is_lclosure(&fv)) {
       const RProto* p = cl_value(&fv)->p;
-      const int narg = vm.top - func - 1;
+      const int narg = vm.top() - func - 1;
       const int fsize = p->src->maxstacksize;
       vm.ensure(func + 1 + fsize + 1);
       CallInfo ci;
@@ -563,10 +563,10 @@ inline void precall(VM& vm, int func, int nresults) {
       ci.nresults = nresults;
       ci.p = p;
       for (int i = narg; i < p->src->numparams; i++) {
-        vm.ensure(vm.top + 1);
-        set_nil(&vm.s(vm.top++));
+        vm.ensure(vm.top() + 1);
+        set_nil(&vm.s(vm.top()++));
       }
-      vm.cis.push_back(ci);
+      vm.cis().push_back(ci);
       return;
     }
     if (is_cclosure(&fv) || is_lcfunction(&fv)) {
@@ -576,7 +576,7 @@ inline void precall(VM& vm, int func, int nresults) {
       ci.nresults = nresults;
       ci.is_c = true;
       ci.cf = is_cclosure(&fv) ? cl_value(&fv)->f : f_value(&fv);
-      vm.cis.push_back(ci);
+      vm.cis().push_back(ci);
       return;
     }
     if (tries >= 20) vm.error("'__call' chain too long");  // MAX_CCMT
@@ -585,10 +585,10 @@ inline void precall(VM& vm, int func, int nresults) {
 }
 
 inline void run_c(VM& vm) {
-  CallInfo& ci = vm.cis.back();
-  const int narg = vm.top - ci.func - 1;
+  CallInfo& ci = vm.cis().back();
+  const int narg = vm.top() - ci.func - 1;
   const int n = ci.cf(vm, ci.func + 1, narg);
-  vm.top = ci.func + 1 + n;
+  vm.top() = ci.func + 1 + n;
   poscall(vm, n);
 }
 
@@ -596,11 +596,11 @@ inline void execute(VM& vm, std::size_t entry);  // 前向
 
 inline int vmcall(VM& vm, int func, int narg, int nresults) {
   vm.ensure(func + narg + 2);
-  vm.top = func + narg + 1;
-  const std::size_t entry = vm.cis.size();
+  vm.top() = func + narg + 1;
+  const std::size_t entry = vm.cis().size();
   precall(vm, func, nresults);
   execute(vm, entry);
-  return vm.top - func;
+  return vm.top() - func;
 }
 
 // ---------- 指令分发（luaV_execute 的 step） ----------
@@ -863,7 +863,7 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       }
       auto* t = vm.gc_.new_table(asz, hb);
       set_gc(&vm.s(ra), reinterpret_cast<GCObject*>(t));
-      vm.top = ra + 1;
+      vm.top() = ra + 1;
       return;
     }
     case P::OP_SELF: {
@@ -958,7 +958,7 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
     case P::OP_NOT: set_bool(&vm.s(ra), is_false(&vm.s(ci.base + b))); return;
     case P::OP_LEN: objlen(vm, ra, &vm.s(ci.base + b)); return;
     case P::OP_CONCAT:
-      vm.top = ra + b;
+      vm.top() = ra + b;
       concat(vm, b);
       return;
     case P::OP_CLOSE:
@@ -1002,7 +1002,7 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       return;
     }
     case P::OP_CALL: {
-      if (b != 0) vm.top = ra + b;  // else 前一条指令置 top（MULTRET）
+      if (b != 0) vm.top() = ra + b;  // else 前一条指令置 top（MULTRET）
       precall(vm, ra, c - 1);
       return;
     }
@@ -1011,9 +1011,9 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       const int nparams1 = c;
       const int delta = nparams1 ? ci.nextraargs + nparams1 : 0;
       if (nb != 0)
-        vm.top = ra + nb;
+        vm.top() = ra + nb;
       else
-        nb = vm.top - ra;
+        nb = vm.top() - ra;
       if (P::get_k(i)) vm.close_upvals(ci.base);  // TESTARG_k
       for (int tries = 0;; tries++) {
         Value& fv = vm.s(ra);
@@ -1034,13 +1034,13 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
           ci.is_c = false;
           ci.cf = nullptr;
           ci.nextraargs = 0;
-          vm.top = func + nb;
+          vm.top() = func + nb;
           return;
         }
         if (is_cclosure(&fv) || is_lcfunction(&fv)) {
           CFn f = is_cclosure(&fv) ? cl_value(&fv)->f : f_value(&fv);
           const int n = f(vm, ra + 1, nb - 1);
-          vm.top = ra + 1 + n;
+          vm.top() = ra + 1 + n;
           ci.func -= delta;
           poscall(vm, n);
           return;
@@ -1053,25 +1053,25 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
     case P::OP_RETURN: {
       int n = b - 1;
       const int nparams1 = c;
-      if (n < 0) n = vm.top - ra;
+      if (n < 0) n = vm.top() - ra;
       if (P::get_k(i)) {  // 需关上值 + 跑本帧 <close> 的 __close（CLOSEKTOP）
-        if (vm.top < ci.top) vm.top = ci.top;
+        if (vm.top() < ci.top) vm.top() = ci.top;
         vm.close_upvals(ci.base);
         M::close_tbc(vm, ci.base, nullptr);
       }
       if (nparams1) ci.func -= ci.nextraargs + nparams1;  // 虚 func
-      vm.top = ra + n;
+      vm.top() = ra + n;
       poscall(vm, n);
       return;
     }
     case P::OP_RETURN0: {
       int nres = ci.nresults;  // kMultRet(-1)：循环 nres>0 不补位 = 返 0 值
       const int func = ci.func;
-      vm.cis.pop_back();
-      vm.top = func;
+      vm.cis().pop_back();
+      vm.top() = func;
       for (; nres > 0; nres--) {
-        set_nil(&vm.s(vm.top));
-        vm.top++;
+        set_nil(&vm.s(vm.top()));
+        vm.top()++;
       }
       return;
     }
@@ -1079,16 +1079,16 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       int nres = ci.nresults;  // kMultRet(-1)：返 1 值（补位循环 nres>1 不跑）
       const int func = ci.func;
       const Value v = vm.s(ra);
-      vm.cis.pop_back();
+      vm.cis().pop_back();
       if (nres == 0) {
-        vm.top = func;
+        vm.top() = func;
         return;
       }
       vm.s(func) = v;
-      vm.top = func + 1;
+      vm.top() = func + 1;
       for (; nres > 1; nres--) {
-        set_nil(&vm.s(vm.top));
-        vm.top++;
+        set_nil(&vm.s(vm.top()));
+        vm.top()++;
       }
       return;
     }
@@ -1127,9 +1127,9 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
         vm.s(nbase + 5) = vm.s(nbase + 3);
         vm.s(nbase + 4) = vm.s(nbase + 1);
         vm.s(nbase + 3) = vm.s(nbase);
-        vm.top = nbase + 3 + 3;
+        vm.top() = nbase + 3 + 3;
         precall(vm, nbase + 3, P::get_c(ni));
-        execute(vm, vm.cis.size() - 1);  // 迭代器调用（可含 C）
+        execute(vm, vm.cis().size() - 1);  // 迭代器调用（可含 C）
         // 到 TFORLOOP
         const Instruction li = code[ci.pc++];
         if (!is_nil(&vm.s(nbase + 3))) ci.pc -= P::get_bx(li);  // 参考只判 nil
@@ -1140,9 +1140,9 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       vm.s(ra + 5) = vm.s(ra + 3);
       vm.s(ra + 4) = vm.s(ra + 1);
       vm.s(ra + 3) = vm.s(ra);
-      vm.top = ra + 3 + 3;
+      vm.top() = ra + 3 + 3;
       precall(vm, ra + 3, c);
-      execute(vm, vm.cis.size() - 1);
+      execute(vm, vm.cis().size() - 1);
       const Instruction li = code[ci.pc++];
       if (!is_nil(&vm.s(ra + 3))) ci.pc -= P::get_bx(li);
       return;
@@ -1155,9 +1155,9 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       unsigned last = P::get_vc(i);
       auto* h = obj::gco2t(gc_value(&vm.s(ra)));
       if (n == 0)
-        n = static_cast<unsigned>(vm.top - ra) - 1;
+        n = static_cast<unsigned>(vm.top() - ra) - 1;
       else
-        vm.top = ci.top;
+        vm.top() = ci.top;
       last += n;
       if (P::get_k(i)) {
         last += P::get_ax(code[ci.pc]) * (P::kMaxArgVC + 1);
@@ -1226,24 +1226,24 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
 }
 
 inline void execute(VM& vm, std::size_t entry) {
-  while (vm.cis.size() > entry) {
-    if (vm.pending.has_value()) {
+  while (vm.cis().size() > entry) {
+    if (vm.pending().has_value()) {
       // —— 值驱动展开状态机（M5a：无 __close → 逐层弹帧）——
-      if (vm.cis.size() == entry + 1) {
-        const Raise r{SlotIndex{vm.pending->value_slot}, vm.pending->reason};
-        vm.pending.reset();
-        vm.cis.pop_back();
+      if (vm.cis().size() == entry + 1) {
+        const Raise r{SlotIndex{vm.pending()->value_slot}, vm.pending()->reason};
+        vm.pending().reset();
+        vm.cis().pop_back();
         throw r;  // 重抛给本循环的 C 调用方（pcall/宿主边界）
       }
-      vm.cis.pop_back();
+      vm.cis().pop_back();
       continue;
     }
-    CallInfo& ci = vm.cis.back();
+    CallInfo& ci = vm.cis().back();
     if (ci.is_c) {
       try {
         run_c(vm);
       } catch (const Raise& r) {
-        vm.pending = state::PendingErr{static_cast<int>(r.err_value.raw()),
+        vm.pending() = state::PendingErr{static_cast<int>(r.err_value.raw()),
                                        r.reason};
       }
       continue;
@@ -1252,7 +1252,7 @@ inline void execute(VM& vm, std::size_t entry) {
     try {
       step(vm, ci, i);
     } catch (const Raise& r) {
-      vm.pending = state::PendingErr{static_cast<int>(r.err_value.raw()),
+      vm.pending() = state::PendingErr{static_cast<int>(r.err_value.raw()),
                                      r.reason};
     }
   }

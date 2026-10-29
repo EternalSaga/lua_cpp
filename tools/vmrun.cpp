@@ -28,7 +28,7 @@ static int c_pcall(VM& vm, int base, int narg) {
     vm.s(base + 1) = e;
     return 2;
   }
-  const int n = vm.top - base;
+  const int n = vm.top() - base;
   vm.ensure(base + n + 1);
   for (int i = n; i > 0; i--) vm.s(base + i) = vm.s(base + i - 1);
   set_bool(&vm.s(base), true);
@@ -38,7 +38,7 @@ static int c_error(VM& vm, int base, int) {
   const Value v = vm.s(base);
   if (is_string(&v)) vm.error(std::string(vm.string_view_of(v)), true);
   vm.push(v);
-  throw Raise{SlotIndex{vm.top - 1}, DeoptReason::Error};
+  throw Raise{SlotIndex{vm.top() - 1}, DeoptReason::Error};
 }
 static int c_type(VM& vm, int base, int) {
   vm.set_str(&vm.s(base), vm.typename_of(vm.s(base).tt));
@@ -75,7 +75,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   auto main_cl = load::load_main(vm, p.take_proto());
-  const int func = vm.top;
+  const int func = vm.top();
   Value cv;
   state::set_closure(&cv, main_cl);
   vm.push(cv);
@@ -88,8 +88,8 @@ int main(int argc, char** argv) {
       std::print("ERROR: <non-string tt={:#x}>\n", static_cast<unsigned>(e.tt));
     return 1;
   }
-  std::print("OK {} results:", vm.top - func);
-  for (int i = func; i < vm.top; i++) {
+  std::print("OK {} results:", vm.top() - func);
+  for (int i = func; i < vm.top(); i++) {
     const Value& v = vm.s(i);
     std::string s;
     switch (v.tt) {

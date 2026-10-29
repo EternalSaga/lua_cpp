@@ -252,8 +252,8 @@ inline const char* getobjname(const proto::Proto& p, int lastpc, int reg,
 
 /// varinfo（ldebug.c:727）：" (upvalue 'x')" / " (local 'y')" / ... / ""
 inline std::string varinfo(VM& vm, const Value* o) {
-  if (vm.cis.empty()) return {};
-  const CallInfo& ci = vm.cis.back();  // 参考用 L->ci（C 帧无名可找）
+  if (vm.cis().empty()) return {};
+  const CallInfo& ci = vm.cis().back();  // 参考用 L->ci（C 帧无名可找）
   if (ci.is_c || ci.p == nullptr) return {};
   const proto::Proto& p = *ci.p->src;
   const int pc = static_cast<int>(ci.pc) - 1;
@@ -270,7 +270,7 @@ inline std::string varinfo(VM& vm, const Value* o) {
     }
   }
   // 2) instack + getobjname
-  const int pos = static_cast<int>(o - vm.stack.data());
+  const int pos = static_cast<int>(o - vm.stack().data());
   if (const int reg = pos - ci.func - 1; reg >= 0 && pos <= ci.top) {
     const std::string* name = nullptr;
     if (const char* kind = getobjname(p, pc, reg, &name); kind != nullptr && name != nullptr)
@@ -312,43 +312,43 @@ inline std::string varinfo(VM& vm, const Value* o) {
 /// savestate 等价（lvm.c:1157）：元方法调用前把 top 抬到帧顶，push 才不
 /// 踩寄存器。C 帧的 top 已由 run_c 维护在参数之上，不动。
 inline void raise_top(VM& vm) {
-  if (!vm.cis.empty() && !vm.cis.back().is_c) vm.top = vm.cis.back().top;
+  if (!vm.cis().empty() && !vm.cis().back().is_c) vm.top() = vm.cis().back().top;
 }
 inline std::uint8_t call_tmres(VM& vm, const Value* f, const Value* p1,
                                const Value* p2, int res) {
   raise_top(vm);
   const Value fv = *f, a = *p1, b = *p2;  // 先拷贝：ensure 可能重分配栈
-  const int func = vm.top;
+  const int func = vm.top();
   vm.ensure(func + 3);
   vm.s(func) = fv;
   vm.s(func + 1) = a;
   vm.s(func + 2) = b;
-  vm.top = func + 3;
+  vm.top() = func + 3;
   vm.call(func, 2, 1);
   vm.s(res) = vm.s(func);
-  vm.top = func;
+  vm.top() = func;
   return vm.s(res).tt;
 }
 inline void call_tm(VM& vm, const Value* f, const Value* p1, const Value* p2,
                     const Value* p3) {
   raise_top(vm);
   const Value fv = *f, a = *p1, b = *p2, c = *p3;  // 先拷贝（同上）
-  const int func = vm.top;
+  const int func = vm.top();
   vm.ensure(func + 4);
   vm.s(func) = fv;
   vm.s(func + 1) = a;
   vm.s(func + 2) = b;
   vm.s(func + 3) = c;
-  vm.top = func + 4;
+  vm.top() = func + 4;
   vm.call(func, 3, 0);
-  vm.top = func;
+  vm.top() = func;
 }
 
 // ---------- __close（lfunc.c callclosemethod / checkclosemth） ----------
 /// luaG_findlocal 子集：槽位对应当前帧的局部名（checkclosemth 报错用）
 inline std::string local_name_at(VM& vm, int slot) {
-  if (vm.cis.empty()) return "?";
-  const CallInfo& ci = vm.cis.back();
+  if (vm.cis().empty()) return "?";
+  const CallInfo& ci = vm.cis().back();
   if (ci.is_c || ci.p == nullptr) return "?";
   const int reg = slot - ci.base;
   const int pc = static_cast<int>(ci.pc) - 1;
@@ -365,7 +365,7 @@ inline void check_closemth(VM& vm, int slot) {
 inline void register_tbc(VM& vm, int slot) {
   if (!is_false(&vm.s(slot))) {
     check_closemth(vm, slot);
-    vm.tbclist.push_back(slot);
+    vm.tbclist().push_back(slot);
   }
 }
 /// callclosemethod（lfunc.c:222）：调 __close(obj[, err])，0 结果。
@@ -375,23 +375,23 @@ inline void call_close(VM& vm, int obj_slot, const Value* err) {
   const Value tmv = *tm, obj = vm.s(obj_slot);  // 先拷贝（ensure 可能搬栈）
   const Value errv = err != nullptr ? *err : Value{};
   raise_top(vm);
-  const int func = vm.top;
+  const int func = vm.top();
   const int nargs = err != nullptr ? 2 : 1;
   vm.ensure(func + nargs + 1);
   vm.s(func) = tmv;
   vm.s(func + 1) = obj;
   if (err != nullptr) vm.s(func + 2) = errv;
-  vm.top = func + nargs + 1;
+  vm.top() = func + nargs + 1;
   vm.call(func, nargs, 0);
-  vm.top = func;
+  vm.top() = func;
 }
 /// luaF_close 的 tbc 部分：跑 tbclist 中槽 >= level 的所有 <close> 的
 /// __close（内层先关）。err=nullptr 正常关闭；否则错误关闭（传 err）。
 /// 某 __close 自身报错 → 异常上抛（tbclist 已弹掉该槽，剩余留给上层续关）。
 inline void close_tbc(VM& vm, int level, const Value* err) {
-  while (!vm.tbclist.empty() && vm.tbclist.back() >= level) {
-    const int slot = vm.tbclist.back();
-    vm.tbclist.pop_back();
+  while (!vm.tbclist().empty() && vm.tbclist().back() >= level) {
+    const int slot = vm.tbclist().back();
+    vm.tbclist().pop_back();
     call_close(vm, slot, err);
   }
 }
@@ -447,12 +447,12 @@ inline void trybini_tm(VM& vm, const Value* p1, std::int64_t i2, int flip,
 
 /// 比较元方法（luaT_callorderTM）：结果非 false 即真
 inline bool callorder_tm(VM& vm, const Value* p1, const Value* p2, int event) {
-  const int res = vm.top;
+  const int res = vm.top();
   vm.ensure(res + 1);
   const int tag = callbin_tm(vm, p1, p2, res, event);
   if (tag >= 0) {
     const bool r = vm.s(res).tt != tt::VFALSE;
-    vm.top = res;
+    vm.top() = res;
     return r;
   }
   ordererror(vm, p1, p2);
@@ -470,7 +470,7 @@ inline bool callorderi_tm(VM& vm, const Value* p1, std::int64_t v2, int flip,
 
 /// __concat 回退（luaT_tryconcatTM）：操作数在 top-2/top-1
 inline void tryconcat_tm(VM& vm) {
-  const int p1 = vm.top - 2;
+  const int p1 = vm.top() - 2;
   if (callbin_tm(vm, &vm.s(p1), &vm.s(p1 + 1), p1, TmConcat) < 0)
     concaterror(vm, &vm.s(p1), &vm.s(p1 + 1));
 }
@@ -480,10 +480,10 @@ inline void tryfunc_tm(VM& vm, int func) {
   const Value* tm = gettmbyobj(vm, &vm.s(func), TmCall);
   if (tm == nullptr) typeerror(vm, &vm.s(func), "call");
   const Value tmv = *tm;  // 拷贝：shift 可能覆盖 tm 所在栈槽
-  vm.ensure(vm.top + 2);
-  for (int p = vm.top; p > func; p--) vm.s(p) = vm.s(p - 1);
+  vm.ensure(vm.top() + 2);
+  for (int p = vm.top(); p > func; p--) vm.s(p) = vm.s(p - 1);
   vm.s(func) = tmv;
-  vm.top++;
+  vm.top()++;
 }
 
 // ---------- __index / __newindex 链（luaV_finishget / finishset） ----------
@@ -673,7 +673,7 @@ inline bool to_num_coerce(VM&, const Value* o, Value& out) {
 /// trymt（lstrlib.c:277）：第二操作数的同名元方法；否则
 /// "attempt to add a 'string' with a 'table'"（luaL_error 带位置前缀）
 inline void trymt(VM& vm, int base, std::string_view mtname, int op) {
-  vm.top = base + 2;  // lua_settop(L, 2)：回到原始两参数
+  vm.top() = base + 2;  // lua_settop(L, 2)：回到原始两参数
   const Value* a2 = &vm.s(base + 1);
   const Value* tm =
       is_string(a2) ? nullptr : gettmbyobj(vm, a2, (op - OpAdd) + TmAdd);
@@ -683,8 +683,8 @@ inline void trymt(VM& vm, int base, std::string_view mtname, int op) {
              std::string(vm.typename_of(vm.s(base + 1).tt)) + "'",
              /*skip_c=*/true);  // luaL_error level 1：位置取调用方 Lua 帧
   const Value tmv = *tm;
-  vm.ensure(vm.top + 1);
-  for (int p = vm.top; p > base; p--) vm.s(p) = vm.s(p - 1);  // lua_insert
+  vm.ensure(vm.top() + 1);
+  for (int p = vm.top(); p > base; p--) vm.s(p) = vm.s(p - 1);  // lua_insert
   vm.s(base) = tmv;
   vm.call(base, 2, 1);  // 结果落 base
 }

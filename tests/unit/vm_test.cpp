@@ -56,7 +56,7 @@ struct Fixture {
       vm.s(base + 1) = e;
       return 2;
     }
-    const int n = vm.top - base;
+    const int n = vm.top() - base;
     vm.ensure(base + n + 1);
     for (int i = n; i > 0; i--) vm.s(base + i) = vm.s(base + i - 1);
     set_bool(&vm.s(base), true);
@@ -67,7 +67,7 @@ struct Fixture {
     if (narg >= 1 && is_string(&v))
       vm.error(std::string(vm.string_view_of(v)), /*skip_c=*/true);
     vm.push(v);  // 非串值原样抛出
-    throw Raise{SlotIndex{vm.top - 1}, DeoptReason::Error};
+    throw Raise{SlotIndex{vm.top() - 1}, DeoptReason::Error};
   }
   static int c_type(VM& vm, int base, int) {
     vm.set_str(&vm.s(base), vm.typename_of(vm.s(base).tt));
@@ -93,7 +93,7 @@ Run_result run(Fixture& f, std::string_view src,
   auto chunk = p.parse_chunk();
   if (!chunk) return std::unexpected("COMPILE: " + chunk.error().body);
   auto main = load::load_main(f.vm, p.take_proto());
-  const int func = f.vm.top;
+  const int func = f.vm.top();
   Value cv;
   state::set_closure(&cv, main);
   f.vm.push(cv);
@@ -102,12 +102,12 @@ Run_result run(Fixture& f, std::string_view src,
     const Value& e = f.vm.s(static_cast<int>(r.error().value.raw()));
     std::string msg = is_string(&e) ? std::string(f.vm.string_view_of(e))
                                     : "<non-string err>";
-    f.vm.top = func;
+    f.vm.top() = func;
     return std::unexpected(msg);
   }
   Run_ok ok;
-  for (int i = func; i < f.vm.top; i++) ok.results.push_back(f.vm.s(i));
-  f.vm.top = func;
+  for (int i = func; i < f.vm.top(); i++) ok.results.push_back(f.vm.s(i));
+  f.vm.top() = func;
   return ok;
 }
 

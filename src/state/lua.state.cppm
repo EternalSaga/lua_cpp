@@ -168,6 +168,19 @@ struct PendingErr {
   DeoptReason reason;
 };
 
+/// 一个执行上下文（参考 lua_State 的"线程"部分——**不是 OS 线程**，
+/// 单 OS 线程 cooperative 协程）。每个协程持一份；VM 用 cur 指向当前
+/// 活跃者，resume/yield 只切 cur 指针（main 的数据在协程运行期不动）。
+/// 共享态（GC/globals/元表/对象存储）在 VM，不在此。
+struct Thread {
+  std::vector<Value> stack{std::size_t(256)};  // 参考初始 stacksize
+  std::deque<CallInfo> cis;                    // 调用链（数据，非原生栈帧）
+  int top = 0;                                 // 栈顶（索引）
+  std::optional<PendingErr> pending;           // 展开中待处理的错误
+  std::vector<UpVal*> openupvals;              // 开态上值，按槽升序
+  std::vector<int> tbclist;                    // <close> 槽索引，升序
+};
+
 /// 当前活跃 VM（Collector::error_fn 回调找回 VM 用——error_fn 签名
 /// 只有 Collector&；M5a 单线程单活跃 VM，lua.vm::setup 置位）
 inline thread_local VM* current_vm = nullptr;
@@ -177,20 +190,16 @@ struct VM {
   explicit VM(gc::Collector& g) : gc_(g) {}
 
   gc::Collector& gc_;
-  // ---- 栈与帧（索引世界） ----
-  std::vector<Value> stack{std::size_t(256)};  // 参考初始 stacksize
-  std::deque<CallInfo> cis;
-  int top = 0;
-  std::optional<PendingErr> pending;
-  // ---- 全局状态（global_State） ----
+  // ---- 执行上下文（当前活跃线程 + main；协程各一份 Thread） ----
+  Thread main_thread;
+  Thread* cur = &main_thread;
+  // ---- 全局状态（global_State，所有线程共享） ----
   obj::Table* globals = nullptr;  // _ENV 表
   obj::Table* mt[16] = {};        // G->mt[ttype]（ltm 装配）
   obj::TString* tmname[32] = {};  // G->tmname（luaT_init 驻留，前 25 项）
   // ---- M5a 非 GC 对象存储（见 lua.func 文件头） ----
   std::deque<UpVal> upval_store;
   std::deque<Closure> closure_store;
-  std::vector<UpVal*> openupvals;  // 按槽升序（close 从尾部弹）
-  std::vector<int> tbclist;        // <close> 变量槽索引，升序（M5b：close 从尾弹）
   std::vector<std::unique_ptr<Proto>> protos;  // loader 产物所有权
   std::deque<RProto> rprotos;                  // 运行时 Proto 存储
   int c_calls = 0;                 // LUAI_MAXCCALLS 计数
@@ -200,21 +209,29 @@ struct VM {
   int (*closeprotected_fn)(VM& vm, int boundary,
                            int err_slot) = nullptr;  // lua.ltm：pcall 边界关 tbc
 
+  // ---------- 当前线程访问器（per-协程状态经 cur） ----------
+  std::vector<Value>& stack() { return cur->stack; }
+  std::deque<CallInfo>& cis() { return cur->cis; }
+  int& top() { return cur->top; }
+  std::optional<PendingErr>& pending() { return cur->pending; }
+  std::vector<UpVal*>& openupvals() { return cur->openupvals; }
+  std::vector<int>& tbclist() { return cur->tbclist; }
+
   // ---------- 栈原语 ----------
-  Value& s(int i) { return stack[static_cast<std::size_t>(i)]; }
-  const Value& s(int i) const { return stack[static_cast<std::size_t>(i)]; }
+  Value& s(int i) { return cur->stack[static_cast<std::size_t>(i)]; }
+  const Value& s(int i) const { return cur->stack[static_cast<std::size_t>(i)]; }
   /// luaD_growstack：只增不减；越限报 "stack overflow"（参考 MAXSTACK）
   void ensure(int n) {
-    if (n > static_cast<int>(stack.size())) {
+    if (n > static_cast<int>(cur->stack.size())) {
       if (n > kMaxStack) error("stack overflow");
-      int ns = static_cast<int>(stack.size());
+      int ns = static_cast<int>(cur->stack.size());
       while (ns < n) ns *= 2;
-      stack.resize(static_cast<std::size_t>(ns));  // 索引免疫搬移（宪法 3）
+      cur->stack.resize(static_cast<std::size_t>(ns));  // 索引免疫搬移（宪法 3）
     }
   }
   void push(const Value& v) {
-    ensure(top + 1);
-    s(top++) = v;
+    ensure(cur->top + 1);
+    s(cur->top++) = v;
   }
 
   // ---------- 错误（lerr/ldebug 接线） ----------
@@ -227,7 +244,7 @@ struct VM {
     Value v;
     set_gc(&v, reinterpret_cast<GCObject*>(ts));
     push(v);
-    throw Raise{SlotIndex{top - 1}, DeoptReason::Error};
+    throw Raise{SlotIndex{cur->top - 1}, DeoptReason::Error};
   }
   /// 无位置前缀（OOM 等，参考 memerrmsg 形态）
   [[noreturn]] void error_plain(std::string msg) {
@@ -235,16 +252,17 @@ struct VM {
     Value v;
     set_gc(&v, reinterpret_cast<GCObject*>(ts));
     push(v);
-    throw Raise{SlotIndex{top - 1}, DeoptReason::Error};
+    throw Raise{SlotIndex{cur->top - 1}, DeoptReason::Error};
   }
   /// luaG_addinfo 的方言版："source:line: "。参考只对 **最内层** Lua 帧
   /// 加前缀（C 帧/无行信息 → 无前缀）；行号 0-based（方言）。
   /// skip_c=true：跳过 C 帧找第一个 Lua 帧（error() 的 level-1 语义）。
   std::string pos_prefix(bool skip_c = false) const {
-    if (cis.empty()) return {};
-    const CallInfo* target = &cis.back();
+    const auto& c = cur->cis;
+    if (c.empty()) return {};
+    const CallInfo* target = &c.back();
     if (skip_c) {
-      for (auto it = cis.rbegin(); it != cis.rend(); ++it) {
+      for (auto it = c.rbegin(); it != c.rend(); ++it) {
         if (!it->is_c && it->p != nullptr) { target = &*it; break; }
         target = nullptr;
       }
@@ -325,19 +343,19 @@ struct VM {
   }
   /// luaF_findupval：同槽复用；分配归 VM（M5a 非 GC）
   UpVal* find_upval(int slot) {
-    for (UpVal* uv : openupvals)
+    for (UpVal* uv : cur->openupvals)
       if (uv->p_slot == slot) return uv;
     upval_store.emplace_back();
     UpVal* uv = &upval_store.back();
     uv->p_slot = slot;
-    auto pos = openupvals.begin();
-    while (pos != openupvals.end() && (*pos)->p_slot < slot) ++pos;
-    openupvals.insert(pos, uv);
+    auto pos = cur->openupvals.begin();
+    while (pos != cur->openupvals.end() && (*pos)->p_slot < slot) ++pos;
+    cur->openupvals.insert(pos, uv);
     return uv;
   }
   /// luaF_closeupval：level 及以上全部关闭（值从栈槽拷贝）
   int close_upvals(int level) {
-    return do_close_upvals(openupvals, level,
+    return do_close_upvals(cur->openupvals, level,
                            [this](int sl) { return s(sl); });
   }
 
