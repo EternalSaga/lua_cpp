@@ -31,9 +31,18 @@
 | `string.gsub` 的 `init` | 1-based | 0-based |
 | `utf8.offset/len/codepoint/codes` | 位置 1-based | 位置 0-based |
 | 模式匹配中 `^` 锚定位置 | 1 | 0 |
+| **浮点 I/O locale** | 随进程 locale（`strtod`/`snprintf`/`lua_getlocaledecpoint`） | **恒 C locale**（小数点恒 `.`，见下） |
+| `tostring` 浮点格式 | `%.7g` 读回验证，不等则 `%.17g`（5.5 算法） | **同算法同输出**（引擎换 dragon4+fast_float，ADR-0009） |
 
 `string.find` 采用半开区间的理由：与 C++/Rust 的 `[begin, end)` 惯例及
 `std::string_view::substr(pos, len)` 直接互操作；`e - s` 即匹配长度，无需 +1。
+
+**浮点 I/O 钉死 C locale**（2026-10-29，ADR-0009）：参考 Lua 的
+`tonumber`/`tostring`/`string.format("%g")` 走 locale 敏感的 `strtod`/
+`snprintf`，小数点随 locale 漂移——对游戏引擎是特性缺失而非特性。本方言
+规定浮点词法与输出**恒用 `.`**，不接受 locale 小数点。差分测试双方均在
+C locale 下运行，故此条与参考在测试环境内逐字节一致；非 C locale 进程中的
+行为差异是**有意的方言收紧**。`string.char`/`%c` 等字节操作不受影响。
 
 ## 3. 错误消息与调试
 
