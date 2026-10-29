@@ -190,12 +190,15 @@ struct VM {
   std::deque<UpVal> upval_store;
   std::deque<Closure> closure_store;
   std::vector<UpVal*> openupvals;  // 按槽升序（close 从尾部弹）
+  std::vector<int> tbclist;        // <close> 变量槽索引，升序（M5b：close 从尾弹）
   std::vector<std::unique_ptr<Proto>> protos;  // loader 产物所有权
   std::deque<RProto> rprotos;                  // 运行时 Proto 存储
   int c_calls = 0;                 // LUAI_MAXCCALLS 计数
   // ---- 装配钩子（模块环断点） ----
   int (*call_fn)(VM& vm, int func, int narg, int nresults) = nullptr;  // lua.vm
   void (*tryfunc_fn)(VM& vm, int func) = nullptr;                      // lua.ltm
+  int (*closeprotected_fn)(VM& vm, int boundary,
+                           int err_slot) = nullptr;  // lua.ltm：pcall 边界关 tbc
 
   // ---------- 栈原语 ----------
   Value& s(int i) { return stack[static_cast<std::size_t>(i)]; }
@@ -352,13 +355,17 @@ struct VM {
     } guard{*this};
     return call_fn(*this, func, narg, nresults);
   }
-  /// 保护调用（宪法 4 的转换点之一）：Raise → Expected::error
+  /// 保护调用（宪法 4 的转换点之一）：Raise → Expected::error。
+  /// = luaD_pcall 边界：错误展开时先跑本范围内 <close> 的 __close
+  /// （closeprotected_fn，lua.ltm），__close 再报错则换错误续关。
   Expected<void> try_call(int func, int narg, int nresults) {
     try {
       call(func, narg, nresults);
       return {};
     } catch (const Raise& r) {
-      return std::unexpected(Error{r.err_value, r.reason});
+      int eslot = static_cast<int>(r.err_value.raw());
+      if (closeprotected_fn != nullptr) eslot = closeprotected_fn(*this, func, eslot);
+      return std::unexpected(Error{SlotIndex{eslot}, r.reason});
     }
   }
 };

@@ -525,6 +525,75 @@ int main() {
     CHECK("V32 长串", r && is_i(r, 0, 11) && truthy(r, 1, true));
   }
 
+  // V33–V38: __close / TBC（M5b-1）
+  {
+    // V33 正常作用域退出：内层先关
+    auto r = run(f, R"(
+      local log = ""
+      local function mk(n) return setmt({}, {__close = function() log = log .. n end}) end
+      do
+        local a <close> = mk("a")
+        local b <close> = mk("b")
+      end
+      return log
+    )");
+    CHECK("V33 close 逆序", r && is_s(r, 0, "ba"));
+
+    // V34 错误路径：__close 收错误对象作第 2 参
+    auto r2 = run(f, R"(
+      local got = "?"
+      local function g()
+        local x <close> = setmt({}, {__close = function(o, e) got = type(e) end})
+        error("orig")
+      end
+      pcall(g)
+      return got
+    )");
+    CHECK("V34 close 收错误对象", r2 && is_s(r2, 0, "string"));
+
+    // V35 __close 自身报错：closeprotected 换新错误续关并传播
+    auto r3 = run(f, R"(
+      local log = ""
+      local function g()
+        local x <close> = setmt({}, {__close = function() error("in-close") end})
+        error("orig")
+      end
+      local ok, e = pcall(g)
+      return ok, e
+    )");
+    CHECK("V35 close 内报错传播", r3 && nres(r3) == 2 && truthy(r3, 0, false) &&
+                                     VM::string_view_of(r3->results[1]).find("in-close") != std::string::npos);
+
+    // V36 non-closable 值
+    auto e36 = run(f, "local function g() local x <close> = 42 return 1 end return g()");
+    CHECK("V36 non-closable 报错",
+          !e36 && err(e36) == "vmtest:0: variable 'x' got a non-closable value");
+
+    // V37 false/nil 跳过（不报错、不关）
+    auto r37 = run(f, R"(
+      local log = ""
+      do
+        local a <close> = setmt({}, {__close = function() log = log .. "a" end})
+        local n <close> = nil
+        local fl <close> = false
+      end
+      return log
+    )");
+    CHECK("V37 nil/false 跳过", r37 && is_s(r37, 0, "a"));
+
+    // V38 循环体每轮关
+    auto r38 = run(f, R"(
+      local log = ""
+      local function cl(t) return setmt({}, {__close = function() log = log .. t end}) end
+      for i = 1, 3 do
+        local _ <close> = cl("i" .. i)
+        local _2 <close> = cl("!")
+      end
+      return log
+    )");
+    CHECK("V38 循环体 close", r38 && is_s(r38, 0, "!i1!i2!i3"));
+  }
+
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);
   return g_passed == g_total ? 0 : 1;
 }

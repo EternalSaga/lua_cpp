@@ -963,8 +963,11 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       return;
     case P::OP_CLOSE:
       vm.close_upvals(ra);
+      M::close_tbc(vm, ra, nullptr);  // 正常关闭：__close(obj) 1 参
       return;
-    case P::OP_TBC: return;  // M5b：__close 接线后建 tbc 上值
+    case P::OP_TBC:
+      M::register_tbc(vm, ra);  // luaF_newtbcupval
+      return;
     case P::OP_JMP: ci.pc += P::get_sj(i); return;
     case P::OP_EQ: docondjump(equalobj(vm, &vm.s(ra), &vm.s(ci.base + b))); return;
     case P::OP_LT: op_order(lessthan, M::TmLt); return;
@@ -1051,9 +1054,10 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       int n = b - 1;
       const int nparams1 = c;
       if (n < 0) n = vm.top - ra;
-      if (P::get_k(i)) {  // 需关上值（含 tbc——M5b）
+      if (P::get_k(i)) {  // 需关上值 + 跑本帧 <close> 的 __close（CLOSEKTOP）
         if (vm.top < ci.top) vm.top = ci.top;
         vm.close_upvals(ci.base);
+        M::close_tbc(vm, ci.base, nullptr);
       }
       if (nparams1) ci.func -= ci.nextraargs + nparams1;  // 虚 func
       vm.top = ra + n;
@@ -1113,7 +1117,7 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       const Value temp = vm.s(ra + 3);
       vm.s(ra + 3) = vm.s(ra + 2);
       vm.s(ra + 2) = temp;
-      // M5b：luaF_newtbcupval(ra+2)（closing 非 nil 时建 tbc 上值）
+      M::register_tbc(vm, ra + 2);  // closing 变量登记 tbc（非 nil 时）
       ci.pc += bx;  // 到 TFORCALL
       const Instruction ni = code[ci.pc++];
       // fallthrough: l_tforcall
@@ -1258,6 +1262,7 @@ inline void execute(VM& vm, std::size_t entry) {
 inline void setup(VM& vm) {
   vm.call_fn = &vmcall;
   vm.tryfunc_fn = [](VM& v, int f) { M::tryfunc_tm(v, f); };
+  vm.closeprotected_fn = [](VM& v, int b, int e) { return M::closeprotected(v, b, e); };
   vm.gc_.set_error_fn([](gc::Collector&, const char* msg) {
     // error_fn 只从 VM 路径触发（Collector 由 VM 驱动）；找回 VM 靠
     // 线程局指针 state::current_vm（setup 置位；多 VM 并发随 M5e 改）

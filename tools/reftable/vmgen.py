@@ -158,9 +158,46 @@ class G:
         self.locals().append(res)
         return f"{decl}\n{ind}local {res} = {use}"
 
+    def close_stmt(self, ind):
+        """自包含 <close> 片段：立即调用函数，建 closable 变量、退出/报错触发
+        __close 追加 log，返回 log（确定性）。"""
+        nm = self.name("cv")
+        res = self.name("cres")
+        tag = self.rng.choice(["a", "b", "z", "q"])
+        self.locals().extend([nm, res])
+        if self.rng.random() < 0.5:
+            # 正常作用域退出
+            body = (
+                f"{ind}local {res} = (function()\n"
+                f"{ind}  local log = \"\"\n"
+                f"{ind}  local function mk(n) return setmt({{}}, {{__close = "
+                f"function() log = log .. n end}}) end\n"
+                f"{ind}  do\n"
+                f"{ind}    local a <close> = mk(\"{tag}\")\n"
+                f"{ind}    local b <close> = mk(\"{tag}{tag}\")\n"
+                f"{ind}  end\n"
+                f"{ind}  return log\n"
+                f"{ind}end)()")
+        else:
+            # 错误路径：pcall 内 <close> 收错误对象
+            body = (
+                f"{ind}local {res} = (function()\n"
+                f"{ind}  local log = \"\"\n"
+                f"{ind}  local function mk(n) return setmt({{}}, {{__close = "
+                f"function(o, e) log = n .. type(e) end}}) end\n"
+                f"{ind}  pcall(function()\n"
+                f"{ind}    local a <close> = mk(\"{tag}\")\n"
+                f"{ind}    error(\"x\")\n"
+                f"{ind}  end)\n"
+                f"{ind}  return log\n"
+                f"{ind}end)()")
+        return body
+
     def stmt(self, depth, ind):
         r = self.rng.random()
-        if r < 0.16:
+        if r < 0.10:
+            return self.close_stmt(ind)
+        if r < 0.26:
             return self.metamethod_stmt(ind)
         if r < 0.40:
             nm = self.name()

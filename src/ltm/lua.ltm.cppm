@@ -344,6 +344,71 @@ inline void call_tm(VM& vm, const Value* f, const Value* p1, const Value* p2,
   vm.top = func;
 }
 
+// ---------- __close（lfunc.c callclosemethod / checkclosemth） ----------
+/// luaG_findlocal 子集：槽位对应当前帧的局部名（checkclosemth 报错用）
+inline std::string local_name_at(VM& vm, int slot) {
+  if (vm.cis.empty()) return "?";
+  const CallInfo& ci = vm.cis.back();
+  if (ci.is_c || ci.p == nullptr) return "?";
+  const int reg = slot - ci.base;
+  const int pc = static_cast<int>(ci.pc) - 1;
+  if (const std::string* n = get_localname(*ci.p->src, reg + 1, pc)) return *n;
+  return "?";
+}
+/// checkclosemth（lfunc.c:213）：值必须有 __close，否则报 non-closable
+inline void check_closemth(VM& vm, int slot) {
+  if (gettmbyobj(vm, &vm.s(slot), TmClose) == nullptr)
+    vm.error("variable '" + local_name_at(vm, slot) +
+             "' got a non-closable value");
+}
+/// luaF_newtbcupval（lfunc.c:238）：false/nil 跳过；否则须有 __close，登记
+inline void register_tbc(VM& vm, int slot) {
+  if (!is_false(&vm.s(slot))) {
+    check_closemth(vm, slot);
+    vm.tbclist.push_back(slot);
+  }
+}
+/// callclosemethod（lfunc.c:222）：调 __close(obj[, err])，0 结果。
+/// err=nullptr 正常关闭（1 参）；否则错误关闭（2 参，err 作第 2 参）。
+inline void call_close(VM& vm, int obj_slot, const Value* err) {
+  const Value* tm = gettmbyobj(vm, &vm.s(obj_slot), TmClose);
+  const Value tmv = *tm, obj = vm.s(obj_slot);  // 先拷贝（ensure 可能搬栈）
+  const Value errv = err != nullptr ? *err : Value{};
+  raise_top(vm);
+  const int func = vm.top;
+  const int nargs = err != nullptr ? 2 : 1;
+  vm.ensure(func + nargs + 1);
+  vm.s(func) = tmv;
+  vm.s(func + 1) = obj;
+  if (err != nullptr) vm.s(func + 2) = errv;
+  vm.top = func + nargs + 1;
+  vm.call(func, nargs, 0);
+  vm.top = func;
+}
+/// luaF_close 的 tbc 部分：跑 tbclist 中槽 >= level 的所有 <close> 的
+/// __close（内层先关）。err=nullptr 正常关闭；否则错误关闭（传 err）。
+/// 某 __close 自身报错 → 异常上抛（tbclist 已弹掉该槽，剩余留给上层续关）。
+inline void close_tbc(VM& vm, int level, const Value* err) {
+  while (!vm.tbclist.empty() && vm.tbclist.back() >= level) {
+    const int slot = vm.tbclist.back();
+    vm.tbclist.pop_back();
+    call_close(vm, slot, err);
+  }
+}
+/// luaD_closeprotected（ldo.c:1061）：pcall 边界错误展开时关 tbc；__close
+/// 再报错则换新错误对象继续关剩余的，直到无错。返回最终错误槽。
+inline int closeprotected(VM& vm, int boundary, int err_slot) {
+  for (;;) {
+    const Value errval = vm.s(err_slot);
+    try {
+      close_tbc(vm, boundary, &errval);
+      return err_slot;
+    } catch (const Raise& r) {
+      err_slot = static_cast<int>(r.err_value.raw());  // 新错误，续关
+    }
+  }
+}
+
 /// 返回结果 tag；无元方法返回 -1（luaT_callbinTM）
 inline int callbin_tm(VM& vm, const Value* p1, const Value* p2, int res,
                       int event) {
