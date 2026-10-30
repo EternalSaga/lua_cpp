@@ -527,6 +527,23 @@ lua.cli    解释器主程序
 > （`/tmp` 侧的 negctl_asan.py 是雏形），只跑 `build/` 的 vm_tests 会给出假的
 > "机制已覆盖"。
 
+> **⑤ 的设计已定，实现待做（2026-10-30 排查记录）**：
+>  * **不许再写一套子对象枚举。** `ext_traverse`（lua.state.cppm:620）已经是
+>    闭包/上值/线程/proto 的单一枚举，全部经 `c.mark(GCObject*)` /
+>    `c.mark(const Value*)` 两个出口出来。检查态必须复用同一条遍历——否则
+>    "标记知道、自检不知道"的漂移会让这张网恰好漏掉它最该抓的东西。
+>  * **但 `traverse_table` 不能直接复用，它不是纯遍历**：强表分支末尾
+>    `genlink()` 改分代链表，全弱分支 `link_list()` 改 grayagain/allweak，
+>    在 const 自检里调用会把 GC 状态改脏。正解是把**纯枚举**抽成
+>    `visit_table(t, Visitor)`（元表 + array + node 的 key/value，含"空槽死键
+>    豁免"那条规则），`traverse_strong_table` 与 `check_invariant` 各传自己的
+>    visitor（标黑 / 断言非白）；`genlink`、`link_list` 留在调用方，不进 visitor。
+>  * 检查态要豁免三类：弱表（`t->mode != 0`，参考同）、开态上值（恒灰，本就不
+>    该是黑）、线程栈 `top` 以上的槽（参考 `traversethread` 只扫 `[0, top)`）。
+>  * 验收必须配负对照：**故意摘掉一处屏障**（如 `t_set` 的 `barrier_gc`），
+>    `check_invariant` 必须报。现有 vm_tests 绿不算数——M5b-2a 那次 asan 抓到
+>    的上值 UAF，4000 例中 121 次，单测一个都没抓到。
+
 > **M6 开工前的定位与两处"不许将就"（定于 M5b-2a 收口）**：标准库是**为了过差分
 > 测试而写的薄壳**——实际部署里这些能力来自宿主 FFI。所以默认档是"够用即可"，
 > 不追性能与完备。但下面两处不是质量问题，是**规格**，将就了会直接咬差分网：
