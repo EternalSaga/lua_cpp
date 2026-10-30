@@ -18,7 +18,13 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 REFDIR = open(os.path.join(HERE, "..", ".refdir")).read().strip()
-REFLUA = os.path.join(REFDIR, "src", "lua")
+# 参考侧必须用 **refrun**（锁 hash 种子），不能用官方 CLI：CLI 走 luaL_newstate
+# → luai_makeseed，每个进程随机化 G->seed，而 pairs 顺序（luaS_hash）和带洞表
+# #t（hash_search 的随机探测）都以它为上游——用 CLI 这些面根本不可复现。
+# 种子常量与本侧 Collector 默认值一致（src/gc/lua.gc.cppm）。
+os.environ.setdefault("LUA_SEED", "0x55aa1234")
+_REFRUN = os.path.join(REFDIR, "refrun")
+REFLUA = _REFRUN if os.path.exists(_REFRUN) else os.path.join(REFDIR, "src", "lua")
 BUILD = os.environ.get("LUACPP_BUILD", os.path.join(ROOT, "build"))
 VMDRIVER = os.path.join(BUILD, "vmdriver")
 # VMFLAGS：附加给 vmdriver 的参数（空格分隔）。GC 压力对拍就靠它：
@@ -89,7 +95,7 @@ def main():
         print(f"缺 vmdriver: {VMDRIVER}（先 cmake --build {BUILD} --target vmdriver）")
         return 2
     if not os.path.exists(REFLUA):
-        print(f"缺参考 lua: {REFLUA}（先 tools/build_ref.sh）")
+        print(f"缺参考 runner: {REFLUA}（先 tools/build_ref.sh）")
         return 2
 
     tmp = tempfile.mkdtemp(prefix="vmdiff_")

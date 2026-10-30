@@ -106,7 +106,10 @@ using ReallocFn =
 class Collector {
  public:
   /// seed = G->seed（lua_newstate 第三参，lstate.c:359）：hash 起点，经
-  /// 桶位→pairs 顺序**可观测**——差分 harness 双方喂同一固定值（ADR-0009）。
+  /// 桶位→pairs 顺序**可观测**，且带洞表 #t 的 hash_search 也拿它当随机源。
+  /// 对拍要求双方同值：参考侧**必须**用 tools/reftable/refrun.c 跑（官方 CLI 走
+  /// luaL_newstate → luai_makeseed，每进程随机，那两个面就是空的）。
+  /// 默认值与 refrun 的默认 LUA_SEED 一致，改这里要一起改。
   explicit Collector(RootTable& roots, std::uint32_t seed = 0x55aa1234u)
       : roots_(roots), seed_(seed) {
     set_nil(&registry_);
@@ -260,7 +263,10 @@ class Collector {
   }
 
   /// luaS_hash（lstring.c:53）逐位照抄——**可观测规格，禁换**（ADR-0009：
-  /// hash→桶位→luaH_next 物理序 = pairs 顺序；差分 harness 双方喂同一 seed）。
+  /// hash→桶位→luaH_next 物理序 = pairs 顺序）。可对拍的是**串键**顺序；
+  /// 整数键顺序跨方言不可比（hashpow2 是 k&(size-1)，平移键集会改碰撞；
+  /// 且 0-based 让数组部分边界本身移动）——见 ADR-0009 判据修正与
+  /// tools/reftable/orderdiff.py 头部。回归网：orderdiff（含换种子负对照）。
   /// uint32 回绕算术与 C 的 unsigned int 一致。
   static std::uint32_t hash_shr(const char* str, std::size_t l,
                                 std::uint32_t seed) {
@@ -558,7 +564,8 @@ class Collector {
   }
 
   // luaC_runtilstate（fast 仅供测试/收尾，与 C 一致）
-  void run_until(State target, bool fast = true, int cap = 1000000) {
+  void run_until(State target, bool fast = true,
+                 [[maybe_unused]] int cap = 1000000) {
     while (state_ != target) {
       single_step(fast);
       assert(--cap > 0 && "run_until diverged");
@@ -1025,7 +1032,7 @@ class Collector {
         return;
       }
     }
-    const bool done = insertkey(t, key, value);
+    [[maybe_unused]] const bool done = insertkey(t, key, value);
     assert(done);  // 新哈希必有空位
   }
 

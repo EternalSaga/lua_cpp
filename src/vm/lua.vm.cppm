@@ -1587,7 +1587,7 @@ namespace co {
 /// coroutine.create(f) → thread
 inline int c_create(VM& vm, int base, int narg) {
   if (narg < 1 || !state::is_function(&vm.s(base)))
-    argerr(vm, "create", 1, "function", vm.s(base).tt);
+    argerr(vm, "coroutine.create", 1, "function", vm.s(base).tt);
   Coroutine* c = vm.new_coroutine();
   c->body = vm.s(base);
   c->status = state::CoStatus::Suspend;
@@ -1692,7 +1692,7 @@ inline int c_resume(VM& vm, int base, int narg) {
     return 2;
   };
   if (narg < 1 || !state::is_thread(&vm.s(base)))
-    argerr(vm, "resume", 1, "thread", vm.s(base).tt);
+    argerr(vm, "coroutine.resume", 1, "thread", vm.s(base).tt);
   Coroutine* c = state::co_value(&vm.s(base));
   if (auto e = resumable_err(c); !e.empty()) return fail(e);
   std::vector<Value> args;
@@ -1733,7 +1733,7 @@ inline int c_close(VM& vm, int base, int narg) {
   Coroutine* c = vm.cur;  // 无参 = 关当前线程（参考 getoptco）
   if (narg >= 1) {
     if (!state::is_thread(&vm.s(base)))
-      argerr(vm, "close", 1, "thread", vm.s(base).tt);
+      argerr(vm, "coroutine.close", 1, "thread", vm.s(base).tt);
     c = state::co_value(&vm.s(base));
   }
   const bool self = (c == vm.cur);
@@ -1800,7 +1800,7 @@ inline int c_running(VM& vm, int base, int) {
 /// coroutine.status(co) → "running"|"suspended"|"normal"|"dead"
 inline int c_status(VM& vm, int base, int) {
   if (!state::is_thread(&vm.s(base)))
-    argerr(vm, "status", 1, "thread", vm.s(base).tt);
+    argerr(vm, "coroutine.status", 1, "thread", vm.s(base).tt);
   Coroutine* c = state::co_value(&vm.s(base));
   std::string_view s;
   if (c == vm.cur) s = "running";
@@ -1813,16 +1813,32 @@ inline int c_status(VM& vm, int base, int) {
   return 1;
 }
 
-inline int c_isyieldable(VM& vm, int base, int) {
-  // M5c-1：只要当前在协程里（cur 非 main）即可 yield。精确判定（是否在 C
-  // 函数下）依赖 resume 只在纯 Lua 链被命中，成立。
-  set_bool(&vm.s(base), vm.cur != vm.main_co);
+inline int c_isyieldable(VM& vm, int base, int narg) {
+  // 参考 lcorolib.c:163 luaB_yieldable：getoptco = 无参取当前线程，有参必须是
+  // thread（否则 "bad argument #1 to 'coroutine.isyieldable' (thread expected,
+  // got X)"），然后答 yieldable(co)。
+  // yieldable = (nCcalls & 0xffff0000) == 0（lstate.h:104），只有
+  // luaD_callnoyield（ldo.c:786 的 nyci）会置那 16 位。主 chunk 是经
+  // lua_pcall 进来的，所以 main 全程背着一个不可 yield 的帧；协程经
+  // luaB_resume → luaD_call（可 yield）启动，那 16 位恒 0。
+  // 实测 13 个数据点（fresh / suspended / dead / error-dead / self-arg /
+  // main-from-co / nested-self …）全部落在 "main→false，任何协程→true"。
+  // **别把它读成"我在不在协程里"**：那只是同一机制在当前可达宿主形态下的投影，
+  // 换成用 lua_call 跑主 chunk 的宿主，main 就该是 true。
+  state::Coroutine* co = vm.cur;
+  if (narg >= 1) {
+    if (!state::is_thread(&vm.s(base)))
+      argerr(vm, "coroutine.isyieldable", 1, "thread", vm.s(base).tt);
+    co = state::co_value(&vm.s(base));
+  }
+  // M5c-1 的精确性论证仍成立：resume 只在纯 Lua 链上被命中。
+  set_bool(&vm.s(base), co != vm.main_co);
   return 1;
 }
 
 inline int c_wrap(VM& vm, int base, int narg) {
   if (narg < 1 || !state::is_function(&vm.s(base)))
-    argerr(vm, "wrap", 1, "function", vm.s(base).tt);
+    argerr(vm, "coroutine.wrap", 1, "function", vm.s(base).tt);
   Coroutine* c = vm.new_coroutine();
   c->body = vm.s(base);
   c->status = state::CoStatus::Suspend;

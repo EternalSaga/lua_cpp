@@ -367,7 +367,10 @@ lua.cli    解释器主程序
 > 另修：C 库函数错误位置是 **level-1 帧**（`luaL_where(L,1)`），不是"最近的
 > Lua 帧"——`pcall(resume, "x")` 时 level-1 是 C 帧，参考不加前缀。
 > 已知偏差（M6 前不修）：① 参数类型错误里的函数名，参考走 debug 库
-> `pushglobalfuncname` 全局面搜索，本侧用调用点字面名；② "C stack overflow"
+> `pushglobalfuncname` 全局面搜索，本侧用调用点字面名。**M6 已局部止血**：
+> coroutine 库的 6 个函数改成写死限定名（`'coroutine.status'` 等，实测与参考
+> 逐字节同），但通用机制（任意 `f = coroutine.status; f(0)` 时参考仍报
+> `'coroutine.status'`，本侧报 `'status'`）要等 debug 库；② "C stack overflow"
 > 的**触发深度**两侧恒定偏移 3（参考 197/本侧 200，pcall 与嵌套 resume 两种
 > 形状都是 +3，非累积），因每级 C++ 帧数不同；消息与级联形状逐字节同形，
 > 官方 `errors.lua` 只卡 170<n<300 的窗口，不受影响——故此用例**不入** vmdiff
@@ -540,6 +543,35 @@ lua.cli    解释器主程序
 > 另有一条容易踩的：`print`/`tostring` 的数字格式化必须复用 M2c 钉过的
 > `num::int_tostr`/`float_tostr`，另写一套会让 vmdiff 逐字节比假失败。
 
+> **M6 第三批 + ADR-0009 排查（2026-10-30）**
+>
+> `coroutine.isyieldable(f)`（5.5 新增的可选协程参数）补上，coroutine 库 6 个
+> 函数的参数错误改成限定名。官方 `coroutine.lua` 卡点链推进到：
+> `5 require → 9 coroutine 表 → 31 _G → 49 isyieldable(f) → 59 string 库`。
+> **下一堵墙是 string 库**（`string.find`），也正是 34 个官方文件里 32 个的共同
+> 依赖——M6 的主战场到此没有别的选择。
+> `isyieldable` 的判据不是"我在不在协程里"：参考是 `yieldable(co)` =
+> `nCcalls` 高 16 位为 0（lstate.h:104），只有 `luaD_callnoyield` 置位，而主
+> chunk 经 `lua_pcall` 进来 → main 全程背着不可 yield 帧。实测 13 点全落在
+> "main→false，任何协程→true"，本侧照此实现并记下"换宿主形态结论会变"。
+>
+> **ADR-0009 排查结论：实现没有偏差，洞在 harness 与措辞。** 三条：
+> ① 参考侧一直用官方 CLI 跑，CLI 走 `luaL_newstate → luai_makeseed` **每进程
+> 随机化 `G->seed`**，而 ADR 宣布可对拍的 pairs 顺序与带洞表 `#t` 都以它为上游
+> ——那个面对参考侧不可复现，`Collector` 里"harness 双方喂同一 seed"的注释是
+> 假的（difftest 当年是**放弃**顺序对拍来容忍漂移，而不是锁种子）。新增
+> `tools/reftable/refrun.c`（`lua_newstate` 第三参锁 `0x55aa1234`），
+> `build_ref.sh` 产出、`vmdiff.py` 改用。锁后实测逐字节一致：短串 54/54、
+> 长串 4/4、整数键同键集 36/36、带洞 `#t` 156/156；负对照换种子 66/250 行必须
+> 不同。② **整数键 pairs 顺序跨方言不可比**（`hashpow2 = k&(size-1)`，平移
+> 键集会改碰撞；0-based 又让数组部分边界本身移动），"参考 k ↔ 本侧 k-1"只保
+> `#t` 不保顺序——这是 ADR 原文没区分键型留下的漏洞。③ `hash_search` 的随机
+> 探测**极难触发**：插桩实测 600 张随机洞表 + 300 个刻意模式 `calls=0`，必须
+> "大量稀疏大键压小数组部分 + hash 留余量 + 续连续键 + 洞 + 远端键"才调得到。
+> 回归网 `tools/reftable/orderdiff.py`（含 `--negctl`）。
+> **可做的增量**：种子锁住后，vmgen 里"禁 pairs"这条禁令对**串键**已无必要，
+> 解禁能白捡一片差分面。
+
 ## 5. 测试策略
 
 - **差分测试**：同一逻辑脚本，1-based 原版（官方 lua 跑）与 0-based 转换版
@@ -552,6 +584,12 @@ lua.cli    解释器主程序
   程序（禁位置列表/#t/串位置/pairs/stdlib 全局），逐字节比返回值/错误；错误位置
   参考 1-based → 映射 -1 对齐本侧 0-based；元方法经 setmt/rawset 桥对拍。战役
   规模 6000+ 例零差异（regular + asan）。
+- **第九张网 orderdiff（hash 可观测面，2026-10-30 补）**：短串/长串 pairs
+  顺序、整数键顺序（同键集）、带洞表 `#t`。**这张网的前提是把参考侧从官方
+  CLI 换成 `tools/reftable/refrun.c`**——CLI 每进程随机化 `G->seed`，而
+  pairs 顺序（`luaS_hash`）与带洞表 `#t`（`hash_search` 拿 seed 当随机源）
+  都吃它，用 CLI 跑参考这两个面就是不可复现的。详见 ADR-0009 判据修正二。
+  负对照 = 参考换种子必须出现差异（否则用例没走到种子路径，网是空的）。
 - **套件转换**：`tools/dialect_trans.py` 基于 AST 的源到源转换（`for i=1,n` →
   `for i=0,n-1`、`t[1]` → `t[0]`、string 库位置参数等），用官方 lua 5.5 解释器
   执行转换脚本本身。机械转换覆盖不了的白名单进 `tests/manual-review/` 人工改。
