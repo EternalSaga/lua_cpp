@@ -1416,10 +1416,11 @@ int main() {
               is_s(r83, 9, "dead"));
   }
 
-  // V84-V93: GC 接线（M5b-2a）——收集器终于看得见 VM
-  // 负对照（逐条手工验过"机制缺席必挂"）：摘掉 roots_fn 的 globals → V84 挂；
-  // 摘掉 VPROTO 遍历 → V88 挂；摘掉 Coroutine 释放时闭合上值 → V87 挂；
-  // set_metatable 退回裸赋值 → V90 挂；压力模式不抬 top → V92 挂。
+  // V84-V96: GC 接线（M5b-2a）——收集器终于看得见 VM
+  // 负对照（脚本 /tmp 侧，逐条拆机制跑）：根钩子缺席 → 崩；globals 不当根 →
+  // 崩；不遍历 proto 常量 → V92 挂；压力模式不抬 top → V92+V93 挂；线程不回
+  // grayagain → 崩。三条**至今没被单测抓到**、只能靠 asan/语料兜的：见 PLAN
+  // 里 M5b-2a 那节的"负对照挖出的盲区"。
   {
     auto& c = f.collector;
 
@@ -1592,6 +1593,68 @@ int main() {
     CHECK("V93 压力模式：挂起的协程栈不被清坏",
           r93 && is_i(r93, 0, 10) && is_i(r93, 1, 20) && is_i(r93, 2, 4) &&
           is_s(r93, 3, "1-2-3-"));
+
+    // V94: 协程死时的错误值只被 Coroutine::err 指着（resume 的返回值被丢弃、
+    // "boom" 是短串但 strt_ 只是索引不是根集）——不标 err 就是悬垂。
+    // 预期按参考实测钉：close 一个错死的协程返回 (false, 原错误值)。
+    auto r94 = run(f, R"(
+      local co = create(function() error("boom") end)
+      resume(co)
+      collectgarbage("collect")
+      collectgarbage("collect")
+      local ok, e = close(co)
+      return ok, e
+    )");
+    CHECK("V94 协程的错误值活过 collect",
+          r94 && truthy(r94, 0, false) && is_s(r94, 1, "vmtest:1: boom"));
+
+    // V95: V82 的形状（收口关闭中 yield）在 GC 压力下重跑。这里承重的是
+    // CallInfo::cont_errval——它不在栈上（见该字段注释），所以线程的栈遍历
+    // 盖不到它，必须单独算根；漏标就是"pcall 交回一个已释放的错误串"。
+    c.set_stress(true);
+    auto r95 = run(f, R"(
+      local log = ""
+      local mt = {__close = function(s) log = log .. s.v yield() log = log .. s.v .. "-" end}
+      local co = create(function()
+        local ok, e = pcall(function()
+          local x <close> = setmt({v = "1"}, mt)
+          error("boom")
+        end)
+        return ok, e, log
+      end)
+      local o1 = resume(co)
+      local o2, a, b, c1 = resume(co)
+      local o3 = resume(co)
+      return o1, o2, a, b, c1, o3, status(co)
+    )");
+    c.set_stress(false);
+    CHECK("V95 收口关闭中 yield + GC 压力",
+          r95 && truthy(r95, 0, true) && truthy(r95, 1, true) &&
+              truthy(r95, 2, false) && is_s(r95, 3, "vmtest:6: boom") &&
+              is_s(r95, 4, "11-") && truthy(r95, 5, false) &&
+              is_s(r95, 6, "dead"));
+
+    // V96: V87（线程回收时闭合开态上值）在压力下重跑——此时"线程什么时候死"
+    // 不再由我们控制，扫描随时可能把它收掉，正是那条 free 路径要扛的场景。
+    c.set_stress(true);
+    auto r96 = run(f, R"(
+      local holder
+      local function outer()
+        local i = 0
+        local co = create(function()
+          holder = function() i = i + 1 return i end
+          yield()
+          i = 99
+        end)
+        resume(co)
+        return co
+      end
+      outer()
+      return holder(), holder(), holder()
+    )");
+    c.set_stress(false);
+    CHECK("V96 线程回收闭合上值 + GC 压力",
+          r96 && is_i(r96, 0, 1) && is_i(r96, 1, 2) && is_i(r96, 2, 3));
   }
 
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);
