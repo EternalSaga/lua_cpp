@@ -679,6 +679,29 @@ MUTATIONS = [
         probes=["msgh-lightc"],
     ),
     dict(
+        name="debug-upvaluejoin-no-barrier",
+        file="src/lib/lua.libs.cppm",
+        old="""  vm.gc_.barrier_gc(reinterpret_cast<GCObject*>(f1),
+                    reinterpret_cast<GCObject*>(up2));  // luaC_objbarrier""",
+        new="""  // NEGCTL: 摘掉 luaC_objbarrier（黑闭包指白 UpVal ⇒ 前屏障）""",
+        claim="参考 lua_upvaluejoin 的最后一行就是 `luaC_objbarrier(L, f1, *up1)`："
+              "黑闭包新指一个白 UpVal，增量期不标灰就丢对象。**挂 dbg-plain 与 "
+              "dbg-stress 两档**：它只在『标记期恰好把 f1 涂黑、把 up2 留在白』这个"
+              "时机下才可能出问题——常规档一路绿灯不代表它不需要。**照抄参考的 GC "
+              "协议，判据缺席时先怀疑探针的时机，别先删实现**。"
+              "**实测三条探针全漏（dbg-plain / dbg-stress / vm_tests），"
+              "已登记 uncatchable**。为什么难：join 之后那个 UpVal 虽然只活在黑闭包里，"
+              "但闭包本身还挂在**线程栈**上，而线程每轮都会被重扫（traversethread）⇒ "
+              "下一轮就补标了。要构造出真窗口，闭包必须**只经一张已涂黑的表**可达"
+              "（局部变量要清空），且新 UpVal 要在该表被标黑**之后**才创建。"
+              "与债-6b 同族（GC 时机窗口不可编程），不是覆盖面运气",
+        uncatchable="GC 时机窗口：需要『黑表 → 黑闭包 → 本轮新建的白 UpVal』三者同时成立，"
+                    "现有探针语言（Lua 语料 + --gc-stress + 内存帽）构造不出来。"
+                    "屏障本身**照抄参考**（lua_upvaluejoin 最后一行 luaC_objbarrier），"
+                    "不因为判据缺席就删——与 format-add-clamps-to-room 那条不同：那条是"
+                    "本仓自造的余量，这条是参考的 GC 协议",
+    ),
+    dict(
         name="debug-pushfail-is-false",
         file="src/lib/lua.libs.cppm",
         old="""  vm.ensure(base + 1);
