@@ -202,7 +202,8 @@ class G:
         n = self.rng.choice(["1", "2", "3"])
         lit = self.rng.choice(INTS + STR)
         kind = self.rng.choice(
-            ["gen", "tail", "err", "wrap", "nest", "run", "close", "upval"])
+            ["gen", "tail", "err", "wrap", "nest", "run", "close", "upval",
+             "pcallyield"])
 
         if kind == "gen":  # 生成器：多次 resume 累加
             return (
@@ -308,6 +309,27 @@ class G:
                 f"{ind}  local o2, v2 = resume({nm})\n"
                 f"{ind}  local o3, e3 = resume({nm})\n"
                 f"{ind}  return v1, v2, log, o3, status({nm})\n"
+                f"{ind}end)()")
+
+        if kind == "pcallyield":  # yield 穿过 pcall（M5c-2 续延 + 收口关 close）
+            tag = self.rng.choice(["a", "b", "z"])
+            tail = self.rng.choice(['error("boom")', f'return "fine", {n}'])
+            return (
+                f"{ind}local {res} = (function()\n"
+                f"{ind}  local log = \"\"\n"
+                f"{ind}  local mt = {{__close = function(s) log = log .. s.v end}}\n"
+                f"{ind}  local {nm} = create(function()\n"
+                f"{ind}    local ok, e = pcall(function()\n"
+                f"{ind}      local x <close> = setmt({{v = \"{tag}\"}}, mt)\n"
+                f"{ind}      yield({n})\n"
+                f"{ind}      {tail}\n"
+                f"{ind}    end)\n"
+                f"{ind}    return ok, type(e), log\n"
+                f"{ind}  end)\n"
+                f"{ind}  local o1, v1 = resume({nm})\n"
+                f"{ind}  local o2, v2, v3, v4 = resume({nm}, {lit})\n"
+                f"{ind}  local o3 = resume({nm})\n"
+                f"{ind}  return o1, v1, o2, v2, v3, o3, status({nm})\n"
                 f"{ind}end)()")
 
         # upval：协程改写外层局部 + 协程内闭包逃逸

@@ -1,6 +1,7 @@
 // M5a VM 单元测试：端到端（Parser → Proto → load → run → 断言值/错误
 // 消息）。错误消息按参考串钉（映射后：位置 0-based）。负对照纪律：每个
 // 机制都配"缺席必挂"的消息/行为断言。
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <limits>
@@ -282,9 +283,13 @@ int main() {
   {
     auto r = run(f, "return pcall(function() return 1, 2 end)");
     CHECK("V9a pcall 成功", r && nres(r) == 3 && truthy(r, 0, true) && is_i(r, 1, 1) && is_i(r, 2, 2));
+    // error 由 pcall（C 函数）调用 → luaL_where level 1 是 C 帧，参考不加
+    // 位置前缀。旧期望 "vmtest:0: boom" 是"尾调用 C 不推 CI"造成的假象
+    // （level 1 错算到 chunk 的 Lua 帧）；参考侧实测为裸 "boom"。
+    // 正对照见 V43（error 从 Lua 调用 → 有前缀）。
     auto r2 = run(f, "return pcall(error, \"boom\")");
     CHECK("V9b pcall 捕获 error", r2 && nres(r2) == 2 && truthy(r2, 0, false) &&
-                                    is_s(r2, 1, "vmtest:0: boom"));
+                                    is_s(r2, 1, "boom"));
     auto r3 = run(f, "return pcall(function() error({code = 42}) end)");
     CHECK("V9c 非串错误值透传", r3 && nres(r3) == 2 && truthy(r3, 0, false) && is_t(r3, 1));
     auto r4 = run(f, "return pcall(function() local t = {} return t.x.y end)");
@@ -347,8 +352,16 @@ int main() {
 
   // V15: 非尾深递归 → stack overflow
   {
+    const auto t0 = std::chrono::steady_clock::now();
     auto e = run(f, "local function g(n) if n == 0 then return 0 end return 1 + g(n-1) end return g(2000000)");
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0).count();
     CHECK("V15 深递归栈溢出", has_err(e, "stack overflow"));
+    // 性能护栏：错误展开**不得**扫 CI 链找保护帧，除非本线程真有挂起续延。
+    // 少了 Thread::n_cont 这个 O(1) 闸门，逐帧弹栈 × 全链扫描 = O(n²)，
+    // 本用例实测 208 秒（现 ~30 毫秒）。余量 60×，不会因机器快慢抖动。
+    CHECK("V15b 深递归展开线性（非 O(n²)）", ms < 2000.0);
+    std::print("  （V15 展开耗时 {:.1f} ms）\n", ms);
   }
 
   // V16: 多返回值/多重赋值/SETLIST
@@ -845,6 +858,189 @@ int main() {
             r55 && truthy(r55, 0, false) && msg.ends_with("C stack overflow") &&
                 depth > 100);
     }
+  }
+
+  // ---- M5c-2：yield 穿过 pcall（续延挂 CallInfo + 错误展开 findpcall） ----
+  {
+    // V56 基本：yield 的值交回 resume，pcall 内函数返回后 ok 位为 true
+    auto r56 = run(f, R"(
+      local co = create(function()
+        local ok, a, b = pcall(function() yield(1, 2); return 7, 8 end)
+        return ok, a, b
+      end)
+      local o1, v1, v2 = resume(co)
+      local o2, v3, v4, v5 = resume(co)
+      return o1, v1, v2, o2, v3, v4, v5
+    )");
+    CHECK("V56 yield 跨 pcall 基本",
+          r56 && truthy(r56, 0, true) && is_i(r56, 1, 1) && is_i(r56, 2, 2) &&
+              truthy(r56, 3, true) && truthy(r56, 4, true) && is_i(r56, 5, 7) &&
+              is_i(r56, 6, 8));
+
+    // V57 **resume 之后**才报错：本帧的 C++ try/catch 已随 yield 解退，
+    // 保护点只能靠 CI 链上的续延（参考 findpcall + precover）。机制缺席
+    // 则协程被这个本该被 pcall 吃掉的错误直接打死。
+    auto r57 = run(f, R"(
+      local co = create(function()
+        local ok, e = pcall(function() yield(1); error("late boom") end)
+        return ok, type(e), e
+      end)
+      resume(co)
+      local o, a, b, c = resume(co)
+      return o, a, b, c, status(co)
+    )");
+    CHECK("V57 resume 后报错被 pcall 捕获",
+          r57 && truthy(r57, 0, true) && truthy(r57, 1, false) &&
+              is_s(r57, 2, "string") && is_s(r57, 3, "vmtest:2: late boom") &&
+              is_s(r57, 4, "dead"));
+
+    // V58 嵌套两层 pcall 都被同一 yield 穿过；内层续延先收错误
+    auto r58 = run(f, R"(
+      local co = create(function()
+        local ok1, r1 = pcall(function()
+          local ok2, r2 = pcall(function() yield("inner"); return "ir" end)
+          yield("outer")
+          return ok2 .. ":" .. r2
+        end)
+        return ok1, r1
+      end)
+      local o1, v1 = resume(co)
+      local o2, v2 = resume(co)
+      local o3, v3, v4 = resume(co)
+      return o1, v1, o2, v2, o3, v3, v4
+    )");
+    CHECK("V58 嵌套 pcall 双层穿过",
+          r58 && truthy(r58, 0, true) && is_s(r58, 1, "inner") &&
+              truthy(r58, 2, true) && is_s(r58, 3, "outer") &&
+              truthy(r58, 4, true) && truthy(r58, 5, false) &&
+              is_s(r58, 6, "vmtest:5: attempt to concatenate a boolean value "
+                            "(local 'ok2')"));
+
+    // V59 尾调用到 C 函数必须推 CI（参考 precallC）：否则 ci.func 与真实帧
+    // 不符，续延落点错 → 结果少一值/串位。`return pcall(g3)` 就是这个形状。
+    auto r59 = run(f, R"(
+      local g3 = function() local v = yield("from3"); error("E:" .. v) end
+      local g2 = function() return pcall(g3) end
+      local g1 = function() local a,b,c = pcall(g2) return a,b,c end
+      local co = create(function() local a,b,c = g1() return a,b,c end)
+      local o1, a1, b1 = resume(co)
+      local o2, a2, b2 = resume(co, "x")
+      return o1, a1, b1, o2, a2, b2
+    )");
+    CHECK("V59 尾调用 C 函数推 CI",
+          r59 && truthy(r59, 0, true) && is_s(r59, 1, "from3") &&
+              res(r59, 2) != nullptr && is_nil(res(r59, 2)) &&
+              truthy(r59, 3, true) && truthy(r59, 4, true) &&
+              truthy(r59, 5, false));
+
+    // V60 pcall 内 <close> + yield：close 在 pcall 函数正常返回时跑，
+    // 且必须在续延收尾之前（结果里 log 已含 "X"）
+    auto r60 = run(f, R"(
+      local log = ""
+      local mt = {__close = function(s) log = log .. s.v end}
+      local co = create(function()
+        local ok = pcall(function()
+          local x <close> = setmt({v = "X"}, mt)
+          yield("mid")
+          return "r"
+        end)
+        return ok, log
+      end)
+      local o1, v1 = resume(co)
+      local o2, v2, v3 = resume(co)
+      return o1, v1, o2, v2, v3, log
+    )");
+    CHECK("V60 pcall 内 close + yield",
+          r60 && truthy(r60, 0, true) && is_s(r60, 1, "mid") &&
+              truthy(r60, 2, true) && truthy(r60, 3, true) &&
+              is_s(r60, 4, "X") && is_s(r60, 5, "X"));
+
+    // V61 同一 pcall 被多次 yield 穿过，最终以错误收尾
+    auto r61 = run(f, R"(
+      local co = create(function()
+        local ok, e = pcall(function()
+          yield(1)
+          yield(2)
+          yield(3)
+          error("after3")
+        end)
+        return ok, e
+      end)
+      local o1 = resume(co)
+      local o2 = resume(co)
+      local o3 = resume(co)
+      local o4, a4, b4 = resume(co)
+      local o5 = resume(co)
+      return o1, o2, o3, o4, a4, b4, o5, status(co)
+    )");
+    CHECK("V61 多次 yield 穿同一 pcall",
+          r61 && truthy(r61, 0, true) && truthy(r61, 1, true) &&
+              truthy(r61, 2, true) && truthy(r61, 3, true) &&
+              truthy(r61, 4, false) && is_s(r61, 5, "vmtest:6: after3") &&
+              truthy(r61, 6, false) && is_s(r61, 7, "dead"));
+
+    // V62-V64：findpcall 收口路径**必须关被弹帧的 <close> 变量**。tbclist 是
+    // per-thread 的，漏关就留下指向已失效帧的悬槽（V62/V63 表现为 __close
+    // 该跑没跑，V64 直接段错误）；而错误值若放在待关变量之下，call_close 的
+    // raise_top+push 会踩掉后一个变量的槽（V63 两个 <close> 时读到垃圾）。
+    auto r62 = run(f, R"(
+      local log = ""
+      local mt = {__close = function(s) log = log .. s.v end}
+      local co = create(function()
+        local ok, e = pcall(function()
+          local x <close> = setmt({v = "A"}, mt)
+          yield(1)
+          error("boom")
+        end)
+        return ok, log
+      end)
+      resume(co)
+      local o, a, b = resume(co)
+      return o, a, b, log
+    )");
+    CHECK("V62 收口关单个 close 变量",
+          r62 && truthy(r62, 0, true) && truthy(r62, 1, false) &&
+              is_s(r62, 2, "A") && is_s(r62, 3, "A"));
+
+    auto r63 = run(f, R"(
+      local log = ""
+      local mt = {__close = function(s) log = log .. s.v end}
+      local co = create(function()
+        local ok = pcall(function()
+          local a <close> = setmt({v = "1"}, mt)
+          local b <close> = setmt({v = "2"}, mt)
+          yield("y")
+          error("x")
+        end)
+        return ok, log
+      end)
+      resume(co)
+      local o, a, b = resume(co)
+      return o, a, b, log
+    )");
+    CHECK("V63 收口逆序关多个 close",
+          r63 && truthy(r63, 0, true) && truthy(r63, 1, false) &&
+              is_s(r63, 2, "21") && is_s(r63, 3, "21"));
+
+    auto r64 = run(f, R"(
+      local log = ""
+      local mt = {__close = function(s) log = log .. s.v end}
+      local co = create(function()
+        local out <close> = setmt({v = "OUT"}, mt)
+        local ok = pcall(function()
+          local inn <close> = setmt({v = "IN"}, mt)
+          yield("y")
+          error("x")
+        end)
+        return ok, log
+      end)
+      resume(co)
+      local o, a, b = resume(co)
+      return o, a, b, log
+    )");
+    CHECK("V64 内层收口关内层，外层帧返回时关外层",
+          r64 && truthy(r64, 0, true) && truthy(r64, 1, false) &&
+              is_s(r64, 2, "IN") && is_s(r64, 3, "INOUT"));
   }
 
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);

@@ -37,6 +37,7 @@ import lua.proto;
 export namespace lua::vm {
 
 using state::CallInfo;
+using state::CCont;
 using state::CFn;
 using state::Closure;
 using state::Coroutine;
@@ -589,9 +590,19 @@ inline void precall(VM& vm, int func, int nresults) {
 
 inline void run_c(VM& vm) {
   CallInfo& ci = vm.cis().back();
-  const int narg = vm.top() - ci.func - 1;
-  const int n = ci.cf(vm, ci.func + 1, narg);
-  vm.top() = ci.func + 1 + n;
+  const int base = ci.func + 1;
+  const int narg = vm.top() - base;
+  int n;
+  if (ci.cont != nullptr) {  // 被 yield 穿过的保护帧：跑续延而非原函数
+    const CCont k = ci.cont;
+    const bool err = ci.cont_err;
+    vm.disarm_cont(ci);  // poscall 即将弹本帧，先清（避免悬标记）
+    ci.cont_err = false;
+    n = k(vm, base, narg, err);
+  } else {
+    n = ci.cf(vm, base, narg);
+  }
+  vm.top() = base + n;
   poscall(vm, n);
 }
 
@@ -1038,11 +1049,12 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
           return;
         }
         if (is_cclosure(&fv) || is_lcfunction(&fv)) {
-          CFn f = is_cclosure(&fv) ? cl_value(&fv)->f : f_value(&fv);
-          ci.func -= delta;  // 先调：C 函数若 yield 抛出，poscall 需已修正的 func
-          const int n = f(vm, ra + 1, nb - 1);
-          vm.top() = ra + 1 + n;
-          poscall(vm, n);
+          // 参考 precallC：尾调用 C 函数**同样推 CI**（只有 Lua 被调用者复用
+          // 本帧）。省掉这个 CI 会让 ci.func 与真实帧不符——yield 穿过 pcall
+          // 后续延的落点、poscall 的结果位全错（M5c-2 由 p06b 抓出）。
+          const int n = vmcall(vm, ra, nb - 1, kMultRet);
+          ci.func -= delta;  // 恢复 'func'（vararg 的虚 func）
+          poscall(vm, n);    // 收尾调用方：结果移到 caller 的 func
           return;
         }
         if (tries >= 20) vm.error("'__call' chain too long");
@@ -1228,6 +1240,45 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
 inline void execute(VM& vm, std::size_t entry) {
   while (vm.cis().size() > entry) {
     if (vm.pending().has_value()) {
+      // 参考 findpcall + precover（ldo.c:886/957）：在本循环范围内找
+      // "被 yield 穿过的保护帧"。这类帧的 C++ try/catch 已随 yield 解退，
+      // 保护点只剩 CI 上挂的续延，故错误必须在它这里收口——否则协程会被
+      // 一个本该被 pcall 吃掉的错误打死。
+      const std::size_t sz = vm.cis().size();
+      std::size_t prot = sz;
+      // O(1) 快路：本线程没有"被 yield 穿过的保护帧"就不扫 CI 链——否则
+      // 深递归的逐帧弹栈 × 全链扫描 = O(n²)（V15 实测 208 秒）。
+      if (vm.cur->thread.n_cont != 0) {
+        for (std::size_t i = sz; i-- > entry;) {
+          if (vm.cis()[i].cont != nullptr) { prot = i; break; }
+        }
+      }
+      if (prot != sz) {
+        const Value e = vm.s(vm.pending()->value_slot);  // 先拷：下面要覆写栈
+        vm.pending().reset();
+        while (vm.cis().size() > prot + 1) vm.cis().pop_back();
+        const int b = vm.cis()[prot].func + 1;  // 被保护调用的 func 槽
+        // 被弹掉的帧里**未关的 <close> 必须在此处关**（对齐 try_call 边界的
+        // closeprotected；参考 finishpcallk 的 close 循环）。tbclist 是
+        // per-thread 的，不关就留下指向已失效帧的悬槽，之后外层帧 close_tbc
+        // 会读到垃圾——实测段错误（q01/q02 漏关、q03 崩）。
+        // 错误值必须放在**当前 top 之上**：call_close 会 raise_top + push，
+        // 若把 top 压到待关变量之下，第二个变量的槽会被 __close 函数值踩掉
+        // （q02 两个 <close> 时读到垃圾 → 崩）。
+        const int eslot0 = vm.top();
+        vm.ensure(eslot0 + 1);
+        vm.s(eslot0) = e;
+        vm.top() = eslot0 + 1;
+        int eslot = eslot0;
+        if (vm.closeprotected_fn != nullptr)
+          eslot = vm.closeprotected_fn(vm, b, eslot);
+        const Value e2 = vm.s(eslot);  // __close 另报错则换错误值
+        vm.top() = b + 1;              // 续延的结果位
+        vm.ensure(b + 1);
+        vm.s(b) = e2;
+        vm.cis()[prot].cont_err = true;
+        continue;  // 回循环头走 ci.is_c → run_c → 续延以 err=true 收尾
+      }
       // —— 值驱动展开状态机（M5a：无 __close → 逐层弹帧）——
       if (vm.cis().size() == entry + 1) {
         const Raise r{SlotIndex{vm.pending()->value_slot}, vm.pending()->reason};
@@ -1265,21 +1316,43 @@ inline void execute(VM& vm, std::size_t entry) {
 // 调用"要把续延挂在 CallInfo 上，驱动里的副本碰不到 VM 内部状态。
 namespace base {
 
+/// pcall 收尾（参考 finishpcall）：在结果前插 ok 位。err=true 时"结果"就是
+/// 那一个错误值 → (false, err)。inline 路径与 yield 续延路径共用。
+inline int c_pcall_cont(VM& vm, int base, int, bool err) {
+  const int n = vm.top() - base;
+  vm.ensure(base + n + 1);
+  for (int i = n; i > 0; i--) vm.s(base + i) = vm.s(base + i - 1);
+  set_bool(&vm.s(base), !err);
+  return 1 + n;
+}
+
 /// pcall(f, ...) → ok, ...（参考 luaB_pcall + finishpcall）
 inline int c_pcall(VM& vm, int base, int narg) {
-  auto r = vm.try_call(base, narg - 1, kMultRet);
-  if (!r) {
-    const Value e = vm.s(static_cast<int>(r.error().value.raw()));
+  // deque 端插不失效**引用**（标准保证，迭代器才失效），故 self 跨 call 有效
+  CallInfo* self = &vm.cis().back();
+  bool failed = false;
+  int eslot = 0;
+  try {
+    auto r = vm.try_call(base, narg - 1, kMultRet);
+    if (!r) {
+      failed = true;
+      eslot = static_cast<int>(r.error().value.raw());
+    }
+  } catch (const Raise& e) {  // 只有 Yield 到这（try_call 已改为原样上抛）
+    // 本帧的 C++ 保护随展开消失，保护点改由 CI 链承担：挂上续延，
+    // resume 后 execute 重入本帧时由 run_c 收尾（M5c-2）。
+    self->cont_err = false;
+    vm.arm_cont(*self, &c_pcall_cont);
+    throw;
+  }
+  if (failed) {
+    const Value e = vm.s(eslot);  // 先拷：eslot 可能就等于 base
     vm.ensure(base + 2);
     set_bool(&vm.s(base), false);
     vm.s(base + 1) = e;
     return 2;
   }
-  const int n = vm.top() - base;
-  vm.ensure(base + n + 1);
-  for (int i = n; i > 0; i--) vm.s(base + i) = vm.s(base + i - 1);
-  set_bool(&vm.s(base), true);
-  return 1 + n;
+  return c_pcall_cont(vm, base, 0, false);
 }
 
 /// error(msg [, level])：字符串且 level>0 才加位置前缀；非串值原样抛出

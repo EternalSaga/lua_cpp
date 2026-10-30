@@ -65,6 +65,11 @@ inline constexpr std::uint8_t kTtCCL = tt::variant(tt::TFUNCTION, 2);
 /// 指针，类型系统保证）。
 using CFn = int (*)(VM& vm, int base, int narg);
 
+/// 被 yield 打断后的续延（参考 lua_KFunction）：err=false 表示被打断的调用
+/// 已正常返回、结果在 [base, top)；err=true 表示以错误收尾、错误值在 base。
+/// 返回本帧交出的结果数（写回 [base, ...)）。
+using CCont = int (*)(VM& vm, int base, int narg, bool err);
+
 /// 上值（lobject.h UpVal）：开态 p_slot = 栈槽索引（值在 VM 栈上，天然
 /// 共享）；闭态值自持。与参考差异：参考用指针别名 v.p ↔ 栈槽；本侧持
 /// **索引**，免疫栈搬移（宪法 3），无需 adjustupval 杂技。open 链由 VM
@@ -163,6 +168,11 @@ struct CallInfo {
   bool fresh = false;        // CIST_FRESH：宿主边界
   int close_level = -1;      // M5b：TBC 链（本帧待关最低槽）
   bool in_close = false;     // M5b：展开中正在跑 __close（CIST_CLSRET）
+  /// 被 yield 穿过的保护调用续延（参考 ci->u.c.k + CIST_YPCALL）。
+  /// **非空即"本帧待收尾"**：它的 C++ try/catch 帧已随 yield 解退，保护点
+  /// 从此由 CI 链上的数据承担（execute 的错误展开据此 findpcall 收口）。
+  CCont cont = nullptr;
+  bool cont_err = false;     // 续延以错误路径收尾（参考 finishpcallk 的 status）
 };
 
 /// 展开状态 = 显式数据，跨 yield 存活（spike S4/S5 形态）。
@@ -182,6 +192,10 @@ struct Thread {
   std::optional<PendingErr> pending;           // 展开中待处理的错误
   std::vector<UpVal*> openupvals;              // 开态上值，按槽升序
   std::vector<int> tbclist;                    // <close> 槽索引，升序
+  /// 本线程上"挂着续延的保护帧"条数（CallInfo::cont 非空者）。错误展开时
+  /// 据此决定要不要扫 CI 链找收口点：为 0 直接跳过，否则深递归的逐帧弹栈
+  /// 会退化成 O(n²)（V15 实测 208 秒）。
+  int n_cont = 0;
 };
 
 /// 开态上值的值引用：**始终按所属线程的栈**解析（vm.s() 走 cur，协程里
@@ -262,6 +276,19 @@ struct VM {
   std::optional<PendingErr>& pending() { return cur->thread.pending; }
   std::vector<UpVal*>& openupvals() { return cur->thread.openupvals; }
   std::vector<int>& tbclist() { return cur->thread.tbclist; }
+
+  /// 装/卸"被 yield 穿过的保护帧"续延的唯一入口（维护 n_cont 不变式，
+  /// 错误展开靠它做 O(1) 判定，见 Thread::n_cont）。
+  void arm_cont(CallInfo& ci, CCont k) {
+    ci.cont = k;
+    ++cur->thread.n_cont;
+  }
+  void disarm_cont(CallInfo& ci) {
+    if (ci.cont != nullptr) {
+      ci.cont = nullptr;
+      --cur->thread.n_cont;
+    }
+  }
 
   // ---------- 栈原语 ----------
   Value& s(int i) { return cur->thread.stack[static_cast<std::size_t>(i)]; }
@@ -435,10 +462,9 @@ struct VM {
       call(func, narg, nresults);
       return {};
     } catch (const Raise& r) {
-      // M5c-1：yield 不能跨 C 边界（pcall 是 C 函数）。协程内 yield 命中
-      // 本边界 = 试图跨 pcall yield → 报参考同款错误。CPS 续延随 M5c-2。
-      if (r.reason == DeoptReason::Yield)
-        error("attempt to yield across a C-call boundary");
+      // yield 穿过本保护点：不转错误、不跑 closeprotected，原样上抛给
+      // resume；调用方（pcall）负责把续延挂到自己 CI 上待收尾（M5c-2）。
+      if (r.reason == DeoptReason::Yield) throw;
       int eslot = static_cast<int>(r.err_value.raw());
       if (closeprotected_fn != nullptr) eslot = closeprotected_fn(*this, func, eslot);
       return std::unexpected(Error{SlotIndex{eslot}, r.reason});
