@@ -166,8 +166,8 @@
       "lib": null,
       "symbols": [],
       "check": "none",
-      "reason": "tracegc / bwcoercion / cstack / P1 / lib1 / lib2 是官方 tests 里的 **C 模块**（要编译 .so）",
-      "evidence": "tests/libs/*.c + tests/ltests/；`require\"tracegc\"` 这类在参考侧同样失败（refrun 不装 dlopen 路径下的这些模块）",
+      "reason": "官方测试套件的 C 模块要编译成 .so 才能 require（lib1/lib2/lib11/lib21/lib22，套件里带 makefile）；bwcoercion 的 C 源码**两个树里都不存在**",
+      "evidence": "实测：$TESTSDIR/libs/ 有五个 .c + makefile；$TESTSDIR/ltests/ltests.c（59576B）提供 tracegc 与 T；find 全树无 bwcoercion.c（只有 bitwise.lua require 它）。**订正**：原登记说 cstack 是 C 模块，错——cstack.lua 只是 require\"tracegc\"",
       "why-not-checkable": "同上：两侧同样加载不了。真要跑，得编译 libs/*.so 并让 searcher_C 能用——那正是本台账的 HOST 口子"
     },
     {
