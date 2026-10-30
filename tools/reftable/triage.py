@@ -36,6 +36,17 @@ MEM_MB = int(os.environ.get("TRIAGE_MEM_MB", "2048"))
 # 免得被误读成"参考实现跑不过"或本侧缺陷。
 PRESSURE = {"memerr", "heavy", "verybig", "big"}
 
+# all.lua **本身就是**注入 _soft/T/Message 这些 harness 全局的那个文件，给它
+# 加前缀反而撞上 "all.lua:78: global 'Message' already defined"（实测）。它也不
+# 该被当普通单文件跑——它是总控。
+HARNESS = {"all"}
+
+# 这几个是 C 测试模块，官方 release 测试 tarball **不含其源码**（ltests/ 里只有
+# ltests.c + ltests.h，而 ltests.c 是测试版解释器、没有 luaopen）。缺了它们，
+# 这几个文件在**参考实现上**也跑不了——不是缺陷，是资产缺口（在 lua git 的
+# ltests/ 里，M8 要跑得从那边取）。
+C_MODS = {"tracegc", "bwcoercion", "cstack", "exception"}
+
 # 参考侧跑单文件时的最小前缀：官方文件靠 all.lua 注入的几个 harness 全局。
 # 注意不能写 ARG = arg——前缀块自己带 global 声明就是严格块，arg 未声明。
 PRELUDE = """
@@ -186,23 +197,35 @@ def main():
                 shape_hits[name] += n
                 shape_where[name][fn[:-4]] += n
         status, line, gaps = triage_mine(path, have)
+        # 注意匹配 **raw**：strip_noise 会把字符串字面量替换成 ""，
+        # require "tracegc" 到那时已经不存在了（实测踩过）
+        cmods = sorted(m for m in C_MODS
+                       if re.search(r'require\s*\(?\s*["\']' + m + r'["\']', raw))
+        base = fn[:-4]
         ref, ref_msg = None, ""
         if not a.no_ref:
-            rc, out = run([REFLUA, "-e", PRELUDE, path], timeout=90)
-            if rc == 0:
-                ref = "PASS"
-            elif rc == -1:
-                ref = "T/O"
-            elif capped(out):
-                ref = "MEM"  # 撞本工具的地址空间上限，非参考实现的缺陷
-            elif rc < 0:
-                ref = f"SIG{-rc}"  # 被信号杀（RLIMIT_CPU 到点即 SIGKILL）
+            if base in HARNESS:
+                ref, ref_msg = "HARNESS", "它就是注入 harness 全局的总控"
             else:
-                ref = "FAIL"
-            if ref != "PASS":
-                tail = [ln for ln in out.splitlines() if ln.strip()]
-                ref_msg = tail[-1] if tail else ""
-                ref_msg = re.sub(r"^.*?" + re.escape(fn) + r":", ":", ref_msg)[:64]
+                rc, out = run([REFLUA, "-e", PRELUDE, path], timeout=90)
+                if rc == 0:
+                    ref = "PASS"
+                elif rc == -1:
+                    ref = "T/O"
+                elif capped(out):
+                    ref = "MEM"  # 撞本工具的地址空间上限，非参考实现的缺陷
+                elif rc < 0:
+                    ref = f"SIG{-rc}"  # 被信号杀（RLIMIT_CPU 到点即 SIGKILL）
+                elif cmods:
+                    ref = "NEEDC"  # 缺 C 测试模块（官方 tarball 不含），非缺陷
+                else:
+                    ref = "FAIL"
+                if ref != "PASS":
+                    tail = [ln for ln in out.splitlines() if ln.strip()]
+                    ref_msg = tail[-1] if tail else ""
+                    ref_msg = re.sub(r"^.*?" + re.escape(fn) + r":", ":", ref_msg)[:64]
+                    if ref == "NEEDC":
+                        ref_msg = "缺 C 测试模块: " + ",".join(cmods)
         cov = 1.0 if not needed else (len(needed) - len(missing)) / len(needed)
         rows.append(dict(file=fn[:-4], lines=raw.count("\n") + 1, ref=ref,
                          ref_msg=ref_msg,
@@ -228,13 +251,21 @@ def main():
               f"{r['need']:>4}{r['miss']:>4}{r['cov']*100:>5.0f}%  {r['first']}"
               + (f"   «ref: {r['ref_msg']}»" if r.get("ref_msg") else ""))
     if not a.no_ref:
+        okk = ("PASS", "HARNESS", "NEEDC", "MEM")
         npass = sum(1 for r in rows if r["ref"] == "PASS")
-        print(f"\n参考侧单文件独立可跑：{npass}/{len(rows)}"
-              f"（其余靠 all.lua 注入 harness 全局，非缺陷）")
-        limited = [r["file"] for r in rows if r["ref"] in ("MEM",) or
-                   str(r["ref"]).startswith("SIG")]
-        if limited:
-            print(f"  撞资源上限（MEM/SIG，**不计入缺陷**）：{' '.join(limited)}")
+        print(f"\n参考侧单文件独立可跑：{npass}/{len(rows)}")
+        for label, st in (("缺 C 测试模块（官方 tarball 不含，**非缺陷**）", "NEEDC"),
+                          ("总控 harness，不作单文件跑", "HARNESS"),
+                          ("撞资源上限（TRIAGE_MEM_MB 可调）", "MEM")):
+            hit = [r["file"] for r in rows if r["ref"] == st]
+            if hit:
+                print(f"  {label}：{' '.join(hit)}")
+        sig = [r["file"] for r in rows if str(r["ref"]).startswith("SIG")]
+        if sig:
+            print(f"  被信号杀：{' '.join(sig)}")
+        bad = [r["file"] for r in rows if r["ref"] not in okk + (None,)
+               and not str(r["ref"]).startswith("SIG")]
+        print(f"  **真失败（要查）**：{' '.join(bad) if bad else '无'}")
 
     # ---- M6 施工顺序 ----
     print("\n== 缺口排名（需要它的文件数 → M6 先做什么）==")

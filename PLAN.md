@@ -387,8 +387,21 @@ lua.cli    解释器主程序
 > luacpp CLI 里有、`vmdriver` 没走。已把 `loadfile_semantics` 提到 `lua.parse`
 > 共享（P10a-g 钉住"跳 shebang 但保留换行以维持行号"）。
 > **分诊结论**：
-> - 参考侧 **29/34 个官方文件加 3 行前缀即可独立跑**——M8 不必先建全 all.lua
->   harness，可以逐文件差分（另外 5 个要 `T`/`deep` 等 harness 全局）。
+> - 参考侧 **30/34 个官方文件加 3 行前缀即可独立跑**——M8 不必先建全 all.lua
+>   harness，可以逐文件差分。剩下 4 个**没有一个**是参考实现的问题，逐个查过：
+>   `bitwise`/`cstack`/`locals` 要 `require` C 测试模块（`bwcoercion`/`tracegc`），
+>   `all.lua` 是总控 harness 本身、不该加前缀（加了反而 "global 'Message'
+>   already defined"）。triage 现把这两类分别标 `NEEDC`/`HARNESS`，并单列
+>   "**真失败**"一行——现在为空。
+> - **资产缺口（M8 的硬前置）**：官方 release 测试 tarball 的 `ltests/` 只有
+>   `ltests.c` + `ltests.h`，而 `ltests.c` 是**测试版解释器**（无 `luaopen`），
+>   不是可 require 的模块。`tracegc.c`/`bwcoercion.c`/`cstack.c`/`exception.c`
+>   只在 lua git 的 `ltests/` 里。不取回来，`bitwise`/`cstack`/`locals`/`all`
+>   这 4 个文件在任何实现上都跑不了。
+>   **教训**：报告里的"N/M"必须先问清每个失败的真实原因再报数——我第一版把
+>   这 4 个笼统写成"参考侧也 FAIL"，读起来像参考实现有 bug，实际是我们自己的
+>   前缀和资产缺口。triage 取错误消息用的是输出**最后一行**，恰好是最没信息的
+>   `[C]: in ?`，掩盖了真因；已改为 NEEDC 时直接标注缺哪个模块。
 > - 官方套件**本身就跑在 5.5 的 `global` 严格模式里**（`global <const> *` 通配
 >   预声明 + 逐个 `global` 放行），且本侧解析器已支持该语法 → ADR-0011 默认
 >   严格与官方套件方向一致，M8 无需反向改造。注意 `global` 是**逐 chunk** 生效
