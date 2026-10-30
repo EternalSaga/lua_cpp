@@ -104,7 +104,7 @@ lua.cli    解释器主程序
 | **M3** | 词法 + 语法 → AST（RAII 展示区，`std::expected` 报错）——**M3a 词法 ✅ + M3b 解析器 ✅**（lexdiff 16024 例 + parsediff 16882 例零白名单；lex_tests 27/27、parse_tests 45/45；ADR-0010 定案） | 官方全部语法用例 parse 通过（`luac -p` 差分）✅ **达成**（34 官方文件 + 全部错误用例逐字节一致） | 2 周 ✅ |
 | **M4** | codegen + 字节码格式 + loader/dumper——**M4a 字节码格式层 ✅**（ADR-0007；dump_tests 31/31 + dumpdiff 36/36 互斥）+ **M4b codegen 织入解析器 ✅**（lua.code 移植 lcode.c + codediff 1174 例零差异 + luacpp CLI 默认严格） | `luacpp -l` 输出可读 ✅；自举编译 M6 所需脚本（M4c loader 端到端待做） | 2 周 |
 | **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike）——**M5a VM 底座 ✅**（lua.state/ltm/vm/load 四模块：execute 单循环 + Lua→Lua 压 CI 续循环 + C 函数 run_c 再入 + 可恢复展开状态机 + ltm 元方法/字符串元表 + varinfo 命名回溯 + 端到端 vm_tests 93/93）；**M5b-1 同步 `__close`/TBC ✅**（tbclist + 展开边界关变量，vm_tests 99/99）；**M5c-1 协程壳 ✅**（Thread/Coroutine，resume/yield 切 `cur` 指针；create/resume/yield/status/wrap/running/isyieldable，vm_tests 115/115）；**M5c-2 Stage 1-2 ✅**（yield 可穿 pcall：续延挂 CallInfo + 错误展开 findpcall；`coroutine.close` 全语义含"关自己不返回"/"关错死协程返原错误"，vm_tests 136/136）；**M5c-2 Stage 3 ✅**（可恢复 `__close`：关闭循环改为**数据驱动**——tbclist 本身即待关清单，`CallInfo` 记 `close_level` + 被推迟的 return，重入本帧续关后补做 poscall，等价参考的 CIST_CLSRET + u2.nres；vm_tests 145/145）**M5b-2a GC 接线 ✅**（Closure/UpVal/Coroutine/RProto 纳入 allgc + 根钩子 + 遍历钩子 + `collectgarbage` + vmdriver `--gc-stress`；4000 例语料压力下零差异；vm_tests 162/162） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧 ✅（尾调用 O(1) 10 万层；协程嵌套/`<close>` 跨 yield/yield 穿 pcall/coroutine.close/`__close` 中 yield ✅）；**M5 只剩写屏障收口（M5b-2b）+ `__gc`（M5b-3）** | 4 周 |
-| **M6** | 标准库：base/string/utf8/table/math → io/os → debug/coroutine。**顺序由 triage.py 的缺口排名定**：print/assert/string/math → 加载与模块系统（load/require/package/loadfile/dofile，是一整块）→ table/pairs/next/coroutine → setmetatable/getmetatable/collectgarbage → io/os/debug | 各库单测 + triage 覆盖率上升 | 3 周 |
+| **M6** | 标准库：base/string/utf8/table/math → io/os → debug/coroutine。**顺序由 triage.py 的缺口排名定**：print/assert/string/math → 加载与模块系统（load/require/package/loadfile/dofile，是一整块）→ table/pairs/next/coroutine → setmetatable/getmetatable/collectgarbage → io/os/debug。**定位（已定）**：标准库是**面向差分测试的薄壳**，生产路径走 FFI，所以"够用即可"是默认档，不追求性能与完备性——但**语义规格不许将就**（见下方两条红线） | 各库单测 + triage 覆盖率上升 | 3 周 |
 | **M7** | 新 FFI + CLI（REPL、参数处理）+ **零拷贝验收基准进 CI**（ADR-0008：FFI 调用 ≤5ns+callee、Vec3 往返零分配、string_view 零拷贝）。**开工前先定 ADR-0008 的"开放提案"：可存储原生对象引用的三档生命周期（`borrowed`/`value`/`close`）**——含 `borrowed` 是否用世代句柄、`value` 门槛是否改 `trivially_copyable && trivially_destructible`、`close` 可否包引用计数（决定 `shared` 是否需第四档） | 嵌入示例：宿主注册 typed extern 并被脚本调用；microbench 达标 | 2 周 |
 | **M8** | 测试套件转换（`tools/dialect_trans.py`，用官方 lua 跑转换脚本）+ 全量绿。**风险已前置**：`triage.py` 实测参考侧 29/34 文件加 3 行前缀即可独立跑（可逐文件差分，不必先建 all.lua harness）；官方套件本身跑在 5.5 `global` 严格模式，与本方言 ADR-0011 同向 | 官方套件（转换后）100% 通过；`api/` 部分按新 FFI 重写 | 3 周 |
 | **M9** | （独立项目）baseline copy-and-patch JIT，x86-64 先行 | deopt 一致性 fuzz：随机在 safepoint 强降，结果不变 | 另立项 |
@@ -450,8 +450,9 @@ lua.cli    解释器主程序
 > `close_at_boundary` 末尾的 `cont_err = true`，我那行从未生效。已删。
 > 没有负对照，这段"看起来修了 bug"的代码会一直活在里面误导下一个人。
 
-> **M5b-2a：GC 接线（收集器终于看得见 VM）✅**（vm_tests 162/162，V84-V93；
-> **4000 例差分语料在 GC 压力模式下零差异**）。Closure/UpVal/Coroutine/RProto
+> **M5b-2a：GC 接线（收集器终于看得见 VM）✅**（vm_tests 165/165，V84-V96；
+> **差分语料 4000 例在 GC 压力模式下零差异，regular 与 asan 双构建各两轮全绿、
+> asan 零报告**）；Closure/UpVal/Coroutine/RProto
 > 从"VM 的 deque、只泄漏不悬垂"改成 Collector 分配 + 挂 allgc；`collectgarbage`
 > 落地（stop/restart/collect/count/step/isrunning/generational/incremental）；
 > vmdriver 加 `--gc-stress`（`VMFLAGS=--gc-stress` 喂 vmdiff 就是全套件的 GC
@@ -517,10 +518,29 @@ lua.cli    解释器主程序
 > GC 安全点（参考在 llex.c:146 / lparser.c:850），所以加载期"对象已分配但还没
 > 挂上根"的窗口目前靠"那里不会触发 GC"保命，接线时要一起补 `luaD_anchorobj`
 > 的等价锚点；③ `collectgarbage("param")` 未做；④ 分配失败→紧急 fullgc 的
-> 重试路径有实现但未在 VM 层压过。
+> 重试路径有实现但未在 VM 层压过；⑤ `check_invariant` 只查 `VTABLE` 的黑指白，
+> 现在闭包/线程/上值都在 allgc 上了，它对新类型是瞎的——补上才能把"屏障漏了"
+> 从"偶发崩溃"变成"每步自检"；⑥ 负对照脚本要固化成跑 asan 构建 + 语料
+> （`/tmp` 侧的 negctl_asan.py 是雏形），只跑 `build/` 的 vm_tests 会给出假的
+> "机制已覆盖"。
+
+> **M6 开工前的定位与两处"不许将就"（定于 M5b-2a 收口）**：标准库是**为了过差分
+> 测试而写的薄壳**——实际部署里这些能力来自宿主 FFI。所以默认档是"够用即可"，
+> 不追性能与完备。但下面两处不是质量问题，是**规格**，将就了会直接咬差分网：
+> 1. **`lstrlib` 保持字节语义，不引任何 Unicode 库。** Lua 的 `#s`/`string.sub`/
+>    `string.byte`/`find` 全部**按字节**，`string.upper/lower` 是 **ASCII-only**
+>    （逐字节 `toupper/tolower`）。换成 Unicode 感知会改 `#s`/`sub` 的结果，而
+>    M2a 的 strdiff 网正是逐字节比这些。"要真 Unicode 的 upper/lower"是一条
+>    **新的方言决策**（故意偏离参考），得单独 ADR，不能顺手在 M6 里做。
+> 2. **UTF-8 内核只属于 `utf8lib`，ADR-0009 已定 simdutf**（校验/解码/`offset`
+>    反向搜索是它的活）。`utf8proc` 提供的是另一类东西——归一化、大小写折叠、
+>    字符类别表——Lua 的 utf8 库不需要那些表，而 lstrlib 恰恰**不能**用它们。
+>    两者不是同类替代品，要换得先换 ADR。
+>
+> 另有一条容易踩的：`print`/`tostring` 的数字格式化必须复用 M2c 钉过的
+> `num::int_tostr`/`float_tostr`，另写一套会让 vmdiff 逐字节比假失败。
 
 ## 5. 测试策略
-
 
 - **差分测试**：同一逻辑脚本，1-based 原版（官方 lua 跑）与 0-based 转换版
   （lua_cpp 跑）输出必须逐字节一致。这是对抗 0-based off-by-one 的唯一可靠武器，
