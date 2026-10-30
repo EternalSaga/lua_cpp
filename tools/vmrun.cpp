@@ -11,6 +11,7 @@ import lua.obj;
 import lua.state;
 import lua.vm;
 import lua.load;
+import lua.libs;
 import lua.gc;
 import lua.parse;
 import lua.ast;
@@ -20,10 +21,6 @@ using namespace lua;
 using state::VM;
 using state::kMultRet;
 
-static int c_type(VM& vm, int base, int) {
-  vm.set_str(&vm.s(base), vm.typename_of(vm.s(base).tt));
-  return 1;
-}
 static int c_setmt(VM& vm, int base, int) {
   vm.gc_.set_metatable(obj::gco2t(gc_value(&vm.s(base))),
                        obj::gco2t(gc_value(&vm.s(base + 1))));
@@ -37,7 +34,7 @@ int main(int argc, char** argv) {
   state::VM vm{collector};
   ast::Arena arena;
   load::open(vm);
-  load::set_cfn(vm, "type", c_type);
+  libs::open(vm);  // M6：base 库（type/next/pairs/assert/print…）
   load::set_cfn(vm, "setmt", c_setmt);
 
   std::string src;

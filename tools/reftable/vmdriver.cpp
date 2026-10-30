@@ -18,6 +18,7 @@ import lua.num;
 import lua.state;
 import lua.vm;
 import lua.load;
+import lua.libs;
 import lua.gc;
 import lua.parse;
 import lua.ast;
@@ -28,22 +29,12 @@ using state::VM;
 using state::kMultRet;
 
 // ---- 测试 C 函数（参考侧用同名 stdlib，语义对齐） ----
-static int c_type(VM& vm, int base, int) {
-  vm.set_str(&vm.s(base), vm.typename_of(vm.s(base).tt));
-  return 1;
-}
 static int c_setmt(VM& vm, int base, int) {
   // 必须走 set_metatable：裸写 metatable 漏前向屏障，压力模式下元表当场被
   // 回收，随后 register_tbc 拿到的就是野指针（实测段错误）
   vm.gc_.set_metatable(obj::gco2t(gc_value(&vm.s(base))),
                        obj::gco2t(gc_value(&vm.s(base + 1))));
   return 1;  // 返回首参 t（对齐 setmetatable(t,mt)→t；结果已在 base 槽）
-}
-static int c_rawset(VM& vm, int base, int) {
-  // rawset(t, k, v)：绕过 __newindex 直写，返回 t（t 在 base 槽）
-  auto* t = obj::gco2t(gc_value(&vm.s(base)));
-  vm.gc_.t_set(t, vm.s(base + 1), vm.s(base + 2));
-  return 1;
 }
 // ---- 分诊模式（官方套件缺口清单用，见 tools/reftable/triage.py） ----
 static std::set<std::string> g_gaps;  // --triage 期间命中的缺失全局
@@ -107,9 +98,8 @@ int main(int argc, char** argv) {
   state::VM vm{collector};
   ast::Arena arena;
   load::open(vm);
-  load::set_cfn(vm, "type", c_type);
+  libs::open(vm);  // M6：base 库（type/next/pairs/assert/print…）
   load::set_cfn(vm, "setmt", c_setmt);
-  load::set_cfn(vm, "rawset", c_rawset);
 
   // --check-globals：从 stdin 读候选全局名，打印本 VM 实际注册的那些。
   // 分诊清单的"我有什么"由此导出，不手维护列表（防漂移）。

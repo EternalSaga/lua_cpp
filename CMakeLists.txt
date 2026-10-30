@@ -33,6 +33,7 @@ target_sources(lua_core PUBLIC FILE_SET CXX_MODULES FILES
   src/ltm/lua.ltm.cppm
   src/vm/lua.vm.cppm
   src/load/lua.load.cppm
+  src/lib/lua.libs.cppm
 )
 
 add_executable(luacpp src/main.cpp)

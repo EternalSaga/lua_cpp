@@ -16,6 +16,7 @@ import lua.obj;
 import lua.state;
 import lua.vm;
 import lua.load;
+import lua.libs;
 import lua.gc;
 import lua.parse;
 import lua.ast;
@@ -42,15 +43,10 @@ struct Fixture {
   ast::Arena arena;
   Fixture() {
     load::open(vm);
-    load::set_cfn(vm, "type", c_type);
+    libs::open(vm);
     load::set_cfn(vm, "setmt", c_setmt);
   }
 
-  // ---- C 函数（CFn 契约：参数在 base..base+narg-1，结果写 base..） ----
-  static int c_type(VM& vm, int base, int) {
-    vm.set_str(&vm.s(base), vm.typename_of(vm.s(base).tt));
-    return 1;
-  }
   static int c_setmt(VM& vm, int base, int) {
     // 走 Collector::set_metatable：裸写 metatable 会漏前向屏障，压力模式下
     // 元表当场被回收（实测 V35 就是这么挂的）

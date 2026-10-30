@@ -14,10 +14,21 @@
 | `table.unpack(t,i,j)` | 默认 `1, #t` | 默认 `0, #t-1` |
 | `table.insert(t,v)` | 追加到 `#t+1` | 追加到 `#t`（即索引 `#t` 处，0-based 的"下一个空位"） |
 | `table.move/list` 等位置参数 | 1-based | 0-based |
+| `select(i, ...)` | `i` 是 1-based 实参下标（`select(1,…)` 取首个） | `i` 是 **0-based**（`select(0,…)` 取首个）；**负数与越界语义不变**（`-1` 仍是最后一个） |
 | 负数/浮点/其他键 | 任意值 | 不变（键空间本来就不受限） |
 
 注：`for i = a, b` 数值 for 循环不涉及语言内建索引，**不变**；
-`select('#',…)`、`coroutine.*`、`io.read` 格式等**不变**。
+`coroutine.*`、`io.read` 格式等**不变**。`select` 只有 `'#'` 形式（返回计数）
+不变，整数形式跟着索引翻到 0-based。
+
+> **`select` 的改法是一次可验证的平移，不是重新定义**（lbaselib.c `luaB_select`）：
+> 参考算 `start = i - 1`，方言算 `start = i`，其余分支（`start < 0` 报
+> `index out of range`、`start` 超过实参个数则**夹取并返回 0 个值**而不是报错、
+> 负数 `-k` 取末尾 k 个）逐字照抄。于是 `select(0,a,b,c)`→`a,b,c`、
+> `select(-1,a,b,c)`→`c`、`select(-4,a,b,c)` 报错、`select(9,…)` 返回空，
+> 与参考的 `select(1/−1/−4/9,…)` 一一对应。
+> 另一个照抄的细节：`'#'` 判定只看**首字符**（`*lua_tostring(L,1) == '#'`），
+> 所以 `select("#xyz", …)` 也返回计数（实测为真），不是 bug。
 
 ## 2. 字符串
 
