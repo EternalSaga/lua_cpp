@@ -15,6 +15,7 @@
 //     （state→vm→ltm→state）用 call_fn/tryfunc_fn 函数指针在装配期
 //     接通（参考靠头文件互含的 C 版等价物）。
 module;
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <deque>
@@ -649,9 +650,23 @@ inline std::int64_t ext_traverse(gc::Collector& c, GCObject* o) {
 /// freeobj（lgc.c:836）里属于本模块的半边：析构 C++ 成员，再释放对象本体。
 inline void ext_destroy(gc::Collector& c, GCObject* o) {
   switch (o->tt) {
-    case tt::VUPVAL:
-      static_cast<UpVal*>(o)->~UpVal();
+    case tt::VUPVAL: {
+      auto* uv = static_cast<UpVal*>(o);
+      // luaF_unlinkupval（lfunc.c:186，由 freeobj 的 LUA_VUPVAL 分支在 lgc.c:831
+      // 调用）：**开态上值被释放时必须从所属线程的表里把自己摘掉**。allgc 是
+      // 逆创建序，上值通常比它的线程先死；不摘链的话线程释放时
+      // do_close_upvals 会读已释放的上值——asan 实测 heap-use-after-free，
+      // 4000 例语料里 121 例命中，而**值比对型单测一个都抓不到**（读回来的
+      // 常常还是旧值）。
+      // owner 在这里一定还有效：is_open 蕴含"它的线程还没被释放"，因为释放
+      // 线程前会先闭合该线程的全部开态上值（下面 VTHREAD 分支）。
+      if (uv->is_open() && uv->owner != nullptr) {
+        auto& v = uv->owner->openupvals;
+        v.erase(std::remove(v.begin(), v.end(), uv), v.end());
+      }
+      uv->~UpVal();
       break;
+    }
     case tt::VLCL:
     case tt::VCCL:
       static_cast<Closure*>(o)->~Closure();
@@ -664,6 +679,9 @@ inline void ext_destroy(gc::Collector& c, GCObject* o) {
       // luaE_freethread 先 luaF_closeupval(L, L->stack)：线程死了，但它的开态
       // 上值可能还被别的线程上的活闭包引用。不先把值抄进上值，上值就悬垂在
       // 已释放的栈上。抄完 owner 仍指着这里，但 closed 的上值不会读 owner。
+      // 这一支和上面 VUPVAL 的摘链是**一对**：闭合之后本线程的 openupvals
+      // 清空，于是"线程已释放但表里还挂着开态上值"这种状态不存在，
+      // VUPVAL 分支里那句"is_open 蕴含 owner 有效"才成立。
       Thread& th = co->thread;
       do_close_upvals(th.openupvals, 0,
                       [&th](int sl) { return th.stack[sl]; });
