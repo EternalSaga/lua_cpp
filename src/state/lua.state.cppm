@@ -405,17 +405,26 @@ struct VM {
   }
 
   // ---------- 调用（luaD_call / luaD_pcall 形态） ----------
+  /// C 调用深度守卫（参考 nCcalls + LUAI_MAXCCALLS）。**协程续跑也算一级**：
+  /// yield 抛出会解退 call() 的守卫（原生帧确实没了），但 resume 续跑是新的
+  /// 嵌套 C 级入口，不计数就会让"嵌套 resume 链"逃逸限深、直接打爆原生栈。
+  struct CCallGuard {
+    VM& v;
+    explicit CCallGuard(VM& vm) : v(vm) {
+      if (++v.c_calls > kMaxCCalls) {
+        --v.c_calls;
+        v.error("C stack overflow");
+      }
+    }
+    CCallGuard(const CCallGuard&) = delete;
+    CCallGuard& operator=(const CCallGuard&) = delete;
+    ~CCallGuard() { --v.c_calls; }
+  };
+
   /// 调 func 槽的函数（实参在 func+1..func+narg）：结果落 func..，
   /// 返回结果数。C 函数/宿主再入用（C++ 递归，c_calls 限深）。
   int call(int func, int narg, int nresults) {
-    if (++c_calls > kMaxCCalls) {
-      --c_calls;
-      error("C stack overflow");
-    }
-    struct Guard {
-      VM& v;
-      ~Guard() { --v.c_calls; }
-    } guard{*this};
+    CCallGuard guard{*this};
     return call_fn(*this, func, narg, nresults);
   }
   /// 保护调用（宪法 4 的转换点之一）：Raise → Expected::error。

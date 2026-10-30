@@ -366,8 +366,17 @@ lua.cli    解释器主程序
 > `cis.back().func+1` 反推，须由 yield 记在协程上（否则取到被替换帧的首参）。
 > 另修：C 库函数错误位置是 **level-1 帧**（`luaL_where(L,1)`），不是"最近的
 > Lua 帧"——`pcall(resume, "x")` 时 level-1 是 C 帧，参考不加前缀。
-> 已知偏差（M6 前不修）：参数类型错误里的函数名，参考走 debug 库
-> `pushglobalfuncname` 全局面搜索，本侧用调用点字面名。
+> 已知偏差（M6 前不修）：① 参数类型错误里的函数名，参考走 debug 库
+> `pushglobalfuncname` 全局面搜索，本侧用调用点字面名；② "C stack overflow"
+> 的**触发深度**两侧恒定偏移 3（参考 197/本侧 200，pcall 与嵌套 resume 两种
+> 形状都是 +3，非累积），因每级 C++ 帧数不同；消息与级联形状逐字节同形，
+> 官方 `errors.lua` 只卡 170<n<300 的窗口，不受影响——故此用例**不入** vmdiff
+> 语料（会因深度不同而伪差异）。
+> **另修一处崩溃**：`resume_into` 的续跑路径直接 `execute()` 不加 C 调用计数
+> （yield 抛出时 `call()` 的 RAII 守卫已解退），"嵌套 resume 链"（官方
+> `cstack.lua` 的 *nesting of resuming yielded coroutines* 形状）就此逃逸限深、
+> **原生栈溢出 core dump**。参考在 `lua_resume` 里显式 `nCcalls++`；本侧补
+> `CCallGuard`（V55 防复发，负对照=摘守卫直接 SIGSEGV）。
 
 ## 5. 测试策略
 

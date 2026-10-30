@@ -836,6 +836,38 @@ int main() {
               truthy(r54, 3, false) &&
               is_s(r54, 4,
                    "vmtest:3: attempt to call a thread value (upvalue 'co')"));
+
+    // V55 嵌套 resume 链必须被 C 调用限深拦住（参考 lua_resume 的 nCcalls++）。
+    // 回归动机：续跑路径曾直接 execute() 不加计数（yield 抛出已解退 call() 的
+    // 守卫），嵌套 resume 逃逸限深 → 原生栈溢出**崩溃**（修复前本用例直接 core）。
+    // 不断言精确深度（两侧恒定偏移 3，官方测试也只卡 170<n<300），只断言
+    // "跑到了很深 + 最终以 C stack overflow 收口"。
+    auto r55 = run(f, R"(
+      local count = 0
+      local body
+      body = function()
+        yield()
+        local f = wrap(body)
+        f()
+        count = count + 1
+        f()
+      end
+      local g = wrap(body)
+      g()
+      local ok, e = pcall(g)
+      return ok, e, count
+    )");
+    {
+      const Value* e = res(r55, 1);
+      const std::string msg =
+          (r55 && e != nullptr && is_string(e)) ? std::string(VM::string_view_of(*e)) : "";
+      std::size_t depth = 0;  // wrap raise 的调用点前缀级联层数（源里第二处 f()）
+      for (std::size_t p = 0; (p = msg.find("vmtest:8: ", p)) != std::string::npos; p += 10)
+        ++depth;
+      CHECK("V55 嵌套 resume 限深不崩",
+            r55 && truthy(r55, 0, false) && msg.ends_with("C stack overflow") &&
+                depth > 100);
+    }
   }
 
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);

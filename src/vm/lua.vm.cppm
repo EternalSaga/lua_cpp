@@ -1328,6 +1328,7 @@ inline std::pair<Kind, int> resume_into(VM& vm, Coroutine* c,
       for (const auto& a : args) vm.push(a);
       vm.call(0, static_cast<int>(args.size()), kMultRet);
     } else {  // 从 yield 续：实参作 yield 的返回值，收尾 yield 调用再续跑
+      VM::CCallGuard g{vm};  // 续跑是嵌套 C 级入口（参考 lua_resume 的 nCcalls++）
       vm.top() = c->yield_base;
       for (const auto& a : args) vm.push(a);
       poscall(vm, static_cast<int>(args.size()));
