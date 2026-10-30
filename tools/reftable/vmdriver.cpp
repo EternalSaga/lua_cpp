@@ -77,12 +77,19 @@ static void print_canonical(VM& vm, const Value& v) {
 
 int main(int argc, char** argv) {
   bool triage = false, check_globals = false, gc_stress = false;
+  bool inv_check = false;
+  unsigned inv_stride = 1;
   int argi = 1;
   for (; argi < argc && argv[argi][0] == '-' && argv[argi][1] == '-'; ++argi) {
     if (std::strcmp(argv[argi], "--triage") == 0) triage = true;
     else if (std::strcmp(argv[argi], "--check-globals") == 0) check_globals = true;
     else if (std::strcmp(argv[argi], "--gc-stress") == 0) gc_stress = true;
-    else return 2;
+    else if (std::strcmp(argv[argi], "--inv-check") == 0) inv_check = true;
+    else if (std::strncmp(argv[argi], "--inv-check=", 10) == 0) {
+      inv_check = true;
+      inv_stride = static_cast<unsigned>(std::strtoul(argv[argi] + 10, nullptr, 10));
+    } else
+      return 2;
   }
   if (argi >= argc) return 2;
   std::ifstream in(argv[argi], std::ios::binary);
@@ -128,6 +135,10 @@ int main(int argc, char** argv) {
   // tracegc。差分语料在两种模式下都必须与参考逐字节一致——语料本身就是预言机，
   // 不必为 GC 另写用例。
   collector.set_stress(gc_stress);
+  // 三色不变式自检（M5b-2b 缺口 ⑤）：安全点上扫 allgc，查"黑指白"。
+  // 它复用标记侧同一条子对象枚举，所以覆盖闭包/上值/线程/proto，不只是表。
+  // 与 --gc-stress 合用才有意义：压力模式让 GC 常驻不变式期，自检才查得到东西。
+  collector.set_inv_check(inv_check, inv_stride);
 
   parse::Parser::Options o;
   o.default_strict = strict;

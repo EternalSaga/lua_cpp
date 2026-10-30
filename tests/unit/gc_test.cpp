@@ -664,6 +664,60 @@ int main() {
           live_after_close == 0 && finruns > 0 && memval::g_checks > 100);
   }
 
+  // T31: 三色不变式自检（M5b-2b 缺口 ⑤）。重点是**它必须能响**：两个构建都是
+  // RelWithDebInfo（-DNDEBUG），assert 版会被整个编掉、静默空转，所以判定走
+  // 返回值而不是 assert。负对照（绕过屏障）不是可选项——没有它，"有一张自检网"
+  // 这句话本身就是假的信心。
+  {
+    Fixture f;
+    auto* t = f.c.new_table(1);
+    f.c.add_root(t);
+    f.c.full_gc();
+    f.c.single_step();  // Pause→Propagate，根标记
+    f.c.single_step();  // t 出灰 → 黑
+    CHECK("T31a 前置：t 已黑", f.c.obj_is_black(t));
+    auto* fresh = f.c.new_table(0);
+    f.c.set_array(t, 0, gcv(fresh));  // 走屏障：黑指白被前向屏障当场补标
+    CHECK("T31b 有屏障 → 自检数到 0 违规", f.c.check_invariant() == 0);
+  }
+  {
+    Fixture f;
+    auto* t = f.c.new_table(1);
+    f.c.add_root(t);
+    f.c.full_gc();
+    f.c.single_step();
+    f.c.single_step();
+    auto* fresh = f.c.new_table(0);
+    t->array[0] = gcv(fresh);  // 绕过屏障：黑指白，这就是 bug 本体
+    CHECK("T31c 负对照：绕过屏障，自检必须数到违规（网能响）",
+          f.c.check_invariant() > 0);
+  }
+  {
+    // 元表单独覆盖一次：它不是 Value 字段，没有 is_collectable 可问，走的是
+    // barrier_gc(GCObject*, GCObject*) 那个重载，与数组槽不是同一条代码路。
+    // **顺序是承重的**：mt 必须在 full_gc 之后才造，否则它"白且非根"的身份
+    // 不成立——第一版把 set_metatable 排在 full_gc 之前，mt 当场被那一轮回收，
+    // 后面读它就是 UAF；而常规构建里它 PASS（释放的内存还留着旧字节）。
+    // 这就是 PLAN 里"值比对对 use-after-free 天生失明"的现场复现，asan 抓的。
+    Fixture f;
+    auto* t = f.c.new_table(0);
+    f.c.add_root(t);
+    f.c.full_gc();
+    f.c.single_step();
+    f.c.single_step();  // t 黑
+    auto* mt = f.c.new_table(0);  // 白、非根
+    f.c.set_metatable(t, mt);     // 走屏障：当场补标
+    CHECK("T31d 元表走屏障 → 0 违规", f.c.check_invariant() == 0);
+    f.run_to_pause();
+    CHECK("T31d2 屏障让元表活过一整轮", f.c.in_allgc(mt));
+    f.c.full_gc();
+    f.c.single_step();
+    f.c.single_step();
+    auto* mt2 = f.c.new_table(0);
+    t->metatable = mt2;  // 绕过屏障裸写（模拟忘调 set_metatable 的代码）
+    CHECK("T31e 负对照：裸写元表，自检必须响", f.c.check_invariant() > 0);
+  }
+
   std::print("== M1 GC: {}/{} ==\n", g_passed, g_total);
   return g_passed == g_total ? 0 : 1;
 }

@@ -1306,7 +1306,7 @@ inline void execute(VM& vm, std::size_t entry) {
     // 中间进来）的解法就是 ldo.c:455 的
     //   L->top.p = ci->top.p;  /* protect entire activation register */
     // 本处照抄，扫完还原。
-    if (vm.gc_.stress() && !vm.gc_.stopped()) {
+    if ((vm.gc_.stress() || vm.gc_.inv_check_on()) && !vm.gc_.stopped()) {
       const int saved = vm.top();
       const int frame_top = vm.cis().back().top;
       struct Restore {
@@ -1315,7 +1315,11 @@ inline void execute(VM& vm, std::size_t entry) {
         ~Restore() { v.top() = saved; }
       } restore{vm, saved};
       if (saved < frame_top) vm.top() = frame_top;
-      vm.gc_.step();
+      // 自检必须在 step() **之前**：不变式管的是"mutator 刚写完、GC 还没插手"
+      // 那一刻。放在 step 之后查，GC 会从栈根把刚写进去的白对象顺手标掉，
+      // 违规被擦掉再检查——实测负对照（摘掉 set_metatable 的屏障）因此完全不响。
+      vm.gc_.inv_check();
+      if (vm.gc_.stress()) vm.gc_.step();
     }
     if (vm.pending().has_value()) {
       // 参考 findpcall + precover（ldo.c:886/957）：在本循环范围内找

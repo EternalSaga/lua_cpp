@@ -1,4 +1,5 @@
 module;
+#include <cstdio>
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -473,6 +474,26 @@ class Collector {
     if (stopped_) return;
     if (debt_ <= 0) step();
   }
+  /// 自检开关（vmdriver `--inv-check[=N]`，N = 每 N 个安全点查一遍，摊薄
+  /// O(allgc) 的开销）。
+  bool inv_check_on() const { return inv_check_ && !stopped_; }
+  /// 不变式自检的入口。**只许由 VM 在"top 已抬到 ci->top"的块里调用**：
+  /// check_invariant 走 traverse_thread，而它在原子阶段会把 top 以上的死切片
+  /// 清成 nil——top 没抬就等于清掉活局部（M5b-2a 同一个坑，见 lua.vm.cppm
+  /// 循环头引的 ldo.c:455）。这也是它不挂在 check_gc/分配点上的原因：那三个
+  /// 分配安全点在纯算术/纯建表的程序里一次都不走，自检会静默空转
+  /// （实测：负对照摘掉 set_metatable 的屏障，挂在 check_gc 上的自检完全不响）。
+  void inv_check() {
+    if (!inv_check_) return;
+    if ((++inv_tick_ % inv_check_stride_) != 0) return;
+    if (check_invariant() != 0) inv_abort();
+  }
+  /// 打开三色不变式自检（vmdriver `--inv-check`）。stride 是"每多少次安全点查
+  /// 一遍"：自检是 O(allgc)，语料全量跑时按步长摊薄。
+  void set_inv_check(bool on, unsigned stride = 1) {
+    inv_check_ = on;
+    inv_check_stride_ = stride == 0 ? 1 : stride;
+  }
   bool stress() const { return stress_; }
   void stop(bool s = true) { stopped_ = s; }
   bool stopped() const { return stopped_; }
@@ -691,29 +712,44 @@ class Collector {
 
   // GC 校验模式（风险登记册）：不变式期内黑不得**强**指白。
   // 弱边（mode≠0 的表）合法地可指白——那正是"弱"的含义，跳过。
-  void check_invariant() const {
-    if (!keepinvariant(state_)) return;
+  /// 三色不变式自检：不变式期内（state_ ≤ Atomic）**黑对象不得指白**。
+  /// **返回违规计数，自己不 abort**：两个构建都是 RelWithDebInfo（-DNDEBUG），
+  /// assert 会被整个编掉，那时这张网等于不存在——而"已经有一张自检网"这件事
+  /// 本身会造出假的信心，比没有网更糟。所以把判定交回调用方：单测断言计数
+  /// （含"摘掉屏障必须数到 >0"的负对照），vmdriver 的 --inv-check 收到非 0
+  /// 才 abort（语料/asan 战役要的是响在当场）。
+  ///
+  /// M5b-2b 缺口 ⑤：旧版只查 VTABLE，而闭包/上值/线程/proto 在 M5b-2a 之后
+  /// 都挂在 allgc 上，对它们完全瞎。
+  /// **复用标记侧那条枚举**（表走 visit_table_entries，其余走 ext_.traverse），
+  /// 不另写 switch：枚举一旦分叉，就变成"标记知道、自检不知道"，这张网会恰好
+  /// 漏掉它最该抓的东西。
+  /// 三类天然豁免：
+  ///   * 非黑对象（不变式只管黑对象的孩子）——开态上值恒灰，被这条自动挡掉；
+  ///   * 弱表（t->mode != 0）：弱引用指白合法，参考同；
+  ///   * 线程栈 top 以上的槽：traverse_thread 只扫 [0, top)，继承它的判据。
+  /// 一处已知的不纯：traverse_thread 在原子阶段会把 top 以上清成 nil。那动作
+  /// 幂等、且本就是原子阶段要做的事，复用可以接受（只会多清不会漏清，而清死
+  /// 切片反过来是暴露"越顶读"的探测器，不掩盖问题）。
+  std::size_t check_invariant() {
+    if (!keepinvariant(state_)) return 0;
+    inv_violations_ = 0;
+    inv_checking_ = true;
     for (GCObject* o = allgc_; o; o = o->next) {
       if (!isblack(o)) continue;
+      inv_parent_ = o;
       if (o->tt == tt::VTABLE) {
-        auto* t = obj::gco2t(o);
+        obj::Table* t = obj::gco2t(o);
         if (t->mode != 0) continue;  // 弱表豁免
-        if (t->metatable && iswhite(obj2gco(t->metatable))) fail_inv(o);
-        for (std::uint32_t i = 0; i < t->asize; i++)
-          if (t->array[i].is_collectable() && iswhite(gc_value(&t->array[i])))
-            fail_inv(o);
-        for (std::uint32_t i = 0; i < t->nsize; i++) {
-          if (!t->node[i].value_empty()) {  // 空槽的键是死键，豁免
-            if (t->node[i].key.is_collectable() &&
-                iswhite(gc_value(&t->node[i].key)))
-              fail_inv(o);
-            if (t->node[i].value.is_collectable() &&
-                iswhite(gc_value(&t->node[i].value)))
-              fail_inv(o);
-          }
-        }
+        mark_object(t->metatable ? obj2gco(t->metatable) : nullptr);
+        visit_table_entries(t);
+      } else {
+        ext_.traverse(*this, o);
       }
     }
+    inv_parent_ = nullptr;
+    inv_checking_ = false;
+    return inv_violations_;
   }
 
  private:
@@ -1283,10 +1319,18 @@ class Collector {
 
   // ---- 标记（lgc.c reallymarkobject:339） ----
   void mark_value(const Value* v) {
+    if (inv_checking_) {
+      if (v->is_collectable() && iswhite(gc_value(v))) fail_inv(inv_parent_);
+      return;
+    }
     if (v->is_collectable() && iswhite(gc_value(v)))
       really_mark(gc_value(v));
   }
   void mark_object(GCObject* o) {
+    if (inv_checking_) {
+      if (o && iswhite(o)) fail_inv(inv_parent_);
+      return;
+    }
     if (o && iswhite(o)) really_mark(o);
   }
   void really_mark(GCObject* o) {
@@ -1335,7 +1379,11 @@ class Collector {
     return v->is_collectable() && iswhite(gc_value(v));
   }
   void mark_key(obj::Node* n) {
-    GCObject* k = n->key_gc();
+    GCObject* k = n->key_gc();  // 空槽/死键返回 nullptr：天然豁免
+    if (inv_checking_) {
+      if (k && iswhite(k)) fail_inv(inv_parent_);
+      return;
+    }
     if (k && iswhite(k)) really_mark(k);
   }
   /// 能否从弱表清除？null=非回收物不清；串是"值"永不清（顺手标记）；
@@ -1400,12 +1448,19 @@ class Collector {
     return 1 + 2 * static_cast<int>(t->nsize) + static_cast<int>(t->asize);
   }
   void traverse_strong_table(obj::Table* t) {
+    visit_table_entries(t);
+    genlink(obj2gco(t));  // 改名单是副作用，归调用方，不进纯枚举
+  }
+  /// 强表子对象枚举（traversestrongtable:539）。**标记与不变式自检共用这一条**：
+  /// 两处各写一遍必然漂移，而"标记知道、自检不知道"的漂移会让自检恰好漏掉它
+  /// 最该抓的东西（漏屏障导致的黑指白）。所以 genlink / link_list 这类改名单的
+  /// 动作一律留在调用方，不进这里。
+  void visit_table_entries(obj::Table* t) {
     for (std::uint32_t i = 0; i < t->asize; i++) mark_value(&t->array[i]);
     for (std::uint32_t i = 0; i < t->nsize; i++) {
       mark_key(&t->node[i]);
       mark_value(&t->node[i].value);
     }
-    genlink(obj2gco(t));
   }
   int traverse_array(obj::Table* t) {  // traversearray:514，返回是否新标记
     int marked = 0;
@@ -2001,8 +2056,25 @@ class Collector {
       setage(o, G_OLD);
   }
 
-  void fail_inv(const GCObject*) const {
-    assert(!"tri-color invariant violated: black -> white");
+  /// 记一笔违规，**不 abort**（理由见 check_invariant 的注释：-DNDEBUG 下
+  /// assert 会被编掉，那张网等于不存在）。父对象类型留着，报警时打出来——
+  /// "哪个类型漏了屏障"正是这张网要回答的问题。
+  void fail_inv(const GCObject* parent) const {
+    ++inv_violations_;
+    if (inv_violations_ == 1)
+      inv_first_bad_ = parent != nullptr ? static_cast<int>(parent->tt) : -1;
+  }
+
+  /// 报警并停：语料/asan 战役用的入口（vmdriver `--inv-check`）。
+  [[noreturn]] void inv_abort() const {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::fputs("tri-color invariant violated: black -> white, parent tt=", stderr);
+    const int t = inv_first_bad_ >= 0 ? inv_first_bad_ : 255;
+    if (t >= 16) std::fputc(kHex[t / 16], stderr);
+    std::fputc(kHex[t % 16], stderr);
+    std::fputs("\n（--inv-check 的三色不变式自检；父对象类型见上，"
+               "多半是往黑对象里写了白指针而漏了写屏障）\n", stderr);
+    std::abort();
   }
 
   static void* default_realloc(void* p, std::size_t, std::size_t n) {
@@ -2048,6 +2120,11 @@ class Collector {
   Kind kind_ = Kind::Inc;
   bool stopped_ = false;
   bool stress_ = false;   // 安全点强制推进（M5b-2a 验收 + 官方 tracegc 的替身）
+  bool inv_check_ = false;  // 三色不变式自检（vmdriver --inv-check）
+  mutable std::size_t inv_violations_ = 0;  // 本轮 check_invariant 数到的违规
+  mutable int inv_first_bad_ = -1;          // 首个违规的父对象 tt
+  unsigned inv_tick_ = 0;   // 安全点计数，用于按步长摊薄 O(allgc) 的自检
+  unsigned inv_check_stride_ = 1;
   bool emergency_ = false;  // gcemergency：跳过终结器与收缩
   bool closing_ = false;    // GCSTPCLS
   std::size_t converge_rounds_ = 0;  // 测试计量：ephemeron 收敛轮数
@@ -2064,6 +2141,12 @@ class Collector {
   static constexpr std::size_t MAXSHORTLEN = 40;     // LUAI_MAXSHORTLEN
   std::vector<obj::TString*> strt_{MINSTRTABSIZE, nullptr};
   std::size_t strt_nuse_ = 0;
+  /// 不变式自检模式：为真时 mark_object/mark_value/mark_key 从"标黑"变成
+  /// "断言非白"。这样标记与自检共用同一条子对象枚举（缺口 ⑤ 的设计要点）。
+  /// 用 mutable 之外的写法是因为 check_invariant 需要调 ext_.traverse，而那个
+  /// 钩子的签名是 Collector&（它要能标黑）。
+  bool inv_checking_ = false;
+  const GCObject* inv_parent_ = nullptr;
   std::uint32_t seed_;
 };
 

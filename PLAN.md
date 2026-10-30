@@ -527,22 +527,34 @@ lua.cli    解释器主程序
 > （`/tmp` 侧的 negctl_asan.py 是雏形），只跑 `build/` 的 vm_tests 会给出假的
 > "机制已覆盖"。
 
-> **⑤ 的设计已定，实现待做（2026-10-30 排查记录）**：
->  * **不许再写一套子对象枚举。** `ext_traverse`（lua.state.cppm:620）已经是
->    闭包/上值/线程/proto 的单一枚举，全部经 `c.mark(GCObject*)` /
->    `c.mark(const Value*)` 两个出口出来。检查态必须复用同一条遍历——否则
->    "标记知道、自检不知道"的漂移会让这张网恰好漏掉它最该抓的东西。
->  * **但 `traverse_table` 不能直接复用，它不是纯遍历**：强表分支末尾
->    `genlink()` 改分代链表，全弱分支 `link_list()` 改 grayagain/allweak，
->    在 const 自检里调用会把 GC 状态改脏。正解是把**纯枚举**抽成
->    `visit_table(t, Visitor)`（元表 + array + node 的 key/value，含"空槽死键
->    豁免"那条规则），`traverse_strong_table` 与 `check_invariant` 各传自己的
->    visitor（标黑 / 断言非白）；`genlink`、`link_list` 留在调用方，不进 visitor。
->  * 检查态要豁免三类：弱表（`t->mode != 0`，参考同）、开态上值（恒灰，本就不
->    该是黑）、线程栈 `top` 以上的槽（参考 `traversethread` 只扫 `[0, top)`）。
->  * 验收必须配负对照：**故意摘掉一处屏障**（如 `t_set` 的 `barrier_gc`），
->    `check_invariant` 必须报。现有 vm_tests 绿不算数——M5b-2a 那次 asan 抓到
->    的上值 UAF，4000 例中 121 次，单测一个都没抓到。
+> **⑤ 完成（2026-10-30）：`check_invariant` 扩到闭包/上值/线程/proto。**
+> 按上面的设计做完了——表走抽出来的纯枚举 `visit_table_entries`，其余走
+> `ext_.traverse`，**标记与自检共用同一条子对象枚举**（`mark_object`/
+> `mark_value`/`mark_key` 在检查态从"标黑"变成"记一笔违规"）。
+> `genlink`/`link_list` 留在调用方，没进枚举。豁免三类照设计（弱表 /
+> 非黑对象自动挡开态上值 / 线程只扫 `[0,top)`）。
+>
+> 做的过程中撞出**三条否定结论**，都比实现本身重要：
+>  1. **`assert` 版等于没有网**。两个构建都是 `RelWithDebInfo`，命令行里带
+>     `-DNDEBUG`，旧 `fail_inv` 的 assert 被整个编掉——`check_invariant` 从
+>     M1 起**从未真的检查过任何东西**。现在判定走返回值（单测断言计数），
+>     只有 `vmdriver --inv-check` 收到非 0 才 `abort()`。
+>  2. **自检必须挂在 `step()` 之前**。不变式管的是"mutator 刚写完、GC 还没
+>     插手"那一刻；放在 step 之后，GC 会从栈根把刚写进去的白对象顺手标掉，
+>     违规被擦掉再检查。实测：顺序放反时，摘掉 `set_metatable` 屏障的负对照
+>     **完全不响**，看着像"网做好了"。
+>  3. **`--gc-stress` 会掩盖漏屏障，它不是屏障探测器**。压力块为了照 ldo.c:455
+>     把 top 抬到 `ci->top`（protect entire activation register），于是**当前帧
+>     的临时槽全成了根**——刚 new 出来还躺在参数槽里的元表，下一次 step 就标了。
+>     要暴露漏屏障，白对象必须只活在没被扫的槽里：把它放进**被调函数的帧**，
+>     返回后就只剩 `t->metatable` 这一条引用（`/tmp/opencode/ho/bar3.lua` 是
+>     这个形状）。推论：语料在 `--gc-stress --inv-check` 下零违规，**不等于**
+>     屏障没漏——只能说"活帧槽之外"的漏网被抓得到。① 的系统扫因此不能只靠它。
+>
+> 验收：`gc_tests` 55/55，新增 T31a-e，其中 **T31c/T31e 是负对照**（绕过屏障
+> 裸写 array 槽 / 裸写 metatable，自检必须数到违规）——网能响这件事从此固化在
+> 单测里，不再依赖手工实验。元表单独一条是因为它不是 Value 字段、没有
+> `is_collectable` 可问，走 `barrier_gc(GCObject*,GCObject*)` 另一条代码路。
 
 > **M6 开工前的定位与两处"不许将就"（定于 M5b-2a 收口）**：标准库是**为了过差分
 > 测试而写的薄壳**——实际部署里这些能力来自宿主 FFI。所以默认档是"够用即可"，
