@@ -359,9 +359,13 @@ struct VM {
   int (*closeprotected_fn)(VM& vm, int boundary,
                            int err_slot) = nullptr;  // lua.ltm：pcall 边界关 tbc
   /// lua_warning 的对应物（参考：`G(L)->warnf`，**默认 NULL 就是静默丢弃**）。
-  /// 库本身不打印，打印是 CLI 的事（lua.c 的 warnfon 加 "WARNING: " 前缀）。
-  /// 所以差分两侧默认都不出声——`__gc` 报错在参考里也是静默的，别自己加戏。
-  void (*warn_fn)(VM& vm, const std::string& msg) = nullptr;
+  /// 库本身不打印，打印是宿主的事（lauxlib.c 的 warnfon 加 "Lua warning: " 前缀，
+  /// lua.c 启动时还发一条 "@off" 把警告关掉）。所以差分两侧默认都不出声——
+  /// `__gc` 报错在参考里也是静默的，别自己加戏。
+  /// `tocont` 是参考那个"分段合成"协议：warn("a","b","c") 发三次 lua_warning，
+  /// 前两次 tocont=1（不换行、不写前缀），最后一次 tocont=0 收尾。
+  /// **状态机在宿主侧**（warnfon → warnfcont → warnfon），库只负责按序发。
+  void (*warn_fn)(VM& vm, const std::string& msg, bool tocont) = nullptr;
 
   // ---------- 当前线程访问器（per-协程状态经 cur） ----------
   std::vector<Value>& stack() { return cur->thread.stack; }

@@ -2214,7 +2214,7 @@ inline void call_gc(gc::Collector& c, GCObject* o) {
   }
   vm->top() = func;
   if (failed && vm->warn_fn != nullptr)
-    vm->warn_fn(*vm, "error in __gc (" + err + ")");
+    vm->warn_fn(*vm, "error in __gc (" + err + ")", /*tocont=*/false);
 }
 
 }  // namespace fin

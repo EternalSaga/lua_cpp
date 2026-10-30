@@ -1412,6 +1412,53 @@ lua.cli    解释器主程序
 > 各管一处，专门盯"抄两份"的坑）。**closure.lua 从 TIMEOUT 变成跑到第 89 行的
 > 1-based 断言失败**——那是 M8 转换器的活，不再是 GC 的洞。
 
+> **M6 波 1-A（2026-10-30）：`tonumber` + `warn` + 第十五张网 basediff**
+>
+> 立项依据是 triage 的排名：`require` 26 个文件、`string.format` 25、`load` 25、
+> `tonumber` 12。波 1 拆两半，这一半是"纯函数、无宿主依赖"的那两口。
+>
+> **`tonumber` 的四条反直觉面**（每条都是"合理实现"会给错的地方）：
+> ① 失败返回 **nil 且只有一个值**（`luaL_pushfail(L); return 1;`），不是返回 0 个值
+>    ——`select('#', tonumber(nil)) == 1`，写成 `return 0` 会改变 `f(tonumber(x))` 的展开；
+> ② 带 base 那一档用 **`checktype(STRING)`** ⇒ **数字不当串用**（`tonumber(1, 2)` 报
+>    `string expected, got number`），而 `warn` 用 `checklstring` ⇒ 数字可以。两把尺子
+>    正好相反，我第一版给 `warn` 用错了（basediff 三格当场翻脸）；
+> ③ `b_str2int` 是 `lua_Unsigned n = n*base + digit` ⇒ **回绕不报错**
+>    （`tonumber("99999999999999999999", 10)` = 7766279631452241919、
+>    `tonumber("9223372036854775808", 10)` = minint）。"检测溢出就失败"更合理，
+>    也正是因此它是偏差；
+> ④ 检查顺序 `checkinteger(2) → checktype(1,STRING) → 范围`，**两个实参都坏时**
+>    报的是 #1 的类型（`tonumber(1, 37)` → `string expected, got number`）。
+> 另有标准档的"整串吃完"判据（`"3\0"` 不是数字）与 `nan`/`inf` 在 5.4 之后不再是字面量。
+>
+> **`warn` 的机制与一条我写错的规格**：`luaB_warn` 先对 1..n 全部 `checklstring`
+> 再逐段发 `lua_warning`（参考注释写着理由：边查边发会留下**半条警告**）。
+> **5.5 没有 `__warn` 这个东西**——长程计划里我原先写"warn + `__warn` 钩子"是从别的
+> Lua 变体记串了（实测 `grep -rn __warn` 在 5.5.1 的 src 与官方 34 个测试文件里都是
+> 零命中，已当场改掉）。真正的机制在宿主侧：`luaL_newstate` 装 `warnfon`
+> （往 stderr 打 `"Lua warning: "`），`warn("@off"/"@on")` 是控制消息
+> （`checkcontrol`：只在 `tocont==0` 且首字符是 `@` 时生效），CLI 启动还发一条 `@off`。
+> 我们的 `refrun` 走 `lua_newstate`（**不装 sink**）⇒ 两侧默认都静默，
+> **合成协议在差分里不可观察**，那条变异刻意不做（negctl 里记着原因，
+> 长程计划 §7 债-6c 记着"要测它得给两个驱动各装一份 warnfon"）。
+>
+> **第十五张网 basediff（sides=1）**：`basegen.py` 91 格，`tonumber` 全形状 +
+> `warn` 的报错面。写两侧共用语料又踩出两条通用坑（都写进 docstring）：
+> Python 的 `"\t"`/`"\0"` 会写出**裸字节**（要 `chr(92)` 拼出 Lua 转义本身）；
+> 用例**不许用整数下标取参数**（第一版拿 `c[1]` 取"第一个元素"，方言侧它是第二个，
+> 整份语料直接炸在拼接上）。
+>
+> **负对照 6 条变异，首跑 1 处盲区**：`tonumber-base-check-order`（把范围检查提到
+> checktype 之前）双探针全漏——因为语料里"base 越界"的格子第一参都是串、
+> "第一参不是串"的格子 base 都合法，**两种顺序给出同一条消息**。补 4 格
+> "两个实参都坏"的形状（`tonumber(1, 37)` 等）+ 3 格单测后复跑全响。
+> 这是"会报错的形状必须点名生成"的**第三种形态**：前两种是"随机撒不出错误"，
+> 这一种是"撒出了错误、但撒不出那一条错误"。
+>
+> 验收：双构建 + 八网 + basediff 四档（常规/压力/分代/asan+压力）全绿，
+> 六张既有网 + vmdiff 两档无回归；vm_tests 274 → **279**（V128a-e）。
+> 注册面：base 库补上 `tonumber`/`warn`。
+
 ## 5. 测试策略
 
 > **记账（2026-10-30 定，未做）**：**RGL 那套源码风格检查（`RGL/tools/checks`，

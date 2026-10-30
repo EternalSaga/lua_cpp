@@ -128,6 +128,8 @@ def probes(tmp):
         # 门槛**跑，不进 negctl——目前没有哪条机制是"只有 mathdiff 压力档才抓得到"
         # 的，挂上去就是空挂（第六批实测：load-k-barrier 它就漏了）。
         ("math-plain", None, "fail"),
+        # ---- M6 波 1-A：tonumber / warn（第十五张网 basediff）----
+        ("base-plain", None, "fail"),
         # ---- M6 波 1.5：弱表（第十四张网 weakdiff）----
         # 三档都要：弱表的语义**依赖 GC 发生的时机**，所以压力档不是"更严"而是
         # "另一种时机"（语料已按 weakgen docstring 第 5 条对它免疫）；分代是另一套
@@ -368,6 +370,82 @@ MUTATIONS = [
               "下标）。改成「不小于就换」 ⇒ max(3, 3.0) 从整数 3 变成浮点 3.0",
         probes=["math-plain"],
     ),
+    # ============ M6 波 1-A：tonumber / warn（lbaselib.c 逐字照抄）============
+    # 这一族的共同点：**"合理实现"恰恰是错的**。回绕、失败返回一个 nil、
+    # 数字算不算串、检查顺序——每一条都是"我会怎么写"与参考不一样的地方。
+    dict(
+        name="tonumber-fail-returns-nothing",
+        file="src/lib/lua.libs.cppm",
+        old="""  set_nil(&vm.s(base));  // luaL_pushfail
+  return 1;
+}""",
+        new="""  return 0;  // NEGCTL: 失败就返回 0 个值
+}""",
+        claim="参考尾部是 `luaL_pushfail(L); return 1;` ⇒ 失败返回**一个 nil**，"
+              "不是返回 0 个值。差别在 `f(tonumber(x))` 的展开与 select('#') 上"
+              "（实测 select('#', tonumber(nil)) == 1）",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="tonumber-base-accepts-numbers",
+        file="src/lib/lua.libs.cppm",
+        old="    check_str(vm, arg_at(vm, base, narg, 1), 1, narg >= 1);  // 数字不当串用",
+        new="    if (false) check_str(vm, arg_at(vm, base, narg, 1), 1, narg >= 1);  // NEGCTL: 数字也收",
+        claim="带 base 那一档参考用的是 **checktype(STRING)**，不是 checkstring ⇒ "
+              "数字**不**当串用（`tonumber(1, 2)` 报 string expected, got number）。"
+              "与 warn 用的 checkstring 正好相反，两处一对比就容易记混",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="tonumber-base-check-order",
+        file="src/lib/lua.libs.cppm",
+        old="""    const std::int64_t b = check_int_at(vm, base, narg, 2);
+    check_str(vm, arg_at(vm, base, narg, 1), 1, narg >= 1);  // 数字不当串用
+    if (!(2 <= b && b <= 36)) argerr(vm, 2, "base out of range");""",
+        new="""    const std::int64_t b = check_int_at(vm, base, narg, 2);
+    if (!(2 <= b && b <= 36)) argerr(vm, 2, "base out of range");  // NEGCTL 提前
+    check_str(vm, arg_at(vm, base, narg, 1), 1, narg >= 1);""",
+        claim="顺序是 checkinteger(2) → **checktype(1,STRING)** → 范围。把范围检查"
+              "提到前面，`tonumber(1, 2)` 就会报 base out of range 而不是 "
+              "string expected, got number（报错文案是差分面）",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="tonumber-base-no-wrap",
+        file="src/lib/lua.libs.cppm",
+        old="    v = v * base + digit;             // **刻意回绕**，与参考同",
+        new="    if (v > (0xFFFFFFFFFFFFFFFFull - digit) / base) return false;\n"
+            "    v = v * base + digit;  // NEGCTL: 改成溢出即失败",
+        claim="参考是 `lua_Unsigned n; n = n*base + digit;` ⇒ **回绕不报错**"
+              "（实测 tonumber('99999999999999999999', 10) = 7766279631452241919、"
+              "tonumber('9223372036854775808', 10) = minint）。"
+              "『检测到溢出就失败』是更合理的语义，也正是因此它是偏差",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="tonumber-base-no-trailing-space",
+        file="src/lib/lua.libs.cppm",
+        old="  while (isspace_(at(i))) i++;\n  if (i != n) return false;",
+        new="  if (i != n) return false;  // NEGCTL: 不吃尾部空白",
+        claim="b_str2int 两端各吃一次 strspn(SPACECHARS) ⇒ `tonumber(' 10 ', 2)` = 2。"
+              "顺带钉住『空格只在两端』：`' - 10 '` 依然失败（中间那个不吃）",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="warn-rejects-numbers",
+        file="src/lib/lua.libs.cppm",
+        old="  for (int i = 1; i <= narg; i++) parts.push_back(arg_str_at(vm, base, narg, i));",
+        new="  for (int i = 1; i <= narg; i++) {\n"
+            "    check_str(vm, arg_at(vm, base, narg, i), i, true);  // NEGCTL\n"
+            "    parts.push_back(arg_str_at(vm, base, narg, i));\n  }",
+        claim="warn 用的是 luaL_check**string** ⇒ 数字可以（实测 warn(1) 不报错）。"
+              "**本批真犯过的错**：第一版抄成 check_str（checktype 语义），"
+              "basediff 的 w-num-ok/w-mixed-ok/w-extra 三格当场翻脸",
+        probes=["base-plain", "vm_tests"],
+    ),
+    # **不做的变异**：warn 的"先查完再合成"（半条警告）。我们的宿主 sink 默认不装
+    # （参考的 refrun 也不装），发没发出去在两侧都不可观察 ⇒ 现在挂上去就是空挂。
+    # 要测它得先给 vmdriver/refrun 各装一个 warnfon 等价物，记进长程计划 §7。
     # ============ M6 波 1.5：弱表（__mode）与"缺席"判据 ============
     # 这一族的来头就是本批的立项理由：机器件从 M1 就在、gc_tests 全绿，
     # 而 Lua 侧从来没生效过（**机器件被测过 ≠ 接线存在**）。
@@ -1260,6 +1338,8 @@ def main():
                             net, seeds, per = "mathdiff.py", "1-2", "300"
                         elif name == "name-plain":
                             net, seeds, per = "namediff.py", "1-2", "200"
+                        elif name == "base-plain":
+                            net, seeds, per = "basediff.py", "1-1", "0"
                         elif name in ("weak-plain", "weak-stress", "weak-gen"):
                             net, seeds, per = "weakdiff.py", "1-1", "0"
                             if name == "weak-stress":

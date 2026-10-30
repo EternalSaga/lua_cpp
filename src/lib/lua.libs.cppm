@@ -2080,6 +2080,125 @@ inline int c_sort(VM& vm, int base, int narg) {
 
 }  // namespace tablilib
 
+using strlib::arg_str_at;  // 与 tablilib 那一段同一对 using（模块内跨 namespace）
+using strlib::check_str;
+
+// ---------- tonumber（luaB_tonumber，lbaselib.c:83） ----------
+
+/// b_str2int（lbaselib.c:64）：带进位**回绕**的手写解析器。
+/// 三条实测出来的可观察面（都不是"合理实现"会自然给的东西）：
+///   * **回绕不报错**：`tonumber("99999999999999999999", 10)` = 7766279631452241919、
+///     `tonumber("9223372036854775808", 10)` = -9223372036854775808、
+///     `tonumber("-9223372036854775809", 10)` = 9223372036854775807
+///     （参考是 `lua_Unsigned n; n = n*base + digit;` 然后 `0u - n`）。
+///   * **空格只在两端**：`" 10 "` 合法、`" - 10 "` 失败（strspn 在中间那个空格处停）。
+///   * **显式 base 不认 0x 前缀**：`tonumber("0x10", 16)` 是 **nil**，
+///     而 `tonumber("0x10")`（标准档，走 l_str2d）是 16。
+/// 返回"是否整串吃完"：参考是返回尾指针、调用方比 `== s + l`，等价。
+inline bool b_str2int(const std::string& str, unsigned base, std::int64_t* pn) {
+  static constexpr std::string_view kSpaces = " \f\n\r\t\v";  // SPACECHARS
+  const std::size_t n = str.size();
+  const auto at = [&](std::size_t k) { return k < n ? str[k] : '\0'; };
+  std::size_t i = 0;
+  const auto isspace_ = [&](char c) { return c != '\0' && kSpaces.find(c) != std::string_view::npos; };
+  const auto isalnum_ = [](char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+  };
+  while (isspace_(at(i))) i++;  // strspn(s, SPACECHARS)
+  bool neg = false;
+  if (at(i) == '-') { i++; neg = true; } else if (at(i) == '+') i++;
+  if (!isalnum_(at(i))) return false;  // 一个数字都没有
+  std::uint64_t v = 0;
+  for (;;) {
+    const char c = at(i);
+    if (!isalnum_(c)) break;
+    const unsigned digit = (c >= '0' && c <= '9')
+                               ? static_cast<unsigned>(c - '0')
+                               : static_cast<unsigned>((c >= 'a' ? c - 32 : c) - 'A') + 10u;
+    if (digit >= base) return false;  // 非法数字
+    v = v * base + digit;             // **刻意回绕**，与参考同
+    i++;
+  }
+  while (isspace_(at(i))) i++;
+  if (i != n) return false;  // 参考：调用方比 b_str2int(...) == s + l
+  *pn = neg ? static_cast<std::int64_t>(0ULL - v) : static_cast<std::int64_t>(v);
+  return true;
+}
+
+/// tonumber(v [, base])（luaB_tonumber）。
+/// **失败返回 nil，不是返回 0 个值**（参考尾部是 `luaL_pushfail(L); return 1;`）——
+/// 实测 `select('#', tonumber(nil)) == 1`，写成 return 0 会改变 `f(g())` 的展开。
+/// 两档的检查顺序照抄：带 base 时是 **checkinteger(2) → checktype(1,STRING) →
+/// 范围检查**，所以 `tonumber(1, 2)` 报的是"string expected, got number"
+/// （数字**不**当串用），而 `tonumber("x", "y")` 报的是 #2 的类型。
+inline int c_tonumber(VM& vm, int base, int narg) {
+  if (narg < 2 || is_nil(&arg_at(vm, base, narg, 2))) {  // lua_isnoneornil(L, 2)
+    const Value& v = arg_at(vm, base, narg, 1);
+    if (is_number(&v)) {  // 已是数字：lua_settop(L, 1) ⇒ 原样返回
+      vm.s(base) = v;
+      return 1;
+    }
+    if (is_string(&v)) {
+      // lua_stringtonumber：**判据是整串吃完**（`== l + 1`），与 vm::str_to_num
+      // 同一条理由（"3\0" 不是数字，实测）。
+      const obj::TString* ts = obj::gco2ts(gc_value(&v));
+      const char* const s = ts->data();
+      const char* const end = s + ts->len();
+      std::int64_t i = 0;
+      double d = 0;
+      if (const char* e = num::l_str2int(s, &i); e != nullptr && e == end) {
+        set_int(&vm.s(base), i);
+        return 1;
+      }
+      if (const char* e = num::l_str2d(s, &d); e != nullptr && e == end) {
+        set_flt(&vm.s(base), d);
+        return 1;
+      }
+    }
+    // lua_tolstring 对非串非数返回 NULL ⇒ 什么都不做；然后 checkany：
+    // **只有"压根没给实参"才报 value expected**，给了 nil 是正常失败。
+    if (narg < 1) err_expected(vm, 1);
+  } else {
+    const std::int64_t b = check_int_at(vm, base, narg, 2);
+    check_str(vm, arg_at(vm, base, narg, 1), 1, narg >= 1);  // 数字不当串用
+    if (!(2 <= b && b <= 36)) argerr(vm, 2, "base out of range");
+    std::int64_t n = 0;
+    if (b_str2int(arg_str_at(vm, base, narg, 1), static_cast<unsigned>(b), &n)) {
+      set_int(&vm.s(base), n);
+      return 1;
+    }
+  }
+  set_nil(&vm.s(base));  // luaL_pushfail
+  return 1;
+}
+
+// ---------- warn（luaB_warn，lbaselib.c:46） ----------
+
+/// warn(...)：**先把全部实参查完，再合成**。参考的注释写着理由——
+/// 边查边发的话，中途一个类型错误会留下**半条警告**（没有收尾换行，
+/// 后续输出会被粘上去）。
+/// 本函数只负责按序发 `lua_warning`；前缀、换行、`@on`/`@off` 控制消息
+/// 全在宿主侧的状态机里（lauxlib.c 的 warnfon/warnfcont/checkcontrol）。
+/// **5.5 没有 `__warn` 这个东西**（实测 grep 参考 src 与官方 34 个测试文件都是
+/// 零命中）——官方测试里的 `_WARN`/`warn("@store")` 是 ltests.c 测试版解释器的
+/// 宿主行为，属 ASSET 口子（长程计划 §1）。
+inline int c_warn(VM& vm, int base, int narg) {
+  // **用 arg_str_at（= luaL_checklstring），不是 check_str（= checktype STRING）**：
+  // 参考这里是 checkstring ⇒ **数字可以**（`warn(1)` 不报错，实测），
+  // 而 nil/布尔/表报 "string expected, got X"。第一版抄成了 check_str，
+  // basediff 三格当场翻脸（w-num-ok / w-mixed-ok / w-extra）。
+  std::vector<std::string> parts;
+  parts.reserve(static_cast<std::size_t>(narg > 0 ? narg : 1));
+  for (int i = 1; i <= narg; i++) parts.push_back(arg_str_at(vm, base, narg, i));
+  if (narg < 1)  // 零实参：luaL_checkstring(L, 1) ⇒ "string expected, got no value"
+    arg_str_at(vm, base, narg, 1);
+  for (int i = 0; i + 1 < static_cast<int>(parts.size()); i++)
+    if (vm.warn_fn != nullptr) vm.warn_fn(vm, parts[static_cast<std::size_t>(i)], true);
+  if (!parts.empty() && vm.warn_fn != nullptr)
+    vm.warn_fn(vm, parts.back(), false);  // 收尾那一段（宿主据此补换行）
+  return 0;
+}
+
 /// luaopen_base：全局函数 + `_G` + `_VERSION`。
 /// TODO(M6 后段)：① yield 穿过 __pairs / xpcall 的 msgh——要往 CallInfo 上挂
 /// 续延（参考是 lua_callk/lua_pcallk + 续延），本侧 C 函数目前会让 yield 直接
@@ -2106,7 +2225,9 @@ inline void open_base(VM& vm) {
   reg("rawlen", &c_rawlen);
   reg("getmetatable", &c_getmetatable);
   reg("setmetatable", &c_setmetatable);
+  reg("tonumber", &c_tonumber);
   reg("tostring", &c_tostring);
+  reg("warn", &c_warn);
   reg("print", &c_print);
   reg("xpcall", &c_xpcall);
   // luaopen_base 末尾的两个占位：_G 指向全局表本身，_VERSION 是版本串。

@@ -3045,6 +3045,108 @@ int main() {
           )lua"), 0, true));
   }
 
+  // ============================================================
+  // V128: tonumber / warn（M6 波 1-A）。差分网是 basediff（87 格，两侧同一份
+  // 程序），这里钉的是"以后谁改回合理实现"就会错的那几格：回绕、失败返回
+  // 一个 nil、检查顺序、数字算不算串。
+  // ============================================================
+  {
+    // V128a 标准档 = lua_stringtonumber：**整串吃完**才算数
+    CHECK("V128a tonumber 标准档：十六进制/幂/两端空白/尾随垃圾",
+          is_i(run(f, "return tonumber('10')"), 0, 10) &&
+              is_i(run(f, "return tonumber(' 10 ')"), 0, 10) &&
+              is_i(run(f, "return tonumber('0x10')"), 0, 16) &&
+              is_i(run(f, "return tonumber('0X1a')"), 0, 26) &&
+              is_f(run(f, "return tonumber('1e3')"), 0, 1000.0) &&
+              is_f(run(f, "return tonumber('.5')"), 0, 0.5) &&
+              is_f(run(f, "return tonumber('1.')"), 0, 1.0) &&
+              // 上溢落到 +inf（用 math.huge 比，省得在 C++ 侧造无穷常量）
+              truthy(run(f, "return tonumber('1e400') == math.huge"), 0, true) &&
+              is_n(run(f, "return tonumber('1e')"), 0) &&
+              is_n(run(f, "return tonumber('0x')"), 0) &&
+              // "nan"/"inf" 在 5.4 之后**不再**是数字字面量（实测）
+              is_n(run(f, "return tonumber('nan')"), 0) &&
+              is_n(run(f, "return tonumber('inf')"), 0) &&
+              // 尾随垃圾 / 内嵌 NUL 都不算"吃完"（实测 "3\0" 不是数字）
+              is_n(run(f, "return tonumber('3x')"), 0) &&
+              is_n(run(f, "return tonumber('3' .. '\\0')"), 0) &&
+              is_i(run(f, "return tonumber('9223372036854775807')"), 0,
+                   INT64_MAX) &&
+              // 超出整数范围 ⇒ 落到浮点档（不是报错，也不是回绕）
+              is_f(run(f, "return tonumber('9223372036854775808')"), 0,
+                   9223372036854775808.0));
+    // V128b 失败返回 **nil 且只有一个值**（luaL_pushfail），不是返回 0 个值
+    CHECK("V128b tonumber 失败返回一个 nil；已是数字原样返回",
+          is_i(run(f, "return select('#', tonumber(nil))"), 0, 1) &&
+              is_i(run(f, "return select('#', tonumber('x'))"), 0, 1) &&
+              is_i(run(f, "return select('#', tonumber(3))"), 0, 1) &&
+              is_i(run(f, "return tonumber(12)"), 0, 12) &&
+              is_f(run(f, "return tonumber(1.5)"), 0, 1.5) &&
+              is_n(run(f, "return tonumber(true)"), 0) &&
+              has_err(run(f, "return tonumber()"),
+                      "bad argument #1 to 'tonumber' (value expected)"));
+    // V128c 带 base 档 = b_str2int：**回绕不报错**、空格只在两端、显式 base 不认 0x
+    CHECK("V128c tonumber 带 base：回绕、两端空格、不认 0x 前缀",
+          is_i(run(f, "return tonumber('1010', 2)"), 0, 10) &&
+              is_i(run(f, "return tonumber('zz', 36)"), 0, 1295) &&
+              is_i(run(f, "return tonumber('Z', 36)"), 0, 35) &&
+              is_i(run(f, "return tonumber(' 10 ', 2)"), 0, 2) &&
+              is_n(run(f, "return tonumber(' - 10 ', 10)"), 0) &&
+              is_n(run(f, "return tonumber('1_0', 2)"), 0) &&
+              is_n(run(f, "return tonumber('0x10', 16)"), 0) &&  // 显式 base 不认
+              is_i(run(f, "return tonumber('-10', 16)"), 0, -16) &&
+              is_i(run(f, "return tonumber('8000000000000000', 16)"), 0, INT64_MIN) &&
+              is_i(run(f, "return tonumber('99999999999999999999', 10)"), 0,
+                   7766279631452241919LL) &&
+              is_i(run(f, "return tonumber('-9223372036854775809', 10)"), 0,
+                   INT64_MAX) &&
+              // 第二参是 nil ⇒ 走标准档（实测）
+              is_i(run(f, "return tonumber('10', nil)"), 0, 10) &&
+              is_i(run(f, "return tonumber('10', 2.0)"), 0, 2) &&
+              is_i(run(f, "return tonumber('10', '2')"), 0, 2));
+    // V128d 检查顺序：checkinteger(2) → checktype(1,STRING) → 范围检查。
+    // **数字不当串用**（这里是 checktype 不是 checkstring），三条文案互不相同。
+    CHECK("V128d tonumber 的检查顺序与三条文案",
+          has_err(run(f, "return tonumber('10', 'x')"),
+                  "bad argument #2 to 'tonumber' (number expected, got string)") &&
+              has_err(run(f, "return tonumber(1, 2)"),
+                      "bad argument #1 to 'tonumber' (string expected, got number)") &&
+              has_err(run(f, "return tonumber({}, 2)"),
+                      "bad argument #1 to 'tonumber' (string expected, got table)") &&
+              has_err(run(f, "return tonumber('10', 1)"),
+                      "bad argument #2 to 'tonumber' (base out of range)") &&
+              has_err(run(f, "return tonumber('10', 37)"),
+                      "bad argument #2 to 'tonumber' (base out of range)") &&
+              // **两个实参都坏时谁先报错**：波 1-A 负对照实测，变异
+              // tonumber-base-check-order（把范围检查提到 checktype 之前）
+              // 首跑双探针全漏——因为原先这些格子里 base 都合法、或第一参都是串，
+              // 两种顺序给出同一条消息。要 tonumber(1, 37) 这种"两个都坏"才分得出。
+              has_err(run(f, "return tonumber(1, 37)"),
+                      "bad argument #1 to 'tonumber' (string expected, got number)") &&
+              has_err(run(f, "return tonumber({}, 1)"),
+                      "bad argument #1 to 'tonumber' (string expected, got table)") &&
+              has_err(run(f, "return tonumber(nil, 0)"),
+                      "bad argument #1 to 'tonumber' (string expected, got nil)"));
+    // V128e warn：**先查完全部实参再合成**（参考注释写着理由：中途报错会留下
+    // 半条警告）。用 luaL_checklstring ⇒ **数字可以**，nil/布尔/表报错。
+    // 返回值是 0 个；输出走宿主 sink（参考的 refrun 不装 sink ⇒ 两侧都静默）。
+    CHECK("V128e warn 全量检查实参、数字可、返回 0 个值",
+          is_i(run(f, "return select('#', warn('a'))"), 0, 0) &&
+              truthy(run(f, "warn(1); warn('a', 2); warn('@on'); warn('@store') return true"),
+                     0, true) &&
+              has_err(run(f, "warn()"),
+                      "bad argument #1 to 'warn' (string expected, got no value)") &&
+              has_err(run(f, "warn(nil)"),
+                      "bad argument #1 to 'warn' (string expected, got nil)") &&
+              has_err(run(f, "warn(true)"),
+                      "bad argument #1 to 'warn' (string expected, got boolean)") &&
+              has_err(run(f, "warn('a', {})"),
+                      "bad argument #2 to 'warn' (string expected, got table)") &&
+              // 第 3 参坏时**不能**先把前两个发出去（半条警告）
+              has_err(run(f, "warn('a', 'b', {})"),
+                      "bad argument #3 to 'warn' (string expected, got table)"));
+  }
+
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);
   return g_passed == g_total ? 0 : 1;
 }
