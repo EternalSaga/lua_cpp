@@ -837,6 +837,33 @@ lua.cli    解释器主程序
 >
 > **M5 到此收官**（M5a / M5b-1 / M5b-2a / M5b-2b ①-⑥ / M5c-1 / M5c-2 / M5b-3）。
 
+> **M6 第四批（2026-10-30）：string 库不依赖匹配器的那八个 + 把 M5 收官。**
+>
+> `string.len/reverse/upper/lower/rep/byte/sub/char` 落地，注册成 **string 表**，
+> 并把字符串元表的 `__index` 从 `ltm::init` 的空占位换成这张表——不换的话
+> `"abc":upper()` 静默返回 nil（M5a 留的那条 TODO 到此还掉）。库表建好到挂进
+> globals 之间照缺口 ② 的纪律上锚，每个 `reg()` 后挂一个 `stress_only_point`。
+> 两条规格是照抄时钉住的：`rep` 的 **n<=0 直接返回空串**（差别在 sep：n==0 时
+> 连分隔符都不出现）；`upper/lower` 是 **ASCII-only 逐字节**（红线一，换成
+> `std::toupper` 会吃 locale，换成 Unicode 会改 `#s`）。
+> 与参考逐字节对过（11 行 print，含 `char(256)` 的报错、`rep("x",-1)`、
+> `byte` 的空区间、`sub` 的闭区间负索引）。
+> **一处凭记忆写错被差分当场抓住**：`string.char(256)` 我写成 "value expected"，
+> 参考是 **"value out of range"**（`luaL_argcheck(L, (uchar)c == c, ...)`）。
+> 又一次印证：**报错文案也是规格，猜不得。**
+>
+> **没做的（明确记着，不留隐蔽缺口）**：`string.format` 与模式匹配器
+> （`find`/`match`/`gmatch`/`gsub`）。前者要拼 C 格式串再 snprintf（两侧同一个
+> glibc，拼出来相同就逐字节相同）；后者是一台带回溯的状态机，且它的**位置捕获**
+> （`get_onecapture` 的 `init - src_init + 1` → 方言去 +1）与
+> `find` 的半开区间出口正是 ADR-0009 清单里剩下的那几个站点，必须配一张
+> 专门的差分网才敢下手——`strdiff` 现在只覆盖非匹配器面。
+> `string.pack/packsize/unpack` 同理（官方只有 `strings.lua` 用）。
+>
+> **M5 已收官**（M5a / M5b-1 / M5b-2a / M5b-2b ①-⑥ / M5c-1 / M5c-2 / M5b-3）。
+> M6 剩余按 triage 排名：匹配器（32 文件的共同依赖）→ math 26 → require/load
+> 25+23 → table 22 → debug 19 → tonumber 11 → io/os 11 → utf8 2 → bit32 1。
+
 ## 5. 测试策略
 
 - **差分测试**：同一逻辑脚本，1-based 原版（官方 lua 跑）与 0-based 转换版

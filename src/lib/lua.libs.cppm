@@ -16,6 +16,8 @@ module;
 #include <initializer_list>
 #include <string>
 #include <string_view>
+#include <optional>
+#include <vector>
 
 export module lua.libs;
 
@@ -23,6 +25,7 @@ import lua.core;
 import lua.err;
 import lua.obj;
 import lua.num;
+import lua.str;
 import lua.gc;
 import lua.state;
 import lua.vm;
@@ -448,6 +451,198 @@ inline int c_xpcall(VM& vm, int base, int narg) {
   return lua::vm::base::c_pcall_cont(vm, base, 0, false);
 }
 
+// ============================================================
+// string 库（M6 第四批）
+//
+// 两条红线（PLAN §4「M6 开工前的定位」）：
+//   1. **字节语义，不引任何 Unicode 库**。`#s`/`sub`/`byte`/`find` 全按字节，
+//      `upper`/`lower` 是 ASCII-only 逐字节 toupper/tolower。换成 Unicode
+//      感知会改 strdiff 逐字节比的东西。
+//   2. 数字格式化一律走 M2c 钉过的 `num::int_tostr`/`float_tostr`，
+//      另写一套会让 vmdiff 假失败。
+// 位置站点全部经 `str::posrelat0`/`str::getendpos0`（ADR-0009 清单），
+// 匹配器内部用**索引**而不是参考的 char*，同一套换算、少一类悬垂风险。
+// 已知未做（记在 open_string 的 TODO，不留隐蔽缺口）：
+//   string.pack / packsize / unpack（二进制打包，官方只有 strings.lua 用）。
+// ============================================================
+namespace strlib {
+
+using str::getendpos0;
+using str::posrelat0;
+
+inline void check_str(VM& vm, const Value& v, std::string_view f, int arg) {
+  if (!is_string(&v))
+    argerr(vm, f, arg,
+           "string expected, got " + std::string(VM::typename_of(v.tt)));
+}
+/// luaL_checkstring 的强转语义：**数字会被转成串**（"5" .. 的那套），
+/// 其余类型才报错。
+inline std::string_view to_str(VM& vm, const Value& v, std::string_view f,
+                               int arg) {
+  if (is_string(&v)) return obj::gco2ts(gc_value(&v))->view();
+  if (is_integer(&v) || is_float(&v)) {
+    char nb[num::kN2SBuf];
+    const std::size_t n = is_integer(&v)
+        ? num::int_tostr(v.payload.i, nb, sizeof(nb))
+        : num::float_tostr(v.payload.n, nb, sizeof(nb));
+    return std::string(nb, n);  // 数字情形返回临时串（调用方只用一次）
+  }
+  argerr(vm, f, arg, "string expected, got " + std::string(VM::typename_of(v.tt)));
+}
+/// 需要**稳定字节指针**的场合用这个：数字情形先 intern 成真串。
+inline std::string_view to_str_keep(VM& vm, const Value& v, std::string_view f,
+                                    int arg) {
+  if (is_string(&v)) return obj::gco2ts(gc_value(&v))->view();
+  if (is_integer(&v) || is_float(&v)) {
+    char nb[num::kN2SBuf];
+    const std::size_t n = is_integer(&v)
+        ? num::int_tostr(v.payload.i, nb, sizeof(nb))
+        : num::float_tostr(v.payload.n, nb, sizeof(nb));
+    Value out;
+    set_str(vm, &out, std::string_view(nb, n));
+    vm.push(out);  // 栈是根：串不能被人收掉
+    return obj::gco2ts(gc_value(&out))->view();
+  }
+  argerr(vm, f, arg, "string expected, got " + std::string(VM::typename_of(v.tt)));
+}
+
+// ---------- 简单函数 ----------
+
+/// string.len（str_len:88）
+inline int c_len(VM& vm, int base, int narg) {
+  if (narg < 1) err_expected(vm, "string.len", 1);
+  const std::string_view s = to_str_keep(vm, vm.s(base), "string.len", 1);
+  set_int(&vm.s(base), static_cast<std::int64_t>(s.size()));
+  return 1;
+}
+
+/// string.reverse（str_reverse:112）：逐字节交换，NUL 安全（显式长度）。
+inline int c_reverse(VM& vm, int base, int narg) {
+  if (narg < 1) err_expected(vm, "string.reverse", 1);
+  const std::string_view s = to_str_keep(vm, vm.s(base), "string.reverse", 1);
+  std::string r(s.rbegin(), s.rend());
+  set_str(vm, &vm.s(base), r);
+  return 1;
+}
+
+/// string.upper / string.lower（str_upper/lower:124-133）：**ASCII-only**。
+/// 参考用 `ltolower/ltoupper`（lctype.h），那只对 A-Z/a-z 起作用；
+/// 换成 std::toupper 会吃 locale，换成 Unicode 会改 `#s`——都不许。
+template <bool upper>
+inline int c_case(VM& vm, int base, int narg, std::string_view f) {
+  if (narg < 1) err_expected(vm, f, 1);
+  const std::string_view s = to_str_keep(vm, vm.s(base), f, 1);
+  std::string r(s);
+  for (char& c : r) {
+    if constexpr (upper) {
+      if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    } else {
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+  }
+  set_str(vm, &vm.s(base), r);
+  return 1;
+}
+inline int c_upper(VM& vm, int base, int narg) {
+  return c_case<true>(vm, base, narg, "string.upper");
+}
+inline int c_lower(VM& vm, int base, int narg) {
+  return c_case<false>(vm, base, narg, "string.lower");
+}
+
+/// string.rep(s, n [, sep])（str_rep:136）。参考的两条规格都容易漏：
+///   * **n <= 0 直接返回空串**（5.4 起是 `if (l_unlikely(n <= 0))`，
+///     不是"循环 0 次"——差别在 sep：n==0 时连分隔符都不出现）；
+///   * 溢出检查 `n > (MAX_SIZE - l) / l` → "resulting string too large"。
+inline int c_rep(VM& vm, int base, int narg) {
+  if (narg < 1) err_expected(vm, "string.rep", 1);
+  const std::string_view s = to_str_keep(vm, vm.s(base), "string.rep", 1);
+  const std::int64_t n =
+      narg >= 2 ? check_int(vm, vm.s(base + 1), "string.rep", 2) : 0;
+  std::string_view sep;
+  if (narg >= 3)
+    sep = to_str_keep(vm, vm.s(base + 2), "string.rep", 3);
+  if (n <= 0) {
+    set_str(vm, &vm.s(base), "");
+    return 1;
+  }
+  const std::size_t l = s.size(), sl = sep.size();
+  constexpr std::size_t kMaxSize = ~static_cast<std::size_t>(0);
+  if (static_cast<std::size_t>(n) > (kMaxSize - l) / (l + sl))
+    vm.error("resulting string too large", /*skip=*/1);
+  std::string r;
+  r.reserve(l * static_cast<std::size_t>(n));
+  for (std::int64_t i = 0; i < n; i++) {
+    if (i > 0) r.append(sep);
+    r.append(s);
+  }
+  set_str(vm, &vm.s(base), r);
+  return 1;
+}
+
+/// string.char(...)（str_char:158）：每个实参必须落在 0..255，
+/// 否则报 **"value out of range"**（参考 `luaL_argcheck(L, (uchar)c == c, i,
+/// "value out of range")`）。**不是 "value expected"**——我第一版凭记忆写错，
+/// 差分一跑就露：`string.char(256)` 参考报 out of range。
+inline int c_char(VM& vm, int base, int narg) {
+  std::string r;
+  r.reserve(static_cast<std::size_t>(narg));
+  for (int i = 0; i < narg; i++) {
+    const std::int64_t c = check_int(vm, vm.s(base + i), "string.char", i + 1);
+    if (c < 0 || c > 255)
+      argerr(vm, "string.char", i + 1, "value out of range");
+    r += static_cast<char>(c);
+  }
+  set_str(vm, &vm.s(base), r);
+  return 1;
+}
+
+/// string.byte(s [, i [, j]])（str_byte:170）：0-based 闭区间，
+/// 空区间 = **0 个返回值**（不是返回 nil！）。换算器与 sub 共用。
+inline int c_strbyte(VM& vm, int base, int narg) {
+  if (narg < 1) err_expected(vm, "string.byte", 1);
+  const std::string_view s = to_str_keep(vm, vm.s(base), "string.byte", 1);
+  const std::int64_t i =
+      narg >= 2 ? check_int(vm, vm.s(base + 1), "string.byte", 2) : 0;
+  const std::int64_t start = posrelat0(i, s.size());
+  const std::int64_t end =
+      getendpos0(narg >= 3 ? check_int(vm, vm.s(base + 2), "string.byte", 3) : i,
+                 s.size());
+  if (start > end) return 0;  // 空区间：无值
+  const std::int64_t n = end - start + 1;
+  vm.ensure(base + static_cast<int>(n));
+  for (std::int64_t k = 0; k < n; k++)
+    set_int(&vm.s(base + k),
+            static_cast<unsigned char>(s[static_cast<std::size_t>(start + k)]));
+  return static_cast<int>(n);
+}
+
+/// string.sub(s, i [, j])（str_sub:88）：0-based **闭**区间。
+inline int c_strsub(VM& vm, int base, int narg) {
+  if (narg < 1) err_expected(vm, "string.sub", 1);
+  const std::string_view s = to_str_keep(vm, vm.s(base), "string.sub", 1);
+  const std::int64_t i =
+      narg >= 2 ? check_int(vm, vm.s(base + 1), "string.sub", 2) : 0;
+  const std::int64_t j =
+      narg >= 3 ? check_int(vm, vm.s(base + 2), "string.sub", 3) : -1;
+  const std::int64_t start = posrelat0(i, s.size());
+  const std::int64_t end = getendpos0(j, s.size());
+  if (start > end) {
+    set_str(vm, &vm.s(base), "");
+    return 1;
+  }
+  set_str(vm, &vm.s(base),
+          s.substr(static_cast<std::size_t>(start),
+                   static_cast<std::size_t>(end - start + 1)));
+  return 1;
+}
+
+// string.format 与模式匹配器（find/match/gmatch/gsub）**尚未做**：
+// 前者要拼 C 格式串再 snprintf，后者是一整台带回溯的状态机，两块各自都要
+// 配一张差分网才敢下手。这里先把不依赖它们的八个函数落地。
+
+}  // namespace strlib
+
 // ---------- 装配 ----------
 /// 测试驱动专用：把某个库表的字段**复制**成扁平全局名。
 /// 存在的唯一理由：vmdiff 的语料（vmgen 生成）与参考侧 runner（vmref.lua 里
@@ -469,6 +664,44 @@ inline void alias_flat(VM& vm, std::string_view libname,
     set_str(vm, &gv, n);
     vm.gc_.t_set(vm.globals, gv, *p);
   }
+}
+
+/// string 库表（M6 第四批：不依赖模式匹配器与 format 的那八个）。
+/// 两件事一起做，缺一都会变成隐蔽缺口：
+///   1. 注册成 **string 表**（官方套件写的是 `string.find`）；
+///   2. 把字符串元表的 `__index` 从 ltm::init 的空占位换成这张表——
+///      否则 `"abc":upper()` 静默返回 nil（M5a 那条 TODO 到此还掉）。
+/// 元表本身是根（mark_roots_vm 扫 vm.mt），表挂上去之前先上锚：
+/// 中间每个 reg() 都 intern 一个键（缺口 ② 的同一套纪律）。
+inline void open_string(VM& vm) {
+  obj::Table* lib = vm.gc_.new_table(0, 8);
+  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(lib));
+  auto reg = [&](std::string_view n, CFn f) {
+    Value k, v;
+    set_str(vm, &k, n);
+    state::set_cfunction(&v, f);
+    vm.gc_.t_set(lib, k, v);
+    vm.gc_.stress_only_point();  // 证明 lib 那条锚承重
+  };
+  reg("len", &strlib::c_len);
+  reg("reverse", &strlib::c_reverse);
+  reg("upper", &strlib::c_upper);
+  reg("lower", &strlib::c_lower);
+  reg("rep", &strlib::c_rep);
+  reg("byte", &strlib::c_strbyte);
+  reg("sub", &strlib::c_strsub);
+  reg("char", &strlib::c_char);
+  Value gk, gv;
+  vm.set_str(&gk, "string");
+  set_gc(&gv, reinterpret_cast<GCObject*>(lib));
+  vm.gc_.t_set(vm.globals, gk, gv);
+  // 字符串元表的 __index 换成这张表（ltm::init 里那个空表就是给这一刻留的）
+  if (obj::Table* sm = vm.mt[tt::TSTRING]; sm != nullptr) {
+    Value k;
+    set_str(vm, &k, "__index");
+    vm.gc_.t_set(sm, k, gv);
+  }
+  vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(lib));
 }
 
 /// 注册本批 base 函数到 globals。
@@ -499,6 +732,7 @@ inline void open(VM& vm) {
   reg("tostring", &c_tostring);
   reg("print", &c_print);
   reg("xpcall", &c_xpcall);
+  open_string(vm);  // M6 第四批：string 库（不依赖匹配器的那八个）
   // luaopen_base 末尾的两个占位：_G 指向全局表本身，_VERSION 是版本串。
   // 官方套件里 _G 用得不少（coroutine.lua 第 31 行就撞它）。
   {
