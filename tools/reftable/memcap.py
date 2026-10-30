@@ -17,6 +17,7 @@
 用法：memcap.py [--seeds=1-4] [--per=60] [--caps=...] [--negctl]
 """
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,13 @@ VMDRIVER = os.path.join(BUILD, "vmdriver")
 CAPS = [4_000_000, 2_500_000, 1_600_000, 1_000_000, 640_000,
         400_000, 250_000, 160_000, 100_000, 64_000]
 
+# **加载期被压死的那一段**（缺口 ② 的靶区）。默认不跑——一个用例要试 8 个帽，
+# 而这一段的用例几乎必然 OOM，纯开销。`--tight` 打开它。
+# 为什么非要有这一段：缺口 ② 那个 heap-use-after-free **只在帽紧到加载期撑不住
+# 时**才出现（紧急 full_gc 在 load_proto 中途 sweep 掉还没挂根的 RProto），
+# ≥64K 的帽一次都碰不到。用 `--max-mem=200` 跑七行 chunk 就能稳定复现。
+TIGHT_CAPS = [3_200, 2_500, 2_000, 1_600, 1_200, 1_000, 800, 400]
+
 
 def run(args, timeout=120):
     try:
@@ -45,6 +53,10 @@ def main():
     args = sys.argv[1:]
     seeds, per, caps = "1-4", 60, CAPS
     negctl = "--negctl" in args
+    tight = "--tight" in args
+    loadstress = "--load-stress" in args
+    if tight or loadstress:
+        caps = TIGHT_CAPS
     for a in args:
         if a.startswith("--seeds="):
             seeds = a.split("=", 1)[1]
@@ -56,6 +68,10 @@ def main():
     lo = int(lo)
     hi = int(hi or lo)
 
+    # --load-stress：预言机从"加帽前后同结果"换成"开压力前后同结果"。
+    # 帽是其中一种触发方式（紧急回收），--load-gc-stress 是另一种（显式安全点
+    # 上做完整一轮收集），两者都只该改 GC 节奏，不该改程序结果。
+    stress_flags = ["--load-gc-stress"] if loadstress else []
     tmp = tempfile.mkdtemp(prefix="memcap_")
     total = ok = oom = mismatch = 0
     succeeded_at = {}      # cap -> 跑通的用例数（negctl 要比这个）
@@ -71,10 +87,22 @@ def main():
             if base.startswith("TIMEOUT"):
                 continue
             for cap in caps:
-                out = run([VMDRIVER, f"--max-mem={cap}", path])
+                out = run([VMDRIVER, *stress_flags, f"--max-mem={cap}", path])
                 total += 1
-                if "not enough memory" in out:
+                # OOM 的判据**不能只看 stdout**：帽下的 OOM 可能被 pcall /
+                # coroutine.resume 吞掉（参考同形：luaB_coresume 把 LUA_ERRMEM
+                # 变成 (false, "not enough memory")），错误串压根到不了输出，
+                # 程序照常跑完并给出一个"和没帽时不一样"的结果。这不是结果被
+                # 改变，是缺内存。vmdriver 因此在 stderr 上打 `OOM\tN`（数的是
+                # Collector::oom_count，含被吞掉的那些），这里认这个标记。
+                if "not enough memory" in out or re.search(r"^OOM\t", out,
+                                                           re.MULTILINE):
                     oom += 1
+                    continue
+                if "AddressSanitizer" in out:
+                    print(f"差异 [{fn}] cap={cap}: asan 报告")
+                    print("  " + "\n  ".join(out.splitlines()[:6]))
+                    mismatch += 1
                     continue
                 ok += 1
                 succeeded_at[cap] = succeeded_at.get(cap, 0) + 1

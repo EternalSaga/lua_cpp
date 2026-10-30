@@ -425,9 +425,13 @@ inline void adjustvarargs(VM& vm, CallInfo& ci, const P::Proto& p) {
   const int nfix = p.numparams;
   const int nextra = totalargs - nfix;
   if (p.flag & P::kPfVaTab) {  // 命名 vararg 表（方言：数组 0-based）
-    auto* t = vm.gc_.new_table(static_cast<std::uint32_t>(nextra), 1);
+    // **顺序**：先把 "n" intern 出来再建表。反过来（建表 → intern）就有一段
+    // "表只活在 C++ 局部 `t` 里、而 intern 是一次可失败分配" 的窗口——紧急回收
+    // 会把刚建的表 sweep 掉。参考没这个窗口：`luaA_createtable` 一建好就压在
+    // 栈顶（createvarargtab 走的就是"在 top 建表再移回"）。
     Value nkey;
     vm.set_str(&nkey, "n");
+    auto* t = vm.gc_.new_table(static_cast<std::uint32_t>(nextra), 1);
     Value nval;
     set_int(&nval, nextra);
     vm.gc_.t_set(t, nkey, nval);
@@ -1882,12 +1886,18 @@ inline int c_wrap(VM& vm, int base, int narg) {
   if (narg < 1 || !state::is_function(&vm.s(base)))
     argerr(vm, "coroutine.wrap", 1, "function", vm.s(base).tt);
   Coroutine* c = vm.new_coroutine();
+  // **锚**：`new_c_closure` 是又一次可失败分配，而它一旦走进紧急回收，此刻
+  // 只活在 C++ 局部里的 `c` 会被 sweep 掉——参考不给它设锚是因为
+  // `lua_newthread` 的返回值**本来就压在建程栈上**（栈即根）。
+  // 这里不抬 top 而是用锚：C 帧的 `CallInfo::top` 没赋值，抬不得。
+  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(c));
   c->body = vm.s(base);
   c->status = state::CoStatus::Suspend;
   Value nil{};  // 先占一个上值槽，下面填协程（C 闭包按值持上值）
   Closure* cl = vm.new_c_closure(&c_wrap_call, std::span<const Value>(&nil, 1));
   state::set_thread(&cl->upvalues[0], c);
-  state::set_closure(&vm.s(base), cl);
+  state::set_closure(&vm.s(base), cl);  // 写进栈槽：cl 挂上根，c 随它可达
+  vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(c));
   return 1;
 }
 
@@ -1912,11 +1922,15 @@ inline void register_coroutine_lib(VM& vm) {
   // 之前只挂扁平全局名，官方文件第一行 coroutine.running() 就撞墙。
   // 扁平名仍要保留的话走 libs::alias_flat，由测试驱动自己加，不塞进 VM。
   obj::Table* lib = vm.gc_.new_table();
+  // 锚点：lib 在挂进 globals 之前只活在 C++ 局部里，而中间每个 reg() 都 intern
+  // 一个名字（可失败分配）。同 ltm::init 的理由，见那里的注释。
+  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(lib));
   auto reg = [&](std::string_view n, CFn f) {
     Value k, v;
     vm.set_str(&k, n);
     state::set_cfunction(&v, f);
     vm.gc_.t_set(lib, k, v);
+    vm.gc_.stress_only_point();  // 证明 lib 那条锚承重
   };
   reg("create", co::c_create);
   reg("close", co::c_close);
@@ -1929,7 +1943,8 @@ inline void register_coroutine_lib(VM& vm) {
   Value gk, gv;
   vm.set_str(&gk, "coroutine");
   set_gc(&gv, reinterpret_cast<GCObject*>(lib));
-  vm.gc_.t_set(vm.globals, gk, gv);
+  vm.gc_.t_set(vm.globals, gk, gv);  // globals 是根
+  vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(lib));
 }
 
 // ---------- 装配 ----------
@@ -1960,6 +1975,10 @@ inline void setup(VM& vm) {
   });
   // OOM 消息必须在"还可能 OOM 之前"备好——参考 luaS_init 的 G->memerrmsg。
   vm.gc_.init_memerrmsg();
+  // 锚点表同理，而且更严格：**建表本身就是一次可失败分配**，若把它推迟到
+  // 第一次 anchor_obj，那次紧急回收恰好发生在"正要被锚的对象还没进表"的时刻
+  // ——自己把自己收掉。装配期没有对象只活在 C++ 局部里，是唯一的建表时机。
+  vm.gc_.init_anchor_table();
   M::init(vm);
   if (vm.globals == nullptr) vm.globals = vm.gc_.new_table();
   register_base_stub(vm);

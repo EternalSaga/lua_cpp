@@ -29,12 +29,17 @@ struct TestAlloc {
   std::size_t limit = SIZE_MAX;
   std::size_t live = 0;
   std::size_t allocs = 0, frees = 0;
+  // >0 时让接下来这么多次分配**直接失败**（比 limit 更精确：能指定"就是这一次
+  // 分配失败"，用来压"某个操作内部的可失败分配 → 紧急回收"那条路）。
+  // 紧急回收自己几乎不从 Collector 分配，所以减到 0 之后重试就能成功。
+  int fail_next = 0;
 
   void* realloc_fn(void* p, std::size_t osize, std::size_t nsize) {
     if (nsize == 0) {
       if (p) { std::free(p); ++frees; live -= osize; }
       return nullptr;
     }
+    if (fail_next > 0) { --fail_next; return nullptr; }
     if (live + nsize > limit) return nullptr;  // 注入失败
     void* np = std::realloc(p, nsize);
     if (np) { live += nsize - osize; ++allocs; }
@@ -740,6 +745,68 @@ int main() {
       prev = cur > prev ? cur : prev;
     }
     CHECK("T32e 编码单调不减（量化只丢精度不反转）", mono);
+  }
+
+  // T33: 加载期锚点（M5b-2b 缺口 ②）。锚点表是"对象映到自己"的一张有根的表，
+  // 它能不能承重全看两件事：① 上锚那一步自己不出事（参考为此**先把对象临时
+  // 压栈**再 luaH_set）；② 解锚真的出账（靠 traversestrongtable 对空槽
+  // clearkey——强表遍历此前漏了那条，锚点表就变成只进不出的池子）。
+  {
+    Fixture f;
+    f.c.init_anchor_table();
+    auto* keep = f.c.new_table(0);
+    f.c.anchor_obj(keep);
+    f.c.full_gc();
+    f.run_to_pause();
+    CHECK("T33a 锚住的无根对象活过一整轮", f.c.in_allgc(keep));
+    f.c.unanchor_obj(keep);
+    f.c.full_gc();
+    f.run_to_pause();
+    CHECK("T33b 解锚之后真的放掉（靠强表遍历清死键）", !f.c.in_allgc(keep));
+  }
+  {
+    // T33c 负对照：把"空槽清死键"这条摘掉，T33b 就是错的。
+    // 这条不是给锚点表补的装饰——它同时是参考的可观测行为：
+    // `t[k]=1; t[k]=nil; k=nil; collectgarbage()` 之后 k 该被回收
+    // （参考实测 __gc 会跑）。旧写法无条件 mark_key，被删的键永远被表钉着。
+    Fixture f;
+    auto* t = f.c.new_table(0, 8);
+    f.c.add_root(t);
+    auto* key = f.c.new_table(0);
+    f.c.t_set(t, gcv(key), gcv(f.c.new_table(0)));
+    CHECK("T33c 前置：键在表里", f.c.t_get(t, gcv(key)) != nullptr);
+    f.c.t_set(t, gcv(key), Value{});  // 删除：value 置空、键留槽
+    f.c.full_gc();
+    f.run_to_pause();
+    CHECK("T33c 删除残骸的键不钉住对象（参考 traversestrongtable）",
+          !f.c.in_allgc(key));
+  }
+  {
+    Fixture f;
+    f.c.init_anchor_table();
+    auto* a = f.c.new_table(0);
+    auto* b = f.c.new_table(0);
+    f.c.anchor_obj(a);
+    f.c.anchor_obj(b);
+    CHECK("T33d 锚点表按对象计数", f.c.anchor_count() == 2);
+    f.c.unanchor_obj(a);
+    CHECK("T33d 解锚出账", f.c.anchor_count() == 1);
+  }
+  {
+    // T33e：**上锚这一步自己就是一次可失败分配**。参考 luaD_anchorobj 的原话
+    // 是 "First, anchor the object temporarily in the stack, **as luaH_set may
+    // call an emergency GC**"。少了那条临时锚，插入新键触发的紧急回收会把
+    // "正要被锚的对象"当场收掉，然后 t_set 继续往已释放的键上写。
+    Fixture f;
+    f.c.init_anchor_table();
+    auto* victim = f.c.new_table(0);  // 白、非根——正是锚点要救的那种
+    f.alloc.fail_next = 1;            // 让 t_set 插新键时的 node 数组分配失败
+    f.c.anchor_obj(victim);           // 失败 → 紧急 full_gc → 重试成功
+    CHECK("T33e 上锚途中分配失败：正要锚的对象没被那次紧急回收收掉",
+          f.c.is_alive(victim));
+    f.c.full_gc();
+    f.run_to_pause();
+    CHECK("T33e 且锚确实生效（下一轮仍活着）", f.c.in_allgc(victim));
   }
 
   std::print("== M1 GC: {}/{} ==\n", g_passed, g_total);

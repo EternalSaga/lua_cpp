@@ -81,9 +81,23 @@ inline bool issweepphase(State s) {
   return s >= State::SweepAllgc && s <= State::SweepEnd;
 }
 
-// singlestep 的返回值（lgc.c step2pause/atomicstep/step2minor/CWUFIN）
+// singlestep 的返回值（lgc.c step2pause/atomicstep/step2minor/CWUFIN）。
+// **这三个哨兵必须是负数**，照抄 lgc.c:1612-1614 的 -3/-2/-1。本侧从 M1a 起
+// 把它们写成从 0 顺排的 enum，于是 Step2Pause=1、AtomicStep=2、Step2Minor=3，
+// 而 singlestep 的正常返回值是"这一步做了几个工作单元"——**1 恰好是最常见的
+// 值**（刚跨一个状态、刚推完一个单槽对象）。后果有两条，都是静默的：
+//   * `inc_step` 的 `if (r == Step2Pause) break` 在"刚跨一个状态"时就收工，
+//     一步只干一个单元的活，一轮收集要几百次 step 才走到 sweep；
+//   * `if (r == Step2Minor) return` 在"刚推完一个 3 槽对象"（nsize=1 的表、
+//     top=2 的线程）时**假装自己切回了分代 minor**，直接放弃本轮增量。
+// 症状是"压力模式下一步进得极慢"，而它慢得像个常数，值比对的测试全绿——
+// 直到缺口 ② 的负对照拿它当机关，才发现"摘掉锚点居然不炸"（GC 压根没扫到
+// 那一步）。教训：**把机制摘掉应该炸而没炸，先怀疑网，别急着宣布机制多余。**
 enum StepResult : int {
-  Normal = 0, Step2Pause, AtomicStep, Step2Minor, CWUFIN = 10
+  Step2Pause = -3,  ///< 一轮收集结束，回到 Pause
+  AtomicStep = -2,  ///< 原子阶段做完了
+  Step2Minor = -1,  ///< 转回分代 minor
+  CWUFIN = 10       ///< 调了一个终结器（lgc.c CWUFIN）
 };
 
 // 收集器种类（lgc.c KGC_*）
@@ -103,6 +117,38 @@ enum Age : std::uint8_t {
 // 分配器：nsize==0 表示释放；失败返回 nullptr（可注入失败，M1 退出标准）
 using ReallocFn =
     std::function<void*(void* ptr, std::size_t osize, std::size_t nsize)>;
+
+class Collector;
+
+/// 紧急回收期间的"抬根"守卫（M5b-2b 缺口 ②/④ 的收口）。
+///
+/// 参考有条不成文的约定：**分配本身不触发 GC**，只有 `luaC_checkGC` 那几个
+/// 安全点触发。所以像 `pushclosure`（lvm.c:840）那种"先把新闭包写进栈槽 ra、
+/// 再去 `luaF_findupval` 分配上值、最后才 `checkGC(L, ra + 1)`"的序列在参考里
+/// 是安全的——中间那次分配压根不会扫栈。
+///
+/// 但**紧急回收不受这条约定保护**：它就在分配失败的那一刻跑。此刻新对象可能
+/// 还躺在 `top` **之上**的槽里（OP_CLOSURE 的 ra 正是这种槽），于是被当成垃圾
+/// 收掉，回头 `ncl->upvals[i] = ...` 就是 use-after-free。`--max-mem` 压得出：
+/// "闭包带 upvalue + 协程 + yield" 的程序在紧帽下 asan 直接指到 pushclosure。
+///
+/// 解法沿用参考 ldo.c:455 的判据：**推进 GC 之前把 top 抬到本帧帧顶**
+/// （protect entire activation register），回收结束再还原。钩子只在**当前帧是
+/// Lua 帧**时生效：C 帧的 `CallInfo::top` 没人赋值（precalls 只给 Lua 帧算），
+/// 抬它等于把 top 归零，反而制造悬垂。C 函数里"半成品只活在 C++ 局部"那一格
+/// 归**锚点**管（见 Collector::anchor_obj），不归这里——两套机制的分界就画在
+/// "有没有一个 Lua 帧顶可抬"。
+class Emergency_roots {
+ public:
+  explicit Emergency_roots(Collector& c);
+  Emergency_roots(const Emergency_roots&) = delete;
+  Emergency_roots& operator=(const Emergency_roots&) = delete;
+  ~Emergency_roots();
+
+ private:
+  Collector* c_;
+  int saved_;
+};
 
 class Collector {
  public:
@@ -131,6 +177,8 @@ class Collector {
     if (nsize > 0 && np == nullptr) {
       // lmem.c 失败路径：紧急全量 GC（跳过终结器）后重试一次
       if (!emergency_) {
+        // **紧急回收是一个不受"安全点"约定保护的 GC**，见 Emergency_roots。
+        Emergency_roots guard{*this};
         full_gc(/*emergency=*/true);
         np = do_alloc();
       }
@@ -181,6 +229,14 @@ class Collector {
   /// restartcollection:440 直接写死 mainthread/l_registry/markmt——本侧的
   /// 线程栈与元表在 lua.state，只能注入）。
   void set_roots_fn(void (*fn)(Collector&)) { roots_fn_ = fn; }
+
+  /// 紧急回收的抬根钩子（见 Emergency_roots）。装配期由 lua.state 注入：
+  /// `enter` 返回要还原的 top（负数 = 没抬，leave 什么都不做）。
+  void set_emergency_guard(int (*enter)(Collector&),
+                           void (*leave)(Collector&, int)) {
+    emergency_enter_ = enter;
+    emergency_leave_ = leave;
+  }
 
   /// 外部遍历钩子的标记入口（lgc.c markvalue/markobject 的公开面）
   void mark(GCObject* o) { mark_object(o); }
@@ -465,6 +521,87 @@ class Collector {
   void add_root(GCObject* o) { extra_roots_.push_back(o); }
   void clear_extra_roots() { extra_roots_.clear(); }
 
+  // ---------- 加载期锚点（M5b-2b 缺口 ②） ----------
+  /// 参考的机制（`luaD_anchorobj`，ldo.c:1164）：把 obj 临时压栈 →
+  /// `luaH_set(anchor, obj, obj)` → 弹。**锚点表就是"对象映到自己"**，表本身
+  /// 有根（`ls->h`，由 `luaD_protectedparser` 带进来），所以里面的东西死不了。
+  /// 解锚没有专门函数，就是把那个键置 nil（lparser.c:847-848 对 `fs->kcache`
+  /// 就这么干）。参考注释还点明：**新键插入时 `luaH_set` 已经上了屏障，这里
+  /// 不用再上一次**——本侧走 `t_set`，同样自带 `barrier_back`。
+  ///
+  /// 与参考的一处结构差别（记录在案，不是偷懒）：参考**每次加载新建一张**锚点
+  /// 表、加载完随 SParser 整块丢掉；本侧做成常驻的一张（与 registry 同级有根）
+  /// + 逐对象解锚。理由是"加载期再分配一张表"本身就是个可失败点，而它要保护的
+  /// 恰恰是"分配失败时的紧急回收"——自己给自己下套。
+  ///
+  /// **解锚能真的放掉对象，靠的是 `visit_table_entries` 对空槽做 `clear_key`**
+  /// （照抄参考 `traversestrongtable`）。那条不成立时锚点表就是一张"只进不出"
+  /// 的表——见 gc_tests T32e 的负对照。
+  void anchor_obj(GCObject* o) {
+    Value v;
+    set_gc(&v, o);
+    // **临时锚**：照抄 `luaD_anchorobj` 的第一行——参考的原话是 "First, anchor
+    // the object temporarily in the stack, **as luaH_set may call an emergency
+    // GC**"。`t_set` 插新键时可能 rehash → 再分配 → 紧急回收，而那一刻对象
+    // 还没进锚点表，于是"上锚"这一步自己就能把要锚的对象收掉（asan 实测：
+    // load_proto 里 `rp->src = &p` 写已释放内存）。本侧加载期没有现成的
+    // Lua 栈窗口可用，改扫一条同等的临时根数组（见 mark_roots）。
+    temp_anchor_.push_back(o);
+    try {
+      t_set(anchor_table(), v, v);  // 键 = 值 = 对象自己
+    } catch (...) {
+      temp_anchor_.pop_back();  // Raise 上抛也要退栈，否则对象永生
+      throw;
+    }
+    temp_anchor_.pop_back();
+  }
+  void unanchor_obj(GCObject* o) {
+    if (is_nil(&anchor_)) return;  // 表还没建过 → 里面必然没有它
+    Value k;
+    set_gc(&k, o);
+    Value nil{};
+    t_set(obj::gco2t(gc_value(&anchor_)), k, nil);
+  }
+  /// 锚点表里的条目数（单测钉"解锚真的出了账"用）。
+  std::size_t anchor_count() const {
+    if (is_nil(&anchor_)) return 0;
+    const obj::Table* t = obj::gco2t(gc_value(&anchor_));
+    std::size_t n = 0;
+    for (std::uint32_t i = 0; i < t->nsize; i++)
+      if (!is_empty(&t->node[i].value)) n++;
+    return n;
+  }
+
+  /// 加载期安全点。参考的加载期只有两处 `luaC_checkGC`：llex.c:146（intern 出
+  /// 新短串之后）与 lparser.c:850（`close_func` 末尾 shrink 完 vector 之后）。
+  /// 本侧同位——**加载期的分配点全在 lua.load**（词法/语法/codegen 三段是纯
+  /// 编译器侧结构，串是 std::string，不碰 Collector），所以这两处就够。
+  ///
+  /// `--load-gc-stress` 下每次做**完整一轮**收集，而不是推进一步。理由不是
+  /// 图快，是**可判定**：负对照要的是"摘掉任一处 anchor 必须炸"，而一步能走
+  /// 多远取决于 `work2do` 与当时有多少活对象——同一个变异，程序大一点小一点
+  /// 就时响时不响（实测：摘掉主闭包那条锚，一步式在 mc1 上响、在修好步进
+  /// 机之后不响）。整轮收集把"没挂上根"直接变成"已经释放"，探针才有确定性。
+  /// 代价是 O(allgc) × 安全点数，这是测试模式，接受。
+  void load_safety_point() {
+    if (load_stress_) {
+      if (!stopped_) full_gc();
+      return;
+    }
+    check_gc();
+  }
+  /// **只在 `--load-gc-stress` 下**推进的探测点。用途很窄但明确：装配期
+  /// （ltm::init / 各库 open）在参考里靠"表一建好就压在 Lua 栈上"保命，本侧
+  /// 建表返回裸指针，靠锚点表保命——参考那几个位置没有 `luaC_checkGC`，
+  /// 所以这里也不该在正常模式下凭空加一个（那会改变启动期的 GC 节奏）。
+  /// 但**锚点必须被证明承重**，否则就是白写的装饰；这个点就是专门给负对照
+  /// 用的机关：平时恒空转，开 `--load-gc-stress` 才扫。
+  void stress_only_point() {
+    if (load_stress_ && !stopped_) full_gc();
+  }
+  void set_load_stress(bool on) { load_stress_ = on; }
+  bool load_stress() const { return load_stress_; }
+
   // ---------- GC 驱动（lgc.c 状态机忠实移植） ----------
   /// luaC_condGC（lvm.c:1184 的 checkGC 宏）。**只能在安全点调用**：刚 new
   /// 出来、还没挂到任何根上的对象在这里被扫到就变悬垂——参考正是靠"分配本身
@@ -669,6 +806,13 @@ class Collector {
   Age age_of(GCObject* o) const { return static_cast<Age>(getage(o)); }
 
   bool is_finalized(GCObject* o) const { return tofinalize(o); }
+
+  /// 本进程报过几次 OOM。**包括被 pcall / coroutine.resume 吞掉的那些**——
+  /// 那正是 `memcap.py` 需要的判据：帽下"结果和没帽时不一样"本身不是 bug，
+  /// 只要程序确实缺过内存（参考同形：lua_resume 返回 LUA_ERRMEM，
+  /// luaB_coresume 把它变成 (false, "not enough memory")，错误串压根到不了
+  /// 输出）。只看输出里有没有 "not enough memory" 会把这些误判成结果被改变。
+  std::size_t oom_count() const { return oom_count_; }
 
   // ---------- 测试/验证接口 ----------
   std::size_t object_count() const {
@@ -1290,6 +1434,7 @@ class Collector {
   }
 
   [[noreturn]] void raise_oom() {
+    ++oom_count_;  // 供 harness 判别"这一跑到底有没有真的缺过内存"（见 memcap.py）
     // 宪法 4：分配失败是非局部退出；消息 = 参考预分配的 memerrmsg
     // （"not enough memory"，无位置前缀——error_fn 侧对 OOM 特判）。
     // **消息串必须预先 intern 好**：这里已经分配不出来了，而 error_plain 会
@@ -1311,6 +1456,14 @@ class Collector {
   }
   bool has_memerrmsg() const { return has_memerrmsg_; }
   const Value& memerrmsg() const { return memerrmsg_; }
+
+  /// 锚点表要在**装配期**建好（理由见 anchor_table 的注释）：VM 装配时内存还
+  /// 够，且没有对象只活在 C++ 局部里。与 init_memerrmsg 同一批、同一个道理。
+  void init_anchor_table() {
+    if (anchor_built_) return;
+    anchor_table();
+    anchor_built_ = true;
+  }
 
  private:
 
@@ -1474,11 +1627,24 @@ class Collector {
   /// 两处各写一遍必然漂移，而"标记知道、自检不知道"的漂移会让自检恰好漏掉它
   /// 最该抓的东西（漏屏障导致的黑指白）。所以 genlink / link_list 这类改名单的
   /// 动作一律留在调用方，不进这里。
+  ///
+  /// **空槽的键要清成死键、而且不标**（参考 `if (isempty(gval(n))) clearkey(n)`
+  /// 那一句）。这一条不是洁癖：`t[k]=nil` 只把 value 置空、键留槽不断链，若照
+  /// 旧写法无条件 `mark_key`，被删掉的键就永远被表钉着——**参考实测会收掉它**
+  /// （`t[k]=1; t[k]=nil; k=nil; collectgarbage()` 后 k 的 `__gc` 会跑）。
+  /// 更要紧的是加载期锚点表（缺口 ②）就建在这条上：解锚 = `t[obj]=nil`，
+  /// 键不清死锚点表就成了只进不出的池子，每个加载过的 proto 永生。
+  /// 弱表那两条遍历本来就有这个分支，强表此前漏了。
   void visit_table_entries(obj::Table* t) {
     for (std::uint32_t i = 0; i < t->asize; i++) mark_value(&t->array[i]);
     for (std::uint32_t i = 0; i < t->nsize; i++) {
-      mark_key(&t->node[i]);
-      mark_value(&t->node[i].value);
+      obj::Node* n = &t->node[i];
+      if (n->value_empty())
+        clear_key(n);  // 删除残骸：键转死键，不再钉住对象（不断链）
+      else {
+        mark_key(n);
+        mark_value(&n->value);
+      }
     }
   }
   int traverse_array(obj::Table* t) {  // traversearray:514，返回是否新标记
@@ -1583,12 +1749,26 @@ class Collector {
     }
   }
 
+  /// 锚点表本体（首次用时建）。**建表这一步不许夹在别的分配中间**：
+  /// `new_table` 自己就是可失败分配，而它一旦触发紧急回收，此刻正被
+  /// `anchor_obj` 保护的那个对象还没进表——所以表必须在装配期
+  /// （`Collector::init_anchor_table`）先建好，这里只是兜底。
+  obj::Table* anchor_table() {
+    if (!is_nil(&anchor_)) return obj::gco2t(gc_value(&anchor_));
+    obj::Table* t = new_table(0, 8);
+    set_gc(&anchor_, reinterpret_cast<GCObject*>(t));  // 自挂根：见 mark_roots
+    return t;
+  }
+
   // ---- 根标记（lgc.c markroots/restartcollection:440） ----
   void mark_roots() {
     if (roots_fn_) roots_fn_(*this);  // VM 侧：线程栈/CI/元表/globals
     mark_value(&registry_);
+    mark_value(&anchor_);  // 锚点表：加载期半成品的根（缺口 ②）
     for (Value& v : main_stack_) mark_value(&v);
     for (GCObject* o : extra_roots_) mark_object(o);
+    // 上锚途中的临时根（见 anchor_obj；对应参考"先压栈再 luaH_set"）
+    for (GCObject* o : temp_anchor_) mark_object(o);
     roots_.for_each_root(
         [this](void* p) { mark_object(static_cast<GCObject*>(p)); });
   }
@@ -2102,8 +2282,11 @@ class Collector {
 
   ReallocFn realloc_fn_;
   RootTable& roots_;
+  friend class Emergency_roots;  // 抬根钩子的存取（见类外定义）
   Ext ext_;                    // 外部可回收类型的字段访问器（装配期注入）
   void (*roots_fn_)(Collector&) = nullptr;  // 线程栈/元表等 VM 侧根
+  int (*emergency_enter_)(Collector&) = nullptr;  // 紧急回收抬根（Emergency_roots）
+  void (*emergency_leave_)(Collector&, int) = nullptr;
   // 链表
   GCObject* allgc_ = nullptr;
   GCObject* gray_ = nullptr;
@@ -2139,6 +2322,8 @@ class Collector {
   Kind kind_ = Kind::Inc;
   bool stopped_ = false;
   bool stress_ = false;   // 安全点强制推进（M5b-2a 验收 + 官方 tracegc 的替身）
+  bool load_stress_ = false;  // 加载期安全点强制推进（缺口 ② 的负对照机关）
+  bool anchor_built_ = false;  // 锚点表已在装配期建好
   bool inv_check_ = false;  // 三色不变式自检（vmdriver --inv-check）
   /// 默认值照 lstate.c:380-385（LUAI_GCPAUSE/GCMUL/GCSTEPSIZE/GENMINORMUL/
   /// MINORMAJOR/MAJORMINOR），实测读回 20/50/68/250/200/9600
@@ -2153,11 +2338,14 @@ class Collector {
   unsigned inv_check_stride_ = 1;
   bool emergency_ = false;  // gcemergency：跳过终结器与收缩
   bool closing_ = false;    // GCSTPCLS
+  std::size_t oom_count_ = 0;  // 本进程报过几次 OOM（含被 pcall/resume 吞掉的）
   std::size_t converge_rounds_ = 0;  // 测试计量：ephemeron 收敛轮数
   // 根
   Value registry_{};
+  Value anchor_{};  // 锚点表（加载期半成品的根，见 anchor_obj）
   std::vector<Value> main_stack_;
   std::vector<GCObject*> extra_roots_;
+  std::vector<GCObject*> temp_anchor_;  // 上锚途中（anchor_obj 内）的临时根
   std::unordered_map<GCObject*, Finalizer> finalizers_;  // mock __gc 回调
   // 串表（lstate.h stringtable）：interning 索引，桶链走 u.hnext；
   // 宿主分配器（同灰名单纪律——非 GC 对象）。C 的 nuse==INT_MAX→fullgc
@@ -2233,5 +2421,15 @@ class Collector {
   const GCObject* inv_parent_ = nullptr;
   std::uint32_t seed_;
 };
+
+// ---------- 紧急回收抬根（声明见类前注释） ----------
+inline Emergency_roots::Emergency_roots(Collector& c) : c_(&c), saved_(-1) {
+  if (c.emergency_enter_ != nullptr) saved_ = c.emergency_enter_(c);
+}
+inline Emergency_roots::~Emergency_roots() {
+  // 析构器必须 noexcept 且**一定**跑到：`full_gc` 里再失败会 raise_oom 抛
+  // Raise（宪法 4），展开穿过这里——所以还原动作不能写在调用点后面。
+  if (saved_ >= 0) c_->emergency_leave_(*c_, saved_);
+}
 
 }  // namespace lua::gc

@@ -63,6 +63,18 @@ def probes(tmp):
         # 那类 bug 的探针（开态上值 UAF 就靠它）。
         ("corpus-stress", None, "fail"),
         ("corpus-plain", None, "fail"),
+        # ---- 缺口 ②：加载期锚点 + 紧急回收抬根 ----
+        # 加载期压力：每个加载期安全点做**完整一轮**收集。摘掉任一条锚，
+        # "半成品只活在 C++ 局部里"那段就变成 asan 报告。
+        # 为什么不是"推进一步"：一步走多远随对象数与 work2do 变，同一个变异
+        # 时响时不响（实测摘掉主闭包那条锚，一步式在改进步进机后就不响了）。
+        ("load-stress", [drv, "--load-gc-stress",
+                         os.path.join(tmp, "load1.lua")], "fail"),
+        ("gc_tests-anchor", [os.path.join(ASAN, "gc_tests")], "fail"),
+        # 紧急回收抬根：紧急回收挂在**任意一次分配**上，不受安全点约束，
+        # 所以只有内存帽能把它请出来。
+        ("cap-closure", ("caps", os.path.join(tmp, "clo1.lua")), "fail"),
+        ("cap-wrap", ("caps", os.path.join(tmp, "wrap1.lua")), "fail"),
     ]
 
 
@@ -98,6 +110,54 @@ end
 print("done")
 """
 
+# 加载期锚点的靶子（缺口 ②）：一个有常量、有嵌套函数的 chunk。
+# 探针跑法是 `--load-gc-stress`——每个加载期安全点做**完整一轮**收集，
+# 于是"半成品只活在 C++ 局部里"这一格被直接暴露成 UAF。
+LOAD1 = """local a = "hello world constant one"
+local b = "another long string constant"
+local c = 1.25
+local d = 99
+function f(x) return x + 1 end
+function g(y) local t = {1, 2, 3} return t end
+local h = function(z) return z * 2 end
+return a, b, c, d, f(1), g(1), h(2)
+"""
+
+# 紧急回收抬根的靶子：闭包带 upvalue + 协程 + yield。
+# 形状要求：新对象写进**当前帧 top 之上**的槽（OP_CLOSURE 的 ra 正是这种），
+# 然后在那之前再来一次可失败分配（find_upval 建 UpVal）。
+CLO1 = """local t = {}
+local co = create(function()
+  for i = 0, 5 do
+    local x = i * 10
+    t[i] = function() return x end
+    yield(i)
+  end
+end)
+for k = 0, 6 do resume(co) end
+local out = ""
+for i = 0, 5 do out = out .. (t[i] == nil and "N" or "Y") end
+return out
+"""
+
+# coroutine.wrap 的靶子：wrap 里"协程只活在 C++ 局部里"那段（参考靠
+# lua_newthread 的返回值压栈锚住，本侧靠锚点表）。
+WRAP1 = """local n = 0
+local g = wrap(function(a, b) local c = yield(a + b, a - b) return c, c * 1 end)
+for i = 0, 6 do
+  local ok, v = pcall(g, i, i + 1)
+  if ok then n = n + (type(v) == "number" and v or 0) end
+end
+return n
+"""
+
+# 帽：探针对象本身只有几 KB，帽要压到"分配偶尔失败"那一档。
+# 每个帽探针都试一组帽，**任一个冒出 asan 报告就算抓到**。
+# 下限到 700：窗口窄的变异（wrap-anchor 要求"恰好在 new_c_closure 那次分配上
+# 失败"）只在个别帽上响——实测 800 响、900 起全安静。帽列表按 1.35× 铺密一点，
+# 别把窗口漏掉。
+LOAD_CAPS = [700, 800, 900, 1000, 1150, 1300, 1500, 1800, 2200, 2700, 3400]
+
 
 def run(cmd, env=None, timeout=1800):
     try:
@@ -106,6 +166,17 @@ def run(cmd, env=None, timeout=1800):
         return r.returncode, r.stdout + r.stderr
     except subprocess.TimeoutExpired:
         return 124, "TIMEOUT"
+
+
+def run_caps(drv, path, caps):
+    """在若干内存帽下跑一遍；只要有一次 asan 响，就算这张网抓到了。"""
+    for cap in caps:
+        rc, out = run([drv, f"--max-mem={cap}", path])
+        if "AddressSanitizer" in out or "UndefinedBehaviorSanitizer" in out:
+            return 1, f"cap={cap} asan 响"
+        if rc != 0:
+            return 1, f"cap={cap} 退出 {rc}"
+    return 0, "所有帽下都安静"
 
 
 # ---------------------------------------------------------------- 变异表
@@ -169,6 +240,80 @@ MUTATIONS = [
               "把活局部清成 nil",
         probes=["corpus-stress"],
     ),
+    # ---------------- 缺口 ②：加载期 GC 安全点 + 锚点 ----------------
+    dict(
+        name="load-anchor-proto",
+        file="src/load/lua.load.cppm",
+        old="  g.anchor_obj(reinterpret_cast<GCObject*>(rp));  // 锚：此刻只活在 C++ 局部里",
+        new="  // NEGCTL: 摘掉 RProto 锚",
+        claim="正在构造的 RProto 上锚：intern 常量时的紧急回收会把它 sweep 掉，"
+              "回头 rp->k.push_back 读已释放内存（缺口 ④ 报的那个 heap-use-after-free）",
+        probes=["load-stress"],
+    ),
+    dict(
+        name="load-anchor-closure",
+        file="src/load/lua.load.cppm",
+        old="  g.anchor_obj(reinterpret_cast<GCObject*>(cl));\n",
+        new="  // NEGCTL: 摘掉主闭包锚\n",
+        claim="主闭包上锚：new_upval 那次分配触发的紧急回收会把只活在局部里的"
+              "闭包收掉（load.cppm:63 那一格）",
+        probes=["load-stress"],
+    ),
+    dict(
+        name="ltm-anchor",
+        file="src/ltm/lua.ltm.cppm",
+        old="  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(sm));",
+        new="  // NEGCTL: 摘掉字符串元表锚",
+        claim="字符串元表 sm 上锚：参考不给它设锚是因为 lua_createtable 一建好就"
+              "压在 Lua 栈上；本侧建表返回裸指针，同一格窗口得靠锚点表盖",
+        probes=["load-stress"],
+    ),
+    dict(
+        name="colib-anchor",
+        file="src/vm/lua.vm.cppm",
+        old="  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(lib));",
+        new="  // NEGCTL: 摘掉 coroutine 库表锚",
+        claim="库表在挂进 globals 之前只活在 C++ 局部里，中间每个 reg() 都 intern",
+        probes=["load-stress"],
+    ),
+    dict(
+        name="wrap-anchor",
+        file="src/vm/lua.vm.cppm",
+        old="  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(c));\n  c->body = vm.s(base);",
+        new="  c->body = vm.s(base);",
+        claim="coroutine.wrap：new_c_closure 那次分配一旦走进紧急回收，只活在"
+              "C++ 局部里的协程就被收掉（参考靠 lua_newthread 返回值压栈锚住）",
+        probes=["cap-wrap"],
+    ),
+    dict(
+        name="emergency-topraise",
+        file="src/gc/lua.gc.cppm",
+        old="        Emergency_roots guard{*this};",
+        new="        // NEGCTL: 紧急回收前不抬根",
+        claim="紧急回收前把 top 抬到本帧帧顶：OP_CLOSURE 把新闭包写在 top 之上的"
+              "槽里，随后 find_upval 分配失败 → 回收把它 sweep → ncl->upvals[i] UAF",
+        probes=["cap-closure"],
+    ),
+    dict(
+        name="anchor-temp-root",
+        file="src/gc/lua.gc.cppm",
+        old="    temp_anchor_.push_back(o);\n    try {",
+        new="    try {",
+        claim="上锚那一步自己的临时根（参考 luaD_anchorobj 先压栈那句）："
+              "t_set 插新键会 rehash → 再分配 → 紧急回收，那一刻对象还没进锚点表",
+        probes=["gc_tests-anchor"],
+    ),
+    dict(
+        name="strongtable-clearkey",
+        file="src/gc/lua.gc.cppm",
+        old="      if (n->value_empty())\n        clear_key(n);  // 删除残骸：键转死键，不再钉住对象（不断链）\n"
+            "      else {\n        mark_key(n);\n        mark_value(&n->value);\n      }",
+        new="      mark_key(n);\n      mark_value(&n->value);",
+        claim="强表遍历对空槽清死键（traversestrongtable）：少了它，解锚等于没解"
+              "（锚点表变只进不出的池子），且 `t[k]=nil` 后 k 永远回收不掉——"
+              "后者本身就是与参考的行为偏差",
+        probes=["gc_tests-anchor"],
+    ),
 ]
 
 
@@ -208,8 +353,31 @@ def main():
 
     tmp = tempfile.mkdtemp(prefix="negctl.")
     for name, src in (("bar3.lua", BAR3), ("bar4.lua", BAR4),
-                      ("bar5.lua", BAR5)):
+                      ("bar5.lua", BAR5), ("load1.lua", LOAD1),
+                      ("clo1.lua", CLO1), ("wrap1.lua", WRAP1)):
         open(os.path.join(tmp, name), "w").write(src)
+
+    # **预检：干净构建上每个窄探针都必须安静。** 少了这一步，一条"无论如何都
+    # 失败"的探针会让挂在它上面的每个变异都看起来被抓到——那正是本工具立身的
+    # 理由（不可能失败的检查比没有检查更糟），却也正是它自己最容易犯的错。
+    # 语料类探针（corpus-*）跑一遍太贵，预检跳过；窄探针一个不落。
+    print("\n=== 预检：干净构建上探针必须全部安静 ===")
+    blind0 = 0
+    for name, cmd, _ in probes(tmp):
+        if name.startswith("corpus-"):
+            continue
+        if cmd[0] == "caps":
+            rc, out = run_caps(os.path.join(ASAN, "vmdriver"), cmd[1], LOAD_CAPS)
+        else:
+            rc, out = run(cmd)
+        ok = rc == 0
+        print(f"  {'✓' if ok else '✗ 探针自己就在响'}  {name}"
+              + ("" if ok else "：" + out.strip()[-140:]))
+        if not ok:
+            blind0 += 1
+    if blind0:
+        print(f"{blind0} 个探针在干净构建上就失败——先修探针，再谈负对照")
+        return 1
 
     results, touched = {}, {}
     try:
@@ -243,6 +411,9 @@ def main():
                                os.path.join(HERE, "vmdiff.py"),
                                f"--seeds={a.seeds}", f"--per={a.per}"]
                         rc, out = run(cmd, env=env)
+                    elif cmd[0] == "caps":
+                        rc, out = run_caps(os.path.join(ASAN, "vmdriver"),
+                                           cmd[1], LOAD_CAPS)
                     else:
                         rc, out = run(cmd)
                     want = "blind" not in m or name not in m.get("blind", [])

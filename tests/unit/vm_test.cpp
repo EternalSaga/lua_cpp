@@ -70,11 +70,7 @@ Run_result run(Fixture& f, std::string_view src,
   parse::Parser p(src, "@" + std::string(name), f.arena, o);
   auto chunk = p.parse_chunk();
   if (!chunk) return std::unexpected("COMPILE: " + chunk.error().body);
-  auto main = load::load_main(f.vm, p.take_proto());
-  const int func = f.vm.top();
-  Value cv;
-  state::set_closure(&cv, main);
-  f.vm.push(cv);
+  const int func = load::load_main(f.vm, p.take_proto());
   auto r = f.vm.try_call(func, 0, kMultRet);
   if (!r) {
     const Value& e = f.vm.s(static_cast<int>(r.error().value.raw()));

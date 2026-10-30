@@ -103,7 +103,7 @@ lua.cli    解释器主程序
 | **M2** | **差分 fuzz harness 先行**（第一周，链接参考 liblua 对拍，双方固定 seed）+ TString（interning/短串/长串，**hash 逐位照抄**——pairs/#t 可观测，ADR-0009 判据修正）+ 浮点 I/O（**算法移植 ✅**，引擎暂 snprintf/strtod，dragon4+fast_float 延 M7 且须过同一 floatdiff）+ UTable（0-based 混合哈希，rehash 边界规则重推；lstrlib 位置站点按 ADR-0009 纪律改造） | 差分 fuzz：同语义 1-based 脚本 vs 0-based 脚本结果一致；浮点 I/O 位相同 fuzz 通过 ✅；**pairs 顺序对拍（固定 seed）+ string 位置专项 fuzz 绿**（均 ✅，匹配器站点随 M6 复用同一对换算器） | 2 周 ✅ |
 | **M3** | 词法 + 语法 → AST（RAII 展示区，`std::expected` 报错）——**M3a 词法 ✅ + M3b 解析器 ✅**（lexdiff 16024 例 + parsediff 16882 例零白名单；lex_tests 27/27、parse_tests 45/45；ADR-0010 定案） | 官方全部语法用例 parse 通过（`luac -p` 差分）✅ **达成**（34 官方文件 + 全部错误用例逐字节一致） | 2 周 ✅ |
 | **M4** | codegen + 字节码格式 + loader/dumper——**M4a 字节码格式层 ✅**（ADR-0007；dump_tests 31/31 + dumpdiff 36/36 互斥）+ **M4b codegen 织入解析器 ✅**（lua.code 移植 lcode.c + codediff 1174 例零差异 + luacpp CLI 默认严格） | `luacpp -l` 输出可读 ✅；自举编译 M6 所需脚本（M4c loader 端到端待做） | 2 周 |
-| **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike）——**M5a VM 底座 ✅**（lua.state/ltm/vm/load 四模块：execute 单循环 + Lua→Lua 压 CI 续循环 + C 函数 run_c 再入 + 可恢复展开状态机 + ltm 元方法/字符串元表 + varinfo 命名回溯 + 端到端 vm_tests 93/93）；**M5b-1 同步 `__close`/TBC ✅**（tbclist + 展开边界关变量，vm_tests 99/99）；**M5c-1 协程壳 ✅**（Thread/Coroutine，resume/yield 切 `cur` 指针；create/resume/yield/status/wrap/running/isyieldable，vm_tests 115/115）；**M5c-2 Stage 1-2 ✅**（yield 可穿 pcall：续延挂 CallInfo + 错误展开 findpcall；`coroutine.close` 全语义含"关自己不返回"/"关错死协程返原错误"，vm_tests 136/136）；**M5c-2 Stage 3 ✅**（可恢复 `__close`：关闭循环改为**数据驱动**——tbclist 本身即待关清单，`CallInfo` 记 `close_level` + 被推迟的 return，重入本帧续关后补做 poscall，等价参考的 CIST_CLSRET + u2.nres；vm_tests 145/145）**M5b-2a GC 接线 ✅**（Closure/UpVal/Coroutine/RProto 纳入 allgc + 根钩子 + 遍历钩子 + `collectgarbage` + vmdriver `--gc-stress`；4000 例语料压力下零差异；vm_tests 162/162） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧 ✅（尾调用 O(1) 10 万层；协程嵌套/`<close>` 跨 yield/yield 穿 pcall/coroutine.close/`__close` 中 yield ✅）；**M5 只剩写屏障收口（M5b-2b）+ `__gc`（M5b-3）** | 4 周 |
+| **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike）——**M5a VM 底座 ✅**（lua.state/ltm/vm/load 四模块：execute 单循环 + Lua→Lua 压 CI 续循环 + C 函数 run_c 再入 + 可恢复展开状态机 + ltm 元方法/字符串元表 + varinfo 命名回溯 + 端到端 vm_tests 93/93）；**M5b-1 同步 `__close`/TBC ✅**（tbclist + 展开边界关变量，vm_tests 99/99）；**M5c-1 协程壳 ✅**（Thread/Coroutine，resume/yield 切 `cur` 指针；create/resume/yield/status/wrap/running/isyieldable，vm_tests 115/115）；**M5c-2 Stage 1-2 ✅**（yield 可穿 pcall：续延挂 CallInfo + 错误展开 findpcall；`coroutine.close` 全语义含"关自己不返回"/"关错死协程返原错误"，vm_tests 136/136）；**M5c-2 Stage 3 ✅**（可恢复 `__close`：关闭循环改为**数据驱动**——tbclist 本身即待关清单，`CallInfo` 记 `close_level` + 被推迟的 return，重入本帧续关后补做 poscall，等价参考的 CIST_CLSRET + u2.nres；vm_tests 145/145）**M5b-2a GC 接线 ✅**（Closure/UpVal/Coroutine/RProto 纳入 allgc + 根钩子 + 遍历钩子 + `collectgarbage` + vmdriver `--gc-stress`；4000 例语料压力下零差异；vm_tests 162/162）；**M5b-2b 写屏障与安全点收口 ✅**（① 屏障静态审计 + ② 加载期锚点与安全点 + ③ `collectgarbage("param")` 量化编码 + ④ `--max-mem`/memcap + ⑤ 三色自检扩到闭包/上值/线程/proto + ⑥ negctl 固化；当场修掉 8 个真 bug，含 `StepResult` 哨兵从 M1a 起就与工作量计数撞号） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧 ✅（尾调用 O(1) 10 万层；协程嵌套/`<close>` 跨 yield/yield 穿 pcall/coroutine.close/`__close` 中 yield ✅）；**M5 只剩 `__gc` 终结器（M5b-3）** | 4 周 |
 | **M6** | 标准库：base/string/utf8/table/math → io/os → debug/coroutine。**顺序由 triage.py 的缺口排名定**：print/assert/string/math → 加载与模块系统（load/require/package/loadfile/dofile，是一整块）→ table/pairs/next/coroutine → setmetatable/getmetatable/collectgarbage → io/os/debug。**定位（已定）**：标准库是**面向差分测试的薄壳**，生产路径走 FFI，所以"够用即可"是默认档，不追求性能与完备性——但**语义规格不许将就**（见下方两条红线） | 各库单测 + triage 覆盖率上升 | 3 周 |
 | **M7** | 新 FFI + CLI（REPL、参数处理）+ **零拷贝验收基准进 CI**（ADR-0008：FFI 调用 ≤5ns+callee、Vec3 往返零分配、string_view 零拷贝）。**开工前先定 ADR-0008 的"开放提案"：可存储原生对象引用的三档生命周期（`borrowed`/`value`/`close`）**——含 `borrowed` 是否用世代句柄、`value` 门槛是否改 `trivially_copyable && trivially_destructible`、`close` 可否包引用计数（决定 `shared` 是否需第四档） | 嵌入示例：宿主注册 typed extern 并被脚本调用；microbench 达标 | 2 周 |
 | **M8** | 测试套件转换（`tools/dialect_trans.py`，用官方 lua 跑转换脚本）+ 全量绿。**风险已前置**：`triage.py` 实测参考侧 29/34 文件加 3 行前缀即可独立跑（可逐文件差分，不必先建 all.lua harness）；官方套件本身跑在 5.5 `global` 严格模式，与本方言 ADR-0011 同向 | 官方套件（转换后）100% 通过；`api/` 部分按新 FFI 重写 | 3 周 |
@@ -526,6 +526,11 @@ lua.cli    解释器主程序
 > 从"偶发崩溃"变成"每步自检"；⑥ 负对照脚本要固化成跑 asan 构建 + 语料
 > （`/tmp` 侧的 negctl_asan.py 是雏形），只跑 `build/` 的 vm_tests 会给出假的
 > "机制已覆盖"。
+> **①③④⑤⑥ 已完成（见下）。② 也已完成**——它不是"接线时顺手补"，而是被 ④
+> 坐实成有复现路径的真 bug；做的过程中发现 ① 的静态审计漏了一整类：
+> **"往黑对象里写白指针"之外，还有一类是"新对象写进 top 之上的槽 / 只活在
+> C++ 局部里，而任意一次分配都可能把紧急回收请进来"**。屏障管前者，
+> 抬根 + 锚点管后者，分界见下面 ② 那一节。
 
 > **⑤ 完成（2026-10-30）：`check_invariant` 扩到闭包/上值/线程/proto。**
 > 按上面的设计做完了——表走抽出来的纯枚举 `visit_table_entries`，其余走
@@ -649,7 +654,7 @@ lua.cli    解释器主程序
 > interned 串并自挂根（短串没根会被回收），`error_fn` 的 OOM 分支推它。
 > 修前 `--max-mem=4000` 直接 core dump，修后全部干净 `not enough memory`。
 >
-> **Bug 2（未修 = 缺口 ②，已坐实）**：极端帽下 `load.cppm:63`
+> **Bug 2（= 缺口 ②，已坐实 → 已修，见下）**：极端帽下 `load.cppm:63`
 > （`cl->upvals[0] = env_uv`）**heap-use-after-free**，另有一例 double free。
 > 链条：加载期某次分配失败 → `reallocate` 里的紧急 full_gc → sweep 释放了加载器
 > **还握在 C++ 局部里的对象** → 随后读它。asan 栈直接指到 `ext_destroy` ←
@@ -658,6 +663,71 @@ lua.cli    解释器主程序
 > 而且第 4 步的负对照现在有了现成的靶：`--max-mem=200` 跑 mc.lua 那类程序。
 > 分布也自洽：帽 ≥4000 全过，失败只出现在加载期被压死的极紧区间。
 >
+> **② 完成（2026-10-30）：加载期 GC 安全点 + 锚点，一次做完。当场挖出 5 个 bug，
+> 其中两个是"网本身是坏的"。**
+> 四步照设计走完：`Collector` 常驻锚点表（与 registry 同级有根）+ `anchor_obj` /
+> `unanchor_obj`；加载期半成品上锚；两处安全点（llex.c:146 / lparser.c:850 同位，
+> 本侧就是 `load_proto` 里"intern 完一个常量"与"收口一个 proto"）；
+> `--load-gc-stress` 负对照。**Bug 2 的复现（`--max-mem=200` 跑七行 chunk）从此
+> 干净报 `not enough memory`。**
+>
+> 五处偏离原设计的地方，每条都是实测逼出来的，不是随手改的：
+>
+> 1. **`--load-gc-stress` 做"完整一轮收集"，不是"推进一步"。** 一步式做不出
+>    可判定的负对照：摘掉主闭包那条锚，一步式在 mc1 上响、在对象数变了之后
+>    就不响——一步走多远随 `work2do` 与当时活对象数变。**探针要的是"没挂根的
+>    对象一定死"，那就直接跑完整轮。**
+> 2. **`StepResult` 的哨兵必须是负数**（lgc.c:1612-1614 的 -3/-2/-1）。本侧从
+>    M1a 起写成从 0 顺排的 enum，于是 `Step2Pause=1`、`Step2Minor=3`，而
+>    `singlestep` 的正常返回值就是"做了几个工作单元"——**1 是最常见的值**。
+>    后果：`inc_step` 在"刚跨一个状态"时提前收工（一步只干一个单元），
+>    以及 `if (r == Step2Minor) return` 在"刚推完一个 3 槽对象"（nsize=1 的表、
+>    top=2 的线程）时**假装自己切回了分代 minor**。这条不是被测试发现的，是
+>    被"摘掉锚点居然不炸"发现的——**把机制摘掉应该炸而没炸，先怀疑网。**
+> 3. **强表遍历要对空槽 `clearkey`**（照抄 `traversestrongtable` 的
+>    `if (isempty(gval(n))) clearkey(n)`）。此前无条件 `mark_key`，两个后果：
+>    ① 解锚等于没解（`t[obj]=nil` 只清 value，键还钉着），锚点表变只进不出的
+>    池子；② **这本身就是与参考的行为偏差**——`t[k]=1; t[k]=nil; k=nil;
+>    collectgarbage()` 之后参考会收掉 k（实测 `__gc` 会跑），本侧收不掉。
+>    弱表那两条遍历一直有这一支，强表漏了。
+> 4. **上锚那一步自己要先挂临时根**。参考 `luaD_anchorobj` 第一行就是把对象
+>    压栈，原话 "as luaH_set may call an emergency GC"——`t_set` 插新键会
+>    rehash → 再分配 → 紧急回收，那一刻对象还没进锚点表。少了临时根：asan 在
+>    `mark_roots` 里 SEGV（已释放的对象当键被标）。
+> 5. **紧急回收要抬根**（`Emergency_roots`，判据同 ldo.c:455）。参考有条不成文
+>    的约定"分配本身不触发 GC"，所以 `pushclosure`（lvm.c:840）那种"先把新闭包
+>    写进栈槽 ra、再去 `luaF_findupval` 分配上值、最后才 `checkGC(L, ra+1)`"
+>    在参考里安全。**但紧急回收不受这条约定保护**：它就在分配失败那一刻跑，
+>    此刻新闭包还躺在 `top` **之上**的槽里（ra=6 / top=5），于是被 sweep 掉，
+>    回头 `ncl->upvals[i] = ...` 就是 UAF。钩子只在**当前帧是 Lua 帧**时生效：
+>    C 帧的 `CallInfo::top` 没人赋值，抬它等于把 top 归零。
+>    **两套机制的分界就画在"有没有一个 Lua 帧顶可抬"**：有 → 抬根；没有
+>    （加载器、库 open、`coroutine.wrap`）→ 锚点。
+>
+> 顺着第 5 条把**所有**"工厂返回裸指针 + 中间还有可失败分配"的点扫了一遍，
+> 又抓到两处同形 bug 并修掉：`coroutine.wrap`（协程只活在局部里，
+> `new_c_closure` 一失败就没了——参考靠 `lua_newthread` 返回值压栈锚住）、
+> `adjustvarargs` 与 `ltm::init`（建表/建闭包之后才 intern 键）。
+> 修法有两种：能换顺序的就换顺序（**先把串 intern 完，再建要锚的东西**），
+> 换不了的就上锚。
+>
+> **`memcap.py` 的判据补了一条，这条差点让我去改一个不存在的产品 bug。**
+> 紧帽区（≤3.4K）跑出 8 例"结果被改变"，其中一例是 `p_g.lua` 从 `0102030`
+> 变成 `010NN`——看着像"活对象被回收"。查到底发现是**一次被 `resume` 吞掉的
+> OOM**：参考同形（`luaB_coresume` 把 `LUA_ERRMEM` 变成 `(false, msg)`），
+> 错误串压根到不了输出。所以 OOM 的判据不能只看 stdout。现在
+> `Collector::oom_count()` 数的是**含被吞掉的**那些，vmdriver 在 stderr 上打
+> `OOM\tN`，memcap 认这个标记 → 8 例里 7 例是误报。剩下那 1 例是真的（第 5 条）。
+> 另：`--tight` / `--load-stress` 两个模式，紧帽区现在 regular + asan 各 960 例
+> **零差异零 asan 报告**（此前 memcap 的帽最紧只到 64K，整个紧帽区没人扫过）。
+>
+> **负对照**：negctl 新增 8 条变异（4 条加载期/装配期锚点 + wrap 锚点 +
+> 紧急回收抬根 + 上锚临时根 + 强表清死键），全部有网响应。
+> 顺手给 negctl 加了一条它自己早该有的东西：**预检——干净构建上每个窄探针
+> 都必须安静**。少了它，一条"无论如何都失败"的探针会让挂在它上面的每个变异
+> 都看起来被抓到，而这正是本工具立身要防的错误。加完当天它就抓到我这边一次
+> 假"抓到"（asan 构建没重编，跑的是上一轮变异后的二进制）。
+
 > 方法论记一笔：**④ 是"给 GC 加个内存帽"这种看起来最不像测试的测试，却抓到了
 > 两个单测和语料都抓不到的 bug。** 语料从不制造分配失败，单测只在 Collector 层
 > 造（T7d），只有 VM 层加帽才会把"报错路径分配""加载期紧急回收"这两条平时

@@ -53,11 +53,7 @@ int main(int argc, char** argv) {
     std::print("COMPILE ERROR: {}\n", chunk.error().body);
     return 1;
   }
-  auto main_cl = load::load_main(vm, p.take_proto());
-  const int func = vm.top();
-  Value cv;
-  state::set_closure(&cv, main_cl);
-  vm.push(cv);
+  const int func = load::load_main(vm, p.take_proto());
   auto r = vm.try_call(func, 0, kMultRet);
   if (!r) {
     const Value& e = vm.s(static_cast<int>(r.error().value.raw()));

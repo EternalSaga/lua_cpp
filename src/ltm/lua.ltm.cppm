@@ -715,34 +715,44 @@ inline int str_arith(VM& vm, int base, int narg) {
 }
 
 /// 装配（luaT_init + luaopen_string 元表部分；__index=string 库随 M6）
+/// 锚点：`sm` 从 `new_table` 到 `vm.mt[...] = sm` 之间只活在 C++ 局部里，而
+/// 中间有 8×2 次 intern 和 8 次闭包分配——每一次都是紧急回收的入口。参考不给
+/// 它设锚，是因为参考 `lua_createtable` 一建好就压在 Lua 栈上（栈即根）；
+/// 本侧建表返回裸指针，同一格窗口得靠锚点表盖（缺口 ② 的同一机制）。
 inline void init(VM& vm) {
   for (int i = 0; i < TmN; i++) vm.tmname[i] = vm.intern(kTmName[i]);
   obj::Table* sm = vm.gc_.new_table(0, 8);
+  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(sm));
   static constexpr struct { std::string_view name; int op; } kArith[] = {
       {"__add", OpAdd}, {"__sub", OpSub},   {"__mul", OpMul},
       {"__mod", OpMod}, {"__pow", OpPow},   {"__div", OpDiv},
       {"__idiv", OpIdiv}, {"__unm", OpUnm}};
   for (const auto& a : kArith) {
+    // 顺序同 adjustvarargs 那条：**先把要 intern 的串都 intern 完**，再建闭包。
+    // 反过来（建闭包 → intern 键）就有一段"闭包只活在局部 Value 里、而 intern
+    // 是可失败分配"的窗口。
     Value ups[2];
     set_int(&ups[0], a.op);
     vm.set_str(&ups[1], a.name);
-    Value f;
-    state::set_closure(&f, vm.new_c_closure(str_arith, {ups, 2}));
     Value k;
     vm.set_str(&k, a.name);
+    Value f;
+    state::set_closure(&f, vm.new_c_closure(str_arith, {ups, 2}));
     vm.gc_.t_set(sm, k, f);
+    vm.gc_.stress_only_point();  // 证明 sm 那条锚承重（见 init 的注释）
   }
   // M5a 占位：字符串字段访问返回 nil（参考经 __index=string 库，非方法名
   // 恒 nil）。空表使 "s".foo → nil 而非报错，贴参考对非方法字段的语义。
   // M6 落地 string 库后，此处 __index 换成真 string 表（含 len/rep/... 方法）。
   {
-    Value idx;
-    set_gc(&idx, reinterpret_cast<GCObject*>(vm.gc_.new_table(0, 0)));
     Value k;
     vm.set_str(&k, "__index");
+    Value idx;
+    set_gc(&idx, reinterpret_cast<GCObject*>(vm.gc_.new_table(0, 0)));
     vm.gc_.t_set(sm, k, idx);
   }
-  vm.mt[tt::TSTRING] = sm;
+  vm.mt[tt::TSTRING] = sm;  // 挂上根（mark_roots_vm 扫 vm.mt）
+  vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(sm));
 }
 
 }  // namespace lua::ltm

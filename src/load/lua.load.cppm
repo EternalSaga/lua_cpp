@@ -1,9 +1,30 @@
-// 加载粘合（M5a）：编译器 Proto → 运行时 RProto/闭包。
+// 加载粘合（M5a；M5b-2b 缺口 ② 接上加载期 GC 安全点 + 锚点）。
 //
-// 参考里这件事分散在lundump/ldo（f_parser）+ lua_load：常量在 Proto 里
+// 参考里这件事分散在 lundump/ldo（f_parser）+ lua_load：常量在 Proto 里
 // 本就是 TValue（串已 intern）；本侧 Proto 是编译器侧结构（串是
 // std::string），加载期一次性 intern 成 Value（RProto::k）。Proto 树由
 // VM 持有（M5a 不做 chunk 级回收）；嵌套 Proto 经 RProto::p 递归。
+//
+// ---------------- 加载期的 GC（缺口 ②，2026-10-30） ----------------
+// 加载期**有** GC，而且有两个来源，两者都不许假装不存在：
+//   1. `reallocate` 失败路径里的**紧急 full_gc**（lmem.c 语义，缺口 ④ 用
+//      `--max-mem` 压出来的就是它）。它挂在任意一次分配上，不受"安全点"约束。
+//   2. 两处显式安全点（参考 llex.c:146 / lparser.c:850），本侧同位。
+// 只要这两处存在，"对象已分配但只活在 C++ 局部变量里"这段窗口就是 UAF，
+// 而不是理论隐患——`--max-mem=200` 跑一个七行的 chunk 就能稳定复现
+// （load_proto 里 new_rproto 之后 intern 常量失败 → 紧急回收 sweep 掉那个
+// 还没挂上任何根的 RProto → 回头 rp->k.push_back 读已释放内存）。
+//
+// 机制照抄参考：**锚点**。`Collector::anchor_obj` 把对象钉在一张有根的表里
+// （对象映到自己），解锚就是把那个键置 nil。规则很简单——
+// **谁被 C++ 局部变量握着，谁就必须在锚点表上；挂上根之后立刻解锚。**
+// 顺序不能反：先开安全点再补锚，中间每个提交都带 UAF。
+//
+// 本模块的锚点链（自底向上）：
+//   子 RProto ──┐
+//               ├─→ 父 RProto::p ──→ 主闭包 Closure::p ──→ VM 栈（根）
+//   常量串 ─────┘（父有锚时随 RProto::k 可达）
+// 每个对象"从出生到挂上根"那一段由自己的锚覆盖，挂上后马上解。
 module;
 #include <memory>
 #include <string_view>
@@ -24,9 +45,13 @@ using state::RProto;
 using state::UpVal;
 using state::VM;
 
-/// 递归建 RProto：常量 intern（Str → TString*），嵌套自顶向下
+/// 递归建 RProto：**返回的 proto 仍然锚着**，由调用方（父 proto 或 load_main）
+/// 把它挂上一个已有根的对象之后解锚。这个"不自己解锚"的约定是刻意的——
+/// 在本函数末尾解锚等于"交出去的那一格还没接上就松手"。
 inline const RProto* load_proto(VM& vm, const proto::Proto& p) {
+  gc::Collector& g = vm.gc_;
   RProto* rp = vm.new_rproto();  // 可回收：常量表里的串靠它被标（M5b-2a）
+  g.anchor_obj(reinterpret_cast<GCObject*>(rp));  // 锚：此刻只活在 C++ 局部里
   rp->src = &p;
   rp->k.reserve(p.k.size());
   for (const auto& c : p.k) {
@@ -40,28 +65,55 @@ inline const RProto* load_proto(VM& vm, const proto::Proto& p) {
       case proto::Constant::Str: vm.set_str(&v, c.s); break;
     }
     rp->k.push_back(v);
+    // 安全点 #1（= 参考 llex.c:146 intern 出新短串之后的 luaC_checkGC）。
+    // 位置很要紧：必须在 push_back **之后**——串还在局部 v 里的时候扫它，
+    // 扫到的就是一个只活在 C++ 局部里的对象，而那正是锚点要管的窗口，
+    // 只不过管的是"串"这一格，而串由已锚的 rp->k 覆盖，不必单独钉。
+    g.load_safety_point();
   }
-  for (const auto& sub : p.p) rp->p.push_back(load_proto(vm, *sub));
+  for (const auto& sub : p.p) {
+    const RProto* child = load_proto(vm, *sub);  // 子返回时仍锚着
+    rp->p.push_back(child);                      // 挂上：rp 有锚 → 子可达
+    g.unanchor_obj(reinterpret_cast<GCObject*>(const_cast<RProto*>(child)));
+    // 安全点 #2（= 参考 lparser.c:850，close_func 末尾 shrink 完 vector 之后）。
+    // 本侧没有 shrink（vector 自己管），但"一个 proto 在此收口"这个时机同构。
+    g.load_safety_point();
+  }
   return rp;
 }
 
-/// 主入口：接管 Proto 树，建主闭包（upvalue 0 = _ENV，闭态上值持
-/// globals 表——参考 lapi.c f_parser 给主线程 env 的等价物）。
-/// 加载期不跑 GC（本模块没有 check_gc 安全点，压力模式也只挂在 execute
-/// 循环上），所以"对象已分配但还没挂上任何根"这段窗口是安全的。参考在
-/// llex.c:146 / lparser.c:850 有加载期安全点，它靠 luaD_anchorobj 把半成品
-/// 钉在扫描表上（lparser.c:luaY_parser）——那套锚点等接线加载期安全点时一起补。
-inline Closure* load_main(VM& vm, std::unique_ptr<proto::Proto> p,
-                          obj::Table* env = nullptr) {
+/// 主入口（= 参考 `f_parser` + `luaY_parser` 的合并）：接管 Proto 树，建主闭包
+/// （upvalue 0 = _ENV，闭态上值持 globals 表——参考 luaF_initupvals 的等价物），
+/// **把闭包压上当前线程栈**（栈是根），然后解掉本模块加的最后一个锚。
+///
+/// 为什么由它压栈、而不是把裸指针交回调用方自己 push：交回去之后"调用方还没
+/// push"那段窗口又得靠一条锚来盖，而那条锚只能由调用方解——契约一旦写成
+/// "调用方必须在下一次分配之前 push"，迟早有人忘。参考同样是 f_parser 自己
+/// `setclLvalue2s(L, L->top.p++, cl)`。返回闭包所在**槽索引**。
+inline int load_main(VM& vm, std::unique_ptr<proto::Proto> p,
+                     obj::Table* env = nullptr) {
+  gc::Collector& g = vm.gc_;
   if (env == nullptr) env = vm.globals;
-  vm.protos.push_back(std::move(p));
-  const RProto* rp = load_proto(vm, *vm.protos.back());
-  Closure* cl = vm.new_lua_closure(rp);
-  UpVal* env_uv = vm.new_upval();
+  vm.protos.push_back(std::move(p));  // 宿主内存，非 GC 对象
+  const RProto* rp = load_proto(vm, *vm.protos.back());  // rp 有锚
+  Closure* cl = vm.new_lua_closure(rp);  // 可失败分配：rp 有锚，死不了
+  g.anchor_obj(reinterpret_cast<GCObject*>(cl));
+  g.unanchor_obj(
+      reinterpret_cast<GCObject*>(const_cast<RProto*>(rp)));  // cl->p 已持它
+  // 上值不单独钉锚：从 new_upval 到写进 cl->upvals[0] 之间**没有任何可失败
+  // 分配**（set_gc 只写字段）。这不是运气——是这条链上刻意不塞分配。
+  UpVal* env_uv = vm.new_upval();  // 可失败分配：cl 有锚
   env_uv->closed = true;
   set_gc(&env_uv->value, reinterpret_cast<GCObject*>(env));
   if (!cl->upvals.empty()) cl->upvals[0] = env_uv;
-  return cl;
+  g.load_safety_point();  // 此刻 cl->p / cl->upvals 都填完了
+
+  const int slot = vm.top();
+  Value cv;
+  state::set_closure(&cv, cl);
+  vm.push(cv);  // 栈是根（traverse_thread 扫 [0, top)）
+  g.unanchor_obj(reinterpret_cast<GCObject*>(cl));
+  return slot;
 }
 
 /// 便捷：注册轻 C 函数到 globals

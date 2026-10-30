@@ -77,6 +77,7 @@ static void print_canonical(VM& vm, const Value& v) {
 
 int main(int argc, char** argv) {
   bool triage = false, check_globals = false, gc_stress = false;
+  bool load_gc_stress = false;  // --load-gc-stress：加载期安全点强制推进一步
   bool inv_check = false;
   std::size_t max_mem = 0;  // --max-mem=N：内存上限，压紧急 GC 重试路径
   unsigned inv_stride = 1;
@@ -85,6 +86,8 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[argi], "--triage") == 0) triage = true;
     else if (std::strcmp(argv[argi], "--check-globals") == 0) check_globals = true;
     else if (std::strcmp(argv[argi], "--gc-stress") == 0) gc_stress = true;
+    else if (std::strcmp(argv[argi], "--load-gc-stress") == 0)
+      load_gc_stress = true;
     else if (std::strcmp(argv[argi], "--inv-check") == 0) inv_check = true;
     else if (std::strncmp(argv[argi], "--inv-check=", 10) == 0) {
       inv_check = true;
@@ -105,6 +108,10 @@ int main(int argc, char** argv) {
 
   gc::RootTable roots;
   gc::Collector collector{roots};
+  // 加载期压力（缺口 ② 的负对照机关）：**必须在 load::open 之前**开——装配期
+  // （ltm::init 建字符串元表、各库 open 建库表）同样有"表只活在 C++ 局部里"
+  // 的窗口，那些锚也要能被证明承重。放在 open 之后就只扫得到 lua.load 那两条。
+  collector.set_load_stress(load_gc_stress);
   state::VM vm{collector};
   ast::Arena arena;
   load::open(vm);
@@ -177,16 +184,43 @@ int main(int argc, char** argv) {
     std::printf("COMPILE\t%s\n", chunk.error().body.c_str());
     return 0;
   }
-  auto main_cl = load::load_main(vm, p.take_proto());
-  const int func = vm.top();
-  Value cv;
-  state::set_closure(&cv, main_cl);
-  vm.push(cv);
-  auto r = vm.try_call(func, 0, kMultRet);
+  // 加载是**受保护**的一段（参考：luaD_protectedparser，luaL_loadfilex 在里面
+  // 跑，OOM 从 lua_load 的返回值出来而不是掀掉宿主）。本侧 load_main 里的分配
+  // 失败会走 raise_oom → Raise，所以这里就是那条保护边界。
+  // 缺口 ④ 的 `--max-mem` 压的就是这条路：帽紧到加载期撑不住，必须干净地报
+  // "not enough memory"，不能 terminate（此前是 terminate——asan 报的却是另一
+  // 件事：加载期半成品被紧急回收 sweep 掉，见缺口 ②）。
   auto emit_gaps = [&] {
     if (!triage) return;
     for (const auto& g : g_gaps) std::printf("GAP\t%s\n", g.c_str());
   };
+  // 缺过内存就在 **stderr** 上留一个标记（stdout 是被对拍的输出，不能污染）。
+  // 判据为什么不能只看 stdout：`--max-mem` 下的 OOM 可能被 pcall / resume 吞掉，
+  // 错误串压根到不了输出，程序照常跑完并给出一个"和没帽时不一样"的结果——
+  // 这不是 bug（参考同形：luaB_coresume 把 LUA_ERRMEM 变成 (false, msg)）。
+  // 见 tools/reftable/memcap.py 的 OOM 跳过条件。
+  auto emit_oom = [&] {
+    if (collector.oom_count() == 0) return;
+    std::fprintf(stderr, "OOM\t%zu\n", collector.oom_count());
+  };
+  int func = 0;
+  try {
+    func = load::load_main(vm, p.take_proto());
+  } catch (const Raise& e) {
+    std::fputs("ERR\t", stdout);
+    const Value& v = vm.s(static_cast<int>(e.err_value.raw()));
+    if (is_string(&v)) {
+      std::string_view s = vm.string_view_of(v);
+      std::fwrite(s.data(), 1, s.size(), stdout);
+    } else {
+      std::fputs("<non-string err>", stdout);
+    }
+    std::fputc('\n', stdout);
+    emit_gaps();
+    emit_oom();
+    return 0;
+  }
+  auto r = vm.try_call(func, 0, kMultRet);
   if (!r) {
     const Value& e = vm.s(static_cast<int>(r.error().value.raw()));
     std::fputs("ERR\t", stdout);
@@ -198,6 +232,7 @@ int main(int argc, char** argv) {
     }
     std::fputc('\n', stdout);
     emit_gaps();
+    emit_oom();
     return 0;
   }
   for (int i = func; i < vm.top(); i++) {
@@ -206,5 +241,6 @@ int main(int argc, char** argv) {
     std::fputc('\n', stdout);
   }
   emit_gaps();
+  emit_oom();
   return 0;
 }

@@ -710,6 +710,25 @@ inline void mark_roots_vm(gc::Collector& c) {
   for (obj::TString* s : vm->tmname) c.mark(s);
 }
 
+/// 紧急回收期间的抬根（`Collector::set_emergency_guard`，缺口 ②/④）。
+/// 判据同 ldo.c:455 与 execute 循环头的压力块：**推进 GC 之前把 top 抬到本帧
+/// 帧顶**，否则"刚 new 出来还躺在 top 之上槽里"的对象会被当成垃圾收掉。
+/// 只在当前帧是 **Lua 帧**时抬：C 帧的 `CallInfo::top` 没人赋值，抬它等于把
+/// top 归零，反而制造悬垂（C 函数那一格归锚点管）。
+inline int enter_emergency(gc::Collector&) {
+  VM* vm = current_vm;
+  if (vm == nullptr || vm->cur == nullptr) return -1;
+  const auto& c = vm->cur->thread.cis;
+  if (c.empty() || c.back().is_c || c.back().top <= 0) return -1;
+  const int saved = vm->top();
+  if (saved >= c.back().top) return -1;  // 已经盖住了，不用抬
+  vm->top() = c.back().top;
+  return saved;
+}
+inline void leave_emergency(gc::Collector&, int saved) {
+  if (current_vm != nullptr) current_vm->top() = saved;
+}
+
 /// 装配（lua.vm::setup 调）：把上面这组接进 Collector。
 inline void install_gc_hooks(gc::Collector& c) {
   c.set_ext(gc::Collector::Ext{
@@ -722,6 +741,7 @@ inline void install_gc_hooks(gc::Collector& c) {
       .destroy = &ext_destroy,
   });
   c.set_roots_fn(&mark_roots_vm);
+  c.set_emergency_guard(&enter_emergency, &leave_emergency);
 }
 
 }  // namespace lua::state
