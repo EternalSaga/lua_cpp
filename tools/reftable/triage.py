@@ -8,12 +8,15 @@
    yield 在 __close 里、recoverable error 后 resume、__gc 重入……）。
 
 用法：triage.py [--only a,b] [--no-ref] [--json]
+子进程一律套 RLIMIT_AS/RLIMIT_CPU（TRIAGE_MEM_MB 调，默认 2048MB）——官方
+套件里有故意吃内存的文件，光靠超时拦不住，见下方 MEM_MB 注释。
 """
 import argparse
 import collections
 import json
 import os
 import re
+import resource
 import subprocess
 import sys
 
@@ -24,6 +27,14 @@ REFDIR = open(os.path.join(ROOT, "tools", ".refdir")).read().strip()
 REFLUA = os.path.join(REFDIR, "src", "lua")
 BUILD = os.environ.get("LUACPP_BUILD", os.path.join(ROOT, "build"))
 VMDRIVER = os.path.join(BUILD, "vmdriver")
+
+# 子进程地址空间上限（MB）。**超时拦不住"超时窗口内吃几十 GB"**：heavy.lua
+# 实测能把整机跑到 OOM，90 秒超时对它毫无意义，必须限 RLIMIT_AS。
+MEM_MB = int(os.environ.get("TRIAGE_MEM_MB", "2048"))
+
+# 官方套件里明知是内存/压力测试的文件：受限后必然报分配失败，单独标注，
+# 免得被误读成"参考实现跑不过"或本侧缺陷。
+PRESSURE = {"memerr", "heavy", "verybig", "big"}
 
 # 参考侧跑单文件时的最小前缀：官方文件靠 all.lua 注入的几个 harness 全局。
 # 注意不能写 ARG = arg——前缀块自己带 global 声明就是严格块，arg 未声明。
@@ -79,14 +90,32 @@ def std_names():
     return top, fields
 
 
+def _limits(cpu_s):
+    """preexec_fn：给子进程套地址空间 + CPU 上限（本工具单线程，preexec_fn 安全）。"""
+    def apply():
+        cap = MEM_MB * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu_s, cpu_s + 2))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (64 << 20, 64 << 20))
+    return apply
+
+
 def run(cmd, timeout):
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           preexec_fn=_limits(timeout + 5))
         return p.returncode, (p.stdout + p.stderr)
     except subprocess.TimeoutExpired:
         return -1, "TIMEOUT"
     except FileNotFoundError as e:
         return -2, str(e)
+
+
+def capped(out):
+    """输出里是分配失败 → 撞的是本工具的地址空间上限，不是实现的缺陷。"""
+    return ("not enough memory" in out
+            or "memory allocation failure" in out
+            or "memory out" in out)
 
 
 def triage_mine(path, have):
@@ -96,6 +125,8 @@ def triage_mine(path, have):
     rc, out = run([VMDRIVER, "--triage", path], timeout=60)
     if rc == -1:
         return "TIMEOUT", None, []
+    if rc != 0 and capped(out):
+        return "MEM", None, []  # 撞上限，非本侧缺陷
     gaps, err = [], None
     for ln in out.splitlines():
         if ln.startswith("GAP\t"):
@@ -158,7 +189,16 @@ def main():
         ref, ref_msg = None, ""
         if not a.no_ref:
             rc, out = run([REFLUA, "-e", PRELUDE, path], timeout=90)
-            ref = "PASS" if rc == 0 else ("T/O" if rc == -1 else "FAIL")
+            if rc == 0:
+                ref = "PASS"
+            elif rc == -1:
+                ref = "T/O"
+            elif capped(out):
+                ref = "MEM"  # 撞本工具的地址空间上限，非参考实现的缺陷
+            elif rc < 0:
+                ref = f"SIG{-rc}"  # 被信号杀（RLIMIT_CPU 到点即 SIGKILL）
+            else:
+                ref = "FAIL"
             if ref != "PASS":
                 tail = [ln for ln in out.splitlines() if ln.strip()]
                 ref_msg = tail[-1] if tail else ""
@@ -175,7 +215,9 @@ def main():
         print()
         return
 
-    print(f"本侧已注册全局 {len(have)} 个：{' '.join(sorted(have))}\n")
+    print(f"本侧已注册全局 {len(have)} 个：{' '.join(sorted(have))}")
+    print(f"子进程上限：地址空间 {MEM_MB}MB（TRIAGE_MEM_MB 可调）、"
+          f"CPU 超时+5s、文件 64MB\n")
 
     # ---- 逐文件表（按"离能跑多近"排：符号覆盖率降序、缺失数升序） ----
     print("== 逐文件（按离能跑多近排序）==")
@@ -189,6 +231,10 @@ def main():
         npass = sum(1 for r in rows if r["ref"] == "PASS")
         print(f"\n参考侧单文件独立可跑：{npass}/{len(rows)}"
               f"（其余靠 all.lua 注入 harness 全局，非缺陷）")
+        limited = [r["file"] for r in rows if r["ref"] in ("MEM",) or
+                   str(r["ref"]).startswith("SIG")]
+        if limited:
+            print(f"  撞资源上限（MEM/SIG，**不计入缺陷**）：{' '.join(limited)}")
 
     # ---- M6 施工顺序 ----
     print("\n== 缺口排名（需要它的文件数 → M6 先做什么）==")
