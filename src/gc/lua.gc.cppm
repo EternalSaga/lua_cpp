@@ -267,7 +267,6 @@ class Collector {
         new_object(tt::VTABLE, sizeof(obj::Table)));  // 此后无失败点
     t->metatable = nullptr;
     t->gclist = nullptr;
-    t->mode = 0;
     for (std::uint32_t i = 0; i < asize; i++) set_nil(&a[i]);
     t->array = a;
     t->asize = asize;
@@ -286,19 +285,39 @@ class Collector {
     // 漏时 1——hint=0 让搜索从键 0 起步，一步就撞上洞）。M1 起就存在，orderdiff
     // 的带洞表用例没覆盖"洞在上半区"这种形状所以一直没响。
     t->lenhint = asize / 2u;
+    // 注意：**不**初始化弱表模式——本侧没有这个字段（理由见 obj::Table 的注释）
     // 注意：分配路径**不**触发 GC 步进——C 的 luaC_newobj 同样不触发。
     // luaC_condGC 只在对象已锚定（入栈/入表）的安全点调用（M5 VM 负责）。
     return t;
   }
 
-  // 弱表模式（'k'/'v'/'kv'）；'__mode' 元表解析随 ltm 落地
-  enum Mode : std::uint8_t {
-    STRONG = 0,
-    WEAK_VALUE = 1,
-    WEAK_KEY = 2,
-    WEAK_ALL = 3
-  };
-  void set_mode(obj::Table* t, Mode m) { t->mode = static_cast<std::uint8_t>(m); }
+  /// 弱表模式：**getmode（lgc.c:595）的逐字照抄**，每次现场读元表的 `__mode`。
+  ///
+  /// 三条容易抄丢的东西，都在参考那 11 行里：
+  ///   1. **元表没有 `__mode`、或它不是串 ⇒ 强表**（`!ttisstring(mode)` 那一支；
+  ///      `__mode = 3` 不报错也不变弱）；
+  ///   2. 位序是 `(weakkey != NULL) << 1 | (weakvalue != NULL)` ⇒ **bit0 弱值、
+  ///      bit1 弱键**，写反了 `'k'` 会变成 `'v'`（变异 weak-mode-bits-swapped）；
+  ///   3. 判据用 `strchr` ⇒ **遇到 NUL 就停**：`__mode = "k\0v"` 只弱键。
+  /// 为什么**不**缓存成字段：参考每轮重读，所以
+  ///   local mt = {__mode = "kv"}; local t = setmetatable({}, mt)
+  ///   mt.__mode = "strong"
+  /// 在参考里下一轮 GC 就不弱了——这是可观察面（vm_tests V127c 钉住）。
+  /// 第八批建它之前差点存成字段，是 lgc.c 那行 `gfasttm` 救的。
+  int mode_of(obj::Table* t) {
+    if (t->metatable == nullptr || mode_name_ == nullptr) return 0;
+    Value k;
+    set_gc(&k, reinterpret_cast<GCObject*>(mode_name_));
+    const Value* v = t_get(t->metatable, k);
+    if (v == nullptr || !is_string(v)) return 0;
+    int m = 0;
+    for (const char c : obj::gco2ts(gc_value(v))->view()) {
+      if (c == '\0') break;  // strchr 的语义
+      if (c == 'v') m |= 1;
+      else if (c == 'k') m |= 2;
+    }
+    return m;
+  }
 
   // 测试用：把 key→value 放进哈希槽 i（真实插入是 ltable/M2；GC 只线性遍历）
   void test_put(obj::Table* t, std::uint32_t i, const Value& k,
@@ -483,7 +502,7 @@ class Collector {
       const auto k = key.payload.i;
       if (k >= 0 && static_cast<std::uint64_t>(k) < t->asize) {
         const Value& s = t->array[k];
-        return is_nil(&s) ? nullptr : &s;
+        return is_empty(&s) ? nullptr : &s;  // tagisempty，见上方注释
       }
     }
     const Value* v = getgeneric(t, key, false);
@@ -493,7 +512,7 @@ class Collector {
   bool t_next(obj::Table* t, const Value& key0, Value& nk, Value& nv) {
     std::uint32_t i = findindex(t, key0);
     for (; i < t->asize; i++)
-      if (!is_nil(&t->array[i])) {
+      if (!is_empty(&t->array[i])) {  // tagisempty（ltable.c:361）
         set_int(&nk, static_cast<std::int64_t>(i));  // Dialect: pos-site
         nv = t->array[i];                            // （luaH_next +1 移除）
         return true;
@@ -514,7 +533,7 @@ class Collector {
     if (asize > 0) {
       const std::uint32_t maxvicinity = 4;
       std::uint32_t limit = t->lenhint != 0 ? t->lenhint : 1u;
-      auto arr_empty = [&](std::uint32_t n) { return is_nil(&t->array[n - 1]); };
+      auto arr_empty = [&](std::uint32_t n) { return is_empty(&t->array[n - 1]); };
       if (arr_empty(limit)) {  // t[limit] 空：border 在前
         for (std::uint32_t i = 0; i < maxvicinity && limit > 1; i++) {
           limit--;
@@ -945,9 +964,15 @@ class Collector {
       inv_parent_ = o;
       if (o->tt == tt::VTABLE) {
         obj::Table* t = obj::gco2t(o);
-        if (t->mode != 0) continue;  // 弱表豁免
+        if (mode_of(t) != 0) continue;  // 弱表豁免（判据与 traverse_table 同源）
         mark_object(t->metatable ? obj2gco(t->metatable) : nullptr);
         visit_table_entries(t);
+      } else if (o->tt == tt::VSHRSTR || o->tt == tt::VLNGSTR) {
+        // **串无引用**（really_mark:1622 同一判据），不交给 ext_ 钩子。
+        // 第八批给弱表加元表之后，gc_tests 里第一次出现"check_invariant 撞上串"，
+        // 而独立使用的 Collector 没装钩子 ⇒ 空指针调用直接 SEGV。
+        // 教训：**自检的对象类型知识必须与 really_mark 同源**，否则它比标记多知道
+        // 或少知道一些类型，前者炸在测试里、后者炸成静默漏检。
       } else {
         ext_.traverse(*this, o);
       }
@@ -1318,7 +1343,7 @@ class Collector {
   /// ceillog2(k+1) 切片
   void numusearray(obj::Table* t, Counters& ct) {
     for (std::uint32_t k = 0; k < t->asize; k++)
-      if (!is_nil(&t->array[k])) {
+      if (!is_empty(&t->array[k])) {  // tagisempty（ltable.c numusearray）
         ct.nums[ceillog2(k + 1)]++;
         ct.na++;
         ct.total++;
@@ -1390,7 +1415,7 @@ class Collector {
   void reinsert_old_slice(obj::Table* t, std::uint32_t oldasize,
                           std::uint32_t newasize) {  // reinsertOldSlice:675
     for (std::uint32_t i = newasize; i < oldasize; i++)
-      if (!is_nil(&t->array[i])) {
+      if (!is_empty(&t->array[i])) {  // tagisempty
         Value key;
         set_int(&key, static_cast<std::int64_t>(i));  // Dialect: pos-site
                                                       // （+1 移除）
@@ -1463,7 +1488,7 @@ class Collector {
   std::uint32_t binsearch(obj::Table* t, std::uint32_t i, std::uint32_t j) {
     while (j - i > 1u) {
       const std::uint32_t m = (i + j) / 2;
-      if (is_nil(&t->array[m - 1]))  // count m ↔ 键 m-1（Dialect 换算点）
+      if (is_empty(&t->array[m - 1]))  // count m ↔ 键 m-1（Dialect 换算点）
         j = m;
       else
         i = m;
@@ -1529,6 +1554,15 @@ class Collector {
   /// 参考 luaS_init 预 intern `G->memerrmsg` 的对应物：在**内存还够**的时候
   /// （VM 装配期）把 OOM 消息做成常驻的 interned 串，抛 OOM 时直接推它，
   /// 全程零分配。它同时是自己的根——短串没根就会被回收。
+  /// `__mode` 的名字要**装配期**备好：`mode_of` 在**标记期**被调用，而标记期
+  /// 不许分配（一分配就可能触发回收，回收又在标记期）。与 init_memerrmsg 同一个
+  /// 道理、同一批调用点（vm.cppm 的装配尾部）。
+  void init_mode_name() {
+    if (mode_name_ != nullptr) return;
+    mode_name_ = new_string("__mode");
+    add_root(reinterpret_cast<GCObject*>(mode_name_));  // 常驻根
+  }
+
   void init_memerrmsg() {
     obj::TString* ts = new_string("not enough memory");
     GCObject* o = reinterpret_cast<GCObject*>(ts);
@@ -1536,6 +1570,7 @@ class Collector {
     set_gc(&memerrmsg_, o);
     has_memerrmsg_ = true;
   }
+  obj::TString* mode_name_ = nullptr;  // 预 intern 的 "__mode"（见 init_mode_name）
   bool has_memerrmsg() const { return has_memerrmsg_; }
   const Value& memerrmsg() const { return memerrmsg_; }
 
@@ -1682,7 +1717,7 @@ class Collector {
   }
   int traverse_table(obj::Table* t) {  // traversetable 分发器
     mark_object(t->metatable ? obj2gco(t->metatable) : nullptr);
-    switch (t->mode) {
+    switch (mode_of(t)) {  // **现场读**，与参考同判据（见 mode_of 的注释）
       case 0:  // 强表
         traverse_strong_table(t);
         break;

@@ -2935,6 +2935,116 @@ int main() {
               is_n(run(f, "return rawget(table, 'set')"), 0));
   }
 
+  // ============================================================
+  // V127: 弱表（`__mode`）。第十四张网 weakdiff 是判据网（预言机是参考），
+  // 这里钉的是"以后谁改动 GC 也别把它悄悄关掉"的那几格。
+  // **这批的来由本身就值得记**：弱表的机器件从 M1 就写完了，gc_tests 的
+  // T11-T17 也一直全绿——因为它们直接 set_mode 喂字段，而**没有任何代码写过
+  // 那个字段**。Lua 侧的弱表从来没生效过（closure.lua 因此死循环）。
+  // ============================================================
+  {
+    // V127a 弱值：无强引用则条目消失，有强引用则保留
+    CHECK("V127a 弱值表：值死则清、值活则留",
+          truthy(run(f, R"lua(
+            local t = setmetatable({}, {__mode = "v"})
+            t[{}] = {}
+            collectgarbage("collect")
+            local n = 0
+            for _ in pairs(t) do n = n + 1 end
+            return n == 0
+          )lua"), 0, true) &&
+              truthy(run(f, R"lua(
+            local t = setmetatable({}, {__mode = "v"})
+            local keep = {}
+            t[{}] = keep
+            collectgarbage("collect")
+            local n = 0
+            for _ in pairs(t) do n = n + 1 end
+            return n == 1
+          )lua"), 0, true));
+    // V127b 弱键（ephemeron）：键死则键值俱往；键被别处强引用则条目留着
+    CHECK("V127b 弱键表：键死俱往，键活条目在",
+          truthy(run(f, R"lua(
+            local t = setmetatable({}, {__mode = "k"})
+            t[{}] = {}
+            collectgarbage("collect")
+            local n = 0
+            for _ in pairs(t) do n = n + 1 end
+            return n == 0
+          )lua"), 0, true) &&
+              truthy(run(f, R"lua(
+            local t = setmetatable({}, {__mode = "k"})
+            local k = {}
+            t[k] = {}
+            collectgarbage("collect")
+            local n = 0
+            for _ in pairs(t) do n = n + 1 end
+            return n == 1
+          )lua"), 0, true));
+    // V127c **动态改 `__mode`**：参考每轮 GC 现场重读元表（lgc.c:608 的
+    // gfasttm），所以"中途改模式"是可观察面。把模式缓存进字段的第一版
+    // 就是死在这一格上。
+    CHECK("V127c 中途改 __mode 下一轮就生效（不许缓存）",
+          truthy(run(f, R"lua(
+            local mt = {__mode = "kv"}
+            local t = setmetatable({}, mt)
+            t[{}] = {}
+            collectgarbage("collect")
+            local n1 = 0
+            for _ in pairs(t) do n1 = n1 + 1 end
+            mt.__mode = "strong"      -- 从这一轮起不再弱
+            t[{}] = {}
+            collectgarbage("collect")
+            local n2 = 0
+            for _ in pairs(t) do n2 = n2 + 1 end
+            return n1 == 0 and n2 == 1
+          )lua"), 0, true) &&
+              // 非串的 __mode 一律当"没有"（getmode 的 !ttisstring 那一支）
+              truthy(run(f, R"lua(
+            local t = setmetatable({}, {__mode = 3})
+            local keep = {}
+            t[{}] = keep
+            collectgarbage("collect")
+            local n = 0
+            for _ in pairs(t) do n = n + 1 end
+            return n == 1
+          )lua"), 0, true));
+    // V127d **数组部分也要清**：weakdiff 抓到第七处同类判据错误——数组槽的
+    // "缺席"必须用 tagisempty（nil 或 empty），弱表清除写的正是 VEMPTY。
+    // 六处在 gc.cppm、第七处在 VM 的 GETTABLE 快路径（漏掉它就"收掉了还读得到"）。
+    CHECK("V127d 数组部分的弱值条目被清除（VEMPTY 算缺席）",
+          truthy(run(f, R"lua(
+            local t = setmetatable({}, {__mode = "v"})
+            for i = 0, 7 do t[i] = {} end
+            collectgarbage("collect")
+            local n = 0
+            for i = 0, 7 do if t[i] ~= nil then n = n + 1 end end
+            return n == 0 and #t == 0
+          )lua"), 0, true) &&
+              truthy(run(f, R"lua(
+            local t = setmetatable({}, {__mode = "kv"})
+            local keep = {}
+            for i = 0, 5 do t[i] = (i == 2) and keep or {} end
+            collectgarbage("collect")
+            local n = 0
+            for i = 0, 5 do if t[i] ~= nil then n = n + 1 end end
+            return n == 1 and t[2] == keep
+          )lua"), 0, true));
+    // V127e 摘元表 ⇒ 变回强表（同 V127c 的判据来源：现场重读）
+    CHECK("V127e setmetatable(t, nil) 之后条目不再被清",
+          truthy(run(f, R"lua(
+            local t = setmetatable({}, {__mode = "kv"})
+            local k1, v1 = {}, {}
+            t[k1] = v1
+            setmetatable(t, nil)
+            t[{}] = {}
+            collectgarbage("collect")
+            local n = 0
+            for _ in pairs(t) do n = n + 1 end
+            return n == 2
+          )lua"), 0, true));
+  }
+
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);
   return g_passed == g_total ? 0 : 1;
 }

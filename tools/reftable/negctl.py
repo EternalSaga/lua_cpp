@@ -128,6 +128,13 @@ def probes(tmp):
         # 门槛**跑，不进 negctl——目前没有哪条机制是"只有 mathdiff 压力档才抓得到"
         # 的，挂上去就是空挂（第六批实测：load-k-barrier 它就漏了）。
         ("math-plain", None, "fail"),
+        # ---- M6 波 1.5：弱表（第十四张网 weakdiff）----
+        # 三档都要：弱表的语义**依赖 GC 发生的时机**，所以压力档不是"更严"而是
+        # "另一种时机"（语料已按 weakgen docstring 第 5 条对它免疫）；分代是另一套
+        # 生死判据（age + 屏障 + sweepgen）。
+        ("weak-plain", None, "fail"),
+        ("weak-stress", None, "fail"),
+        ("weak-gen", None, "fail"),
         # ---- M6 第八批：table 库（第十三张网 tablediff）----
         # 语料档：预言机是参考。本批变异绝大多数是「差一格下标」级别的语义，
         # 只有逐字节对拍才盯得住（单测只钉得住我点名写进断言的那几格）。
@@ -361,6 +368,74 @@ MUTATIONS = [
               "下标）。改成「不小于就换」 ⇒ max(3, 3.0) 从整数 3 变成浮点 3.0",
         probes=["math-plain"],
     ),
+    # ============ M6 波 1.5：弱表（__mode）与"缺席"判据 ============
+    # 这一族的来头就是本批的立项理由：机器件从 M1 就在、gc_tests 全绿，
+    # 而 Lua 侧从来没生效过（**机器件被测过 ≠ 接线存在**）。
+    dict(
+        name="weak-mode-always-strong",
+        file="src/gc/lua.gc.cppm",
+        old="    if (t->metatable == nullptr || mode_name_ == nullptr) return 0;",
+        new="    if (true) return 0;  // NEGCTL: 弱表判据整个短路",
+        claim="弱表判据的接线本身。M1b 的 T11-T17 是直接 set_mode 喂字段测的，"
+              "于是'谁写字段'没人管——本条就是把那条洞照出来的形状",
+        probes=["weak-plain", "weak-stress", "vm_tests"],
+    ),
+    dict(
+        name="weak-mode-bits-swapped",
+        file="src/gc/lua.gc.cppm",
+        old="      if (c == 'v') m |= 1;\n      else if (c == 'k') m |= 2;",
+        new="      if (c == 'v') m |= 2;\n      else if (c == 'k') m |= 1;  // NEGCTL",
+        claim="getmode 的位序是 (weakkey<<1)|weakvalue ⇒ **bit0 弱值、bit1 弱键**"
+              "（lgc.c:595）。写反了 'k' 会变成 'v'，而 ephemeron 的清理路径"
+              "完全不同（clear_by_keys vs clear_by_values），不是等价的",
+        probes=["weak-plain", "vm_tests"],
+    ),
+    dict(
+        name="weak-mode-nonstring-weak",
+        file="src/gc/lua.gc.cppm",
+        old="    if (v == nullptr || !is_string(v)) return 0;",
+        new="    if (v == nullptr) return 0;\n    if (!is_string(v)) return 3;  // NEGCTL",
+        claim="__mode 不是串时参考**当没有**（getmode 的 !ttisstring 那一支），"
+              "不是报错也不是变弱。实测 __mode=3 的表条目照常留着",
+        probes=["weak-plain", "vm_tests"],
+    ),
+    dict(
+        name="weak-array-slot-is-nil",
+        file="src/gc/lua.gc.cppm",
+        old="        return is_empty(&s) ? nullptr : &s;",
+        new="        return is_nil(&s) ? nullptr : &s;  // NEGCTL: 只认 nil",
+        claim="数组槽的'缺席'必须是 tagisempty（nil 或 empty）。弱表清除往数组槽写"
+              " VEMPTY（lgc.c:818），这里判错就'条目收掉了还读得到'。"
+              "**第八批之前数组部分永远不会出现 VEMPTY，所以六处同错的判据一直没被"
+              "观察到**——weakdiff 的 intkeys 那格抓的",
+        probes=["weak-plain", "vm_tests"],
+    ),
+    dict(
+        name="weak-vm-gettable-is-nil",
+        file="src/vm/lua.vm.cppm",
+        old="            if (!is_empty(&s)) { vm.s(ra) = s; return; }",
+        new="            if (!is_nil(&s)) { vm.s(ra) = s; return; }  // NEGCTL",
+        claim="同上一条的**第七处**：VM 的 GETTABLE 快路径自己抄了一遍数组槽判据。"
+              "只改 gc.cppm 六处不够——这就是'同一条判据抄两份'的代价"
+              "（第八批把 geti/seti 收口成 vm:: 的两个函数是同一件事）",
+        probes=["weak-plain", "vm_tests"],
+    ),
+    dict(
+        name="weak-checkinvariant-no-string",
+        file="src/gc/lua.gc.cppm",
+        old="      } else if (o->tt == tt::VSHRSTR || o->tt == tt::VLNGSTR) {",
+        new="      } else if (false) {  // NEGCTL: 串也交给 ext_ 钩子",
+        claim="不变式自检的对象类型知识必须与 really_mark 同源：串是叶对象"
+              "（really_mark:1622 直接转黑），交给 ext_ 钩子的话独立使用的"
+              "Collector 没装钩子 ⇒ 空指针调用直接 SEGV（本批实测，gc_tests T17 "
+              "第一次让自检撞上串就炸了）",
+        probes=["gc_tests", "weak-plain"],
+        miss_why={"weak-plain": "vmdriver 一路都装了 ext 钩子，空指针调用只在**独立"
+                                "使用的 Collector**（gc_tests）上才成立——正是这条"
+                                "变异想要的形状，网不响是对的"},
+    ),
+    # 注：**没有**给"不许缓存 mode"做变异。要摘掉缓存只能把字段加回去再短路，
+    # 那不是"摘机制"而是"换实现"；判据由 V127c 与 weakdiff 的 reread 三格钉住。
     # ============ M6 第八批：table 库（ADR-0012 站点表逐行）============
     # 这一族绝大多数是「差一格下标」，网（table-plain）是唯一能逐字节盯住它的
     # 探针；vm_tests 只钉我点名写进断言的那几格。两条都挂，是为了让「只有单测
@@ -1185,6 +1260,12 @@ def main():
                             net, seeds, per = "mathdiff.py", "1-2", "300"
                         elif name == "name-plain":
                             net, seeds, per = "namediff.py", "1-2", "200"
+                        elif name in ("weak-plain", "weak-stress", "weak-gen"):
+                            net, seeds, per = "weakdiff.py", "1-1", "0"
+                            if name == "weak-stress":
+                                env["VMFLAGS"] = "--gc-stress --inv-check=8"
+                            elif name == "weak-gen":
+                                env["VMFLAGS"] = "--gc-gen"
                         elif name in ("table-plain", "table-stress"):
                             net, seeds, per = "tablediff.py", "1-2", "200"
                             if name == "table-stress":

@@ -54,6 +54,23 @@ static Value gcv(GCObject* o) {
 }
 
 // 注意：TestAlloc 必须比 Collector 先声明（后析构）——~Collector 还要用它记账
+/// 弱性**必须经由元表的 `__mode` 得到**。M1b 那批测试是直接 `set_mode` 喂字段，
+/// 于是"谁去写字段"这件事从来没被测过——第八批实测：Lua 侧弱表两百万次迭代
+/// 都不清（`closure.lua` 因此死循环），而 T11-T17 一直全绿。这正是 AGENTS §1.3
+/// 说的"造出假信心的检查"：**机器件被测过 ≠ 接线存在**。
+/// 现在 mode 字段整个删掉了（5.5 的 Table 里就没有这一项，`traversetable`
+/// 每轮现场 `getmode`），弱性只能从元表来，测试也就必须造元表。
+static void make_weak(Collector& c, obj::Table* t, std::string_view mode) {
+  c.init_mode_name();  // 标记期不许分配 ⇒ "__mode" 的名字要提前备好
+  auto* mt = c.new_table(0, 1);
+  c.add_root(mt);
+  Value k, v;
+  set_gc(&k, reinterpret_cast<GCObject*>(c.new_string("__mode")));
+  set_gc(&v, reinterpret_cast<GCObject*>(c.new_string(mode)));
+  c.t_set(mt, k, v);
+  c.set_metatable(t, mt);
+}
+
 struct Fixture {
   RootTable rt;
   TestAlloc alloc;
@@ -260,7 +277,7 @@ int main() {
   {
     Fixture f;
     auto* t = f.c.new_table(0, 4);
-    f.c.set_mode(t, Collector::WEAK_VALUE);
+    make_weak(f.c, t, "v");
     f.c.add_root(t);
     auto* g1 = f.c.new_table(1);  // 只被弱表引用
     Value k1;
@@ -282,7 +299,7 @@ int main() {
   {
     Fixture f;
     auto* t = f.c.new_table(0, 4);
-    f.c.set_mode(t, Collector::WEAK_KEY);
+    make_weak(f.c, t, "k");
     f.c.add_root(t);
     auto* k = f.c.new_table(1);  // 弱键，无根
     auto* v = f.c.new_table(1);  // 值只被这个条目引用
@@ -298,7 +315,7 @@ int main() {
   {
     Fixture f;
     auto* t = f.c.new_table(0, 4);
-    f.c.set_mode(t, Collector::WEAK_KEY);
+    make_weak(f.c, t, "k");
     f.c.add_root(t);
     auto* k = f.c.new_table(1);
     f.c.add_root(k);  // 键有根
@@ -317,8 +334,8 @@ int main() {
     Fixture f;
     auto* t1 = f.c.new_table(0, 4);
     auto* t2 = f.c.new_table(0, 4);
-    f.c.set_mode(t1, Collector::WEAK_KEY);
-    f.c.set_mode(t2, Collector::WEAK_KEY);
+    make_weak(f.c, t1, "k");
+    make_weak(f.c, t2, "k");
     // 根顺序决定 grayagain 出链序（LIFO）：t2 先被遍历 → 键 Y 尚白 →
     // hasww → 入 ephemeron 链 → 只有 converge 定点循环能救活 Z
     f.c.add_root(t2);
@@ -343,7 +360,7 @@ int main() {
   {
     Fixture f;
     auto* t = f.c.new_table(0, 4);
-    f.c.set_mode(t, Collector::WEAK_ALL);
+    make_weak(f.c, t, "kv");
     f.c.add_root(t);
     auto* k = f.c.new_table(1);
     f.c.add_root(k);  // 键有根
@@ -358,7 +375,7 @@ int main() {
   {
     Fixture f;
     auto* t = f.c.new_table(0, 4);
-    f.c.set_mode(t, Collector::WEAK_VALUE);
+    make_weak(f.c, t, "v");
     f.c.add_root(t);
     auto* s = f.c.new_string("interned-like");  // 无根
     Value k;
@@ -374,7 +391,7 @@ int main() {
     Fixture f;
     auto* strong = f.c.new_table(2);
     auto* weak = f.c.new_table(0, 4);
-    f.c.set_mode(weak, Collector::WEAK_KEY);
+    make_weak(f.c, weak, "k");
     f.c.add_root(strong);
     f.c.add_root(weak);
     auto* payload = f.c.new_table(1);
@@ -387,8 +404,12 @@ int main() {
       f.c.single_step();
       f.c.check_invariant();
     } while (f.c.state() != gc::State::Pause && ++steps < 10000);
+    // 对象数从 3 涨到 6：make_weak 造了元表 + "__mode" + "k" 三个对象
+    // （"__mode" 是 init_mode_name 预 intern 的那一枚，与元表里的是同一个对象）。
+    // 这条断言现在**顺带钉住了"弱性来自元表"这件事**——退回手工 set_mode 的话
+    // 它会变回 3 而失败。
     CHECK("T17 弱表周期不变式无违例，强引用保活",
-          f.c.in_allgc(payload) && f.c.object_count() == 3);
+          f.c.in_allgc(payload) && f.c.object_count() == 6);
   }
 
   // ===== M1c：终结器队列（mock 回调）+ 复活 =====

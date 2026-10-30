@@ -83,9 +83,10 @@ struct Table : GCObject {
   std::uint32_t nsize = 0;
   Node* lastfree = nullptr;    // getfreepos 游标（参考存 Limbox；nsize≥8 才启用）
   std::uint32_t lenhint = 0;   // #t 的 border 提示（lenhint，ltable.c:1297）
-  /// 弱表模式（getmode 返回值语义）：bit0 弱值，bit1 弱键。
-  /// M1b 直接置位；'__mode' 元表字符串解析随 ltm 落地。
-  std::uint8_t mode = 0;
+  // **没有 mode 字段，这是刻意的**：5.5.1 的 Table 里就没有这一项，
+  // `traversetable`（lgc.c:608）每轮现场 `getmode`（lgc.c:595）重读元表的
+  // `__mode`。存成字段就会把"中途改 __mode"这个可观察面做错，
+  // 判据见 Collector::mode_of 与 vm_tests 的 V127c。
 };
 
 // GCObject ↔ 具体类型（C 的 obj2gco/gco2t 族）

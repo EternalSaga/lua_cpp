@@ -906,7 +906,11 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
           auto* h = obj::gco2t(gc_value(&vm.s(rb)));
           if (kk >= 0 && static_cast<std::uint64_t>(kk) < h->asize) {
             const Value& s = h->array[kk];
-            if (!is_nil(&s)) { vm.s(ra) = s; return; }
+            // **tagisempty 而不是 is_nil**：弱值表清除数组条目写的是 VEMPTY
+            // （gc.cppm 的 clear_by_values 照抄 lgc.c:818），这里判错就会
+            // "条目收掉了还读得到"。第八批的 weakdiff 抓到的——同判据的六处在
+            // gc.cppm，这第七处在 VM 的 GETTABLE 快路径上。
+            if (!is_empty(&s)) { vm.s(ra) = s; return; }
           }
         }
       }
@@ -2294,6 +2298,7 @@ inline void setup(VM& vm) {
   });
   // OOM 消息必须在"还可能 OOM 之前"备好——参考 luaS_init 的 G->memerrmsg。
   vm.gc_.init_memerrmsg();
+  vm.gc_.init_mode_name();  // 弱表判据要在标记期读 "__mode"，同样必须提前备好
   // 锚点表同理，而且更严格：**建表本身就是一次可失败分配**，若把它推迟到
   // 第一次 anchor_obj，那次紧急回收恰好发生在"正要被锚的对象还没进表"的时刻
   // ——自己把自己收掉。装配期没有对象只活在 C++ 局部里，是唯一的建表时机。
