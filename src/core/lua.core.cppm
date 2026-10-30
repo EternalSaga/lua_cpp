@@ -167,6 +167,13 @@ inline void set_gc(Value* o, GCObject* x) {
   o->payload.gc = x;
   o->tt = tt::ctb(x->tt);
 }
+/// setuivalue（lobject.h）：轻 userdata **不带 collectable 位**（它是裸指针，
+/// 收集器不认识它）。`debug.upvalueid` 是本仓第一个造它的地方——之前没有任何
+/// 语言级 API 会产出轻 userdata，所以这条 setter 一直没建。
+inline void set_lightuserdata(Value* o, void* p) {
+  o->payload.p = p;
+  o->tt = tt::variant(tt::TLIGHTUSERDATA, 0);
+}
 inline GCObject* gc_value(const Value* o) { return o->payload.gc; }
 inline GCObject* gc_value_n(const Value* o) {  // gcvalueN：非回收物返回 null
   return o->is_collectable() ? o->payload.gc : nullptr;

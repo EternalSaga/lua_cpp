@@ -26,6 +26,7 @@ module;
 
 export module lua.lex;
 
+import lua.err;
 import lua.num;
 
 export namespace lua::lex {
@@ -68,35 +69,6 @@ inline std::string token_str(int token) {
   const char* s = kTokenNames[token - kFirstReserved];
   if (token < TK_EOS) return std::string("'") + s + "'";
   return s;
-}
-
-/// luaO_chunkid（lobject.c）：'='字面量 / '@'文件名 / [string "..."]，
-/// LUA_IDSIZE=60 截断规则逐字节照抄。
-inline std::string chunk_id(std::string_view source) {
-  constexpr std::size_t kIdSize = 60;
-  if (!source.empty() && source[0] == '=') {
-    const auto name = source.substr(1);  // srclen 含 '='
-    if (source.size() <= kIdSize) return std::string(name);
-    return std::string(name.substr(0, kIdSize - 1));
-  }
-  if (!source.empty() && source[0] == '@') {
-    const auto name = source.substr(1);
-    if (source.size() <= kIdSize) return std::string(name);
-    return "..." + std::string(name.substr(name.size() - (kIdSize - 4)));
-  }
-  std::string out = "[string \"";
-  constexpr std::size_t kFree = kIdSize - 13 - 1;  // PRE+RETS+POS+1
-  const std::size_t nl = source.find('\n');
-  if (source.size() < kFree && nl == std::string_view::npos)
-    out += source;
-  else {
-    std::size_t n = nl == std::string_view::npos ? source.size() : nl;
-    if (n > kFree) n = kFree;
-    out += source.substr(0, n);
-    out += "...";
-  }
-  out += "\"]";
-  return out;
 }
 
 /// 词法错误：line 为方言 0-based；message 已渲染完整前缀（对拍面）。

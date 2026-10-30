@@ -3561,6 +3561,282 @@ int main() {
                    "0.0001 1e-05 1e+21"));
   }
 
+  // ============================================================
+  // V131: debug 库的内省面（M6 波 2a，ldblib.c + ldebug.c）。差分网是
+  // dbgdiff（113 行），这里钉的是"以后谁把它改回合理实现"就会错的那几格。
+  // 期望值全部来自参考实测（tools/reftable/dbgprobe.lua 两侧对跑）。
+  // ============================================================
+  {
+    // V131a **`luaL_pushfail` 交回的是 nil，不是 false**（lauxlib.h 的宏就是
+    // lua_pushnil）。三处都靠它：getinfo 层级越界、getuservalue 非 userdata、
+    // upvalueid 无效索引。而 getupvalue/setupvalue 索引无效时是**零个返回值**
+    // （参考 `if (name == NULL) return 0;`）——`select('#', ...)` 是判据，
+    // 写个 nil 进槽是错的（那会让 # 从 0 变 1）。
+    CHECK("V131a pushfail=nil 与'零个返回值'是两件事",
+          is_n(run(f, "return debug.getinfo(99)"), 0) &&
+              is_i(run(f, "return select('#', debug.getinfo(99))"), 0, 1) &&
+              is_n(run(f, "return debug.getuservalue(1)"), 0) &&
+              is_n(run(f, "return debug.upvalueid(print, 0)"), 0) &&
+              is_i(run(f, "return select('#', debug.getupvalue(print, 0))"), 0, 0) &&
+              is_i(run(f, "return select('#', debug.setupvalue(print, 0, 1))"), 0, 0) &&
+              is_i(run(f, "return select('#', debug.getupvalue(function() end, 0))"), 0, 0) &&
+              // 注意 `tostring(debug.getupvalue(c, 0))` 是**错误**（tostring 收到
+              // 零个值 ⇒ "value expected"），所以这里只能数 select('#')
+              truthy(run(f, "local ok, e = pcall(function() return tostring(debug.getupvalue(print, 0)) end) "
+                            "return e:find('value expected', 1, true) ~= nil"), 0, true));
+    // V131b `debug.getmetatable`/`setmetatable` **不看 `__metatable`**：那是
+    // Lua 层 getmetatable 自己加的拦截（lbaselib），lua_getmetatable 直接读表头。
+    // 三条相反的断言要同时成立：getmetatable 被拦、debug.getmetatable 不被拦、
+    // debug.setmetatable 交回的是**第一个实参**（不是元表）。
+    CHECK("V131b debug 的元表读写绕过 __metatable，且交回第一个实参",
+          is_s(run(f, "local t=setmetatable({},{__metatable='LOCK'}) return getmetatable(t)"), 0,
+               "LOCK") &&
+              is_t(run(f, "local t=setmetatable({},{__metatable='LOCK'}) return debug.getmetatable(t)"), 0) &&
+              truthy(run(f, "local t={} return debug.setmetatable(t, {}) == t"), 0, true) &&
+              is_s(run(f, "local t=setmetatable({},{__index=function() return 7 end}) "
+                          "debug.setmetatable(t, nil) return tostring(t.x)"), 0, "nil") &&
+              has_err(run(f, "return debug.setmetatable({}, 5)"),
+                      "nil or table expected, got number") &&
+              // **缺席不是 nil**：参考判 lua_type(L,2)==LUA_TNONE ⇒ 报错，
+              // 显式传 nil 才是"摘掉元表"。把 arg_at 的缺席当 nil 就漏了这档。
+              is_s(run(f, "local ok, e = pcall(debug.setmetatable, {}) return e"), 0,
+                   "bad argument #2 to 'debug.setmetatable' (nil or table expected, got no value)") &&
+              is_s(run(f, "local ok, e = pcall(debug.getmetatable) return e"), 0,
+                   "bad argument #1 to 'debug.getmetatable' (value expected)"));
+    // V131c **类型元表**（G->mt[type]）：`debug.setmetatable(1, mt)` 改的是
+    // "所有数字"共享的那一张，不是那个数字对象。两条容易写错的边界：
+    // __tostring 影响 tostring，但**不影响拼接**（concat 对数字走默认出码）；
+    // 传 nil 摘掉之后一切复原。
+    CHECK("V131c 类型元表：数字装 __tostring 影响 tostring、不影响拼接",
+          is_s(run(f, "debug.setmetatable(1, {__tostring = function() return 'NUM' end}) "
+                      "local a = tostring(7) debug.setmetatable(1, nil) "
+                      "return a .. '/' .. tostring(8)"), 0, "NUM/8") &&
+              is_s(run(f, "debug.setmetatable(1, {__tostring = function() return 'NUM' end}) "
+                          "local a = '' .. 7 debug.setmetatable(1, nil) return a"), 0, "7"));
+    // V131d getinfo 的**方言哨兵**：主 chunk 的 linedefined 是 -1（参考 0），
+    // C 函数的 linedefined 也是 -1（参考也是 -1）——两个 -1 在本方言里合成一个，
+    // 靠 what 区分。`isvararg` 对 C 函数是 **true**（参考 auxgetinfo 对非 Lua
+    // 闭包恒置 1），`nups` 对**轻** C 函数是 0（它压根不是 closure）。
+    CHECK("V131d getinfo 的 main/C 两个 -1、isvararg、轻 C 的 nups",
+          is_s(run(f, "local m = debug.getinfo(1, 'S') return m.what .. '/' .. m.linedefined"
+                      " .. '/' .. m.lastlinedefined"), 0, "main/-1/-1") &&
+              is_s(run(f, "local c = debug.getinfo(print, 'Sul') return c.what .. '/' .."
+                      " c.linedefined .. '/' .. c.currentline"), 0, "C/-1/-1") &&
+              truthy(run(f, "return debug.getinfo(print, 'u').isvararg"), 0, true) &&
+              is_i(run(f, "return debug.getinfo(type, 'u').nups"), 0, 0) &&
+              is_i(run(f, "return debug.getinfo(print, 'u').nparams"), 0, 0) &&
+              is_s(run(f, "return debug.getinfo(print, 'S').short_src"), 0, "[C]") &&
+              is_s(run(f, "return debug.getinfo(print, 'S').source"), 0, "=[C]") &&
+              // activelines：C 函数**没有这个字段**（参考压 nil）
+              is_n(run(f, "return debug.getinfo(print, 'L').activelines"), 0) &&
+              truthy(run(f, "local i = debug.getinfo(function() end, 'L') return i.activelines ~= nil"),
+                     0, true));
+    // V131e '>' 是 lua_getinfo 的**内部记号**，调用方写它要报错（参考
+    // luaL_argcheck "invalid option '>'"）；认不出的字母报 "invalid option"；
+    // **空串是合法的**（返回一张空表）。三种情形分开，少一个判据就会混。
+    CHECK("V131e '>' 不许调用方写 / 认不出报 invalid option / 空串合法",
+          is_s(run(f, "local ok, e = pcall(debug.getinfo, 1, '>f') return e"), 0,
+               "bad argument #2 to 'debug.getinfo' (invalid option '>')") &&
+              is_s(run(f, "local ok, e = pcall(debug.getinfo, print, '>S') return e"), 0,
+               "bad argument #2 to 'debug.getinfo' (invalid option '>')") &&
+              is_s(run(f, "local ok, e = pcall(debug.getinfo, 1, 'Q') return e"), 0,
+               "bad argument #2 to 'debug.getinfo' (invalid option)") &&
+              is_t(run(f, "return debug.getinfo(1, '')"), 0) &&
+              is_n(run(f, "return debug.getinfo(1, '').what"), 0) &&
+              // 关于函数时 ci = NULL ⇒ currentline 是 -1、name 无
+              is_i(run(f, "return debug.getinfo(function() end, 'l').currentline"), 0, -1) &&
+              is_n(run(f, "return debug.getinfo(print, 'n').name"), 0) &&
+              is_s(run(f, "return debug.getinfo(print, 'n').namewhat"), 0, ""));
+    // V131f **CIST_TAIL 的两条可观察后果**（本批给 CallInfo 新加的 tail 位）：
+    // 尾调用帧 istailcall 为真，且**推不出名字**（名字要从调用者的字节码推，
+    // 而尾调用已经把那一帧跨过去了）。同一个 tailer 从非尾调用路径进来时两条
+    // 都反过来 ⇒ 必须两格都有，否则"恒 false"与"恒 true"都能过。
+    CHECK("V131f 尾调用帧：istailcall 为真且没有名字",
+          is_s(run(f, "local function tailer() return debug.getinfo(1, 'nt') end\n"
+                      "local function caller() return tailer() end\n"
+                      "local i = caller() return tostring(i.istailcall) .. '/' .. i.namewhat"),
+               0, "true/") &&
+              is_s(run(f, "local function tailer() return debug.getinfo(1, 'nt') end\n"
+                          "local function caller() local x = tailer() return x end\n"
+                          "local i = caller() return tostring(i.istailcall) .. '/' .."
+                          " i.namewhat .. '/' .. i.name"),
+               0, "false/upvalue/tailer") &&
+              // 关于函数（'>' 那一支）时 istailcall 恒 false（参考 ci = NULL）
+              truthy(run(f, "return debug.getinfo(function() end, 't').istailcall == false"),
+                     0, true));
+    // V131g **局部变量的四档名字**（luaG_findlocal）：真名 / "(vararg)" /
+    // "(temporary)" / "(C temporary)"。第 3、4 档不是装饰——它们让
+    // `debug.getlocal` 能读出**没有名字的槽**的值（C 帧那一档官方 locals.lua 专测）。
+    // 数字 for 的循环变量在参考里叫 "(for state)"，那是**编译器写进 locvars 的
+    // 真名字**，不是 getlocal 造的，所以要照抄。
+    CHECK("V131g 局部名四档 + 方言 0-based 索引 + setlocal 真的写进去",
+          is_s(run(f, "local function g(a, b) local c = 1 local acc = '' "
+                      "for n = 0, 3 do acc = acc .. ',' .. tostring((debug.getlocal(1, n))) end "
+                      "return acc end return g(1, 2)"), 0, ",a,b,c,acc") &&
+              is_s(run(f, "local function g(...) local acc = '' "
+                          "for n = -1, -3, -1 do acc = acc .. ',' .. tostring((debug.getlocal(1, n))) end "
+                          "return acc end return g(7, 8, 9)"), 0, ",(vararg),(vararg),(vararg)") &&
+              is_s(run(f, "local nm, v = debug.getlocal(0, 0) return nm .. '/' .. type(v)"), 0,
+                   "(C temporary)/number") &&
+              is_s(run(f, "local function h(a) local n = debug.setlocal(1, 0, 42) return n .. '/' .. a end "
+                          "return h(1)"), 0, "a/42") &&
+              is_n(run(f, "local function h(a) return debug.setlocal(1, 90, 42) end return h(1)"), 0) &&
+              // 函数形态：只交回名字（没有值），判据是 pc=0 处活跃 = 形参
+              is_s(run(f, "local function q(a, b) end return tostring(debug.getlocal(q, 0)) .. '/' "
+                          ".. tostring(debug.getlocal(q, 1)) .. '/' .. tostring(debug.getlocal(q, 2))"),
+               0, "a/b/nil") &&
+              is_s(run(f, "local ok, e = pcall(debug.getlocal, 99, 0) return e"), 0,
+                   "bad argument #1 to 'debug.getlocal' (level out of range)") &&
+              is_s(run(f, "local ok, e = pcall(debug.setlocal, 1, 0) return e"), 0,
+                   "bad argument #3 to 'debug.setlocal' (value expected)"));
+    // V131h **upvaluejoin 是共享 UpVal，不是拷值**：join 之后两边改一个另一个
+    // 跟着变，且 `upvalueid` 相等（参考实测 true）。闸门顺序也有讲究：先查
+    // 索引有效（"invalid upvalue index"），**再**查"不是 C 函数"——所以
+    // `upvaluejoin(print, 0, ...)` 报的是索引无效而不是"Lua function expected"。
+    CHECK("V131h upvaluejoin 共享 UpVal（id 相等 + 值联动）与闸门顺序",
+          is_s(run(f, "local u2 = 2 local function c2() return u2 end "
+                      "local u1 = 1 local function c1() return u1 end "
+                      "debug.upvaluejoin(c1, 0, c2, 0) u2 = 5 "
+                      "return c1() .. '/' .. c2() .. '/' .."
+                      " tostring(debug.upvalueid(c1, 0) == debug.upvalueid(c2, 0))"),
+               0, "5/5/true") &&
+              is_s(run(f, "local ok, e = pcall(debug.upvaluejoin, print, 0, function() end, 0) return e"),
+               0, "bad argument #2 to 'debug.upvaluejoin' (invalid upvalue index)") &&
+              is_s(run(f, "local c = string.gmatch('a', '.') local ok, e = pcall(debug.upvaluejoin, c, 90, c, 0) return e"),
+               0, "bad argument #2 to 'debug.upvaluejoin' (invalid upvalue index)") &&
+              is_s(run(f, "local ok, e = pcall(debug.getupvalue, 5, 0) return e"), 0,
+                   "bad argument #1 to 'debug.getupvalue' (function expected, got number)") &&
+              // setupvalue 的 checkany(3) 在 checkinteger(2) **之前**（参考
+              // db_setupvalue 的第一行），所以零实参报的是 #3 而不是 #1/#2
+              is_s(run(f, "local ok, e = pcall(debug.setupvalue) return e"), 0,
+                   "bad argument #3 to 'debug.setupvalue' (value expected)") &&
+              is_s(run(f, "local u = 1 local function c() return u end "
+                          "local n, v = debug.getupvalue(c, 0) "
+                          "return n .. '/' .. v .. '/' .. debug.setupvalue(c, 0, 9) .. '/' .. u"),
+               0, "u/1/u/9"));
+    // V131i traceback：msg 是**非串非 nil 就原样交回**（错误处理器要能透传错误
+    // 对象）；数字 msg 走强转；默认 level 在"自己是 L1"时是 1、跨线程时是 0；
+    // 折叠分支的 n 用的是**自增之后**的 level（写错会少显示一帧，实测过）。
+    CHECK("V131i traceback 的 msg 三档与折叠",
+          is_t(run(f, "return debug.traceback({})"), 0) &&
+              truthy(run(f, "return debug.traceback({}) ~= nil"), 0, true) &&
+              is_s(run(f, "return debug.traceback(nil, 0):match('^[%w ]+')"), 0,
+                   "stack traceback") &&
+              is_s(run(f, "return debug.traceback(1/3, 0):match('^[^\\n]*')"), 0,
+                   "0.33333333333333331") &&
+              truthy(run(f, "local function d3() return debug.traceback('MSG', 0) end "
+                            "local function d2() return d3() end "
+                            "local function d1() return d2() end "
+                            "local s = d1() return s:find('^MSG\\nstack traceback:\\n"
+                            "\\t%[C%]: in field \\'traceback\\'') ~= nil"), 0, true) &&
+              // **折叠分支的算术：只匹配形状是弱检查**（negctl 实测：两条"把 level
+              // 自增位置写错 / 把 lastlevel 写成帧数"的变异，本单测全绿，只有
+              // dbgdiff 抓到）。换成与夹具无关但**精确**的不变式：折叠时显示的帧数
+              // 恒为 LEVELS1+LEVELS2 = 21，而 skip 的数必须等于
+              // `实测总层数 - 22 - from`（参考 n = last - level - LEVELS2 + 1，
+              // 那个 level 已经自增过）。总层数由同一个程序里数 debug.getinfo 得到，
+              // 所以判据不依赖测试夹具的帧数。两侧实测同值（43/21/21 与 18）。
+              is_s(run(f, "local function rec(n, from) if n == 0 then "
+                          "local total = 0 while debug.getinfo(total, 'f') do total = total + 1 end "
+                          "local s = debug.traceback('D', from) "
+                          "local skip = tonumber(s:match('%(skipping (%d+) levels%)')) "
+                          "local shown = 0 for _ in s:gmatch('\\n\\t') do shown = shown + 1 end "
+                          "return tostring(skip == total - 22 - from) .. '/' .."
+                          " tostring(shown - 1 == 21) end "
+                          "local r = rec(n - 1, from) return r end "
+                          "return rec(40, 0) .. '/' .. rec(40, 3)"), 0,
+                   "true/true/true/true") &&
+              // 尾调用在 traceback 里追加一行 (...tail calls...)
+              truthy(run(f, "local function t() return debug.traceback('T', 0) end "
+                            "local function c2() return t() end return c2():find('tail calls') ~= nil"),
+                     0, true) &&
+              // 当错误处理器用：xpcall(f, debug.traceback) 交回 (false, 串)
+              is_s(run(f, "local ok, e = xpcall(function() error('boom') end, debug.traceback) "
+                          "return tostring(ok) .. '/' .. type(e)"), 0, "false/string"));
+    // V131j registry：**同一个对象**（debug.getregistry()._LOADED 就是
+    // package.loaded），_CLIBS 也存在（参考的 luaopen_package 第一行就建它，
+    // 本侧没有 dlopen 但形状照抄）。
+    CHECK("V131j registry 是同一批对象，不是副本",
+          truthy(run(f, "return debug.getregistry() == debug.getregistry()"), 0, true) &&
+              truthy(run(f, "return debug.getregistry()._LOADED == package.loaded"), 0, true) &&
+              truthy(run(f, "return debug.getregistry()._PRELOAD == package.preload"), 0, true) &&
+              is_s(run(f, "return type(debug.getregistry()._CLIBS)"), 0, "table") &&
+              truthy(run(f, "package.loaded.x = {1} return require ~= nil and "
+                            "debug.getregistry()._LOADED.x ~= nil"), 0, true) &&
+              is_s(run(f, "return type(require('debug'))"), 0, "table") &&
+              truthy(run(f, "return require('debug') == debug"), 0, true));
+    // V131k **跨线程**（debug.<fn>(co, ...)）：读的是**那个线程**的栈。
+    // 本侧第一版用 vm.s(ci.func) 取帧的函数值——ci.func 是目标线程的槽号，
+    // 拿它索引我们自己的栈，读到的是别的对象（实测 what 报成 "main"）。
+    // setlocal 写的也是那个线程的槽（top 之下 ⇒ 恒在根集里）。
+    CHECK("V131k 跨线程：帧的函数值与局部槽都在目标线程的栈上",
+          // **同一性判据，不是类型判据**：`what == "Lua"` 是弱检查——拿错线程的栈去
+          // 索引 `ci.func`，撞上的**可能正好也是个 Lua 闭包**（negctl 实测：那条变异
+          // 下本单测全绿）。比对象身份就没这种运气。
+          is_s(run(f, "local body = function(a, b) local c = a + b "
+                      "coroutine.yield('in-co') return c end "
+                      "local co = coroutine.create(body) coroutine.resume(co, 3, 4) "
+                      "return tostring(debug.getinfo(co, 1, 'f').func == body)"), 0, "true") &&
+              is_s(run(f, "local co = coroutine.create(function(a, b) local c = a + b "
+                      "coroutine.yield('in-co') return c end) coroutine.resume(co, 3, 4) "
+                      "return debug.getinfo(co, 1, 'Snl').what"), 0, "Lua") &&
+              is_s(run(f, "local co = coroutine.create(function(a, b) local c = a + b "
+                          "coroutine.yield('in-co') return c end) coroutine.resume(co, 3, 4) "
+                          "local n, v = debug.getlocal(co, 1, 0) return n .. '/' .. v"),
+               0, "a/3") &&
+              is_s(run(f, "local co = coroutine.create(function(a, b) local c = a + b "
+                          "coroutine.yield('in-co') return c end) coroutine.resume(co, 3, 4) "
+                          "local nm = debug.setlocal(co, 1, 0, 100) "
+                          "local _, v = debug.getlocal(co, 1, 0) return nm .. '/' .. v"),
+               0, "a/100") &&
+              is_n(run(f, "local co = coroutine.create(function() coroutine.yield() end) "
+                          "coroutine.resume(co) return debug.getinfo(co, 99)"), 0) &&
+              // 线程参数占一个槽 ⇒ 报错的实参号 +1（实测 "bad argument #2"）
+              is_s(run(f, "local co = coroutine.create(function() end) local ok, e = "
+                          "pcall(debug.getlocal, co, 99, 0) return e"), 0,
+                   "bad argument #2 to 'debug.getlocal' (level out of range)") &&
+              truthy(run(f, "local co = coroutine.create(function() coroutine.yield() end) "
+                            "coroutine.resume(co) local s = debug.traceback(co, 'M', 0) "
+                            "return s:find('^M\\nstack traceback:') ~= nil"), 0, true) &&
+              // main 也是线程对象（ADR-0002）⇒ coroutine.running() 走同一条路
+  is_s(run(f, "return debug.getinfo(coroutine.running(), 1, 'S').what"), 0, "main"));
+  }
+
+  // ============================================================
+  // V132: xpcall 的 msgh 是**轻 C 函数**（波 2a 收尾顺带修的核心洞）。
+  // 这里钉的是**值**（三种 handler 形状的结果必须一致）；那个 use-after-free
+  // 本身值比对看不见（AGENTS §4.2），判据是 negctl 的 msgh-lightc 探针
+  // （asan + --gc-stress）与变异 anchor-ignores-collectable-bit。
+  // ============================================================
+  {
+    // 轻 C 函数（tostring/string.upper/table.concat）的 payload 是宿主代码指针，
+    // 不带 collectable 位；C 闭包（string.gmatch 的产物）才是真对象。两者都必须
+    // 能当 msgh 用。曾经的 bug：ScopedAnchor 无条件 gc_value() ⇒ 把代码地址当
+    // GCObject* 钉进锚点表 ⇒ 之后遍历锚点表 SEGV。
+    CHECK("V132 msgh 三种形状：轻 C 函数 / C 闭包 / Lua 函数",
+          is_s(run(f, "local ok, e = xpcall(function() error('boom') end, tostring) "
+                      "return tostring(ok) .. '/' .. type(e)"), 0, "false/string") &&
+              truthy(run(f, "local ok, e = xpcall(function() error('boom') end, tostring) "
+                            "return e:find('boom', 1, true) ~= nil"), 0, true) &&
+              truthy(run(f, "local ok, e = xpcall(function() error('boom') end, string.upper) "
+                            "return tostring(ok) == 'false'"), 0, true) &&
+              is_s(run(f, "local ok, e = xpcall(function() error('boom') end, "
+                          "function(x) return 'H:' .. tostring(x) end) "
+                          "return e:match('H:') ~= nil and 'prefixed' or 'nope'"), 0,
+                   "prefixed") &&
+              // 错误值本身是对象时同样要走这条锚路径（锚的是 msgh，不是错误值，
+              // 但两者都在展开期活着）
+              // 错误值是**表**时，msgh=tostring 会把它转成串 ⇒ 交回的是串
+              // （"table: 0x…"，地址不进判据，只查前缀）
+              is_s(run(f, "local ok, e = xpcall(function() error({1,2}) end, tostring) "
+                          "return tostring(ok) .. '/' .. type(e) .. '/' .. "
+                          "tostring(e:sub(0, 5))"), 0, "false/string/table:") &&
+              // 不报错的路径不受影响
+              is_s(run(f, "local ok, a, b = xpcall(function(x) return x, x + 1 end, "
+                          "tostring, 41) return tostring(ok) .. '/' .. a .. '/' .. b"),
+                   0, "true/41/42"));
+  }
+
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);
   return g_passed == g_total ? 0 : 1;
 }

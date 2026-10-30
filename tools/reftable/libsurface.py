@@ -141,9 +141,20 @@ def main() -> int:
             for n in reg_array(src, arr):
                 if n not in want:
                     want.append(n)
-        # 常量（lua_setfield）只算库表侧
-        consts = [n for n in re.findall(r'lua_setfield\(L, -2, "([^"]+)"\)', src)
-                  if n not in want]
+        # **参考侧一个注册数组都没抓到 ⇒ 这张表在骗人**（0/0 看着像"做完了"）。
+        # 第一版就是因为猜错数组名踩过这个（coroutine/os 显示 0/0）。
+        if not want and not a.json:
+            print(f"!! {lib}: 在 {file_} 里没找到任何 luaL_Reg 注册数组 ⇒ "
+                  f"这一行不可信（0/0 不等于做完了）")
+        # 常量（lua_setfield）只算库表侧，且**只认 luaopen_* 函数体里的**：
+        # 全文扫会把函数体内部的表字段当成库函数——实测 debug 因此多算两个
+        # （db_getinfo 里的 "source"、hooktable 的 "__mode"），永远到不了满分，
+        # 还会让 gapcheck 去要两条根本不存在的口子。**多算与少算一样是撒谎。**
+        consts = []
+        for m in re.finditer(r"luaopen_\w+\s*\([^)]*\)\s*\{(.*?)\n\}", src, re.S):
+            for n in re.findall(r'lua_setfield\(L, -2, "([^"]+)"\)', m.group(1)):
+                if n not in want and n not in consts:
+                    consts.append(n)
         ours = set()
         for path, func in OUR_SCOPES[lib]:
             ours |= our_names(path, func)

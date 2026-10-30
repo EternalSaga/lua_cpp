@@ -78,7 +78,8 @@ C locale 下运行，故此条与参考在测试环境内逐字节一致；非 C
 | 项目 | 官方 Lua | 本方言 |
 |---|---|---|
 | `attempt to …` 中的表/串位置 | 1-based | 0-based |
-| `debug.getlocal/setlocal` 变量索引 | 1-based | 0-based |
+| `debug.getlocal/setlocal` 变量索引 | 1-based | 0-based；**负数不平移**（`-1` 仍是第一个变长实参，与 `select` 同规） |
+| `debug.getupvalue/setupvalue/upvalueid/upvaluejoin` 上值索引 | 1-based | 0-based（与上一行同族，两侧对负数都判"无效索引"） |
 | `debug.getinfo.currentline` 等行号 | 1-based | **0-based**（C 函数哨兵用 -1，行号域为 `[-1, ∞)`） |
 | `debug.sethook` 计数 | 无索引语义 | 不变 |
 | 报错格式 `file:LINE:COL: msg` | LINE/COL 1-based | **LINE/COL 均 0-based**（语言语义层无例外；终端点击跳转是 CLI 格式化器的展示选项，见 §3.1） |

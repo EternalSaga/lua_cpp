@@ -29,6 +29,7 @@
 """
 import argparse
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -128,6 +129,14 @@ def probes(tmp):
         # 门槛**跑，不进 negctl——目前没有哪条机制是"只有 mathdiff 压力档才抓得到"
         # 的，挂上去就是空挂（第六批实测：load-k-barrier 它就漏了）。
         ("math-plain", None, "fail"),
+        # ---- M6 波 2a：debug 内省面（第十六张网 dbgdiff）----
+        ("dbg-plain", None, "fail"),
+        # 压力档：debug.setlocal 写的是**别的线程**的栈槽，getinfo/getlocal 读它
+        # 们时不产生任何分配——这一档改的是"标记发生在读之前还是之后"的时机。
+        ("dbg-stress", None, "fail"),
+        # 前端八网之一：luaO_chunkid 的截断分支只有 lex_tests 够得着
+        # （dbgdiff 两侧 chunk 名都短，截断压根不触发）
+        ("lex_tests", [os.path.join(ASAN, "lex_tests")], "fail"),
         # ---- M6 波 1-A：tonumber / warn（第十五张网 basediff）----
         ("base-plain", None, "fail"),
         # ---- M6 波 1-B：require / package 的两档附加探针 ----
@@ -160,13 +169,32 @@ def probes(tmp):
         # 系统性掩盖屏障 bug"盖住的第三样东西（前两次是屏障与自检顺序）。
         # 紧急回收挂在**任意一次分配**上、不受安全点约束，只有内存帽请得动它
         # （与 cap-closure/cap-wrap 同一族）。
-        ("table-scratch-inv", ("caps", os.path.join(tmp, "table_scratch.lua"),
-                               TABLE_CAPS), "fail"),
+        ("table-scratch-inv", ("caps", os.path.join(tmp, "table_scratch.lua")),
+         "fail"),
         # ---- M6 第七批：报错消息里的函数名（第十二张网 namediff）----
         # 这张网测的是**消息**，不是值，所以 GC 档不会多抓到东西（名字解析不分配
         # 活对象跨代的形状）；只挂常规档。
         ("name-plain", None, "fail"),
+        # ---- M6 波 2a 收尾：msgh 是轻 C 函数（锚点表被钉进代码地址）----
+        # 只在 asan + 压力档响：常规构建里那块内存没人管，值又全对。
+        ("msgh-lightc", [drv, "--gc-stress", "--inv-check=8",
+                         os.path.join(tmp, "msgh_lightc.lua")], "fail"),
     ]
+
+
+MSGH_LIGHTC = """-- msgh 是**轻 C 函数**（tostring / string.upper）：它的 payload 是宿主代码
+-- 指针，不是 GCObject*（set_cfunction 刻意不给它的 tt 加 collectable 位）。
+-- ScopedAnchor 若无条件 gc_value(&v) 就会把一段**代码的地址**当对象钉进锚点表，
+-- 之后任何一次遍历锚点表都 SEGV。两侧的输出/退出码完全一样 ⇒ 值比对看不见，
+-- **判据是 asan**（AGENTS §4.2）。C 闭包当 msgh 不响，因为它是真对象——所以
+-- 这一格只在"轻 C 函数"这个形状上暴露，而此前所有语料的 msgh 都是 Lua 函数。
+local ok, e = xpcall(function() error("boom") end, tostring)
+print("ok", ok, type(e))
+local ok2, e2 = xpcall(function() error("boom") end, string.upper)
+print("ok2", ok2, type(e2))
+local ok3, e3 = xpcall(function() error("boom") end, table.concat)
+print("ok3", ok3, type(e3))
+"""
 
 
 BAR4 = """local t = {}
@@ -265,16 +293,19 @@ end
 return n
 """
 
-# 帽：探针对象本身只有几 KB，帽要压到"分配偶尔失败"那一档。
-# 每个帽探针都试一组帽，**任一个冒出 asan 报告就算抓到**。
-# 下限到 700：窗口窄的变异（wrap-anchor 要求"恰好在 new_c_closure 那次分配上
-# 失败"）只在个别帽上响——实测 800 响、900 起全安静。帽列表按 1.35× 铺密一点，
-# 别把窗口漏掉。
-LOAD_CAPS = [700, 800, 900, 1000, 1150, 1300, 1500, 1800, 2200, 2700, 3400]
-# 表库探针的帽：语料活内存 ~60KB（实测 collectgarbage("count") 在加帽后仍报
-# 59-67KB），帽压到那个量级以下才会"每次分配都撞紧急回收"，而**仍然跑得通**
-# （干净构建必须过：30000 以下开始误伤，第八批实测）。
-TABLE_CAPS = [40000, 34000, 28000, 22000]
+# ---------- 内存帽探针的判据与梯子 ----------
+# **只认 asan/ubsan 的报告，不认退出码。** 驱动在加帽 OOM 时只往 stderr 打
+# `OOM\tN` 并以 0 退出（那是帽的合法副作用，不是 bug），所以"退出码非 0"这条
+# 判据既抓不到 OOM、又会把别的东西误判成命中。
+# 原来这里靠 `"AddressSanitizer" in out` 子串判，而 **LeakSanitizer 的收尾行是
+# `SUMMARY: AddressSanitizer: N byte(s) leaked`** —— 子串匹配把它当成了 UAF。
+# 现场：本批预检三条帽探针"在干净构建上就响"，实际是启动期 OOM ⇒ VM 没关 ⇒
+# LSan 报泄漏。所以 ① 精确匹配报告头，② 跑 asan 驱动一律 `detect_leaks=0`
+# （memcap.py 波 4 就学过这条，negctl 抄了形状没抄这两处）。
+ASAN_HIT = re.compile(r"ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer)"
+                      r"|runtime error: \w+")
+RETRY_RE = re.compile(r"^RETRY\t(\d+)", re.MULTILINE)
+OOM_RE = re.compile(r"^OOM\t(\d+)", re.MULTILINE)
 
 
 def run(cmd, env=None, timeout=1800):
@@ -296,15 +327,111 @@ def run(cmd, env=None, timeout=1800):
         return 124, "TIMEOUT"
 
 
+def asan_env():
+    env = dict(os.environ)
+    env["ASAN_OPTIONS"] = ",".join(
+        x for x in (env.get("ASAN_OPTIONS", ""), "detect_leaks=0") if x)
+    return env
+
+
+# 帽**必须按语料自己的需求量出来**，不能写死。写死的梯子已经悄悄失效过两次，
+# 而且两次的方向相反（这正是"写死"必然的下场）：
+#   * memcap.py 那份（64K…4M）后来**全部高于**峰值 ⇒ 一次都触发不了失败路径，
+#     "压过了"成了空话（波 4 实测：摘掉紧急重试，2400 例照样全过）；
+#   * negctl 这份（700…3400）后来**全部低于**装配基线（库越写越长，debug 那批
+#     又加了 13 个函数 + registry 的三张子表）⇒ 启动期就 OOM，语料一行没跑，
+#     探针空转。本批是预检把它逼出来的（三条探针"干净构建上就响"）。
+# "跑通了"的判据：退出码 0 **且** 没报 not enough memory **且** 不是超时。
+# （memcap.py 那边写成"输出以 OK 开头"，因为它的语料是 `return 值` 形状；探针
+# 语料是 `print(...)` 形状，那样会把跑通的判成跑不通 ⇒ 二分一路顶到 8M 交回
+# None，梯子退化成写死的那四条。这里用与输出格式无关的判据。）
+_NEED_CACHE = {}
+
+
+def corpus_need(drv, path):
+    """这份语料能跑完的最小帽（二分）。量不出来给 None。"""
+    key = (drv, path)
+    if key in _NEED_CACHE:
+        return _NEED_CACHE[key]
+
+    def fits(cap):
+        rc, out = run([drv, f"--max-mem={cap}", path], env=asan_env())
+        return (rc == 0 and "not enough memory" not in out
+                and "TIMEOUT" not in out and not ASAN_HIT.search(out))
+
+    lo, hi = 1024, 8_000_000
+    if not fits(hi):
+        _NEED_CACHE[key] = None  # 这份语料在 8M 下都跑不通（变异把它改坏了）
+        return None
+    while lo + 512 < hi:
+        mid = (lo + hi) // 2
+        if fits(mid):
+            hi = mid
+        else:
+            lo = mid + 1
+    _NEED_CACHE[key] = hi
+    return hi
+
+
+def caps_ladder(drv, path):
+    """从"必挂"到"宽松"的帽梯子，**以语料自己的需求为中心**。
+
+    **两段**，缺一不可：
+
+    * 粗档（1.25× 铺）：覆盖"远低于需求 → 远高于需求"整段，让每次分配失败
+      发生在**不同的对象**上（有些机制只在"加载期失败"或"库调用中途失败"才暴露）。
+    * 细档（`need` 附近，步长 `max(32, need//1024)`）：**窗口可以只有一次分配那么宽**。
+      现场：`wrap-anchor` 的窗口实测是 27968 与 28096 两档（128 字节），
+      1.25× 的粗档正好从它上面跨过去 ⇒ 探针"安静"，而机制其实被摘了。
+      这条是本批用手工密集扫帽才发现的——**梯子的密度本身就是判据的一部分**。
+    """
+    need = corpus_need(drv, path)
+    if need is None:
+        return [8_000_000, 4_000_000, 2_000_000, 1_000_000]
+    caps = set()
+    c = max(1024, need // 16)
+    while c <= need * 2:
+        caps.add(c)
+        c = int(c * 1.25) + 1
+    step = max(32, need // 1024)
+    lo, hi = max(1024, int(need * 0.7)), int(need * 1.15)
+    n = 0
+    c = lo
+    while c <= hi and n < 400:  # 上限 400 档：单次运行 ~10ms，最多数秒
+        caps.add(c)
+        c += step
+        n += 1
+    return sorted(caps, reverse=True)
+
+
 def run_caps(drv, path, caps=None):
-    """在若干内存帽下跑一遍；只要有一次 asan 响，就算这张网抓到了。"""
-    for cap in (caps or LOAD_CAPS):
-        rc, out = run([drv, f"--max-mem={cap}", path])
-        if "AddressSanitizer" in out or "UndefinedBehaviorSanitizer" in out:
+    """在若干内存帽下跑一遍；**任一个帽冒出 asan/ubsan 报告就算这张网抓到了**。
+
+    三条都是波 4 的教训落到 negctl 自己身上（原来那三条只落在 memcap.py 里，
+    于是同一个洞在这里又开了一次）：
+      1. 帽按语料自己的需求现量（`caps_ladder`），不写死；
+      2. 跑 asan 驱动一律 `detect_leaks=0`，且只精确匹配报告头 ⇒ LSan 的泄漏
+         收尾行不再冒充 UAF；
+      3. **收尾要求至少压到一次分配失败**（驱动打 `RETRY\tN` = 失败后救回来，
+         `OOM\tN` = 失败到救不回来。两条都说明紧急回收真的跑过）。一次都没压到，
+         这批帽就是空的，"探针安静"不等于"机制没问题"——那正是本工具立身要防的
+         假信心，所以这里**判红**而不是放过。
+    """
+    caps = caps or caps_ladder(drv, path)
+    env = asan_env()
+    pressed = 0
+    for cap in caps:
+        rc, out = run([drv, f"--max-mem={cap}", path], env=env)
+        if ASAN_HIT.search(out):
             return 1, f"cap={cap} asan 响"
-        if rc != 0:
-            return 1, f"cap={cap} 退出 {rc}"
-    return 0, "所有帽下都安静"
+        for pat in (RETRY_RE, OOM_RE):
+            m = pat.search(out)
+            if m:
+                pressed = max(pressed, int(m.group(1)))
+    if not pressed:
+        return 1, (f"帽梯子（{len(caps)} 档，最松 {caps[-1]}）一次都没压到分配失败"
+                   " ⇒ 探针空转，不是机制没问题")
+    return 0, f"{len(caps)} 档帽安静（压到分配失败 {pressed} 次）"
 
 
 # ---------------------------------------------------------------- 变异表
@@ -532,6 +659,178 @@ MUTATIONS = [
               "%.3a → '0x1.555p-2'）。这条变异把规格换成定精度，宽度/精度立刻失效",
         probes=["base-plain", "vm_tests"],
     ),
+    # ============ M6 波 2a：debug 的内省面（ldblib.c + ldebug.c）============
+    # 这一族的特色：**判据是文本，而文本的每一格都可能是"看起来合理但参考不是
+    # 这么写的"**。所以变异全是"改回合理实现"那一类：false 代替 nil、1-based
+    # 代替方言 0-based、按名字给 main 而不是按哨兵。
+    dict(
+        name="anchor-ignores-collectable-bit",
+        file="src/lib/lua.libs.cppm",
+        old="      : c_(c), o_(v.is_collectable() ? gc_value(&v) : nullptr) {",
+        new="      : c_(c), o_(gc_value(&v)) {  // NEGCTL: 不看 collectable 位",
+        claim="轻 C 函数（VLCF）与轻 userdata 的 payload 是**宿主指针**，不是 GCObject*。"
+              "无条件取 gc_value 会把代码地址当对象 set_gc 进锚点表——而 set_gc 要读它的"
+              "对象头（读到的是函数序言的字节，于是锚点表里出现一个 tt=0x41 的假对象），"
+              "下一次遍历该表就 SEGV。实测 `xpcall(f, tostring)` 在 --gc-stress + asan 下"
+              "稳定复现，而**两侧输出逐字节相同** ⇒ 这条判据只能是 asan。"
+              "（本批由新网 dbgdiff 的 asan 档带出：HEAD 上同样崩，是波 7 埋下的洞）。"
+              "**探针只有 msgh-lightc 一条，是刻意的**：这是根集合的洞，值全对 ⇒ "
+              "vm_tests 结构上看不见（不是它弱），挂上去只会长期产出一条假的\"弱探针\"提示",
+        probes=["msgh-lightc"],
+    ),
+    dict(
+        name="debug-pushfail-is-false",
+        file="src/lib/lua.libs.cppm",
+        old="""  vm.ensure(base + 1);
+  set_nil(&vm.s(base));  // luaL_pushfail = lua_pushnil
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  return 1;""",
+        new="""  vm.ensure(base + 1);
+  set_bool(&vm.s(base), false);  // NEGCTL: 把 fail 当成 false
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  return 1;""",
+        claim="`luaL_pushfail` 的宏就是 lua_pushnil ⇒ 交回的是 **nil**，不是 false。"
+              "直觉上 false 更'像失败'，但 `type(debug.getuservalue(1))` 在参考是 "
+              "'nil'（实测），三处（getinfo 越界 / getuservalue / upvalueid 无效索引）"
+              "一起错",
+        probes=["dbg-plain", "vm_tests"],
+    ),
+    dict(
+        name="debug-getupvalue-returns-nil-not-zero-values",
+        file="src/lib/lua.libs.cppm",
+        old="""  Upvalue_ref ur;
+  if (!aux_upvalue(&f, static_cast<int>(n), ur)) {
+    vm.top() = base;
+    return 0;
+  }
+  // 值先落 base+1、名字再落 base""",
+        new="""  Upvalue_ref ur;
+  if (!aux_upvalue(&f, static_cast<int>(n), ur)) {
+    vm.ensure(base + 1);
+    set_nil(&vm.s(base));  // NEGCTL: 无效索引交回 nil 而不是零个值
+    if (vm.top() < base + 1) vm.top() = base + 1;
+    return 1;
+  }
+  // 值先落 base+1、名字再落 base""",
+        claim="参考 auxupvalue 是 `if (name == NULL) return 0;` ⇒ **零个返回值**。"
+              "`select('#', debug.getupvalue(print, 0)) == 0`（实测）。交回 nil 是"
+              "'更一致'的写法，但把'没有这个上值'与'上值是 nil'混成一谈",
+        probes=["dbg-plain", "vm_tests"],
+    ),
+    dict(
+        name="debug-index-stays-1-based",
+        file="src/lib/lua.libs.cppm",
+        old="inline int to_ref_index(std::int64_t n) { return n >= 0 ? int(n + 1) : int(n); }",
+        new="inline int to_ref_index(std::int64_t n) { return int(n); }  // NEGCTL",
+        claim="DIALECT §3 把 debug.getlocal/setlocal 的变量索引翻成 0-based，本批"
+              "把上值索引归进同一族。**只在边界平移一次**，内部逐字照抄参考的"
+              " 1-based 算术。摘掉平移 ⇒ 四档局部名、(vararg)、setlocal 写槽全错",
+        probes=["dbg-plain", "vm_tests"],
+    ),
+    dict(
+        name="debug-main-checks-zero",
+        file="src/lib/lua.libs.cppm",
+        old='    ar.what = (p.linedefined == -1) ? "main" : "Lua";',
+        new='    ar.what = (p.linedefined == 0) ? "main" : "Lua";  // NEGCTL 照抄参考',
+        claim="参考判 `linedefined == 0` 给 'main'，因为它的行号 1-based、主 chunk 是 0。"
+              "本方言行号 0-based、主 chunk 哨兵是 **-1** ⇒ 照抄 `== 0` 会把**写在第 1 行"
+              "的函数**误判成 main（实测 gi-named 那格翻脸）",
+        probes=["dbg-plain", "vm_tests"],
+    ),
+    dict(
+        name="debug-setmetatable-absent-means-nil",
+        file="src/lib/lua.libs.cppm",
+        old="  if (!present || (kind != tt::TNIL && kind != tt::TTABLE))",
+        new="  if (kind != tt::TNIL && kind != tt::TTABLE)  // NEGCTL: 缺席当 nil",
+        claim="参考判 `lua_type(L, 2)`，缺席是 LUA_TNONE ⇒ 报 'nil or table expected, "
+              "got no value'（实测）。用 arg_at 把缺席读成 nil 就变成'摘掉元表'——"
+              "**缺席与 nil 是两个值**，这一族在 base 库已经钉过一次（V105）",
+        probes=["dbg-plain", "vm_tests"],
+    ),
+    dict(
+        name="debug-funcname-ignores-tail",
+        file="src/lib/lua.libs.cppm",
+        old="        if (ci != nullptr && !ci->tail && frame > 0) {",
+        new="        if (ci != nullptr && frame > 0) {  // NEGCTL: 不看 CIST_TAIL",
+        claim="参考 getfuncname 有 `!(ci->callstatus & CIST_TAIL)`：尾调用帧**推不出"
+              "名字**（推名字要用调用者的字节码，而尾调用已经把那一帧跨过去了）。"
+              "摘掉之后 gi-tail 那格从 'true/' 变成 'true/upvalue'，traceback 里的"
+              "名字也跟着错",
+        probes=["dbg-plain", "vm_tests"],
+    ),
+    dict(
+        name="debug-traceback-level-not-preincremented",
+        file="src/lib/lua.libs.cppm",
+        old="      const int n = last - level - kLevels2 + 1;",
+        new="      const int n = last - (level - 1) - kLevels2 + 1;  // NEGCTL",
+        claim="参考的 `while (lua_getstack(L1, level++, &ar))` 把 level++ 放在**循环"
+              "条件**里，所以折叠分支算 n 时 level 已经是'下一层'。少这一次自增 ⇒ "
+              "skipping 的数多 1、尾部少显示一帧（实测参考 21/23 行、变异 22/22 行）。"
+              "**照抄语义要连循环形状一起抄**，'等价改写'在这里不等价",
+        probes=["dbg-plain", "vm_tests"],
+    ),
+    dict(
+        name="debug-lastlevel-is-size",
+        file="src/lib/lua.libs.cppm",
+        old="  return static_cast<int>(th.cis.size()) - 1;",
+        new="  return static_cast<int>(th.cis.size());  // NEGCTL",
+        claim="lastlevel 要的是**最高的合法 level**（合法区间 0..size-1）。写成 size "
+              "就是'帧数'，折叠点与尾部显示全错。两条变异（这条与上一条）分别盯"
+              "n 的两个来源，**少一条都能被另一条掩盖**——所以不能只登记一条",
+        probes=["dbg-plain", "vm_tests"],
+    ),
+    dict(
+        name="debug-foreign-frame-reads-our-stack",
+        file="src/lib/lua.libs.cppm",
+        old="    func = th->stack[static_cast<std::size_t>(th->cis[frame].func)];",
+        new="    func = vm.s(th->cis[frame].func);  // NEGCTL: 拿错线程的栈",
+        claim="`debug.getinfo(co, ...)` 的 ci.func 是**目标线程**的槽号。用 vm.s() "
+              "索引我们自己的栈，读到的是同序号的另一个对象（实测 what 报成 'main'，"
+              "traceback 里 [C] 那行变成 'vm:'）。**这一条是本批真实犯过的错**，"
+              "是协程那格对拍把它抓出来的",
+        probes=["dbg-plain", "vm_tests"],
+    ),
+    dict(
+        name="debug-upvaluejoin-copies-value",
+        file="src/lib/lua.libs.cppm",
+        old="""  f1->upvals[static_cast<std::size_t>(n1) - 1] = up2;""",
+        new="""  state::uv_ref(f1->upvals[static_cast<std::size_t>(n1) - 1]) =
+      state::uv_ref(up2);  // NEGCTL: 拷值而不是共享 UpVal""",
+        claim="upvaluejoin 的契约是**共享 UpVal**：join 之后一方改另一方跟着变，"
+              "且两个 upvalueid 相等（实测 true）。拷值只满足前半条的一半"
+              "（当场相等、之后分道），id 那格立刻翻脸——**id 判据不是多余的**",
+        probes=["dbg-plain", "vm_tests"],
+    ),
+    dict(
+        name="chunk-id-string-keeps-46",
+        file="src/err/lua.err.cppm",
+        old="  constexpr std::size_t kFree = kIdSize - (kPre.size() + kRets.size() + kPos.size()) - 1;",
+        new="  constexpr std::size_t kFree = kIdSize - (kPre.size() + kRets.size() + kPos.size());  // NEGCTL",
+        claim="参考 `bufflen -= LL(PRE RETS POS) + 1`，而 LL 是 sizeof-1 ⇒ 60-14-1=**45**。"
+              "**这条变异是本网族的历史 bug 的活体标本**：原来那份实现写的就是 46，"
+              "而它的单测断言也照抄 46 —— 实现与断言一起错，网永远绿。现在期望值来自"
+              "直接链 liblua.a 调 luaO_chunkid 的实测。\n"
+              "              **探针只能是 lex_tests**：dbgdiff 两侧 chunk 名都短，"
+              "截断分支压根进不去（实测那条变异在 dbgdiff 上零翻脸）",
+        probes=["lex_tests", "vm_tests"],
+    ),
+    dict(
+        name="debug-getinfo-rejects-gt-option",
+        file="src/lib/lua.libs.cppm",
+        old="""  if (!options.empty() && options[0] == '>')
+    argerr(vm, arg + 2, "invalid option '>'");""",
+        new="""  // NEGCTL: 去掉库层的 '>' argcheck，让 aux_get_info 的 default 去拒""",
+        claim="实测有**两条不同**的文案：`debug.getinfo(1, '>f')` 报 "
+              "`invalid option '>'`（库层 luaL_argcheck），`debug.getinfo(1, 'Q')` 报 "
+              "`invalid option`（auxgetinfo 的 default）。摘掉库层那道 ⇒ 两条都退化成 "
+              "后者。**反面教训（登记在此，别再造这种变异）**：第一版登记的是"
+              "`debug-getinfo-accepts-gt-option`（往 auxgetinfo 加一个 `case '>'`），"
+              "首跑两条探针全绿——那不是盲区，是**假反命题**：库层已经先拦了，加进去的 "
+              "`case '>'` 是**不可达代码**，摘它等于没摘。判据同 AGENTS §5 的"
+              "'等价变异'：先手工验'摘掉之后输出真的变了'再登记",
+        probes=["dbg-plain", "vm_tests"],
+    ),
+    # ============ M6 波 2a：debug 的内省面（ldblib.c + ldebug.c）============
     # ============ M6 波 1-B：require / package（loadlib.c 逐字照抄）============
     # 这一族的特色：**消息文本本身就是判据**（not found 的整段路径清单），所以
     # "前缀簿记""切分规则""C 串截断"这类看起来无害的细节全都有格子盯着。
@@ -748,18 +1047,14 @@ MUTATIONS = [
     dict(
         name="package-loaded-not-shared",
         file="src/lib/lua.libs.cppm",
-        old="""  {
-    Value v;
-    set_gc(&v, reinterpret_cast<GCObject*>(vm.loaded));
-    set_const(vm, pkg, "loaded", v);
-  }""",
-        new="""  {
-    Value v;
-    obj::Table* separate = vm.gc_.new_table();  // NEGCTL: 另建一张
+        old="""    set_gc(&v, reinterpret_cast<GCObject*>(vm.loaded));
+    vm.gc_.t_set(vm.registry, k, v);
+    set_const(vm, pkg, "loaded", v);  // package.loaded **就是**那张表（不是副本）""",
+        new="""    obj::Table* separate = vm.gc_.new_table();  // NEGCTL: 另建一张
     vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(separate));
     set_gc(&v, reinterpret_cast<GCObject*>(separate));
-    set_const(vm, pkg, "loaded", v);
-  }""",
+    vm.gc_.t_set(vm.registry, k, v);
+    set_const(vm, pkg, "loaded", v);  // NEGCTL""",
         claim="参考的 package.loaded **就是** registry 里的 LOADED 表（同一个对象），"
               "所以 package.loaded.x = v 直接喂 require 的缓存。另建一张 ⇒ 两边各走"
               "各的（实测 package.loaded.man = 42 之后 require man 该给 42）",
@@ -1643,6 +1938,7 @@ def main():
                       ("clo1.lua", CLO1), ("wrap1.lua", WRAP1),
                       ("sib.lua", sib_proto_src()),
                       ("xpcall_msgh.lua", XPCALL_MSGH),
+                      ("msgh_lightc.lua", MSGH_LIGHTC),
                       ("table_scratch.lua", TABLE_SCRATCH)):
         open(os.path.join(tmp, name), "w").write(src)
 
@@ -1712,6 +2008,8 @@ def main():
         return 1
 
     results, touched = {}, {}
+    # build_fail：变异编不过（不是"抓到了"）；partial：某条探针漏了但别的抓到了
+    build_fail, partial = {}, []
     try:
         for m in muts:
             plist = patches_of(m)
@@ -1722,9 +2020,15 @@ def main():
                 r = subprocess.run(["ninja", "-C", ASAN, "-j8"],
                                    capture_output=True, text=True, timeout=3600)
                 if r.returncode != 0:
-                    print("  重建失败：\n" + "\n".join(
-                        l for l in r.stdout.split("\n") if "error:" in l)[:800])
-                    results[m["name"]] = {"build": "FAIL"}
+                    errs = [l for l in r.stdout.split("\n") if "error:" in l]
+                    print("  重建失败：\n" + "\n".join(errs)[:800])
+                    # **绝不能记成"抓到"**。旧版记的是 {"build": "FAIL"}，而汇总
+                    # 里 `missed = [k for k, v in r.items() if not v]` 见它值为真
+                    # ⇒ missed 为空 ⇒ 打印"全部探针响应 ✓"。一条**编不过**的变异
+                    # 根本没产出可运行的程序，任何探针都不可能响——它是假对照，
+                    # 与本工具立身要防的"不可能失败的检查"同类，而且更隐蔽。
+                    build_fail[m["name"]] = errs[0][:160] if errs else "（无 error 行）"
+                    results[m["name"]] = None
                     continue
                 touched[m["name"]] = rels
                 caught = {}
@@ -1762,6 +2066,10 @@ def main():
                                 env["VMFLAGS"] = "--gc-stress --inv-check=8"
                             elif name == "weak-gen":
                                 env["VMFLAGS"] = "--gc-gen"
+                        elif name in ("dbg-plain", "dbg-stress"):
+                            net, seeds, per = "dbgdiff.py", "1-1", "0"
+                            if name == "dbg-stress":
+                                env["VMFLAGS"] = "--gc-stress --inv-check=8"
                         elif name in ("table-plain", "table-stress"):
                             net, seeds, per = "tablediff.py", "1-2", "200"
                             if name == "table-stress":
@@ -1841,15 +2149,30 @@ def main():
                 print(f"  {m['name']:22s} 未跑成（构建失败/中断？）")
                 blind += 1
             continue
+        if m["name"] in build_fail:
+            blind += 1
+            print(f"  {m['name']:22s} 变异编不过 ⇒ **假对照**（没有任何程序可跑，"
+                  f"探针不可能响）：{build_fail[m['name']]}")
+            continue
         missed = [k for k, v in r.items() if not v]
-        if missed:
-            blind += len(missed)
-            print(f"  {m['name']:22s} 盲区：{' '.join(missed)} 没抓到")
+        if missed and len(missed) == len(r):
+            blind += 1
+            print(f"  {m['name']:22s} **无人抓到**（{len(r)} 条探针全漏）")
+        elif missed:
+            # 另一条探针抓到了 ⇒ 不算盲区；但漏的那条是**弱检查**，值得单独列出来
+            partial.append((m["name"], missed))
+            print(f"  {m['name']:22s} 部分漏：{' '.join(missed)} 没抓到"
+                  f"（其余探针抓到了 ⇒ 不是盲区，但那条探针弱）")
         else:
             print(f"  {m['name']:22s} 全部探针响应 ✓")
     print("==========================================")
+    if partial:
+        print(f"{len(partial)} 条变异有**弱探针**（别的网抓到了，这条没抓到）：")
+        for name, missed in partial:
+            print(f"  {name:22s} 漏：{' '.join(missed)}")
+        print("⇒ 不算盲区，但那条探针该收紧（否则它给的是假信心）")
     if blind:
-        print(f"{blind} 处盲区：这些机制被摘掉后没有网会响")
+        print(f"{blind} 处盲区：这些机制被摘掉后**没有任何网**会响")
         return 1
     print("每个被摘掉的机制都有网响应")
     return 0

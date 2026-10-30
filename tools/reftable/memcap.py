@@ -76,7 +76,19 @@ CAPS = None  # None = 用 caps_from(measure_baseline())
 # 为什么非要有这一段：缺口 ② 那个 heap-use-after-free **只在帽紧到加载期撑不住
 # 时**才出现（紧急 full_gc 在 load_proto 中途 sweep 掉还没挂根的 RProto），
 # ≥64K 的帽一次都碰不到。用 `--max-mem=200` 跑七行 chunk 就能稳定复现。
-TIGHT_CAPS = [3_200, 2_500, 2_000, 1_600, 1_200, 1_000, 800, 400]
+def tight_caps_from(base):
+    """加载期窗口：**刚好够活过装配、不够跑完语料**的那一段。
+
+    写死的旧版是 `[3200, 2500, 2000, 1600, 1200, 1000, 800, 400]`，那是装配期
+    只占 1-2K 时定的。库长到 ~28K 之后它**全部低于装配基线** ⇒ 每次都在
+    `libs::open` 里就死，根本进不到加载期 —— 这一档于是只压"启动即 OOM"，与它
+    立身的缺口 ②（`load_proto` 中途被紧急回收 sweep 掉还没挂根的 RProto）无关了。
+    **同一处腐化的第三次**（前两次：本文件写死的松帽、negctl 写死的紧帽）：
+    库在长，锚在常量上的判据一定会失效，方向还不固定。
+    """
+    return sorted({max(1024, base // 2), base * 3 // 4, base, base + 256,
+                   base + 512, base + 1024, base + 2048, base + 4096,
+                   base + 8192, base + 16384}, reverse=True)
 
 
 RETRY_RE = re.compile(r"^RETRY\t\d+", re.MULTILINE)
@@ -111,7 +123,7 @@ def main():
     tight = "--tight" in args
     loadstress = "--load-stress" in args
     if tight or loadstress:
-        caps = TIGHT_CAPS
+        caps = tight_caps_from(measure_baseline())
     for a in args:
         if a.startswith("--seeds="):
             seeds = a.split("=", 1)[1]

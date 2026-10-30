@@ -1176,6 +1176,10 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
           ci.is_c = false;
           ci.cf = nullptr;
           ci.nextraargs = 0;
+          // 参考 `ci->callstatus |= CIST_TAIL`（luaD_pretailcall 的 Lua 分支，
+          // ldo.c:695，全参考**只有这一处**置它）。复用帧就地改写，所以
+          // `=` 与 `|=` 等价；新帧由 CallInfo 的默认成员初值给 false。
+          ci.tail = true;
           vm.top() = func + nb;
           return;
         }
@@ -1586,12 +1590,16 @@ inline bool find_field(VM& vm, const Value& obj, obj::Table* t, int level,
 /// pushglobalfuncname（lauxlib.c:74）：字节码回溯拿不到名字时（调用者是 C 帧，
 /// 典型是 `pcall(table.insert, ...)`），改到 **loaded 表**里搜当前函数对象，
 /// 拼出点号名，并剥掉参考特判的 `"_G."` 前缀（`pcall(print,...)` → `'print'`）。
-inline bool pushglobalfuncname(VM& vm, std::string& out) {
-  if (vm.loaded == nullptr || vm.cis().empty()) return false;
-  const Value& f = vm.s(vm.cis().back().func);  // 参考 lua_getinfo("f")
+inline bool pushglobalfuncname(VM& vm, const Value& f, std::string& out) {
+  if (vm.loaded == nullptr) return false;
   if (!find_field(vm, f, vm.loaded, 2, out)) return false;
   if (out.rfind("_G.", 0) == 0) out = out.substr(3);
   return true;
+}
+/// 上面那条的"当前帧"便捷式（argerr 那族用）。
+inline bool pushglobalfuncname(VM& vm, std::string& out) {
+  if (vm.cis().empty()) return false;
+  return pushglobalfuncname(vm, vm.s(vm.cis().back().func), out);
 }
 
 /// luaL_argerror（lauxlib.c:169）的对应物。

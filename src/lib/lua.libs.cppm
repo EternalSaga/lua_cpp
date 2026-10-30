@@ -32,6 +32,7 @@ import lua.num;
 import lua.str;
 import lua.gc;
 import lua.state;
+import lua.proto;
 import lua.ltm;
 import lua.vm;
 
@@ -295,14 +296,26 @@ inline bool call_metafield(VM& vm, const Value& o, std::string_view name,
 }
 
 /// 上锚的 RAII：中途 Raise（OOM 展开）也不把对象永久钉在锚点表里。
+///
+/// **只对带 collectable 位的值生效，这条判据是承重的**：轻 C 函数（`VLCF`）与
+/// 轻 userdata 的 payload 是**宿主指针**，不是 `GCObject*`（`set_cfunction` 刻意
+/// 不加 `ctb`）。无条件 `gc_value(&v)` 会把一段代码的地址当对象存进锚点表：
+/// 实测 `xpcall(f, tostring)`（msgh 是轻 C 函数）在 `--gc-stress` + asan 下
+/// 让锚点表钉出一个假对象，之后任何一次遍历该表都 SEGV（`link_list` 往空
+/// gclist 域写）。C 闭包没事——它是真对象；所以这个洞**只在"msgh 是轻 C 函数"
+/// 那一格**暴露，而此前所有语料的 msgh 都是 Lua 函数（判据是 asan，值比对
+/// 看不见：AGENTS §4.2）。轻 C 函数本来也不归收集器管，跳过锚是正确而非妥协。
 class ScopedAnchor {
  public:
-  ScopedAnchor(gc::Collector& c, const Value& v) : c_(c), o_(gc_value(&v)) {
-    c_.anchor_obj(o_);
+  ScopedAnchor(gc::Collector& c, const Value& v)
+      : c_(c), o_(v.is_collectable() ? gc_value(&v) : nullptr) {
+    if (o_ != nullptr) c_.anchor_obj(o_);
   }
   ScopedAnchor(const ScopedAnchor&) = delete;
   ScopedAnchor& operator=(const ScopedAnchor&) = delete;
-  ~ScopedAnchor() { c_.unanchor_obj(o_); }
+  ~ScopedAnchor() {
+    if (o_ != nullptr) c_.unanchor_obj(o_);
+  }
 
  private:
   gc::Collector& c_;
@@ -1086,6 +1099,21 @@ inline void set_field(VM& vm, obj::Table* lib, std::string_view k, CFn f) {
   vm.gc_.t_set(lib, key, v);
   vm.gc_.stress_only_point();  // 证明 lib 那条锚承重
 }
+/// 把库表挂成全局，并登记进 loaded（参考 luaL_requiref 的形状）。
+///
+/// **刻意不用 `vm.set_str(&k, "名字")` + t_set 的裸形状**：libsurface.py 认
+/// `set_xxx(vm, 表, "名字")` 与 `vm.set_str(&k, "名字")` 这两种写法为"注册了一
+/// 个库函数"，而这里做的是**给库表本身起名字**——两者混在一起，记分板就会把
+/// 全局名当成库函数（实测：debug 库的 REPL 口子 `debug.debug` 被报成"已存在"，
+/// gapcheck 反过来判台账腐烂）。名字进函数体而不是散在调用点，也顺手少了三行。
+inline void set_lib_global(VM& vm, std::string_view name, obj::Table* lib) {
+  Value k, v;
+  vm.set_str(&k, name);  // 这一处是"起名字"，不是"注册函数"：见上面的注释
+  set_gc(&v, reinterpret_cast<GCObject*>(lib));
+  vm.gc_.t_set(vm.globals, k, v);
+  vm.gc_.t_set(vm.loaded, k, v);
+}
+
 /// 写一个常量字段（math.pi 那一族）。
 inline void set_const(VM& vm, obj::Table* lib, std::string_view k,
                       const Value& v) {
@@ -2854,8 +2882,38 @@ inline void set_path(VM& vm, obj::Table* pkg, std::string_view field,
 /// lauxlib.c 的 setfuncs），随后 createsearcherstable/setpath/config/loaded/
 /// preload 逐个覆盖。顺序进版本库的理由：它决定 package 与 loaded 的哈希插入
 /// 历史，而 pairs 顺序在 ADR-0009 里是可观测面。
+
+// registry 的 luaL_getsubtable（lauxlib.c:1016）：取 registry[key]，不是表
+/// 就建一张新的塞回去。**registry 是唯一入口**：`debug.getregistry()` 交回的
+/// 就是这张表，所以 package.loaded/preload 必须从这里取，另建一张就会
+/// 出现"package.loaded.x = v 喂不进 require 的缓存"那种错（波 1-B 实测过）。
+inline obj::Table* registry_sub(VM& vm, std::string_view key) {
+  if (vm.registry == nullptr) {
+    obj::Table* r = vm.gc_.new_table(0, 4);
+    vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(r));
+    vm.registry = r;  // **先挂根再解锚**：下面每次 intern 都可能触发 GC
+    vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(r));
+  }
+  Value k;
+  set_str(vm, &k, key);  // 到 registry 已挂根之间没有第二次可失败分配
+  if (const Value* v = vm.gc_.t_get(vm.registry, k);
+      v != nullptr && is_table(v))
+    return obj::gco2t(gc_value(v));
+  obj::Table* t = vm.gc_.new_table(0, 1);
+  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(t));
+  Value vv;
+  set_gc(&vv, reinterpret_cast<GCObject*>(t));
+  vm.gc_.t_set(vm.registry, k, vv);
+  vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(t));
+  return t;
+}
+
 inline void open_package(VM& vm) {
   using namespace packagelib;
+  // luaopen_package 的**第一行**就是 luaL_getsubtable(L, LUA_REGISTRYINDEX,
+  // CLIBS)：本侧没有 dlopen，那张表永远是空的，但参考也是空的 ⇒
+  // `type(debug.getregistry()._CLIBS) == "table"` 这一格照样进 basediff。
+  registry_sub(vm, "_CLIBS");
   obj::Table* pkg = vm.gc_.new_table(0, 8);
   vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(pkg));
   set_field(vm, pkg, "loadlib", &c_loadlib);
@@ -2892,13 +2950,17 @@ inline void open_package(VM& vm) {
     set_str(vm, &v, kConfig);
     set_const(vm, pkg, "config", v);
   }
+  // loaded/preload 都从 registry 取（参考的两个 getsubtable）。
+  // **loaded 沿用 vm::setup 已经建好的那一张**：它比 package 更早（要当装配期
+  // 的根），这里把它挂进 registry._LOADED，而不是反过来新建。
   {
-    Value v;
+    Value k, v;
+    set_str(vm, &k, "_LOADED");
     set_gc(&v, reinterpret_cast<GCObject*>(vm.loaded));
-    set_const(vm, pkg, "loaded", v);
+    vm.gc_.t_set(vm.registry, k, v);
+    set_const(vm, pkg, "loaded", v);  // package.loaded **就是**那张表（不是副本）
   }
-  obj::Table* pre = vm.gc_.new_table(0, 1);
-  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(pre));
+  obj::Table* pre = registry_sub(vm, "_PRELOAD");
   {
     Value v;
     set_gc(&v, reinterpret_cast<GCObject*>(pre));
@@ -2919,7 +2981,8 @@ inline void open_package(VM& vm) {
   }
   vm.preload = pre;
   vm.package = pkg;
-  vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(pre));
+  // pre **不需要解锚**：它由 registry_sub 建好时就解了，此后靠
+  // registry（根）活着。这里再解一次会把锚表搞乱。
   vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(se));
   vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(pkg));
 }
@@ -3118,6 +3181,812 @@ inline void open_table(VM& vm) {
 /// base + table 就调 open_base() + open_table()，不必整包吞下（io/os 那两批
 /// 之后这条才真正值钱，但现在拆最便宜）。base 必须最先（它建 _G 与
 /// loaded["_G"]），其余之间没有依赖。
+// ============================================================
+// debug 库（ldblib.c + ldebug.c 的**内省面**）—— M6 波 2a
+// ============================================================
+//
+// 范围：参考的 16 个里**不需要往 VM 里加新机制的 13 个**。sethook/gethook
+// 要的是 CALL/LINE/RET/RETURN 事件与 CIST_HOOKED（AGENTS §7 namediff 欠的
+// 那两格就是它），debug（REPL）是 HOST 口子，三条排在波 2c。
+//
+// **跨线程（`debug.getinfo(co, ...)`）的做法**值得单独说明：参考是"把结果压到
+// L1 的栈上，再 lua_xmove 搬回 L"。本侧**直接读目标线程的槽**再写进自己的栈。
+// 两条路逐字节同形（xmove 只是搬一个 TValue），但少一次跨线程压栈就
+//   ① 不用为挂起的协程动它的 top（那会让"atomic 阶段清 top 之上"看到不同的边界），
+//   ② 不用给 foreign 栈做根窗口纪律。
+// 判据：basediff 的 dbg-* 格（含带 co 的形状）+ V131 单测。
+//
+// **`luaL_pushfail` 交回的是 nil，不是 false**（lauxlib.h 的宏就是
+// lua_pushnil）。这一条我第一反应写成了 false，实测三处（getinfo 越界、
+// getuservalue、upvalueid 无效索引）全是 nil。
+namespace dbglib {
+
+using state::CallInfo;
+using state::Thread;
+using state::UpVal;
+namespace P = proto;
+
+constexpr std::size_t kNoFrame = static_cast<std::size_t>(-1);
+
+// ---------- 线程与帧（ldebug.c 的 lua_getstack / currentpc） ----------
+
+/// getthread（ldblib.c:96）：第一参是**线程**就拿它当操作对象，并把后续实参的
+/// 槽位号 +1（`arg`）。本侧的线程值是协程对象——main 也是（ADR-0002），所以
+/// `debug.getinfo(coroutine.running())` 那条路走得通。
+inline Thread* get_thread(VM& vm, int base, int narg, int& arg) {
+  if (narg >= 1 && state::is_thread(&vm.s(base))) {
+    arg = 1;
+    return &state::co_value(&vm.s(base))->thread;
+  }
+  arg = 0;
+  return &vm.cur->thread;
+}
+
+/// lua_getstack（ldebug.c:162）。**level 从本 C 函数自己的帧数起**：level 0 =
+/// debug.getinfo 的 C 帧，level 1 = 它的调用者。参考的循环停在 base_ci（哨兵，
+/// 不算一层），本侧 cis 没有哨兵 ⇒ 直接按长度判。对**别的线程**同样成立：
+/// 挂起协程的 cis 停在它 yield 处那一帧，level 0 就是那一帧。
+inline std::size_t frame_at(const Thread& th, int level) {
+  if (level < 0 || level >= static_cast<int>(th.cis.size())) return kNoFrame;
+  return th.cis.size() - 1 - static_cast<std::size_t>(level);
+}
+
+inline bool frame_is_lua(const CallInfo& ci) { return !ci.is_c && ci.p != nullptr; }
+
+/// currentpc（ldebug.c:43）：本侧 ci.pc 是**下一条**指令 ⇒ 正在执行的是 pc-1。
+/// 与 pos_prefix、funcname_fromcall 同一口径（namediff 的 386 行钉着它）。
+inline int current_pc(const CallInfo& ci) { return static_cast<int>(ci.pc) - 1; }
+
+/// getcurrentline（ldebug.c:100）
+inline int current_line(const CallInfo& ci) {
+  if (!frame_is_lua(ci)) return -1;
+  return P::get_func_line(*ci.p->src, current_pc(ci));
+}
+
+// ---------- 局部变量（luaF_getlocalname + luaG_findlocal） ----------
+
+/// luaF_getlocalname：第 n 个（**1 起**）在 pc 处活跃的局部变量名。
+/// 返回 nullptr 的两种情况要分清：压根没有第 n 个，以及**有槽位但名字被剥了**
+/// （strip 过的 Proto，varname 是 nullopt）——参考两种都给 NULL，于是
+/// luaG_findlocal 接着往下走"通用名"那一档。
+inline const std::string* local_var_name(const P::Proto& p, int n, int pc) {
+  for (std::size_t i = 0;
+       i < p.locvars.size() && p.locvars[i].startpc <= pc; i++) {
+    if (pc < p.locvars[i].endpc) {
+      --n;
+      if (n == 0) return p.locvars[i].varname ? &*p.locvars[i].varname : nullptr;
+    }
+  }
+  return nullptr;
+}
+
+/// **方言平移（DIALECT §3"debug.getlocal/setlocal 变量索引 0-based"）**：
+/// 库入口收到的是 0-based 的 n，而 luaG_findlocal 那套内部算术（`limit - base
+/// >= n`、`base + (n - 1)`）是参考的 1-based。所以**只在边界平移一次**，
+/// 内部逐字照抄。负数不动：`-1` 仍是"第一个变长实参"，与 `select` 的
+/// "负数与越界语义不变"同一条规矩。上值索引（getupvalue/setupvalue/upvalueid/
+/// upvaluejoin）是同一族，同样只在入口平移。
+inline int to_ref_index(std::int64_t n) { return n >= 0 ? int(n + 1) : int(n); }
+
+/// luaG_findlocal（ldebug.c:199）：第 n 个局部变量的名字与**值所在槽**。
+/// 名字有四档，从"真名"到"通用名"：
+///   1. locvars 里活跃的变量；
+///   2. n < 0 且函数带 PF_VAHID ⇒ "(vararg)"。**这条路失败就直接交回"没有名字"**
+///      （参考的 `return findvararg(...)` 在 if 里面，不会再试第 3 档）；
+///   3. n 落在帧的槽范围内但那里不是命名局部 ⇒ "(temporary)"（Lua 帧）或
+///      "(C temporary)"（C 帧）。第 3 档不是装饰：`debug.getlocal(0, 1)` 在 C
+///      帧上就靠它拿到"那个槽的值"（实测交回 "(C temporary)" 与 0），
+///      官方 locals.lua 专测；
+///   4. 都不满足 ⇒ 没有这个名字（调用方交回 nil）。
+struct Local_ref {
+  std::string name;  // 空 = 没有名字
+  int slot = -1;     // 值所在槽（**目标线程**的栈）
+};
+
+inline Local_ref find_local(const Thread& th, std::size_t idx, int n) {
+  Local_ref out;
+  const CallInfo& ci = th.cis[idx];
+  const bool lua = frame_is_lua(ci);
+  const int base = ci.func + 1;
+  if (lua) {
+    if (n < 0) {  // findvararg（ldebug.c:186）
+      const P::Proto* p = ci.p->src;
+      if ((p->flag & P::kPfVaHid) != 0) {
+        const int nextra = ci.nextraargs;
+        if (n >= -nextra) {  // n 是负数
+          out.slot = ci.func - nextra - (n + 1);
+          out.name = "(vararg)";
+        }
+      }
+      return out;  // **成不成都在此为止**
+    }
+    if (const std::string* nm = local_var_name(*ci.p->src, n, current_pc(ci)))
+      out.name = *nm;
+  }
+  if (out.name.empty()) {
+    // limit：最内层帧到 top，否则到**被调函数的 func**（参考 ci->next->func.p）。
+    // 必须按下标取 next：本侧 cis 是 deque，`&ci + 1` 不是下一个元素。
+    const int limit = idx + 1 < th.cis.size()
+                          ? static_cast<int>(th.cis[idx + 1].func)
+                          : th.top;
+    if (limit - base >= n && n > 0)
+      out.name = lua ? "(temporary)" : "(C temporary)";
+    else
+      return out;
+  }
+  out.slot = base + (n - 1);
+  return out;
+}
+
+// ---------- getinfo（funcinfo / auxgetinfo / collectvalidlines） ----------
+
+/// lua_Debug 的对应物。`ftransfer`/`ntransfer` 在参考里也只有 CIST_HOOKED
+/// （hook 里）才非 0，波 2c 之前恒 0——**字段照样给**，因为官方 db.lua 读它。
+struct Info {
+  std::string source = "=[C]", short_src, what = "C";
+  int linedefined = -1, lastlinedefined = -1;
+  int currentline = -1;
+  int nups = 0, nparams = 0, isvararg = 1;
+  int istailcall = 0, extraargs = 0;
+  std::string namewhat;  // 空 = 没找到（参考此时把 name 置 NULL ⇒ 字段是 nil）
+  std::string name;
+  bool has_name = false;
+};
+
+/// funcinfo（ldebug.c:266）。**轻 C 函数不是 closure**（参考 ttisclosure 只对
+/// LCL/CCL 为真），所以它和 C 闭包一样走 "=[C]"/"C" 那一支。
+inline void func_info(const Value* func, Info& ar) {
+  if (func == nullptr || !state::is_lclosure(func)) {
+    ar.source = "=[C]";
+    ar.linedefined = -1;
+    ar.lastlinedefined = -1;
+    ar.what = "C";
+  } else {
+    const P::Proto& p = *state::cl_value(func)->p->src;
+    ar.source = std::string(state::proto_source(p));
+    ar.linedefined = p.linedefined;
+    ar.lastlinedefined = p.lastlinedefined;
+    // 方言：主 chunk 的 linedefined 哨兵是 **-1**（参考是 0），所以判 "main"
+    // **不能照抄 `== 0`**——那会把写在第 1 行的函数（本侧 linedefined 恰为 0）
+    // 误判成 main。
+    ar.what = (p.linedefined == -1) ? "main" : "Lua";
+  }
+  ar.short_src = chunk_id(ar.source);
+}
+
+/// nextline（ldebug.c:284）
+inline int next_line(const P::Proto& p, int currentline, int pc) {
+  if (p.lineinfo[static_cast<std::size_t>(pc)] != P::kAbsLineInfo)
+    return currentline + p.lineinfo[static_cast<std::size_t>(pc)];
+  return P::get_func_line(p, pc);
+}
+
+/// collectvalidlines（ldebug.c:290）：行号 → true 的表，直接写进 dst 的
+/// `activelines` 字段。C 函数/轻 C 函数**不写这个字段**（参考压 nil，
+/// 而 setfield(nil) 等于不建键）。
+/// 建表、填表、入库全在一个锚点窗口里——中途每次 intern 都可能触发 GC，
+/// 而这张表此刻只活在 C++ 局部里。
+inline void collect_valid_lines(VM& vm, const Value* func, obj::Table* dst) {
+  if (func == nullptr || !state::is_lclosure(func)) return;
+  const P::Proto& p = *state::cl_value(func)->p->src;
+  obj::Table* t = vm.gc_.new_table(0, 8);
+  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(t));
+  int currentline = p.linedefined;
+  if (!p.lineinfo.empty()) {
+    std::size_t i = 0;
+    if (P::is_vararg(p)) {  // 第一条是 VARARGPREP：跳过它，并先走一步行号
+      currentline = next_line(p, currentline, 0);
+      i = 1;
+    }
+    for (; i < p.lineinfo.size(); i++) {
+      currentline = next_line(p, currentline, static_cast<int>(i));
+      Value k, v;
+      set_int(&k, currentline);
+      set_bool(&v, true);
+      vm.gc_.t_set(t, k, v);
+    }
+  }
+  Value kk, vv;
+  set_str(vm, &kk, "activelines");
+  set_gc(&vv, reinterpret_cast<GCObject*>(t));
+  vm.gc_.t_set(dst, kk, vv);
+  vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(t));
+}
+
+/// auxgetinfo（ldebug.c:331）+ lua_getinfo 的"取字段"部分。返回 false ⇔
+/// 选项里有认不出的字母（参考 status = 0 ⇒ db_getinfo 报 "invalid option"）。
+/// `func` 与 `frame` 是一对：'>' 形式（关于函数）frame = kNoFrame，
+/// 层级形式的 func 取该帧的函数值。
+inline bool aux_get_info(VM& vm, std::string_view what, const Value* func,
+                         const Thread* th, std::size_t frame, Info& ar) {
+  const CallInfo* ci = frame == kNoFrame ? nullptr : &th->cis[frame];
+  for (const char c : what) {
+    switch (c) {
+      case 'S':
+        func_info(func, ar);
+        break;
+      case 'l':
+        ar.currentline =
+            ci != nullptr && frame_is_lua(*ci) ? current_line(*ci) : -1;
+        break;
+      case 'u': {
+        // 参考：cl = ttisclosure(func) ? clvalue(func) : NULL ⇒ 轻 C 函数
+        // **nups 是 0**（不是"读不到"，是它压根没有上值数组）
+        const bool is_cl =
+            func != nullptr &&
+            (state::is_lclosure(func) || state::is_cclosure(func));
+        ar.nups = is_cl ? state::cl_value(func)->nup : 0;
+        if (is_cl && state::is_lclosure(func)) {
+          const P::Proto& p = *state::cl_value(func)->p->src;
+          ar.isvararg = P::is_vararg(p) ? 1 : 0;
+          ar.nparams = p.numparams;
+        } else {
+          ar.isvararg = 1;  // 实测 debug.getinfo(print).isvararg == true
+          ar.nparams = 0;
+        }
+        break;
+      }
+      case 't':
+        if (ci != nullptr) {
+          ar.istailcall = ci->tail ? 1 : 0;
+          ar.extraargs = ci->nccmt;  // 参考 (callstatus & MAX_CCMT) >> CIST_CCMT
+        } else {
+          ar.istailcall = 0;
+          ar.extraargs = 0;
+        }
+        break;
+      case 'n': {
+        // getfuncname（ldebug.c:323）：尾调用帧**不给名字**（推名字要靠调用者
+        // 的字节码，而尾调用已经把那一帧跨过去了），其余从调用者帧推。参考的
+        // ci->previous 在最外层是 base_ci（不是 Lua 帧 ⇒ 无名），本侧是"没有
+        // 第 -1 帧"。
+        ar.namewhat.clear();
+        ar.has_name = false;
+        if (ci != nullptr && !ci->tail && frame > 0) {
+          const std::string* nm = nullptr;
+          if (const char* kind = ltm::funcname_fromcall(th->cis[frame - 1], &nm);
+              kind != nullptr && nm != nullptr) {
+            ar.namewhat = kind;
+            ar.name = *nm;
+            ar.has_name = true;
+          }
+        }
+        break;
+      }
+      case 'r':  // ftransfer/ntransfer：参考只在 CIST_HOOKED 时给值 ⇒ 恒 0
+        break;
+      case 'L':
+      case 'f':  // 要往栈/表上放东西，由调用方处理
+        break;
+      default:
+        return false;  // 认不出的选项
+    }
+  }
+  return true;
+}
+
+// ---------- 上值（lapi.c 的 aux_upvalue / getupvalref） ----------
+
+/// aux_upvalue（lapi.c）：第 n 个上值（**1 起**）的名字与值引用。
+/// C 闭包的名字恒为**空串**（不是 nil！`debug.getupvalue(c, 1)` 交回 ""），
+/// Lua 闭包剥了名字则是 "(no name)"。
+struct Upvalue_ref {
+  std::string name;
+  Value* val = nullptr;
+  GCObject* owner = nullptr;  // 写屏障的对象（C 闭包 / 那个 UpVal）
+};
+
+inline bool aux_upvalue(const Value* fi, int n, Upvalue_ref& out) {
+  if (n < 1) return false;  // **参考系**的 1-based（方言平移在库入口）
+  const std::size_t k = static_cast<std::size_t>(n) - 1;
+  if (state::is_cclosure(fi)) {
+    state::Closure* f = state::cl_value(fi);
+    if (k >= f->upvalues.size()) return false;
+    out.val = &f->upvalues[k];
+    out.owner = reinterpret_cast<GCObject*>(f);
+    out.name.clear();  // ""
+    return true;
+  }
+  if (state::is_lclosure(fi)) {
+    state::Closure* f = state::cl_value(fi);
+    const P::Proto& p = *f->p->src;
+    if (k >= p.upvalues.size()) return false;
+    UpVal* uv = f->upvals[k];
+    out.val = &state::uv_ref(uv);
+    out.owner = reinterpret_cast<GCObject*>(uv);
+    const std::optional<std::string>& nm = p.upvalues[k].name;
+    out.name = nm ? *nm : std::string("(no name)");
+    return true;
+  }
+  return false;  // 不是闭包（轻 C 函数也算不是）
+}
+
+/// lua_upvalueid（lapi.c）：Lua 闭包给 **UpVal\***，C 闭包给值槽的地址，
+/// 轻 C 函数给 nullptr。它是"两个闭包共享同一个上值"的判据（upvaluejoin 之后
+/// 两个 id 必须相等，而**拷值**的实现给不出这个性质），所以本侧不能换成序号。
+inline void* upvalue_id(const Value* fi, int n) {
+  if (n < 1) return nullptr;
+  const std::size_t k = static_cast<std::size_t>(n) - 1;
+  if (state::is_lclosure(fi)) {
+    state::Closure* f = state::cl_value(fi);
+    if (k < f->p->src->upvalues.size()) return f->upvals[k];
+    return nullptr;
+  }
+  if (state::is_cclosure(fi)) {
+    state::Closure* f = state::cl_value(fi);
+    if (k < f->upvalues.size()) return &f->upvalues[k];
+  }
+  return nullptr;  // 轻 C 函数没有上值；其余调用方已 checktype 拦住
+}
+
+// ---------- 13 个库函数（ldblib.c） ----------
+
+/// debug.getregistry()（db_getregistry）：交回 registry **本表**。
+inline int c_getregistry(VM& vm, int base, int narg) {
+  vm.ensure(base + 1);
+  set_gc(&vm.s(base), reinterpret_cast<GCObject*>(vm.registry));
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  return 1;
+}
+
+/// debug.getmetatable(v)（db_getmetatable）：luaL_checkany + lua_getmetatable。
+/// **不看 `__metatable`**——那是 Lua 层 getmetatable 自己加的拦截，
+/// lua_getmetatable 直接读表头/类型元表。所以"绕过 __metatable 拿真元表"
+/// 是 debug 库的正确行为，不是特权后门。
+inline int c_getmetatable(VM& vm, int base, int narg) {
+  if (narg < 1) err_expected(vm, 1);
+  obj::Table* mt = vm.metatable_of(vm.s(base));
+  vm.ensure(base + 1);
+  if (mt != nullptr)
+    set_gc(&vm.s(base), reinterpret_cast<GCObject*>(mt));
+  else
+    set_nil(&vm.s(base));
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  return 1;
+}
+
+/// debug.setmetatable(obj, nil|table)（db_setmetatable）：同上不拦 `__metatable`。
+/// 交回的是**第一个实参**（不是元表）。非表对象走 `vm.mt[type]`（这就是
+/// `debug.setmetatable(1, mt)` 能给"所有数字"装元表的机制）；表对象走
+/// gc_.set_metatable（**屏障 + checkfinalizer 都在那里**，AGENTS §6 的
+/// 元表屏障负对照盯的就是它）。
+inline int c_setmetatable(VM& vm, int base, int narg) {
+  const Value mtv = arg_at(vm, base, narg, 2);
+  const bool present = narg >= 2;
+  const std::uint8_t kind = tt::novariant(mtv.tt);
+  // **缺席不是 nil**：参考判的是 `lua_type(L, 2)`，缺席给 LUA_TNONE ⇒ 报错；
+  // 显式传 nil 才是"摘掉元表"。用 arg_at 把缺席读成 nil 就漏掉了这一档
+  // （实测 `debug.setmetatable({})` 参考报 "nil or table expected, got no value"）。
+  if (!present || (kind != tt::TNIL && kind != tt::TTABLE))
+    argerr(vm, 2, "nil or table expected, got " + got_text(mtv.tt, present));
+  // **先拷 obj**：CFn 契约里 base 既是结果槽也是第一个实参槽
+  const Value obj = vm.s(base);
+  obj::Table* m = kind == tt::TTABLE ? obj::gco2t(gc_value(&mtv)) : nullptr;
+  if (tt::novariant(obj.tt) == tt::TTABLE)
+    vm.gc_.set_metatable(obj::gco2t(gc_value(&obj)), m);
+  else
+    vm.mt[tt::novariant(obj.tt)] = m;
+  vm.ensure(base + 1);
+  vm.s(base) = obj;
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  return 1;
+}
+
+/// debug.getuservalue(u [, n]) / debug.setuservalue(u, v [, n])。
+/// **本侧还没有完整 userdata**（Udata 对象没建，只有轻 userdata），所以
+/// getuservalue 恒交回 nil、setuservalue 恒报 "userdata expected, got X"——
+/// 两条**正是参考对非 userdata 的行为**（实测 `debug.getuservalue(1)` 就是
+/// nil），不是空壳。io 的文件句柄那批把 Udata 带进来后要接上真身
+/// （gaps.json 的 udata 那一行钉着它）。
+/// 闸门顺序照参考：`luaL_optinteger` 写在第一行，所以它先于类型检查报错。
+inline int c_getuservalue(VM& vm, int base, int narg) {
+  opt_int_at(vm, base, narg, 2, 1);
+  vm.ensure(base + 1);
+  set_nil(&vm.s(base));  // luaL_pushfail = lua_pushnil
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  return 1;
+}
+inline int c_setuservalue(VM& vm, int base, int narg) {
+  opt_int_at(vm, base, narg, 3, 1);
+  check_type(vm, arg_at(vm, base, narg, 1), tt::TUSERDATA, 1, narg >= 1);
+  // 本侧没有 Udata ⇒ 上面那条必抛。抛不了的话（将来接了 Udata）这里补实现。
+  if (narg < 2) err_expected(vm, 2);
+  vm.top() = base;
+  return 0;
+}
+
+/// getupvalue(f, n) → (name, value) | **零个值**；setupvalue(f, n, v) → name |
+/// **零个值**。"零个值"不是 nil：`select('#', debug.getupvalue(print, 99)) == 0`
+/// （实测），所以这里要**把 top 收回去**而不是写个 nil 进槽。
+inline int c_getupvalue(VM& vm, int base, int narg) {
+  const std::int64_t n = to_ref_index(check_int_at(vm, base, narg, 2));
+  check_type(vm, arg_at(vm, base, narg, 1), tt::TFUNCTION, 1, narg >= 1);
+  const Value f = vm.s(base);  // 先拷：下面要写 base
+  Upvalue_ref ur;
+  if (!aux_upvalue(&f, static_cast<int>(n), ur)) {
+    vm.top() = base;
+    return 0;
+  }
+  // 值先落 base+1、名字再落 base：参考是压值 → 压名 → lua_insert(-(get+1))
+  // 把名字**插到值前面** ⇒ 交回 (name, value)
+  vm.ensure(base + 2);
+  vm.s(base + 1) = *ur.val;
+  set_str(vm, &vm.s(base), ur.name);
+  if (vm.top() < base + 2) vm.top() = base + 2;
+  return 2;
+}
+inline int c_setupvalue(VM& vm, int base, int narg) {
+  // 参考 db_setupvalue 的**第一行**是 luaL_checkany(L, 3)，早于 auxupvalue 里
+  // 的 checkinteger/checktype ⇒ `debug.setupvalue()` 报的是 "value expected"
+  // 而不是 "number expected, got no value"（实测）。
+  if (narg < 3) err_expected(vm, 3);
+  const std::int64_t n = to_ref_index(check_int_at(vm, base, narg, 2));
+  check_type(vm, arg_at(vm, base, narg, 1), tt::TFUNCTION, 1, narg >= 1);
+  const Value f = vm.s(base);
+  const Value v = vm.s(base + 2);
+  Upvalue_ref ur;
+  if (!aux_upvalue(&f, static_cast<int>(n), ur)) {
+    vm.top() = base;
+    return 0;
+  }
+  *ur.val = v;
+  if (ur.owner != nullptr) vm.gc_.barrier(ur.owner, ur.val);  // luaC_barrier
+  vm.ensure(base + 1);
+  set_str(vm, &vm.s(base), ur.name);
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  return 1;
+}
+
+/// checkupval（ldblib.c:301）：upvalueid/upvaluejoin 共用的闸门。
+inline void* check_upval(VM& vm, int base, int narg, int argf, int argnup,
+                         int* pnup) {
+  const std::int64_t n = to_ref_index(check_int_at(vm, base, narg, argnup));
+  check_type(vm, arg_at(vm, base, narg, argf), tt::TFUNCTION, argf,
+             argf <= narg);
+  const Value f = arg_at(vm, base, narg, argf);
+  void* id = upvalue_id(&f, static_cast<int>(n));
+  if (pnup != nullptr) {
+    if (id == nullptr) argerr(vm, argnup, "invalid upvalue index");
+    *pnup = static_cast<int>(n);
+  }
+  return id;
+}
+
+/// debug.upvalueid(f, n) → lightuserdata | nil（无效索引）
+inline int c_upvalueid(VM& vm, int base, int narg) {
+  void* id = check_upval(vm, base, narg, 1, 2, nullptr);
+  vm.ensure(base + 1);
+  if (id != nullptr)
+    set_lightuserdata(&vm.s(base), id);
+  else
+    set_nil(&vm.s(base));
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  return 1;
+}
+
+/// debug.upvaluejoin(f1, n1, f2, n2)：让 f1 的第 n1 个上值**与 f2 的第 n2 个
+/// 共享同一个 UpVal**（不是拷值！之后一方改另一方跟着变，且两个 id 相等）。
+/// 闸门顺序照参考：先查两个索引有效，**再**查"不是 C 函数"。
+inline int c_upvaluejoin(VM& vm, int base, int narg) {
+  int n1 = 0, n2 = 0;
+  check_upval(vm, base, narg, 1, 2, &n1);
+  check_upval(vm, base, narg, 3, 4, &n2);
+  const Value& a1 = vm.s(base);
+  const Value a3 = arg_at(vm, base, narg, 3);
+  const bool c1 = state::is_cclosure(&a1) || state::is_lcfunction(&a1);
+  const bool c3 = state::is_cclosure(&a3) || state::is_lcfunction(&a3);
+  if (c1) argerr(vm, 1, "Lua function expected");
+  if (c3) argerr(vm, 3, "Lua function expected");
+  state::Closure* f1 = state::cl_value(&a1);
+  state::Closure* f2 = state::cl_value(&a3);
+  UpVal* up2 = f2->upvals[static_cast<std::size_t>(n2) - 1];
+  f1->upvals[static_cast<std::size_t>(n1) - 1] = up2;
+  vm.gc_.barrier_gc(reinterpret_cast<GCObject*>(f1),
+                    reinterpret_cast<GCObject*>(up2));  // luaC_objbarrier
+  vm.top() = base;
+  return 0;
+}
+
+/// debug.getinfo([thread,] level|func [, options])（db_getinfo）
+inline int c_getinfo(VM& vm, int base, int narg) {
+  int arg = 0;
+  Thread* th = get_thread(vm, base, narg, arg);
+  // options = luaL_optstring(L, arg+2, "flnSrtu")
+  std::string options("flnSrtu");
+  {
+    const Value& v = arg_at(vm, base, narg, arg + 2);
+    if (tt::novariant(v.tt) != tt::TNIL) {
+      const Value s = strlib::str_arg_value(vm, v, arg + 2, arg + 2 <= narg);
+      options = std::string(obj::gco2ts(gc_value(&s))->view());
+    }
+  }
+  // 参考：`luaL_argcheck(L, options[0] != '>', arg+2, "invalid option '>'")`
+  // ——'>' 是 lua_getinfo 的内部记号，不许调用方自己写
+  if (!options.empty() && options[0] == '>')
+    argerr(vm, arg + 2, "invalid option '>'");
+  // 参考 lua_getinfo 见 '>' 就 `what++` **跳过它**再进 auxgetinfo ⇒
+  // '>' 只是"关于函数"的内部记号，auxgetinfo 永远看不到它（把它当选项
+  // 会报 invalid option——本批第一版就栽在这）。
+  const std::string_view opts = options;
+
+  Info ar;
+  Value func{};
+  const Value* fp = nullptr;
+  std::size_t frame = kNoFrame;
+  if (arg + 1 <= narg && state::is_function(&vm.s(base + arg))) {
+    func = vm.s(base + arg);
+    fp = &func;
+    // 参考 lua_pushfstring(">%s", options) 前插 '>'，lua_getinfo 于是走
+    // "关于函数"那一支（ci = NULL ⇒ currentline 是 -1、name 无、istailcall
+    // false）。本侧用 frame = kNoFrame 表达同一件事，不必改串。
+  } else {
+    const std::int64_t level = check_int_at(vm, base, narg, arg + 1);
+    frame = frame_at(*th, static_cast<int>(level));
+    if (frame == kNoFrame) {  // 层级越界 ⇒ nil（不是报错）
+      vm.ensure(base + 1);
+      set_nil(&vm.s(base));
+      if (vm.top() < base + 1) vm.top() = base + 1;
+      return 1;
+    }
+    // **目标线程的栈**：ci.func 是那个线程的槽号，用 vm.s() 会读到我们自己
+    // 栈上的同序号槽（协程那格实测读出 what="main"，因为读到的根本不是闭包）
+    func = th->stack[static_cast<std::size_t>(th->cis[frame].func)];
+    fp = &func;
+  }
+  if (!aux_get_info(vm, opts, fp, th, frame, ar))
+    argerr(vm, arg + 2, "invalid option");
+
+  obj::Table* t = vm.gc_.new_table(0, 16);
+  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(t));
+  const auto has = [&](char c) { return options.find(c) != std::string::npos; };
+  auto put = [&](std::string_view k, const Value& v) {
+    Value kk;
+    set_str(vm, &kk, k);
+    vm.gc_.t_set(t, kk, v);
+  };
+  auto put_s = [&](std::string_view k, std::string_view v) {
+    Value vv;
+    set_str(vm, &vv, v);
+    put(k, vv);
+  };
+  auto put_i = [&](std::string_view k, std::int64_t v) {
+    Value vv;
+    set_int(&vv, v);
+    put(k, vv);
+  };
+  auto put_b = [&](std::string_view k, bool v) {
+    Value vv;
+    set_bool(&vv, v);
+    put(k, vv);
+  };
+  if (has('S')) {
+    put_s("source", ar.source);
+    put_s("short_src", ar.short_src);
+    put_i("linedefined", ar.linedefined);
+    put_i("lastlinedefined", ar.lastlinedefined);
+    put_s("what", ar.what);
+  }
+  if (has('l')) put_i("currentline", ar.currentline);
+  if (has('u')) {
+    put_i("nups", ar.nups);
+    put_i("nparams", ar.nparams);
+    put_b("isvararg", ar.isvararg != 0);
+  }
+  if (has('n')) {
+    // 参考 settabss(L,"name",NULL) ⇒ lua_pushstring(NULL) ⇒ nil；
+    // namewhat 恒有值（没找到是空串）
+    if (ar.has_name)
+      put_s("name", ar.name);
+    else
+      put("name", Value{});  // nil ⇒ 键压根不存在（t.name 读出来是 nil）
+    put_s("namewhat", ar.namewhat);
+  }
+  if (has('r')) {
+    put_i("ftransfer", 0);
+    put_i("ntransfer", 0);
+  }
+  if (has('t')) {
+    put_b("istailcall", ar.istailcall != 0);
+    put_i("extraargs", ar.extraargs);
+  }
+  if (has('L')) collect_valid_lines(vm, fp, t);
+  if (has('f') && fp != nullptr) put("func", *fp);
+  vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(t));
+  vm.ensure(base + 1);
+  set_gc(&vm.s(base), reinterpret_cast<GCObject*>(t));
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  return 1;
+}
+
+/// debug.getlocal([thread,] level|func, n)（db_getlocal）
+inline int c_getlocal(VM& vm, int base, int narg) {
+  int arg = 0;
+  Thread* th = get_thread(vm, base, narg, arg);
+  const std::int64_t nvar = check_int_at(vm, base, narg, arg + 2);
+  vm.ensure(base + 2);
+  if (arg + 1 <= narg && state::is_function(&vm.s(base + arg))) {
+    // 关于**函数原型**：只交回名字（没有值）。参考走 lua_getlocal(L, NULL, n)
+    // ⇒ luaF_getlocalname(p, n, **0**)，也就是"函数入口活跃的局部"= 形参那一族。
+    const Value f = vm.s(base + arg);
+    const P::Proto* p =
+        state::is_lclosure(&f) ? state::cl_value(&f)->p->src : nullptr;
+    const std::string* nm =
+        p != nullptr && nvar >= 0 ? local_var_name(*p, to_ref_index(nvar), 0)
+                                  : nullptr;
+    if (nm != nullptr)
+      set_str(vm, &vm.s(base), *nm);
+    else
+      set_nil(&vm.s(base));
+    if (vm.top() < base + 1) vm.top() = base + 1;
+    return 1;
+  }
+  const std::int64_t level = check_int_at(vm, base, narg, arg + 1);
+  const std::size_t frame = frame_at(*th, static_cast<int>(level));
+  if (frame == kNoFrame) argerr(vm, arg + 1, "level out of range");
+  const Local_ref lr = find_local(*th, frame, to_ref_index(nvar));
+  if (lr.name.empty()) {
+    set_nil(&vm.s(base));
+    if (vm.top() < base + 1) vm.top() = base + 1;
+    return 1;
+  }
+  // 交回 (name, value)：参考是 xmove 值进来再 rotate 把名字插到前面
+  vm.s(base + 1) = th->stack[static_cast<std::size_t>(lr.slot)];
+  set_str(vm, &vm.s(base), lr.name);
+  if (vm.top() < base + 2) vm.top() = base + 2;
+  return 2;
+}
+
+/// debug.setlocal([thread,] level|func, n, v)（db_setlocal）：交回名字或 nil。
+inline int c_setlocal(VM& vm, int base, int narg) {
+  int arg = 0;
+  Thread* th = get_thread(vm, base, narg, arg);
+  if (arg + 3 > narg) err_expected(vm, arg + 3);  // luaL_checkany(L, arg+3)
+  const std::int64_t level = check_int_at(vm, base, narg, arg + 1);
+  const std::int64_t nvar = check_int_at(vm, base, narg, arg + 2);
+  const std::size_t frame = frame_at(*th, static_cast<int>(level));
+  if (frame == kNoFrame) argerr(vm, arg + 1, "level out of range");
+  const Local_ref lr = find_local(*th, frame, to_ref_index(nvar));
+  vm.ensure(base + 1);
+  if (lr.name.empty()) {
+    set_nil(&vm.s(base));
+    if (vm.top() < base + 1) vm.top() = base + 1;
+    return 1;
+  }
+  // 写进目标帧的槽。那是该线程栈上 top **之下**的槽 ⇒ 恒在根集里
+  // （traverse_thread 标 [0, top)），所以这次写不需要额外锚点；
+  // 值此刻活着的理由是它在**我们**的栈上（实参）。
+  th->stack[static_cast<std::size_t>(lr.slot)] = vm.s(base + arg + 2);
+  set_str(vm, &vm.s(base), lr.name);
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  return 1;
+}
+
+// ---------- traceback（lauxlib.c 的 luaL_traceback） ----------
+
+constexpr int kLevels1 = 10;  // LEVELS1/LEVELS2：栈太长时"显示头 10 层 +
+constexpr int kLevels2 = 11;  // 尾 11 层，中间折成一行 (skipping N levels)"
+
+/// lastlevel（lauxlib.c:124）：参考"倍增找上界再二分"是因为 lua_State 没有
+/// 帧数**字段**（只有链表）；本侧 cis 有 size()，两者交回的数相同。**照抄语义
+/// 不照抄算法**在这里成立的前提就是这条，而那个数会进 "(skipping N levels)"
+/// 的文案，所以它必须相同——不是"反正没人看"。
+inline int last_level(const Thread& th) {
+  // 参考返回**最高的合法 level**（倍增+二分找到的那个），而合法 level 是
+  // 0..size-1 ⇒ 这里必须是 size - 1。写成 size 会让 "(skipping N levels)"
+  // 多算 1、尾部少显示 2 帧（实测：参考 23 行 / 本侧 21 行）。
+  return static_cast<int>(th.cis.size()) - 1;
+}
+
+inline int c_traceback(VM& vm, int base, int narg) {
+  int arg = 0;
+  Thread* th = get_thread(vm, base, narg, arg);
+  // msg = lua_tostring(L, arg+1)：**数字会强转**成串（cvt2str），其余非串给 NULL
+  const Value mv = arg_at(vm, base, narg, arg + 1);
+  double coerced = 0;
+  const bool is_msg =
+      is_string(&mv) || lua::vm::to_number_coerce(&mv, &coerced);
+  if (!is_msg && tt::novariant(mv.tt) != tt::TNIL) {
+    // 非串非 nil 的 msg ⇒ **原样交回**（参考：让错误处理器能透传错误对象）
+    vm.ensure(base + 1);
+    vm.s(base) = mv;
+    if (vm.top() < base + 1) vm.top() = base + 1;
+    return 1;
+  }
+  std::string msg;
+  if (is_msg) {
+    if (is_string(&mv))
+      msg = std::string(obj::gco2ts(gc_value(&mv))->view());
+    else
+      msg = strlib::num_as_text(mv);  // 数字：最短可回读那一族（实测
+                                      // debug.traceback(1/3) 的前缀是 17 位）
+  }
+  const bool self = (th == &vm.cur->thread);
+  const std::int64_t from = opt_int_at(vm, base, narg, arg + 2, self ? 1 : 0);
+  std::string out;
+  if (!msg.empty()) {
+    out += msg;
+    out += '\n';
+  }
+  out += "stack traceback:";
+  const int last = last_level(*th);
+  int limit2show = (last - from > kLevels1 + kLevels2) ? kLevels1 : -1;
+  char b[512];
+  // **循环形状照抄参考**：`while (lua_getstack(L1, level++, &ar))` 的 level++
+  // 发生在**进循环体之前**，所以折叠分支里算 n 用的 level 已经是"下一层"。
+  // 本侧第一版把自增放在 for 的尾部，n 就少算 1、尾部少显示一帧
+  // （实测：参考 "(skipping 21 levels)" + 23 行，本侧 22 + 22 行）。
+  for (int level = static_cast<int>(from);;) {
+    const std::size_t frame = frame_at(*th, level);
+    ++level;
+    if (frame == kNoFrame) break;
+    if (limit2show-- == 0) {
+      const int n = last - level - kLevels2 + 1;
+      const int len =
+          num::sfmt(b, sizeof(b), "\n\t...\t(skipping %d levels)", n);
+      if (len > 0) out.append(b, static_cast<std::size_t>(len));
+      level += n;
+      continue;
+    }
+    Info ar;
+    const CallInfo& ci = th->cis[frame];
+    // 同上：帧的函数值在**目标线程**的栈上
+    const Value func = th->stack[static_cast<std::size_t>(ci.func)];
+    aux_get_info(vm, "Slnt", &func, th, frame, ar);
+    if (ar.currentline <= 0)
+      num::sfmt(b, sizeof(b), "\n\t%s: in ", ar.short_src.c_str());
+    else
+      num::sfmt(b, sizeof(b), "\n\t%s:%d: in ", ar.short_src.c_str(),
+                ar.currentline);
+    out += b;
+    // pushfuncname（lauxlib.c:112）的四档，顺序不许改
+    if (!ar.namewhat.empty()) {
+      out += ar.namewhat + " '" + ar.name + "'";
+    } else if (!ar.what.empty() && ar.what[0] == 'm') {
+      out += "main chunk";
+    } else {
+      std::string gname;
+      if (lua::vm::pushglobalfuncname(vm, func, gname)) {
+        out += "function '" + gname + "'";
+      } else if (ar.what.empty() || ar.what[0] != 'C') {
+        num::sfmt(b, sizeof(b), "function <%s:%d>", ar.short_src.c_str(),
+                  ar.linedefined);
+        out += b;
+      } else {
+        out += "?";
+      }
+    }
+    if (ar.istailcall) out += "\n\t(...tail calls...)";
+  }
+  strlib::emit_str(vm, base, out);
+  return 1;
+}
+
+}  // namespace dbglib
+
+/// debug 库（ldblib.c 的 dblib，去掉波 2c 的三条）。
+/// **注册面 13/16**：sethook/gethook 在波 2c，debug（REPL）是 HOST 口子。
+inline void open_debug(VM& vm) {
+  obj::Table* lib = vm.gc_.new_table(0, 16);
+  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(lib));
+  set_field(vm, lib, "getregistry", &dbglib::c_getregistry);
+  set_field(vm, lib, "getmetatable", &dbglib::c_getmetatable);
+  set_field(vm, lib, "setmetatable", &dbglib::c_setmetatable);
+  set_field(vm, lib, "getuservalue", &dbglib::c_getuservalue);
+  set_field(vm, lib, "setuservalue", &dbglib::c_setuservalue);
+  set_field(vm, lib, "getinfo", &dbglib::c_getinfo);
+  set_field(vm, lib, "getlocal", &dbglib::c_getlocal);
+  set_field(vm, lib, "setlocal", &dbglib::c_setlocal);
+  set_field(vm, lib, "getupvalue", &dbglib::c_getupvalue);
+  set_field(vm, lib, "setupvalue", &dbglib::c_setupvalue);
+  set_field(vm, lib, "upvalueid", &dbglib::c_upvalueid);
+  set_field(vm, lib, "upvaluejoin", &dbglib::c_upvaluejoin);
+  set_field(vm, lib, "traceback", &dbglib::c_traceback);
+  // 全局 debug + loaded["debug"]（loaded 就是 registry._LOADED，所以
+  // require"debug" 之后两边是同一张表）
+  set_lib_global(vm, "debug", lib);
+  vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(lib));
+}
+
 inline void open(VM& vm) {
   open_base(vm);
   // 顺序照参考的 luaL_openlibs：_G、coroutine（base 里 requiref）、package、
@@ -3128,6 +3997,7 @@ inline void open(VM& vm) {
   open_table(vm);
   open_string(vm);  // M6 第四批：string 库（含第五批的匹配器）
   open_math(vm);    // M6 第六批：math 库（+ 本侧自己的随机数引擎，见 AGENTS §7）
+  open_debug(vm);   // M6 波 2a：debug 的内省面 13 个（sethook/gethook 在波 2c）
 }
 
 }  // namespace lua::libs

@@ -65,14 +65,44 @@
       "evidence": "triage：3 个文件用 utf8."
     },
     {
-      "id": "debug-lib",
+      "id": "debug-hook",
       "kind": "PLANNED",
-      "wave": "波 2",
+      "wave": "波 2c",
       "lib": "debug",
-      "all_missing_for_lib": true,
+      "symbols": [
+        "sethook",
+        "gethook"
+      ],
       "check": "absent",
-      "reason": "18 个文件 require\"debug\"；getinfo/hook 要往 VM 里加 hook 机制（AGENTS §7 欠的那两格）",
-      "evidence": "triage：16 个文件首卡在 require，其中 debug 是绝大多数"
+      "reason": "hook 要往 VM 里加机制：CALL/LINE/RET/RETURN 四类事件 + CIST_HOOKED（execute 循环里的安全点、dbgdiff 的 ftransfer/ntransfer 两格也欠着）",
+      "evidence": "triage：官方 36 处 debug.sethook、12 处 debug.gethook；db.lua:328 还要 registry._HOOKKEY 的弱键元表"
+    },
+    {
+      "id": "debug-repl",
+      "kind": "HOST",
+      "lib": "debug",
+      "symbols": [
+        "debug"
+      ],
+      "check": "absent",
+      "reason": "交互式 REPL（fgets + 提示符），是宿主的事；官方只在 main.lua 里测一句",
+      "evidence": "ldblib.c:423 db_debug"
+    },
+    {
+      "id": "udata-uservalue",
+      "kind": "PLANNED",
+      "wave": "波 6",
+      "lib": "debug",
+      "symbols": [
+        "getuservalue",
+        "setuservalue"
+      ],
+      "check": "stub",
+      "probe": "print(tostring(debug.getuservalue(1))) print(tostring(debug.getuservalue({})))",
+      "expect": "^nil\\s*\nnil\\s*$",
+      "reason": "本侧还没有**完整** userdata（只有轻 userdata），所以这两条恒走\"非 userdata\"那一支——而那**正是参考对非 userdata 的行为**，不是空壳。io 的文件句柄把 Udata 带进来后要接上真身",
+      "evidence": "ldblib.c:66/78；实测 debug.getuservalue(1) 两侧都是 nil",
+      "note": "getuservalue 交回 nil 而不是 false：luaL_pushfail 就是 lua_pushnil（V131a 钉住）。变异 debug-uservalue-pushes-false 盯这条。"
     },
     {
       "id": "io-lib",

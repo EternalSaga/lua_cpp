@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 
+import lua.err;
 import lua.lex;
 
 static int g_total = 0, g_passed = 0;
@@ -126,18 +127,29 @@ int main() {
             token_str(TK_NAME) == "<name>" && token_str(TK_SHL) == "'<<'");
 
   // L8: chunk_id（luaO_chunkid 对照，LUA_IDSIZE=60）
+  // **期望值全部来自参考实测**（/tmp/opencode/cid.c：直接链 liblua.a 调
+  // luaO_chunkid）。这一组曾经"自洽地错着"：实现里 kFree 写成 60-13-1=46，
+  // 断言照抄 46，两边一起错、网永远绿。参考的 bufflen 是
+  // `60 - LL(PRE RETS POS) - 1 = 60 - 14 - 1 = 45`（LL 是 sizeof-1，而
+  // PRE RETS POS 拼起来是 14 个字符），所以**保留 45 个**。
   {
     CHECK("L8a chunk_id 三形态",
-          chunk_id("=x") == "x" && chunk_id("@a/b.lua") == "a/b.lua" &&
-              chunk_id("abc") == "[string \"abc\"]");
+      lua::chunk_id("=x") == "x" && lua::chunk_id("@a/b.lua") == "a/b.lua" &&
+      lua::chunk_id("abc") == "[string \"abc\"]" &&
+      lua::chunk_id("=?") == "?");  // 无 source 的 Proto 走 "=?"
     const std::string longat = "@" + std::string(70, 'q');
-    CHECK("L8b chunk_id @ 截断（...+56）",
-          chunk_id(longat) == "..." + std::string(56, 'q'));
+    CHECK("L8b chunk_id @ 截断（...+56，总长 59）",
+      lua::chunk_id(longat) == "..." + std::string(56, 'q'));
     const std::string longeq = "=" + std::string(70, 'w');
-    CHECK("L8c chunk_id = 截断（59）", chunk_id(longeq) == std::string(59, 'w'));
+    CHECK("L8c chunk_id = 截断（取前 59）",
+      lua::chunk_id(longeq) == std::string(59, 'w'));
     CHECK("L8d chunk_id string 换行截断",
-          chunk_id("a\nb") == "[string \"a...\"]" &&
-          chunk_id(std::string(50, 'z')) == "[string \"" + std::string(46, 'z') + "...\"]");
+      lua::chunk_id("a\nb") == "[string \"a...\"]");
+    // 45/44 是**保留与截断的分界**（参考实测：45 个仍带 "..."，44 个不带）
+    CHECK("L8e chunk_id string 的 45/44 边界",
+      lua::chunk_id(std::string(50, 'z')) == "[string \"" + std::string(45, 'z') + "...\"]" &&
+      lua::chunk_id(std::string(45, 'z')) == "[string \"" + std::string(45, 'z') + "...\"]" &&
+      lua::chunk_id(std::string(44, 'z')) == "[string \"" + std::string(44, 'z') + "\"]");
   }
 
   // L9: utf8_esc（luaO_utf8esc 对照）

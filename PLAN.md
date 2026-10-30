@@ -1637,6 +1637,172 @@ lua.cli    解释器主程序
 > 会触发 `-WTU-local-entity-exposure`），并注明 M7 换引擎时**这条不许换成 dragon4**
 > ——`string.format` 的判据是 libc 行为，不是"最短可回读"。
 
+> **M6 波 2a（2026-10-31 凌晨）：`debug` 的内省面 13 个函数 + 第十六张网 dbgdiff**
+>
+> 波 1-B 之后 triage 的头号闸门（11 个文件卡在 `module 'debug' not found`）。
+> 范围是参考 16 个里**不需要往 VM 加新机制的 13 个**；`sethook`/`gethook` 要
+> CALL/LINE/RET/RETURN 事件与 `CIST_HOOKED`（排波 2c），`debug`（REPL）是 HOST 口子。
+> 注册面 89 → **101/144**（debug 13/16），单测 305 → **316**（V131a-k），
+> triage 的缺口排名里 **`debug` 整个消失**，`db.lua` 走到 94% 且闸门正是
+> `debug.gethook`。**长程计划 波 2 那行写错了**：它列了 `info`/`locals`/`arg`
+> 三个字段——5.5 的 `dblib` 压根没有（实测注册面 16 个，见 `libsurface.py`）。
+>
+> **`luaL_pushfail` 交回的是 nil，不是 false**（lauxlib.h 的宏就是 `lua_pushnil`）。
+> 三处靠它：`getinfo` 层级越界、`getuservalue` 非 userdata、`upvalueid` 无效索引。
+> 而 `getupvalue`/`setupvalue` 索引无效时是**零个返回值**（参考 `if (name == NULL)
+> return 0;`）——`select('#', ...) == 0` 是判据，往槽里写个 nil 是错的（那会把 #
+> 从 0 变成 1）。"失败"与"没有这个东西"在参考里是两种返回形状。
+>
+> **`debug.getinfo` 的字段有一批是"看起来合理但参考不是这么写的"**（全部实测钉住）：
+> 轻 C 函数**不是 closure** ⇒ `nups=0`、`isvararg=true`、`source="=[C]"`、
+> `short_src="[C]"`、且**没有 `activelines` 字段**（参考压 nil，`setfield(nil)`
+> 等于不建键）；C 闭包的上值名恒为**空串**（不是 nil），Lua 闭包剥了名字才是
+> `"(no name)"`；`'>'` 是 `lua_getinfo` 的**内部记号**——它自己 `what++` 跳过，
+> 所以 `auxgetinfo` 的 default 分支必须认不出它，而 `db_getinfo` 另有
+> `options[0] != '>'` 的 argcheck，两处合起来才给出实测的两条不同文案
+> （`'>f'` → `invalid option '>'`，`'Q'` → `invalid option`）；**空串选项合法**
+> （返回一张空表）。
+>
+> **局部变量名有四档**（`luaG_findlocal`）：真名 / `"(vararg)"` / `"(temporary)"` /
+> `"(C temporary)"`。第 3、4 档不是装饰——它们让 `debug.getlocal` 能读出**没有名字的
+> 槽**的值（`debug.getlocal(0, 0)` 在 C 帧交回 `(C temporary)` 与那个槽的值，官方
+> `locals.lua` 专测）。而 `findvararg` 失败时**直接返回**，不再试第 3 档（参考那句
+> `return` 在 if 里面）。数字 for 的循环变量叫 `"(for state)"`，那是**编译器写进
+> locvars 的真名字**，不是 getlocal 造的。
+>
+> **`CIST_TAIL` 的两条可观察后果**（本批给 `CallInfo` 新加 `tail` 位，只在
+> `OP_TAILCALL` 的 Lua 分支置位，参考 ldo.c:695 全参考只有这一处）：① `istailcall`；
+> ② `getfuncname` 对尾调用帧**找不到名字**（推名字要用调用者的字节码，而尾调用已经把
+> 那一帧跨过去了）。`debug.traceback` 还在此时追加 `\n\t(...tail calls...)`。
+>
+> **`lastlevel` 与 `traceback` 的循环形状各错一次，都是"照抄语义没照抄算术"**：
+> 参考的 `lastlevel` 返回**最高的合法 level**（合法区间 `0..size-1`），我写成
+> `size()` ⇒ 折叠点与尾部各偏一帧；参考的 `while (lua_getstack(L1, level++, &ar))`
+> 把自增放在**循环条件**里，所以折叠分支算 `n` 时 level 已是"下一层"，我按 for 尾部
+> 自增改写 ⇒ `n` 少 1、尾部少显示一帧（实测参考 `(skipping 21 levels)` + 23 行，
+> 变异版 22 + 22）。两条分开成两条变异，**少一条能被另一条掩盖**。
+>
+> **跨线程（`debug.getinfo(co, ...)`）本侧直接读目标线程的槽**，不实现参考的
+> `lua_xmove`：逐字节同形，但少一次跨线程压栈 ⇒ 不用为挂起的协程动它的 top，也不用
+> 给 foreign 栈做根窗口纪律。**代价是当场踩了一个真 bug**：`ci.func` 是**那个线程**的
+> 槽号，我用 `vm.s()`（当前线程的栈）去索引，读到同序号的另一个对象（实测 `what`
+> 报成 `"main"`、traceback 里 `[C]` 那行变成 `vm:`）。协程那格对拍把它抓出来的。
+>
+> **`luaO_chunkid` 在本仓有两份实现且互相不同意**：`lex::chunk_id`（逐字节照抄）与
+> `VM::chunkid`（5.1 形状的 `(string)xxx` 且**完全不截断**）。错误消息里没人发现，
+> 因为两个驱动的 chunk 名都短（`vm`/`vmtest`），走的是不截断那一支。`short_src` 把它
+> 变成直接可观察的面（官方 14 处）⇒ 合并成一份，搬到 `lua.err` 的 `namespace lua`
+> （**不开 `lua::err` 子 namespace**：它与调用方的同名符号打架，实测 `vm_test` 的
+> helper `err(r)` 立刻 "reference to 'err' is ambiguous"）。
+>
+> **合并时挖出"实现与断言一起错"的标本**：`lex_tests` 的 L8d 断言 `chunk_id` 保留
+> **46** 个字符，而参考保留 **45** 个（`bufflen -= LL(PRE RETS POS) + 1` = 60-14-1，
+> `LL` 是 sizeof-1）。断言是照着实现写的，不是照着参考写的 ⇒ 两边一起错、网永远绿。
+> 现在期望值来自**直接链 `liblua.a` 调 `luaO_chunkid`** 的实测（`/tmp/opencode/cid.c`），
+> 并补了 L8e 钉 45/44 的分界。**推论：断言的正确来源是参考的行为，不是自己的实现**
+> ——同一条断言换个来源就活了。（AGENTS §5 新增一条。）
+>
+> **registry 成为真表**：`_LOADED`/`_PRELOAD`/`_CLIBS` 从它取，
+> `debug.getregistry()._LOADED == package.loaded` **必须为真**（实测参考为真）。
+> 波 1-B 那条"loaded 必须是同一张表"的洞换了个入口就会复发，所以这条进了网。
+>
+> **记分板自己也在撒谎（另一半）**：`libsurface.py` 全文扫 `lua_setfield(L, -2, "x")`
+> 当"注册了库函数 x"，于是 debug 多算了两个**函数体内部的表字段**（`db_getinfo` 里的
+> `source`、hooktable 的 `__mode`），io/string 各多一个 `__index` ⇒ 分母 148 → **144**，
+> 而 debug 永远到不了满分、gapcheck 还会去要两条根本不存在的口子。**多算与少算一样是
+> 撒谎**；现在只认 `luaopen_*` 体内的 setfield，且参考侧一个注册数组都没抓到时**大声报**
+> （0/0 不等于做完了——第一版猜错数组名踩过）。同类：`set_lib_global` helper 的存在理由
+> 是把"给库表起全局名"与"注册同名函数"在形状上分开，否则 `debug.debug` 这个 HOST 口子
+> 会被报成"已存在"，gapcheck 反过来判台账腐烂。
+>
+> **debug 破例做合成网（原划 B 档）**：B 档的理由是"io/os 需要真文件、真进程"，
+> 那条对 debug 不成立——它的输出面是纯文本。`dbgdiff`（sides=2，索引基按侧填 `IDX`，
+> 这一处 sed 就是 M8 转换器要做的机械平移的样本）+ 一份静态语料（**114 格输出**），映射规则**只有三条且
+> 全部来自 DIALECT**：`CHUNK:` 一律 +1；`linedefined=`/`lastlinedefined=` +1 且
+> **-1 也跟**（本侧主 chunk 哨兵 -1 ↔ 参考 0）；`currentline=` +1 但 **-1 不动**
+> （那是"没有行号"，参考同样用 -1）。**两个 -1 语义不同，一条规则盖不住**——第一版
+> 合成一条，主 chunk 那格就永远对不上；而 C 函数的 `linedefined=-1` 与主 chunk 的
+> `-1` 在本方言里**合成同一个值**，映射必须借 `what` 消歧，所以语料保证"凡出现
+> `linedefined=` 的行都带 `what=`"，缺了**当场炸网**而不是悄悄少映射。
+>
+> **本网的一处盲区（写进 docstring）**：`luaO_chunkid` 的三条**截断**分支在这张网里
+> 跑不到（两侧 chunk 名都短）。实测把 45 改成 46，dbgdiff 一格都不翻脸 ⇒ 它的判据
+> 只能是 `lex_tests`，negctl 的 `chunk-id-string-keeps-46` 探针因此挂 `lex_tests`。
+>
+> **负对照的帽梯子在这里第二次复发**（波 4 写下"这条会反复复发"，一晚上就应验）：
+> negctl 自己抄了一份写死的 `LOAD_CAPS=[700…3400]`，而库变长（debug 13 个函数 +
+> registry 三张子表）之后**装配基线涨过 3400** ⇒ 每条帽都在启动期 OOM、语料一行没跑
+> ⇒ 探针空转。预检把它逼出来了（三条探针"干净构建上就响"），但**响的理由是假的**：
+> 启动期 OOM ⇒ VM 没关 ⇒ LeakSanitizer 打 `SUMMARY: AddressSanitizer: N byte(s)
+> leaked`，而 `run_caps` 用子串 `"AddressSanitizer" in out` 判命中 ⇒ 泄漏冒充 UAF。
+> 三处一起修：① 帽改成**按语料自己的需求现量**（二分出"能跑完的最小帽"再按 1.25×
+> 铺梯，比原来更密，因为窄窗口变异只在个别帽上响）；② 跑 asan 驱动一律
+> `detect_leaks=0` 且**精确匹配报告头**；③ 收尾要求至少压到一次分配失败
+> （`RETRY\tN` 或 `OOM\tN`），一次都没压到就**判红**——探针空转不是"机制没问题"。
+> 另修一条判据口径：memcap 的"跑通 = 输出以 OK 开头"只适用于 `return 值` 形状的语料，
+> 探针语料是 `print(...)` 形状，会被一路误判成跑不通 ⇒ 换成与输出格式无关的判据。
+>
+> **negctl 又长出两种"假负对照"，这次是它自己在"变异根本没跑起来"上撒谎**：
+> ① 变异**编不过**（我写的 `*state::uv_ref(...)` 解引用一个 `Value&`）⇒ 旧版存
+> `{"build": "FAIL"}`，而汇总里 `missed = [k for k, v in r.items() if not v]` 见值为真
+> ⇒ 打印"**全部探针响应 ✓**"。一条没产出可运行程序的变异任何探针都不可能响，
+> 它被记成了正对照——**比记成盲区更糟**，因为没人会去查一个 ✓。
+> ② 汇总 `blind += len(missed)` 数的是"某条探针漏了"，打印的却是"这些机制被摘掉后
+> **没有网**会响"：本次 6 条"盲区"里 5 条其实被另一张网抓到了。**措辞就是一个数**，
+> 而数就是判据。现在分三档：假对照（判红）/ 无人抓到（判红）/ 部分漏（不判红但单列）。
+>
+> **②的副产品是免费的单测体检**——三条"部分漏"里两条当场指出弱检查（第三条
+> `chunk-id-string-keeps-46` 的 vm_tests 漏是**设计如此**：那条判据属于前端，
+> `lex_tests` 才是它的家，网与单测不必重复钉）：V131i 只匹配
+> `(skipping N levels)` 的**形状**不钉数（两条折叠算术变异全绿）；V131k 用
+> `what == "Lua"` 当跨线程判据（拿错线程的栈去索引，**撞见另一个 Lua 闭包完全可能**）。
+> 都换成精确判据：折叠改成不变式 `skip == 实测总层数 - 22 - from` **且** 显示帧数 == 21
+> （总层数由同一程序里数 `debug.getinfo(level)` 得到 ⇒ 不依赖夹具帧数，两侧实测同值）；
+> 跨线程改成比**对象身份** `debug.getinfo(co, 1, 'f').func == body`。复验：两条变异
+> 现在 vm_tests 也抓到了。**判据要能指出"错在哪"，不是"长得对不对"。**
+>
+> **还有一条是"假反命题"**（与等价变异同族，但更隐蔽）：我登记的
+> `debug-getinfo-accepts-gt-option` 往 `aux_get_info` 加一个 `case '>'`，首跑两条探针
+> 全绿——那不是盲区，是**加进去的代码压根不可达**（库层的 `options[0] != '>'`
+> argcheck 先拦了）。真实反命题是**摘掉库层那道 argcheck**（会让两条不同文案退化成
+> 同一条）。登记前先问："摘掉之后程序行为真的变了吗"——这次答案是"连编译产物都没变"。
+>
+> **本批最大的一条：dbgdiff 的 asan 档带出一个核心 use-after-free（HEAD 上同样崩，
+> 波 7 埋的洞，与 debug 库无关）**。`xpcall(f, tostring)`——**msgh 是轻 C 函数**——
+> 在 `--gc-stress` + asan 下 SEGV。根因：`ScopedAnchor(c, v)` 无条件
+> `o_(gc_value(&v))`，而轻 C 函数（`VLCF`）的 payload 是**宿主代码指针**（
+> `set_cfunction` 刻意不给它的 tt 加 collectable 位），于是 `anchor_obj` 把一个
+> 代码地址当 `GCObject*` 交给 `set_gc`，而 `set_gc` 要读它的对象头来算值 tag ⇒
+> 读到函数序言的字节（`0x41`）⇒ 锚点表里钉进一个 `tt=0x41` 的假对象 ⇒ 下一次
+> 遍历锚点表在 `link_list` 往空 gclist 域写 ⇒ SEGV。
+> **为什么现在才发现**：C 闭包当 msgh 是真对象（不响），而此前所有语料的 msgh 都是
+> **Lua 函数**；`xpcall-msgh-inv` 那条探针恰好也是 Lua handler。**两侧输出逐字节
+> 相同** ⇒ 值比对天生看不见（AGENTS §4.2 的第四次现场），判据只能是 asan。
+> 定位手法记一下：① 按段/按行 ddmin 缩到 1 行；② 发现"任何 C 函数当 msgh 都响、
+> Lua handler 都不响"就排除了 debug 库；③ `git stash` 回退 `src/`+`tests/` 重建
+> asan，确认 HEAD 同样崩（**归因先于修复**）；④ 给 `set_gc` 加"对象头 tag 合法吗"
+> 的临时校验 + `ASAN_OPTIONS=handle_abort=1` 拿栈 ⇒ 三帧之内指到 `ScopedAnchor`。
+> 修法放在 `ScopedAnchor` 自己身上（只在 `is_collectable()` 时锚），四个调用点一起
+> 受益；负对照 `anchor-ignores-collectable-bit` + 探针 `msgh-lightc`（**只挂 asan
+> 探针，不挂 vm_tests**——根集合的洞值全对，挂单测只会长期产出一条假的"弱探针"）。
+>
+> **还顺手抓到 memcap `--tight` 档的同一处腐化**（写死的 `[3200…400]` 已全低于装配
+> 基线 28K ⇒ 只压"启动即 OOM"，压不到它立身的加载期窗口，实测压到重试路径 **0** 例）：
+> 改成 `tight_caps_from(基线)` 之后 **388** 例。这是"写死的资源帽"第三次复发（见
+> AGENTS §4），三处现在全部改成现量。
+>
+> 验收：双构建 + 八网（lex 28、vm **317**）+ dbgdiff 四档（常规/压力/分代/asan+压力）+
+> basediff 五档（常规/压力/分代/asan+压力/环境档，342 格）+ 前端七网与
+> orderdiff/matchdiff/mathdiff/namediff/tablediff/weakdiff + vmdiff 两档无回归 +
+> memcap 四档（常规 239 / asan 228 / tight 388 / tight+asan 363 例压到重试路径）+
+> gapcheck（台账 16 行，`debug-lib` 一行拆成 `debug-hook`/`debug-repl`/
+> `udata-uservalue` 三行）。
+> 负对照新增 **13 条变异**（12 条 debug + 1 条锚点位判据）与 `dbg-plain`/
+> `dbg-stress`/`lex_tests`/`msgh-lightc` 四个探针；14 条 debug 族变异**全部有网响应**
+> （唯一剩下的"部分漏"是 `chunk-id-string-keeps-46` 之于 vm_tests——设计如此，
+> 那条判据的家在 `lex_tests`）。
+
+
 ## 5. 测试策略
 
 > **记账（2026-10-30 定，未做）**：**RGL 那套源码风格检查（`RGL/tools/checks`，

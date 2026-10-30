@@ -188,6 +188,13 @@ struct CallInfo {
   int nccmt = 0;
   bool is_c = false;
   bool fresh = false;        // CIST_FRESH：宿主边界
+  /// CIST_TAIL：**本帧是被尾调用复用起来的**（OP_TAILCALL 的 Lua 分支就地
+  /// 改写了这个 CallInfo，不推新帧）。两个可观察后果：① `debug.getinfo` 的
+  /// `istailcall`；② `getfuncname` 对尾调用帧**找不到名字**（参考 ldebug.c:325
+  /// 的 `!(ci->callstatus & CIST_TAIL)`——名字要从调用者的字节码推，而尾调用
+  /// 已经把那个字节码跨过去了）。`debug.traceback` 还会在此时追加
+  /// "\n\t(...tail calls...)"。
+  bool tail = false;
   /// 本帧卡在"关闭 tbc"中（参考 CIST_CLSRET），>= 0 = 待关清单的下界。
   /// 关键：tbclist **本身就是待关清单**（close_tbc 逐条弹出），`__close` 里
   /// yield 展开时销毁的只是 close_tbc 的 C++ 循环状态，清单还在——所以"续关"
@@ -298,6 +305,18 @@ inline T* gc_new(gc::Collector& gc, std::uint8_t tag, A&&... a) {
   return x;
 }
 
+/// Proto 的 source 字段（参考的 `ar->source`）：**没有源码时是 "=?"**
+/// （funcinfo：`p->source == NULL` 用 "=?"，dump 剥掉调试信息就是这个形状）。
+inline std::string_view proto_source(const proto::Proto& p) {
+  return p.source ? std::string_view(*p.source) : std::string_view("=?");
+}
+/// short_src = luaO_chunkid(source)（funcinfo 末尾那句）。pos_prefix 与
+/// debug.getinfo 共用这一条——**曾经有第二份"简化版"住在 VM 里**，它把字符串
+/// 源码渲染成 5.1 的 (string)xxx 且完全不截断，两份还互不知情。
+inline std::string proto_short_src(const proto::Proto& p) {
+  return chunk_id(proto_source(p));
+}
+
 /// 当前活跃 VM（Collector::error_fn 回调找回 VM 用——error_fn 签名
 /// 只有 Collector&；M5a 单线程单活跃 VM，lua.vm::setup 置位）
 inline thread_local VM* current_vm = nullptr;
@@ -328,8 +347,14 @@ struct VM {
   Coroutine* cur = nullptr;
   // ---- 全局状态（global_State，所有线程共享） ----
   obj::Table* globals = nullptr;  // _ENV 表
-  /// 参考放在 l_registry 的 LOADED 键（`package.loaded` 就是它）。本侧
-  /// registry 未用，先挂 VM 上当根。**两个消费者**：① `pushglobalfuncname`
+  /// 参考的 l_registry（**普通表，字符串键**）。`debug.getregistry()` 直接把它
+  /// 交给 Lua，所以里面的键是可观察面：实测参考有 `_LOADED`/`_PRELOAD`/
+  /// `_CLIBS`（+ io/os 的 `_IO_input`/`FILE*`/`luaL_ref` 整数键，波 6 才补）。
+  /// 关键一条：`debug.getregistry()._LOADED == package.loaded` **为真**——
+  /// 它们是同一个表对象，所以 loaded/preload 必须从这里取，另建一张就错了。
+  obj::Table* registry = nullptr;
+  /// 参考放在 l_registry 的 LOADED 键（`package.loaded` 就是它）。
+  /// **两个消费者**：① `pushglobalfuncname`
   /// 的搜索面（报错时给函数找点号名，见 vm::argerr）；② M6 package 那批的
   /// `package.loaded`。形状照参考：键是库名，值是库表，`"_G"` → 全局表本身。
   obj::Table* loaded = nullptr;
@@ -470,19 +495,8 @@ struct VM {
     const int line =
         proto::get_func_line(*target.p->src, static_cast<int>(target.pc) - 1);
     if (line < 0) return {};  // 方言哨兵：无行信息不加前缀
-    return chunkid(*target.p->src) + ":" + std::to_string(line) + ": ";
+    return proto_short_src(*target.p->src) + ":" + std::to_string(line) + ": ";
   }
-  /// luaO_chunkid（lobject.c:530）简化：@file→file；=name→name；
-  /// 其余 "(string)前49字符"。LUA_IDSIZE=60。
-  static std::string chunkid(const Proto& p) {
-    if (!p.source) return "=?";
-    const std::string& src = *p.source;
-    if (src.empty()) return "(string)";
-    if (src[0] == '@' || src[0] == '=') return src.substr(1);
-    if (src.size() <= 49) return "(string)" + src;
-    return "(string)" + src.substr(0, 49) + "...";
-  }
-
   // ---------- 类型名（luaO_typename / luaT_objtypename） ----------
   static std::string_view typename_of(std::uint8_t t) {
     switch (tt::novariant(t)) {
@@ -806,7 +820,9 @@ inline void mark_roots_vm(gc::Collector& c) {
   VM* vm = current_vm;
   if (vm == nullptr || vm->cur == nullptr) return;  // VM 构造中，无物可标
   c.mark(vm->main_co);
-  c.mark(vm->globals);  // _ENV：参考放在 l_registry 里，本侧 registry 未用
+  c.mark(vm->globals);   // _ENV：参考放在 l_registry 里，本侧另挂一份
+  c.mark(vm->registry);  // l_registry（debug.getregistry 的返回物，_LOADED/
+                         // _PRELOAD/_CLIBS 都从它活着）
   c.mark(vm->loaded);   // LOADED 等价物（pushglobalfuncname 的搜索面）
   c.mark(vm->package);  // require 的 searchers 要从这里读 package.path/cpath
   c.mark(vm->preload);
