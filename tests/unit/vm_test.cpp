@@ -1789,6 +1789,378 @@ int main() {
     CHECK("V104 分代模式下 __gc 照跑", r104 && is_i(r104, 0, 6));
   }
 
+  // ============================================================
+  // ---- V105-V116: M6 第五批，模式匹配器 + luaL_checkinteger 强转 ----
+  // 这些不是"顺手加的"：每条都钉一处**照抄时容易凭记忆写错**的规格，且都在
+  // matchdiff 的机械映射面之外（单侧坐标系里的绝对值锚点——差分网只保证
+  // "两侧同形"，钉不住"本侧这个数就是 3"）。
+  // 写法纪律：Lua 源一律 `R"lua( ... )lua"` 多行式。模式里到处是 `)"`，
+  // 用无分隔符的 `R"(...)"` 会被 Lua 源自己提前终结（编译期就炸，算运气好）。
+  // ============================================================
+  {
+    // V105: luaL_checkinteger（lauxlib.c）= lua_tointegerx → tointeger
+    // （lvm.h:62，**含串强转**）→ F2Ieq。本侧此前两条都是反的：
+    //   * 数字串**收**（"3" → 3），非数字串才报 "number expected, got string"；
+    //   * 非整浮点**报错**（"number has no integer representation"），不是截断。
+    // 实测依据：`string.sub("hello", 2.7)` 参考报错，本侧曾返回 "llo"。
+    auto r105 = run(f, R"lua(
+      return string.rep("x", "3"), ("x"):rep(2.0), string.rep("xy", "2")
+    )lua");
+    CHECK("V105a checkinteger：数字串照参考强转",
+          r105 && is_s(r105, 0, "xxx") && is_s(r105, 1, "xx"));
+    CHECK("V105b checkinteger：整值浮点可用", r105 && is_s(r105, 2, "xyxy"));
+    auto r105c = run(f, R"lua(
+      return string.sub("hello", 2.7)
+    )lua");
+    CHECK("V105c checkinteger：非整浮点报 no integer representation",
+          has_err(r105c, "number has no integer representation"));
+    auto r105d = run(f, R"lua(
+      return string.rep("x", "3x")
+    )lua");
+    CHECK("V105d checkinteger：非数字串报 number expected",
+          has_err(r105d, "number expected, got string"));
+    auto r105e = run(f, R"lua(
+      return string.rep("x", 0 / 0)
+    )lua");
+    CHECK("V105e checkinteger：NaN 也是 no integer representation",
+          has_err(r105e, "number has no integer representation"));
+  }
+  {
+    // V106: string.find 的**半开区间**（DIALECT §2）+ init 0-based。
+    // 参考 "hello world":find("world") = (7,11) 闭区间；方言 = [6,11)。
+    // 尾端点数值不变、起点去 +1 —— 这正是 ADR-0009 站点 #814/#815。
+    auto r106 = run(f, R"lua(
+      local s = "hello world"
+      local a1, b1 = s:find("world")
+      local a2, b2 = s:find("l", 3)
+      local a3 = s:find("xyz")
+      local a4, b4 = s:find("l", -3)
+      return a1, b1, a2, b2, tostring(a3), a4, b4
+    )lua");
+    CHECK("V106 find：[start,end) 半开 + init/负 init 全 0-based",
+          r106 && is_i(r106, 0, 6) && is_i(r106, 1, 11) && is_i(r106, 2, 3) &&
+              is_i(r106, 3, 4) && is_s(r106, 4, "nil") && is_i(r106, 5, 9) &&
+              is_i(r106, 6, 10));
+    // 起点等于串尾是合法的（试空后缀），超过串尾才是"找不到"
+    auto r106b = run(f, R"lua(
+      local a, b = ("abc"):find("", 3)
+      local c = ("abc"):find("", 4)
+      return a, b, tostring(c)
+    )lua");
+    CHECK("V106b find：init==len 试空后缀，init>len 直接未命中",
+          r106b && is_i(r106b, 0, 3) && is_i(r106b, 1, 3) &&
+              is_s(r106b, 2, "nil"));
+  }
+  {
+    // V107: 位置捕获 `()` 是 **0-based 偏移**（站点 #718：参考那个 +1 去掉）。
+    // 它与 find 的半开起点同轴——这条不钉住，#718 改错了值比对网看不见。
+    auto r107 = run(f, R"lua(
+      local a, b, c = ("abc"):find("()b")
+      local d, e, g = ("abc"):find("(b)")
+      local h = ("abc"):match("()c")
+      return a, b, c, d, e, g, h
+    )lua");
+    CHECK("V107 位置捕获 0-based（find 起点与位置捕获同步平移）",
+          r107 && is_i(r107, 0, 1) && is_i(r107, 1, 2) && is_i(r107, 2, 1) &&
+              is_i(r107, 3, 1) && is_i(r107, 4, 2) && is_s(r107, 5, "b") &&
+              is_i(r107, 6, 2));
+  }
+  {
+    // V108: gsub 的替换串展开 + maxn + "没改动返回原串"。
+    // `%1` 在**没有捕获**的模式里 = 整个匹配（get_onecapture 的 i>=level 支）；
+    // `%%` 是一个字面 %；maxn 截断后**尾巴必须还在**（本侧漏过一次：结果被
+    // 截断在最后一次替换处，见 lua.libs 里那段注释）。
+    auto r108 = run(f, R"lua(
+      local r1, n1 = ("hello"):gsub("()", "%1")
+      local r2, n2 = ("a-b"):gsub("%-", "%%")
+      local r3, n3 = ("a-b"):gsub("%-", "%%x")
+      local r4, n4 = ("abc"):gsub("x", "y")
+      local r5, n5 = ("hello world, hello lua"):gsub("l", "L", 2)
+      local r6, n6 = ("abc"):gsub(".", "%1")
+      local r7, n7 = ("hello"):gsub("(l)(l)", "%2%1%1")
+      return r1, n1, r2, n2, r3, n3, r4, n4, r5, n5, r6, n6, r7, n7
+    )lua");
+    CHECK("V108a gsub：位置捕获在替换串里是 0-based",
+          r108 && is_s(r108, 0, "0h1e2l3l4o5") && is_i(r108, 1, 6));
+    CHECK("V108b gsub：%% 与 %%x",
+          r108 && is_s(r108, 2, "a%b") && is_s(r108, 4, "a%xb"));
+    CHECK("V108c gsub：没改动返回原串且计数 0",
+          r108 && is_s(r108, 6, "abc") && is_i(r108, 7, 0));
+    CHECK("V108d gsub：maxn 截断后尾巴不丢",
+          r108 && is_s(r108, 8, "heLLo world, hello lua") && is_i(r108, 9, 2));
+    CHECK("V108e gsub：%1 无捕获 = 整个匹配",
+          r108 && is_s(r108, 10, "abc") && is_i(r108, 11, 3));
+    CHECK("V108f gsub：%1%2 反向", r108 && is_s(r108, 12, "helllo"));
+  }
+  {
+    // V109: gmatch 三条照抄来的形状。
+    //   * 空模式在**每个位置**命中一次（含串尾）⇒ "abc" 给 4 个空串；
+    //   * `^` 在 gmatch 里**不是锚**（lstrlib.c:868 不剥它，就是个普通字符）；
+    //   * init 超过串尾时游标放到 ls+1 ⇒ 一次都不进（不是从串尾试一次）。
+    auto r109 = run(f, R"lua(
+      local g = ""
+      for k, v in ("a=1,b=2"):gmatch("(%w)=(%w)") do g = g .. k .. v .. ";" end
+      local e = ""
+      for m in ("abc"):gmatch("") do e = e .. "[" .. m .. "]" end
+      local e2 = ""
+      for m in ("^a^b"):gmatch("^") do e2 = e2 .. m end
+      local n = 0
+      for _ in ("abc"):gmatch(".", 99) do n = n + 1 end
+      local z = 0
+      for _ in ("abc"):gmatch(".", 0) do z = z + 1 end
+      return g, e, e2, n, z
+    )lua");
+    CHECK("V109 gmatch：键值对 / 空匹配 4 次 / ^ 不锚定 / init 越界",
+          r109 && is_s(r109, 0, "a1;b2;") && is_s(r109, 1, "[][][][]") &&
+              is_s(r109, 2, "^^") && is_i(r109, 3, 0) && is_i(r109, 4, 3));
+  }
+  {
+    // V110: 匹配器的九条 luaL_error —— 消息文本就是规格，逐条钉住。
+    // 注意 `find("abc", ")")` **不报错**：')' 不在 SPECIALS 里，走的是普通
+    // 子串路径；要逼出 "invalid pattern capture" 得用 match（恒走匹配器）。
+    auto r110 = run(f, R"lua(
+      local e1 = pcall(string.find, "abc", "[a")
+      local e2 = pcall(string.find, "abc", "%9")
+      local e3 = pcall(string.find, "abc", "%0")
+      local e4 = pcall(string.find, "abc123", "(a")
+      local e5 = pcall(string.find, "abc", ")")
+      local e6 = pcall(string.match, "abc", ")")
+      local e7 = pcall(string.find, "abc", "%f")
+      local e7b = pcall(string.find, "abc", "a%")
+      local e8 = pcall(string.find, "abc", "%f[")
+      local e9 = pcall(string.find, "abc", "%b")
+      local e10 = pcall(string.find, "abc", "(" .. string.rep("(", 32))
+      local e11 = pcall(string.match, string.rep("a", 250),
+                        string.rep("a-", 250) .. "z")
+      local e12 = pcall(string.gsub, "abc", ".", "%z")
+      return tostring(e1) .. "|" .. tostring(e5) .. "|" ..
+             tostring(e7) .. "|" .. tostring(e7b) .. "|" ..
+             tostring(e10) .. "|" .. tostring(e11)
+    )lua");
+    CHECK("V110 九条错误消息逐条对上参考",
+          has_err(run(f, R"lua(
+            local ok, m = string.find("abc", "[a")
+            if not ok then error(m, 0) end
+          )lua"), "malformed pattern (missing ']')") &&
+              has_err(run(f, R"lua(
+            local ok, m = string.find("abc", "%9")
+            if not ok then error(m, 0) end
+          )lua"), "invalid capture index %9") &&
+              has_err(run(f, R"lua(
+            local ok, m = string.find("abc", "%0")
+            if not ok then error(m, 0) end
+          )lua"), "invalid capture index %0") &&
+              has_err(run(f, R"lua(
+            local ok, m = string.find("abc123", "(a")
+            if not ok then error(m, 0) end
+          )lua"), "unfinished capture") &&
+              has_err(run(f, R"lua(
+            local ok, m = string.match("abc", ")")
+            if not ok then error(m, 0) end
+          )lua"), "invalid pattern capture") &&
+              has_err(run(f, R"lua(
+            local ok, m = string.find("abc", "%f")
+            if not ok then error(m, 0) end
+          )lua"), "missing '[' after '%f' in pattern") &&
+              has_err(run(f, R"lua(
+            local ok, m = string.find("abc", "%f[")
+            if not ok then error(m, 0) end
+          )lua"), "malformed pattern (missing ']')") &&
+              has_err(run(f, R"lua(
+            local ok, m = string.find("abc", "a%")
+            if not ok then error(m, 0) end
+          )lua"), "malformed pattern (ends with '%')") &&
+              has_err(run(f, R"lua(
+            local ok, m = string.find("abc", "%b")
+            if not ok then error(m, 0) end
+          )lua"), "malformed pattern (missing arguments to '%b')") &&
+              has_err(run(f, R"lua(
+            local ok, m = string.find("abc", "(" .. string.rep("(", 32))
+            if not ok then error(m, 0) end
+          )lua"), "too many captures") &&
+              has_err(run(f, R"lua(
+            local ok, m = string.match(string.rep("a", 250),
+                                       string.rep("a-", 250) .. "z")
+            if not ok then error(m, 0) end
+          )lua"), "pattern too complex") &&
+              has_err(run(f, R"lua(
+            local ok, m = string.gsub("abc", ".", "%z")
+            if not ok then error(m, 0) end
+          )lua"), "invalid use of '%' in replacement string"));
+    CHECK("V110z find 的 ) 走普通子串路径（不报错、未命中）",
+          r110 && is_s(r110, 0, "false|true|false|false|false|false"));
+  }
+  {
+    // V111: plain=true **不回落**到匹配器（str_find_aux 的 if/else 结构），
+    // 以及 luaL_checklstring 对数字参数的强转（主语与模式都可以是数字）。
+    auto r111 = run(f, R"lua(
+      local a, b = string.find("a.c", ".", 0, true)
+      local c, d = string.find("a.c", ".")
+      local e, g = string.gsub(1234, "%d", "x")
+      local h, i = string.gsub("abc", 98, "X")
+      return a, b, c, d, e, g, h, i
+    )lua");
+    CHECK("V111a plain=true 找字面点，模式路径找任意字符",
+          r111 && is_i(r111, 0, 1) && is_i(r111, 1, 2) && is_i(r111, 2, 0) &&
+              is_i(r111, 3, 1));
+    CHECK("V111b 数字主语转串；数字模式转的是**十进制文本**不是字节",
+          r111 && is_s(r111, 4, "xxxx") && is_i(r111, 5, 4) &&
+              is_s(r111, 6, "abc") && is_i(r111, 7, 0));
+  }
+  {
+    // V112: gsub 的函数/表替换（add_value 的三条支路）。
+    //   * 函数返回 nil/false ⇒ **保留原文**且不置 changed；
+    //   * 表查键是 lua_gettable ⇒ 先 raw get，缺席才走 __index（本侧曾直接调
+    //     finishget，把已有字段读成 nil，整条替换静默失效）；
+    //   * 替换值是数字 ⇒ 按 tostring 拼；是表/函数（且非假值）⇒ 报错。
+    auto r112 = run(f, R"lua(
+      local r1 = string.gsub("abc", ".", function(c) return c:upper() end)
+      local r2, n2 = string.gsub("abc", "(b)", function() return false end)
+      local r3 = string.gsub("hello world", "hello", {hello = "bye"})
+      local r4 = string.gsub("abc", "b", 0)
+      local r5 = string.gsub("aXbYc", "%u",
+                             function(c) return c:lower() .. "-" end)
+      local t = setmetatable({}, {__index = function(_, k)
+                                    return "[" .. k .. "]" end})
+      local r6 = string.gsub("ab", "b", t)
+      local r7, n7 = string.gsub("abc", "b", {})
+      return r1, r2, n2, r3, r4, r5, r6, r7, n7
+    )lua");
+    CHECK("V112 函数/表/数字替换 + 假值保留原文 + __index 生效",
+          r112 && is_s(r112, 0, "ABC") && is_s(r112, 1, "abc") &&
+              is_i(r112, 2, 1) && is_s(r112, 3, "bye world") &&
+              is_s(r112, 4, "a0c") && is_s(r112, 5, "ax-by-c") &&
+              is_s(r112, 6, "a[b]") && is_s(r112, 7, "abc") &&
+              is_i(r112, 8, 1));
+    // 空表替换：**不报错**，查不到键就是 nil ⇒ 保留原文（上面 r7）。报错的是
+    // "替换值是个真值但不是串/数"，比如函数返回表。
+    auto r112h = run(f, R"lua(
+      return string.gsub("abc", "b", function() return {} end)
+    )lua");
+    CHECK("V112h 替换值不是串/数则报错（带类型名）",
+          has_err(r112h, "invalid replacement value (a table)"));
+  }
+  {
+    // V113: **根纪律回归**。gsub 会在匹配中途调 Lua 函数，那一刻起：
+    //   * 主语/模式若是**数字参数**转出来的临时串，它不能只活在 C++ 局部里；
+    //   * 每次 intern 结果串之前，参数槽那条根不许先被结果写掉。
+    // 这类 bug 值比对看不见（释放的内存常还留着旧值），判据是 asan + 紧帽；
+    // 这里先钉"功能正确"，压力面交给 matchdiff 的 VMFLAGS 档与 memcap。
+    auto r113 = run(f, R"lua(
+      local r = string.gsub(12345, "%d", function(d) return d .. "!" end)
+      local s = string.rep(tostring(r), 2)
+      local a, b = string.find(12345678, "45")
+      return r, s, a, b
+    )lua");
+    CHECK("V113 数字主语/模式跨 Lua 回调仍有效（临时串的根）",
+          r113 && is_s(r113, 0, "1!2!3!4!5!") &&
+              is_s(r113, 1, "1!2!3!4!5!1!2!3!4!5!") && is_i(r113, 2, 3) &&
+              is_i(r113, 3, 5));
+  }
+  {
+    // V114: `%f`（frontier）与 `%b`（balance）——照抄时最容易写错的两个类。
+    // frontier 的判据是"前驱不在集合里 **且** 当前字符在"，串首的前驱是
+    // '\0'；本侧不许读 s[-1]（越界），靠 `s == src_init` 判。
+    auto r114 = run(f, R"lua(
+      local a, b = string.find("aaa", "%f[%a]a")
+      local c = string.find("baaa", "%f[%a]a")
+      local d = string.match("(ab)c", "%b()")
+      local e, g = string.find("(ab)c", "%b()")
+      local h = string.match("a(b(c))d", "%b()")
+      local i, j = string.find("x-y", "%f[-]-")
+      return a, b, tostring(c), d, e, g, h, i, j
+    )lua");
+    CHECK("V114 %f/%b：串首前驱、嵌套平衡、未命中",
+          r114 && is_i(r114, 0, 0) && is_i(r114, 1, 1) &&
+              is_s(r114, 2, "nil") && is_s(r114, 3, "(ab)") &&
+              is_i(r114, 4, 0) && is_i(r114, 5, 4) &&
+              is_s(r114, 6, "(b(c))") && is_i(r114, 7, 1) &&
+              is_i(r114, 8, 2));
+  }
+  {
+    // V115: 字符串元表的 __index 指向 string 表（M5a 留的空占位在 M6 第四批
+    // 换掉，匹配器四个函数一起跟上）——方法调用形态必须全部可用。
+    auto r115 = run(f, R"lua(
+      local s = "key=value"
+      local a, b = s:find("=")
+      local c = s:match("(%w+)=(%w+)")
+      local n = 0
+      for w in s:gmatch("%w+") do n = n + 1 end
+      local r = s:gsub("=", ":")
+      return a, b, c, n, r
+    )lua");
+    CHECK("V115 方法调用 find/match/gmatch/gsub 全通",
+          r115 && is_i(r115, 0, 3) && is_i(r115, 1, 4) &&
+              is_s(r115, 2, "key") && is_i(r115, 3, 2) &&
+              is_s(r115, 4, "key:value"));
+  }
+  {
+    // V116: 一次失败**不许**留下脏的捕获状态或游标（reprepstate 的等价物）。
+    // 同一模式连用两次必须同结果；迭代器也不许把上次的 lastmatch 漏给下一个。
+    auto r116 = run(f, R"lua(
+      local a1 = string.match("abc", "(x)(a)")
+      local a2 = string.match("abc", "(x)(a)")
+      local b1 = string.match("abc", "(a)(x)")
+      local b2 = string.match("abc", "(a)(b)")
+      local it = ("a1b2"):gmatch("%a%d")
+      local c1, c2, c3 = it(), it(), it()
+      local d1 = string.match("abc", "(a)(b)")
+      return tostring(a1), tostring(a2), tostring(b1), b2, c1, c2,
+             tostring(c3), d1
+    )lua");
+    CHECK("V116 失败后状态复位（捕获/游标都不残留）",
+          r116 && is_s(r116, 0, "nil") && is_s(r116, 1, "nil") &&
+              is_s(r116, 2, "nil") && is_s(r116, 3, "a") &&
+              is_s(r116, 4, "a1") && is_s(r116, 5, "b2") &&
+              is_s(r116, 6, "nil") && is_s(r116, 7, "a"));
+  }
+  {
+    // V117: 串→数强转的判据是**整串吃完**（参考 `luaO_str2num(...) ==
+    // stlen + 1`，stlen 来自 `getlstr` = Lua 串**全长**，不是 C 串长）。
+    // 本侧原来写的是 `*e == '\0'`：TString 恒 NUL 尾，所以 `"3\0"` 的解析
+    // 尾指针停在**内嵌** NUL 上，旧判据把它当成合法数字（实测 `"3\0"+1`
+    // 得 4，参考报错）。三处判据一起改（str_to_num / to_number_coerce /
+    // ltm 的 to_num_coerce），这条把它们钉住：值比对网看不见这个差异，
+    // 因为语料里几乎不出现内嵌 NUL 的数字串。
+    // 顺带钉住"两侧都不许顺手放宽"的三件小事：尾随空白**收**、整值浮点串
+    // **收**、比较与算术走同一判据。
+    auto r117 = run(f, R"lua(
+      local z = "3\0"
+      local a = pcall(function() return z + 1 end)
+      local b = pcall(function() return z * 2 end)
+      local c = pcall(function() return z < 4 end)
+      local d = pcall(function() return "3\0\0" + 1 end)
+      local e = pcall(string.rep, "x", z)
+      local g = pcall(string.sub, "hello", z)
+      local h = pcall(string.rep, "x", "3 ")
+      local i = pcall(string.rep, "x", "3.0")
+      local j = pcall(string.rep, "x", " 3")
+      return tostring(a) .. "," .. tostring(b) .. "," .. tostring(c) .. "," ..
+             tostring(d) .. "," .. tostring(e) .. "," .. tostring(g) .. "," ..
+             tostring(h) .. "," .. tostring(i) .. "," .. tostring(j)
+    )lua");
+    CHECK("V117a 内嵌 NUL 的数字串不是合法数字（算术/比较/checkinteger 同判据）",
+          r117 && is_s(r117, 0, "false,false,false,false,false,false,true,true,true"));
+    CHECK("V117b 内嵌 NUL 串：算术报 add、库函数报 number expected",
+          has_err(run(f, R"lua(
+            local z = "3\0"
+            return z + 1
+          )lua"), "attempt to add a 'string' with a 'number'") &&
+              has_err(run(f, R"lua(
+            local z = "3\0"
+            return string.rep("x", z)
+          )lua"), "bad argument #2 to 'string.rep' (number expected, got string)"));
+    // 反面对照：合法形状必须**照收**，否则这条网就成了"一律拒绝"也过
+    auto r117c = run(f, R"lua(
+      return string.rep("x", "3 "), string.rep("x", "3.0"), string.rep("x", " 3"),
+             #("3\0" .. "!")
+    )lua");
+    // "3\0" 是 2 字节，拼上 "!" 是 3 字节（不是 4：别把转义按字符数算）
+    CHECK("V117c 尾随空白/整值浮点串照收；串本身仍可拼接（长度 3）",
+          r117c && is_s(r117c, 0, "xxx") && is_s(r117c, 1, "xxx") &&
+              is_s(r117c, 2, "xxx") && is_i(r117c, 3, 3));
+  }
+
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);
   return g_passed == g_total ? 0 : 1;
 }

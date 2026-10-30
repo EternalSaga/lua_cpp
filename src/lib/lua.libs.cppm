@@ -17,6 +17,7 @@ module;
 #include <string>
 #include <string_view>
 #include <optional>
+#include <span>
 #include <vector>
 
 export module lua.libs;
@@ -28,6 +29,7 @@ import lua.num;
 import lua.str;
 import lua.gc;
 import lua.state;
+import lua.ltm;
 import lua.vm;
 
 export namespace lua::libs {
@@ -54,12 +56,28 @@ inline void check_type(VM& vm, const Value& v, std::uint8_t want,
            std::string(VM::typename_of(want)) + " expected, got " +
                std::string(VM::typename_of(v.tt)));
 }
-/// luaL_checkinteger。5.5 的浮点→整数是**截断**（不再要求恰好是整数值）。
+/// luaL_checkinteger（lauxlib.c）的对应物。参考这条路是
+/// `lua_tointegerx` → `tointeger`（lvm.h:62，**含串强转**）→
+/// `luaV_tointegerns(..., LUA_FLOORN2I = F2Ieq)`，所以有两件事容易搞错：
+///   * **数字串会转**：`string.rep("x", "3")` 在参考里是 "xxx"，不是错误；
+///   * **非整浮点不是截断，是报错**：`string.rep("x", 2.5)` 报
+///     "number has no integer representation"（`interror`，lauxlib.c:196）。
+/// 本侧此前写成"浮点截断 + 拒收数字串"，两条都是与参考的行为偏差
+/// （实测：`string.sub("hello", 2.7)` 参考报错、本侧返回 "llo"）。
+/// 差分锚点：vmdiff 的 numcoerce 模板 + tests/unit/vm_test.cpp 的 V105。
 inline std::int64_t check_int(VM& vm, const Value& v, std::string_view f,
                               int arg) {
-  if (is_integer(&v)) return v.payload.i;
-  if (is_float(&v)) return static_cast<std::int64_t>(v.payload.n);
+  std::int64_t r = 0;
+  if (lua::vm::to_integer_coerce(vm, &v, &r, lua::vm::kF2Ieq)) return r;
+  if (is_number(&v))  // 是数，但没有整数表示（2.5 / NaN / ±inf）
+    argerr(vm, f, arg, "number has no integer representation");
   argerr(vm, f, arg, "number expected, got " + std::string(VM::typename_of(v.tt)));
+}
+/// luaL_optinteger：nil 与**缺席**都取默认值（luaL_opt 的判据）
+inline std::int64_t opt_int(VM& vm, const Value* v, bool present,
+                            std::string_view f, int arg, std::int64_t def) {
+  if (!present || is_nil(v)) return def;
+  return check_int(vm, *v, f, arg);
 }
 
 inline void set_str(VM& vm, Value* o, std::string_view s) {
@@ -637,9 +655,382 @@ inline int c_strsub(VM& vm, int base, int narg) {
   return 1;
 }
 
-// string.format 与模式匹配器（find/match/gmatch/gsub）**尚未做**：
-// 前者要拼 C 格式串再 snprintf，后者是一整台带回溯的状态机，两块各自都要
-// 配一张差分网才敢下手。这里先把不依赖它们的八个函数落地。
+// ---------- 模式匹配器胶水（str_find_aux / gmatch / str_gsub） ----------
+//
+// 匹配器本体在 lua.str（lstrlib.c 照抄 + ADR-0009 的两个出口站点）。这一层
+// 只做三件事：参数换算、把结果写回栈槽、把匹配器的私有异常转成 VM 错误。
+//
+// **根纪律（这一层的存在理由，别绕）**：CFn 的契约是"结果写回 base"，而
+// base 正是参数串所在的槽——那个槽就是参数串的根。所以
+//   1. 参数一律 `arg_str` **拷成 std::string**：之后随便写 base 都不影响
+//      匹配器读的字节（薄壳档不追性能，PLAN §4 M6 定位）；
+//   2. 新 intern 出来的结果串**立刻写进槽位并抬 top**（`emit_str`）：新串在
+//      挂上根之前不是安全的，而每 intern 一条都是一次可失败分配——紧帽下
+//      紧急回收一进来就把还没挂根的对象扫掉（PLAN §6 缺口 ② 的同一形状，
+//      `coroutine.wrap` 那个 bug 就是这么抓到的）。值比对测试对这种 UAF 天生
+//      失明，判据是 asan + `--max-mem`（PLAN §4 GC 结论 2）。
+//   3. 要在匹配中途调 Lua 的（gsub 的函数/表替换），实参直接搭在 top 之上，
+//      用栈当根集，不收集到 C++ 局部里。
+
+/// 匹配器私有异常 → VM 错误。转换点只有这一处（ADR-0005 注记里 CodegenError
+/// 那条裁决的同款）。skip=1：参考这些 luaL_error 都在库函数自己的栈帧里，
+/// `luaL_where(L, 1)` 报的是调用点。
+template <class F>
+inline void match_guard(VM& vm, F&& body) {
+  try {
+    body();
+  } catch (const str::MatchError& e) {
+    vm.error(str::match_err_message(e), /*skip=*/1);
+  }
+}
+
+/// lua_tolstring 对数字那一手：`int_tostr`/`float_tostr`（M2c 钉过的那对，
+/// **不许另写一套**，PLAN §4 红线）。三个入口（`arg_str`/`str_arg_value`/
+/// `to_str_keep`）共用这一份，免得哪天只改对一处。
+inline std::string num_as_text(const Value& v) {
+  char nb[num::kN2SBuf];
+  const std::size_t n =
+      is_integer(&v) ? num::int_tostr(v.payload.i, nb, sizeof(nb))
+                     : num::float_tostr(v.payload.n, nb, sizeof(nb));
+  return std::string(nb, n);
+}
+
+/// luaL_checklstring 的对应物（数字按 lua_tolstring 转串），返回**拥有**的副本。
+/// 为什么拷：见上面根纪律第 1 条。
+inline std::string arg_str(VM& vm, const Value& v, std::string_view f, int arg) {
+  if (is_string(&v)) return std::string(obj::gco2ts(gc_value(&v))->view());
+  if (is_number(&v)) return num_as_text(v);
+  argerr(vm, f, arg,
+         "string expected, got " + std::string(VM::typename_of(v.tt)));
+}
+
+/// luaL_checklstring 但返回**串值**（数字参数转成真串）。gmatch 要的是值
+/// 而不是视图：那两个参数得存进闭包上值，迭代期靠它们当根。
+inline Value str_arg_value(VM& vm, const Value& v, std::string_view f, int arg) {
+  if (is_string(&v)) return v;
+  if (is_number(&v)) {
+    const std::string t = num_as_text(v);
+    Value out;
+    set_str(vm, &out, t);
+    return out;
+  }
+  argerr(vm, f, arg,
+         "string expected, got " + std::string(VM::typename_of(v.tt)));
+}
+
+/// 上锚的 RAII：中途 Raise（OOM 展开）也不把对象永久钉在锚点表里。
+class ScopedAnchor {
+ public:
+  ScopedAnchor(gc::Collector& c, const Value& v) : c_(c), o_(gc_value(&v)) {
+    c_.anchor_obj(o_);
+  }
+  ScopedAnchor(const ScopedAnchor&) = delete;
+  ScopedAnchor& operator=(const ScopedAnchor&) = delete;
+  ~ScopedAnchor() { c_.unanchor_obj(o_); }
+
+ private:
+  gc::Collector& c_;
+  GCObject* o_;
+};
+
+/// 写结果串并立刻让 top 盖住它（根纪律第 2 条）。
+inline void emit_str(VM& vm, int slot, std::string_view text) {
+  Value v;
+  set_str(vm, &v, text);  // 到写进槽位之间没有第二次 Collector 分配
+  vm.ensure(slot + 1);
+  vm.s(slot) = v;
+  if (vm.top() < slot + 1) vm.top() = slot + 1;
+}
+inline void emit_int(VM& vm, int slot, std::int64_t n) {
+  vm.ensure(slot + 1);
+  set_int(&vm.s(slot), n);
+  if (vm.top() < slot + 1) vm.top() = slot + 1;
+}
+/// 捕获值 → 槽位：位置捕获是**整数**（0-based 偏移，站点 #718 已在
+/// one_capture 里换算过），其余是子串。
+inline void emit_str_or_int(VM& vm, int slot, const str::CapVal& c,
+                            std::string_view src) {
+  if (c.is_position)
+    emit_int(vm, slot, c.off);
+  else
+    emit_str(vm, slot, src.substr(c.off, static_cast<std::size_t>(c.len)));
+}
+
+/// str_find_aux（lstrlib.c:807）：find=true 是 string.find（返回
+/// start, end, captures...），false 是 string.match（只返回捕获）。
+/// 方言：区间**半开** [start, end)（DIALECT §2）、init 0-based、位置捕获 0-based。
+template <bool find>
+inline int c_find_aux(VM& vm, int base, int narg) {
+  const std::string_view f = find ? "string.find" : "string.match";
+  if (narg < 1) err_expected(vm, f, 1);
+  if (narg < 2) err_expected(vm, f, 2);
+  const std::string s = arg_str(vm, vm.s(base), f, 1);
+  const std::string p = arg_str(vm, vm.s(base + 1), f, 2);
+  const std::int64_t init = str::posrelat0(
+      opt_int(vm, &vm.s(base + 2), narg >= 3, f, 3, 0), s.size());
+  // plain：参考是 lua_toboolean(L, 4)——只有 nil 与 false 算假，缺省也算假
+  const bool plain =
+      find && narg >= 4 && !is_false(&vm.s(base + 3)) && !is_nil(&vm.s(base + 3));
+  if (init > static_cast<std::int64_t>(s.size())) {
+    set_nil(&vm.s(base));  // luaL_pushfail："start after string's end"
+    return 1;
+  }
+  int out = base;    // 下一个结果槽
+  bool found = false;
+  match_guard(vm, [&] {
+    if (find && (plain || str::nospecials(p))) {
+      // 普通子串路径（str_find_aux:816）。**没找到不回落**到匹配器——参考的
+      // if/else 结构如此：说了 plain 就只许 plain。
+      if (const auto hit = str::find_plain(s, p, init)) {
+        found = true;
+        emit_int(vm, out++, hit->first);   // Dialect: pos-site #796（去 +1）
+        emit_int(vm, out++, hit->second);  //          pos-site #797（原样）
+      }
+      return;
+    }
+    str::MatchState ms;
+    const bool anchor = str::prep(ms, s, p, /*strip_anchor=*/true);
+    str::MatchRange r{};
+    if (!str::search(ms, anchor, init, r)) return;
+    found = true;
+    const char* const s0 = s.data();
+    if (find) {
+      emit_int(vm, out++, r.start);  // Dialect: pos-site #814（去 +1）
+      emit_int(vm, out++, r.end);    // Dialect: pos-site #815（半开端点，原样）
+    }
+    // find 传 push_captures(NULL, 0)，match 传整个匹配 ⇒ nlevels 差一档
+    const int n = str::n_levels(ms, /*has_subject=*/!find);
+    for (int i = 0; i < n; i++)
+      emit_str_or_int(vm, out++,
+                      str::one_capture(ms, i, s0 + r.start, s0 + r.end),
+                      std::string_view(s));
+  });
+  if (!found) {
+    set_nil(&vm.s(base));  // luaL_pushfail（str_find_aux:834）
+    return 1;
+  }
+  return out - base;
+}
+
+/// gmatch_aux（lstrlib.c:891）。
+/// **状态存哪儿**：参考是 3 个上值（s、p、一个 GMatchState userdata）。本侧
+/// 还没有 UData（M5b-2 只预留了归属位），于是把那两个偏移直接存进 **C 闭包
+/// 自己的上值槽**：`Closure::upvalues` 是逐条被标记路径扫的 `vector<Value>`，
+/// 写整数不需要屏障，而且除了这个闭包没人碰得到它——与"闭包独占的 userdata"
+/// 同形。上值 [0]=s [1]=p [2]=游标 [3]=上次匹配的尾端（-1 = 参考的 NULL）。
+inline int c_gmatch_aux(VM& vm, int base, int narg) {
+  state::Closure* cl = state::cl_value(&vm.s(base - 1));
+  const std::string_view s = obj::gco2ts(gc_value(&cl->upvalues[0]))->view();
+  const std::string_view p = obj::gco2ts(gc_value(&cl->upvalues[1]))->view();
+  std::int64_t src = cl->upvalues[2].payload.i;
+  const std::int64_t lastmatch = cl->upvalues[3].payload.i;
+  str::MatchState ms;
+  str::prep(ms, s, p, /*strip_anchor=*/false);  // **gmatch 不剥锚**（照抄 :868）
+  int out = base;
+  std::int64_t new_src = -1;
+  match_guard(vm, [&] {
+    for (; src <= static_cast<std::int64_t>(s.size()); src++) {
+      ms.reprep();
+      // **ms.pat.data() 而不是 p.data()**：prep 可能剥过锚 '^'（差一格）
+      const char* e = str::match(ms, s.data() + src, ms.pat.data());
+      if (e == nullptr) continue;
+      const std::int64_t end = e - s.data();
+      // 空匹配不许在同一个位置重复命中（参考 `e != gm->lastmatch`）。
+      // 少了这条，`"-"` 这类模式在同一个位置无限命中。
+      if (end == lastmatch) continue;
+      new_src = end;
+      const int n = str::n_levels(ms, /*has_subject=*/true);
+      for (int i = 0; i < n; i++)
+        emit_str_or_int(vm, out++,
+                        str::one_capture(ms, i, s.data() + src, e), s);
+      return;
+    }
+  });
+  if (new_src < 0) return 0;  // 没找到：**0 个值**，不是 nil
+  set_int(&cl->upvalues[2], new_src);
+  set_int(&cl->upvalues[3], new_src);  // gm->src = gm->lastmatch = e
+  return out - base;
+}
+
+/// string.gmatch(s, pattern [, init])（gmatch，lstrlib.c:862）
+inline int c_gmatch(VM& vm, int base, int narg) {
+  const std::string_view f = "string.gmatch";
+  if (narg < 1) err_expected(vm, f, 1);
+  if (narg < 2) err_expected(vm, f, 2);
+  // 参数转成**真串值**存进上值：参考靠 `lua_settop(L, 2)` 让那两个参数留在
+  // 闭包里，迭代期它们就是根。
+  const Value s = str_arg_value(vm, vm.s(base), f, 1);
+  const ScopedAnchor a_s(vm.gc_, s);  // **立刻**上锚：下面 str_arg_value(p)
+  const std::int64_t ls =             // 又是一次可失败分配
+      static_cast<std::int64_t>(obj::gco2ts(gc_value(&s))->len());
+  const std::int64_t init =
+      str::posrelat0(opt_int(vm, &vm.s(base + 2), narg >= 3, f, 3, 0), ls);
+  const Value p = str_arg_value(vm, vm.s(base + 1), f, 2);
+  const ScopedAnchor a_p(vm.gc_, p);
+  // 参考：init 超过串尾时把游标放到 ls + 1，让 `src <= src_end` 一次都不进
+  const std::int64_t src = init > ls ? ls + 1 : init;
+  Value ups[4];
+  ups[0] = s;
+  ups[1] = p;
+  set_int(&ups[2], src);
+  set_int(&ups[3], -1);
+  // 锚还没解：`new_c_closure` 是可失败分配，而 s/p 此刻只活在 C++ 局部里
+  // （缺口 ② 的同一形状，coroutine.wrap 那个 bug 就是这么修的）
+  state::Closure* cl =
+      vm.new_c_closure(&c_gmatch_aux, std::span<const Value>(ups, 4));
+  state::set_closure(&vm.s(base), cl);
+  return 1;
+}
+
+/// string.gsub(s, pattern, repl [, n])（str_gsub，lstrlib.c:946）
+inline int c_gsub(VM& vm, int base, int narg) {
+  const std::string_view f = "string.gsub";
+  if (narg < 1) err_expected(vm, f, 1);
+  if (narg < 2) err_expected(vm, f, 2);
+  const std::string s = arg_str(vm, vm.s(base), f, 1);
+  const std::string p = arg_str(vm, vm.s(base + 1), f, 2);
+  // 替换者：string / number / function / table，其余报错。
+  // **注意第 3 参缺席不是 "value expected"**：参考取 `tr = lua_type(L, 3)`
+  // 再 luaL_argexpected，报的是 "(string/function/table expected, got no value)"。
+  const Value repl = narg >= 3 ? vm.s(base + 2) : Value{};
+  const std::uint8_t tr = tt::novariant(repl.tt);
+  const bool is_str = tr == tt::TSTRING, is_num = tr == tt::TNUMBER;
+  const bool is_fn = tr == tt::TFUNCTION, is_tab = tr == tt::TTABLE;
+  if (!is_str && !is_num && !is_fn && !is_tab)
+    argerr(vm, f, 3,
+           "string/function/table expected, got " +
+               std::string(narg >= 3 ? VM::typename_of(repl.tt)
+                                     : std::string_view("no value")));
+  const std::int64_t max_s =
+      opt_int(vm, &vm.s(base + 3), narg >= 4, f, 4,
+              static_cast<std::int64_t>(s.size()) + 1);
+  const std::string repl_str =
+      (is_str || is_num) ? arg_str(vm, repl, f, 3) : std::string();
+
+  std::string buf;
+  std::int64_t src = 0;      // 已抄写到 s 的哪个偏移
+  std::int64_t lastmatch = -1;  // 上次匹配的尾端（参考的 lastmatch 指针）
+  std::int64_t n = 0;
+  bool changed = false;
+
+  /// add_value（lstrlib.c:915）：把这次匹配的替换内容并进 buf，返回
+  /// "原文有没有被改动"（函数/表给出 nil 或 false ⇒ 保留原文 ⇒ 没改）。
+  const auto add_value = [&](const str::MatchState& ms, std::int64_t s_off,
+                             std::int64_t e_off) -> bool {
+    const char* const s0 = s.data();
+    const std::int64_t len = e_off - s_off;
+    if (is_str || is_num) {  // add_s（lstrlib.c:881）
+      str::add_s(buf, ms, s0 + s_off, s0 + e_off, repl_str,
+                 [&](std::int64_t pos) {  // 位置捕获：参考是 luaL_addvalue 一个整数
+                   char nb[num::kN2SBuf];
+                   num::int_tostr(pos, nb, sizeof(nb));
+                   buf += nb;
+                 });
+      return true;  // 参考 default 分支恒 return 1（"something changed"）
+    }
+    Value rep;
+    if (is_fn) {  // 调函数：捕获全部当实参（实参搭在 top 之上，栈就是根集）
+      const int func = vm.top();
+      const int lv = str::n_levels(ms, /*has_subject=*/true);
+      vm.ensure(func + lv + 2);
+      vm.s(func) = repl;
+      vm.top() = func + 1;
+      for (int i = 0; i < lv; i++) {
+        const str::CapVal c =
+            str::one_capture(ms, i, s0 + s_off, s0 + e_off);
+        if (c.is_position)
+          emit_int(vm, func + 1 + i, c.off);
+        else
+          emit_str(vm, func + 1 + i,
+                   std::string_view(s).substr(c.off, static_cast<std::size_t>(c.len)));
+      }
+      vm.call(func, lv, 1);
+      rep = vm.s(func);
+      vm.top() = func;
+    } else {  // 查表：lua_gettable ⇒ **走 __index**，所以用 finishget
+      const str::CapVal c = str::one_capture(ms, 0, s0 + s_off, s0 + e_off);
+      const int slot = vm.top();
+      vm.ensure(slot + 3);
+      vm.s(slot) = repl;  // 表（arg 槽里的根，拷一份进被 top 盖住的槽）
+      if (c.is_position)
+        set_int(&vm.s(slot + 1), c.off);
+      else
+        set_str(vm, &vm.s(slot + 1),
+                std::string_view(s).substr(c.off, static_cast<std::size_t>(c.len)));
+      vm.top() = slot + 2;
+      // luaV_gettable 的形状：**先 raw get，缺席才走 __index**（finishget 是
+      // "raw 未命中之后"那半条路，直接调它会把已有字段读成 nil——实测表替换
+      // 整条不生效，gsub 返回原串）。与 OP_GETTABLE 的指令实现同序。
+      if (const Value* v = vm.gc_.t_get(obj::gco2t(gc_value(&vm.s(slot))),
+                                        vm.s(slot + 1));
+          v != nullptr) {
+        rep = *v;
+      } else {
+        ltm::finishget(vm, &vm.s(slot), &vm.s(slot + 1), slot + 2);
+        rep = vm.s(slot + 2);
+      }
+      vm.top() = slot;
+    }
+    if (is_false(&rep) || is_nil(&rep)) {  // nil/false ⇒ 保留原文，不算改动
+      buf.append(s0 + s_off, static_cast<std::size_t>(len));
+      return false;
+    }
+    if (!is_string(&rep) && !is_number(&rep))  // lua_isstring 的判据
+      vm.error("invalid replacement value (a " +
+                   std::string(VM::typename_of(rep.tt)) + ")",
+               /*skip=*/1);
+    if (is_string(&rep))
+      buf.append(vm.string_view_of(rep).data(),
+                 vm.string_view_of(rep).size());
+    else {
+      char nb[num::kN2SBuf];
+      const std::size_t k = is_integer(&rep)
+                                ? num::int_tostr(rep.payload.i, nb, sizeof(nb))
+                                : num::float_tostr(rep.payload.n, nb, sizeof(nb));
+      buf.append(nb, k);
+    }
+    return true;
+  };
+
+  str::MatchState ms;
+  const bool anchor = str::prep(ms, s, p, /*strip_anchor=*/true);
+  match_guard(vm, [&] {
+    while (n < max_s) {
+      ms.reprep();
+      // 同 gmatch：**ms.pat.data()**，锚剥掉之后模式起点已经平移
+      const char* e = str::match(ms, s.data() + src, ms.pat.data());
+      const std::int64_t end = e != nullptr ? e - s.data() : -1;
+      if (e != nullptr && end != lastmatch) {
+        n++;
+        changed = add_value(ms, src, end) || changed;
+        src = lastmatch = end;
+      } else if (src < static_cast<std::int64_t>(s.size())) {
+        buf += s[src++];  // 没匹配上：跳过一个字符
+      } else {
+        break;  // 主语抄完
+      }
+      if (anchor) break;  // 锚定只试一次
+    }
+  });
+  // 没改动就返回**原串**（参考 `if (!changed) lua_pushvalue(L, 1)`）；
+  // 改过则先把**没再匹配的尾巴**并进缓冲（参考 pushresult 前那句
+  // `luaL_addlstring(&b, src, ms.src_end - src)`——漏了它，`gsub` 带 maxn
+  // 时结果会被截断在最后一次替换处，实测 "heLL" vs "heLLo world, hello lua"）。
+  if (changed) {
+    buf.append(s.data() + src, s.size() - static_cast<std::size_t>(src));
+    emit_str(vm, base, buf);
+  }
+  else if (is_string(&vm.s(base))) {
+    /* 原串还在 base 槽，什么都不做 */
+  } else
+    emit_str(vm, base, std::string_view(s));  // 数字主语：返回它转出来的串
+  emit_int(vm, base + 1, n);
+  return 2;
+}
+
+// string.format 与 string.pack/packsize/unpack **尚未做**：前者要拼 C 格式串
+// 再 snprintf（两侧同一个 glibc，拼出来相同就逐字节相同），后者是二进制打包
+// （官方只有 strings.lua 用）。各自要配一张差分网才敢下手。
 
 }  // namespace strlib
 
@@ -666,7 +1057,7 @@ inline void alias_flat(VM& vm, std::string_view libname,
   }
 }
 
-/// string 库表（M6 第四批：不依赖模式匹配器与 format 的那八个）。
+/// string 库表（M6 第四批的八个 + 第五批的匹配器四个：find/match/gmatch/gsub）。
 /// 两件事一起做，缺一都会变成隐蔽缺口：
 ///   1. 注册成 **string 表**（官方套件写的是 `string.find`）；
 ///   2. 把字符串元表的 `__index` 从 ltm::init 的空占位换成这张表——
@@ -674,7 +1065,7 @@ inline void alias_flat(VM& vm, std::string_view libname,
 /// 元表本身是根（mark_roots_vm 扫 vm.mt），表挂上去之前先上锚：
 /// 中间每个 reg() 都 intern 一个键（缺口 ② 的同一套纪律）。
 inline void open_string(VM& vm) {
-  obj::Table* lib = vm.gc_.new_table(0, 8);
+  obj::Table* lib = vm.gc_.new_table(0, 12);
   vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(lib));
   auto reg = [&](std::string_view n, CFn f) {
     Value k, v;
@@ -691,6 +1082,10 @@ inline void open_string(VM& vm) {
   reg("byte", &strlib::c_strbyte);
   reg("sub", &strlib::c_strsub);
   reg("char", &strlib::c_char);
+  reg("find", &strlib::c_find_aux<true>);   // M6 第五批：模式匹配器
+  reg("match", &strlib::c_find_aux<false>);
+  reg("gmatch", &strlib::c_gmatch);
+  reg("gsub", &strlib::c_gsub);
   Value gk, gv;
   vm.set_str(&gk, "string");
   set_gc(&gv, reinterpret_cast<GCObject*>(lib));

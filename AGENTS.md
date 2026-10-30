@@ -51,7 +51,8 @@
 
 差分网（`tools/reftable/`，逐层对参考）：`difftest` `floatdiff` `strdiff`
 `lexdiff` `parsediff` `dumpdiff` `codediff` **`vmdiff`**（VM 运行时，主力）
-**`orderdiff`**（hash 可观测面）。
+**`orderdiff`**（hash 可观测面）**`matchdiff`**（模式匹配器，语料是**一个大程序**
+——加载期的分代周期只有大程序才踩得进去，别拿小程序替代）。
 
 ```bash
 python3 tools/reftable/vmdiff.py --seeds=1-20 --per=200      # 参数必须用 =，空格形式被忽略
@@ -80,6 +81,13 @@ CLI 走 `luaL_newstate → luai_makeseed`，**每进程随机**。它恰好是�
 `/tmp` 可能被清。资产路径在 `tools/.refdir`、`tools/.testsdir`；重建：
 `bash tools/build_ref.sh && bash tools/fetch_tests.sh`。参考树
 （`../lua-5.5.1`）**只读**，要插桩请复制到别处。
+
+**重建之后还有一步**：`tools/reftable/refdriver` 在 `.gitignore` 里（其余
+参考侧驱动 `strdriver`/`parsedriver`/`tokdump_ref`/`floatdriver` 是入库的
+静态二进制）。`difftest` 找不到它就跑不了：
+`cc -O2 -std=c11 -Wall -Wextra -I$REFDIR/src tools/reftable/refdriver.c $REFDIR/src/liblua.a -lm -lpthread -o tools/reftable/refdriver`。
+参考源码 tarball：`https://www.lua.org/ftp/lua-5.5.1.tar.gz`，解到 `../lua-5.5.1`
+（`build_ref.sh` 的默认 `REF_SRC`）。
 
 **整数键的 `pairs` 顺序跨方言不可比**（`hashpow2 = k&(size-1)`，平移键集会改碰撞；
 0-based 又让数组部分边界本身移动）。"参考键 k ↔ 本侧键 k-1"这个映射只保 `#t`、

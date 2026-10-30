@@ -117,10 +117,11 @@ JIT 编译 Lua 字节码；字符串库全部是固定 ABI 的 native helper，J
   `j-1`——参考 `sub/byte(s, i, 0)` 表"空区间"，方言 `0` 是首字符；
   须改写为 `j < i`（如 `i-1`）。同理 `byte(s, 0)` 的"i=0+j 省略"组合
   （参考空区间 vs 方言首字符，DIALECT §2 quirk 消除清单）。
-- **站点状态（M2d）**：入口换算器 `posrelat0`/`getendpos0` ✅、sub/byte/
-  find-plain（796/797）✅ + strdiff 3×800 对拍绿；匹配器依赖站点
-  （位置捕获 718、find 模式路径 814/815、gmatch/gsub、unpack、utf8lib）
-  随 M6 接入——复用同一对换算器，核心零改动。
+- **站点状态**：入口换算器 `posrelat0`/`getendpos0` ✅、sub/byte/find-plain
+  （796/797）✅ + strdiff 3×800 对拍绿（M2d）；**位置捕获 718、find 模式路径
+  814/815 ✅（M6 第五批，随匹配器本体落地，第十张网 matchdiff 对拍）**；
+  `gmatch`/`gsub` 的位置出口同批 ✅。剩下的：`unpack` 下一位置（1849）随
+  `string.pack` 那批、utf8lib 的 105/137/218/226/245 随 `utf8` 库那批。
 - **验证**：M2 建 string 位置专项 fuzz（随机 s/p/init/操作序列，对拍参考
   的转换输出）——off-by-one 靠人眼 review 必漏，靠 fuzz 必现。
 

@@ -78,3 +78,14 @@ lcode.c 的 luaK_* 深层调用链用 longjmp 报限额/跳转越界错误；逐
 在 `parse_chunk` 边界捕获转 `expected`，永不逃逸出编译器公共面。
 公共 API 仍是 expected；运行时帧仍是双通道——本注记只豁免编译器内部
 一段，与"以异常当控制流"的禁令不冲突（限额错误确属真错误）。
+
+## 注记（M6 第五批）：匹配器内部同一条豁免
+
+lstrlib.c 的匹配器在递归回溯深处用 `luaL_error`（longjmp）报九条"模式非法"。
+逐层穿 `expected` 会把这台状态机的每一处 `goto init` 都搅成宏海，而
+**"匹配失败"（返回 nullptr）与"模式非法"（报错）本来就是两件事**——前者是
+控制流，后者是真错误。裁决沿用上面 CodegenError 那条：`lua.str` 内部抛
+`MatchError{kind,index}`（**模块私有异常**，等价参考 longjmp），在
+`lua.libs` 的库函数边界（`match_guard`）捕获转 VM 错误，永不逃逸出库公共面。
+匹配器不持任何 GC 指针（只握两个 `string_view`），所以展开路径上没有
+"槽里留着 GC 指针"的宪法 3 风险。

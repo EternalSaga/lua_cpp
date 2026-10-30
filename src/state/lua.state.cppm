@@ -476,7 +476,13 @@ struct VM {
   // ---------- 对象工厂（luaF_new*closure / luaF_newproto / lua_newthread） ----------
   // 一律经 Collector 分配：对象生死由收集器决定，VM 不再持有它们。
   Closure* new_lua_closure(const RProto* p) {
-    return gc_new<Closure>(gc_, kTtLCL, p, p->src->upvalues.size());
+    Closure* cl = gc_new<Closure>(gc_, kTtLCL, p, p->src->upvalues.size());
+    // cl->p 这一格参考也上屏障（lparser.c:2180 / lundump.c:414
+    // `luaC_objbarrier(L, cl, cl->p)`）：闭包可能是老对象而 proto 是新的
+    // （加载期分代周期跑在一半构造好的 proto 上，见 lua.load 的注释）。
+    gc_.barrier_gc(reinterpret_cast<GCObject*>(cl),
+                   reinterpret_cast<GCObject*>(const_cast<RProto*>(p)));
+    return cl;
   }
   Closure* new_c_closure(CFn f, std::span<const Value> ups) {
     Closure* cl = gc_new<Closure>(gc_, kTtCCL, f, ups.size());

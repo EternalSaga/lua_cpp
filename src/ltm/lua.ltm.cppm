@@ -657,14 +657,21 @@ inline bool to_num_coerce(VM&, const Value* o, Value& out) {
     return true;
   }
   if (is_string(o)) {
-    const char* s = obj::gco2ts(gc_value(o))->data();  // TString 恒 NUL 尾
+    // 判据是**整串吃完**：参考两处同一个形状——`l_strton`（lvm.c:99）比
+    // `luaO_str2num(...) == stlen + 1`，string.rep 的 `tonum`（lstrlib.c:265-269）
+    // 比 `lua_stringtonumber(L, s) == len + 1`，两个 len 都是 Lua 串全长。
+    // 只判 `*e == '\0'` 会把 "3\0" 收下来（TString 恒 NUL 尾，但内嵌
+    // NUL 时那个 NUL 不在末尾）。
+    const obj::TString* ts = obj::gco2ts(gc_value(o));  // TString 恒 NUL 尾
+    const char* s = ts->data();
+    const char* const end = s + ts->len();
     std::int64_t i = 0;
     double n = 0;
-    if (const char* e = num::l_str2int(s, &i); e != nullptr && *e == '\0') {
+    if (const char* e = num::l_str2int(s, &i); e != nullptr && e == end) {
       set_int(&out, i);
       return true;
     }
-    if (const char* e = num::l_str2d(s, &n); e != nullptr && *e == '\0') {
+    if (const char* e = num::l_str2d(s, &n); e != nullptr && e == end) {
       set_flt(&out, n);
       return true;
     }

@@ -751,6 +751,32 @@ lua.cli    解释器主程序
 > 另有一条容易踩的：`print`/`tostring` 的数字格式化必须复用 M2c 钉过的
 > `num::int_tostr`/`float_tostr`，另写一套会让 vmdiff 逐字节比假失败。
 
+> **M6 节奏与"网要能复用"（2026-10-30 定）**：两件事定死了。
+> ① **一批一库、一批一张网**——不为了省时间把几个库捆一批做（捆一批的代价是
+> 出问题时分不清是哪一库引入的，而差分网的定位能力正是按库切的）。
+> ② **验收门槛不降**（双构建 + 相关差分网 + 负对照，少一项不提交），但**网要
+> 建成可复用的骨架**：matchdiff 已经长成"生成器（matchgen）+ 自带驱动的模板 +
+> 每库的映射表"三截，下一张网（math / tonumber / table 这类纯函数）从它派生，
+> 只写"用例侧 + 映射规则"，直接继承四件已经付过学费的事：驱动每个调用点包
+> pcall（两侧同时死在一处不是"一致"）、binary + latin-1 逐字节读、两侧各自的
+> 坐标系平移、语料要够大才覆盖得到加载期。**抽象等第二个用户出现再抽**——
+> 现在抽一个 libdiff 框架就是又一次压缩两轮的空转。
+> 流程教训一条：**每批做完立刻提交**。第五批 14 个文件挂在工作区跨了两轮上下文
+> 压缩，每次都得重新捡"改到哪了、哪些网跑过"，纯亏。
+>
+> **网的两条语料纪律（第五批后补，下一批起生效）**：
+> ① **官方套件当语料种子**。`pm.lua`/`strings.lua`/`math.lua` 里的真实调用机械
+> 抽出来喂进对拍驱动（位置按映射表两侧各自换算），替掉手写那张"经典模式"表。
+> 官方用例比手写的像样得多：内嵌 NUL 的主语、UTF-8 字节串（`'ülo ülo'`，正好压
+> 红线一）、gsub 的函数/表替换与 `maxn`、6 条 `checkerror` 加一段畸形模式循环。
+> ② **官方文件要挂到压力档与 asan 下跑**（`--gc-gen`、`--gc-stress --inv-check=8`、
+> `--max-mem`）。它们是"真实大小的程序"，而第五批那个加载期屏障 bug 缺的正是
+> 这种语料粒度——手搓的大程序只是凑出来的替身。
+> **注意官方套件不能替代网**：它的断言是绝对值（`assert(string.find('','')==1)`），
+> 在方言下第 23 行就挂，翻译它 = ADR-0009 站点表的活（M8 验收），机械 ±1 会造出
+> 永远绿的假断言；它一挂就停，一次只给一个数据点；它是值比对，看不见"释放后仍
+> 被读"。网负责的是对抗面（畸形模式、`0x80`、迭代中途报错）+ 逐例差异 + 压力档。
+
 > **M6 第三批 + ADR-0009 排查（2026-10-30）**
 >
 > `coroutine.isyieldable(f)`（5.5 新增的可选协程参数）补上，coroutine 库 6 个
@@ -864,6 +890,78 @@ lua.cli    解释器主程序
 > M6 剩余按 triage 排名：匹配器（32 文件的共同依赖）→ math 26 → require/load
 > 25+23 → table 22 → debug 19 → tonumber 11 → io/os 11 → utf8 2 → bit32 1。
 
+> **M6 第五批（2026-10-30）：模式匹配器落地 + 第十张网 matchdiff + 挖掉一条
+> M5b-2b 就存在的加载期屏障缺口。**
+>
+> **做了什么**：`lua.str` 里照抄 lstrlib.c:350-830 的匹配器本体（`match` 的
+> `init:` 尾递归 goto、`max_expand`/`min_expand`/`classend`/`matchbracketclass`/
+> `%b`/`%f`/`%1` 反向引用全部原样），ADR-0009 剩下的两个出口站点随之落地
+> （**#718** 位置捕获去 +1、**#814/815** find 模式路径起点去 +1、尾端点原样）；
+> `lua.libs` 加 `string.find/match/gmatch/gsub` 四个胶水；新建**第十张网
+> `matchdiff`**（自带 Lua 驱动的 DSL 对拍，位置按机械映射换算，覆盖九条
+> `luaL_error` 与 gmatch/gsub 的 add_value 三条支路）。
+>
+> **三条照抄时钉住的事实**（每条都有实测锚点，别再靠记忆）：
+> 1. **`luaL_checkinteger` 不是"截断浮点 + 拒收数字串"**。参考那条路是
+>    `lua_tointegerx` → `tointeger`（lvm.h:62，**含串强转**）→
+>    `LUA_FLOORN2I = F2Ieq`：`string.rep("x","3")` 得 "xxx"，而
+>    `string.sub("hello", 2.7)` 报 **"number has no integer representation"**
+>    （`interror`，lauxlib.c）。本侧第四批写的 `check_int` 两条**都是反的**。
+> 2. **串→数强转的判据是"整串吃完"**（`luaO_str2num(s,&v) == stlen + 1`），
+>    不是"停在 NUL"。`*e == '\0'` 会把 `"3\0"` 收下来——实测本侧
+>    `"3\0" + 1` 得 4，参考报 "attempt to add a 'string' with a 'number'"。
+>    三处（`str_to_num`/`to_number_coerce`/ltm 的 `to_num_coerce`）一起改。
+> 3. **`gmatch` 不剥 `^`**（lstrlib.c:868 直接把原模式塞进 prepstate），所以
+>    gmatch 的模式里 `^` 是普通字符；`find`/`gsub` 剥。这不是 bug，是形状。
+>    另外 `find("abc", ")")` **不报错**——`)` 不在 SPECIALS 里，走普通子串路径。
+>
+> **挖出来的真 bug（M5b-2b 缺口 ② 的另一半）：加载期只有锚点，没有屏障。**
+> `load_proto` 把常量 `push_back` 进 `RProto::k`、把子 proto 挂进 `RProto::p`
+> 时**不上任何写屏障**，而参考每个写入点都有一道 `luaC_objbarrier`
+> （lundump.c:160-176/256、lparser.c:780/2180）。缺口 ② 当时只管了"对象别死"
+> （锚点），没管"老对象指着新对象"（屏障）——**锚点保活命，屏障保可达，
+> 两件事不是一回事**。触发条件也巧：`load_safety_point` 让分代 minor 能落在
+> "父 proto 已经变老、子 proto 还没出生"的窗口里，于是子 proto 被 minor 收掉，
+> 运行期 `OP_CLOSURE` 读已释放的 RProto。
+> **为什么八张网加 vmdiff 分代档都没响**：vmdiff 的语料是**一个个小程序**，
+> 加载期分配太少，跨不过 minor 的触发阈值；matchdiff 的驱动是**一个大程序**
+> （几千个常量 + 若干嵌套函数），加载期就踩进去了。**教训：语料的"粒度"本身
+> 是一个测试维度**——只测小程序，等于没测加载期。
+> 归因过程记一下（方法值钱）：常规构建 SIGSEGV、**asan 同语料小体积不报**
+> （要 n≥120 才报），gdb 看到 `TString::is_shr(this=0x5555555fa)` 这种
+> 畸形 this，顺着"常量池里怎么会有 tcache 混淆指针"查到"k 的 vector 缓冲区
+> 被释放过"，最后在 `ext_traverse` 加一行"SCAN proto %p n_p=%zu"——**父 proto
+> 被扫到三次，三次 `n_p=0`，而 `n_k` 从 68 涨到 170**：一眼看出"它在被一边
+> 标记一边构造"。
+>
+> **负对照**：negctl 新增 4 条变异（`load-k-barrier` / `load-p-barrier` /
+> `cap-position-plus1` / `find-start-plus1`），前两条挂 `match-gen` 探针
+> （matchdiff + `--gc-gen --gc-stress`），后两条挂 `match-plain`。
+>
+> **网自己的三个坑（都是假差异的来源，写下来免得再犯）**：
+> ① **`\ddd` 在 5.5 是十进制**（`readdecesc`，llex.c:391），不是八进制——
+> 生成器按八进制写，两侧一致所以不报差异，但**语料悄悄变成另一批字符串**，
+> 症状是"错误面零覆盖"（2000 例里九条模式错误一条没走到）。
+> ② **两侧程序里的位置实参必须各自平移**（第一版两侧都发平移后的值 ⇒ 比的
+> 是两个不同输入）。
+> ③ **驱动自己不许死**：gmatch 迭代中途也会报错（unfinished capture），
+> 不包 pcall 就两侧同时死在同一处，看起来"一致"，其实网是空的。
+>
+> **没做的（明确记着）**：`string.format`（要拼 C 格式串再 snprintf）、
+> `string.pack/packsize/unpack`（含 ADR-0009 站点 #1849）。
+> **已知偏差（新增一条）**：方法调用形态的参数报错，参考走 `luaL_argerror`
+> 的 `namewhat == "method"` 分支——**参数号减一**（self 不算）且函数名取调用点
+> 字段名（`bad argument #2 to 'gsub'`），本侧统一按注册名报
+> `#3 to 'string.gsub'`。点号调用形态两侧逐字节一致，只有冒号形态差。
+> 根因还是 AGENTS §7 那条：通用机制等 debug 库的 `pushglobalfuncname`。
+>
+> 验收：双构建全绿（vm_tests 173→**201**：V105-V116 钉匹配器，V117 钉内嵌 NUL
+> 的强转判据）；matchdiff 常规 8 seed × 600 例、
+> `--gc-stress --inv-check=8`、`--gc-gen`、`--gc-gen --gc-stress --inv-check=8`、
+> asan 常规 + asan 分代压力 **全零差异**；vmdiff 常规/压力/分代/asan 分代
+> 共 9000+ 例零差异；其余八张网（strdiff/orderdiff/difftest/codediff/lexdiff/
+> parsediff/dumpdiff/floatdiff）全绿。
+
 ## 5. 测试策略
 
 - **差分测试**：同一逻辑脚本，1-based 原版（官方 lua 跑）与 0-based 转换版
@@ -876,6 +974,16 @@ lua.cli    解释器主程序
   程序（禁位置列表/#t/串位置/pairs/stdlib 全局），逐字节比返回值/错误；错误位置
   参考 1-based → 映射 -1 对齐本侧 0-based；元方法经 setmt/rawset 桥对拍。战役
   规模 6000+ 例零差异（regular + asan）。
+- **第十张网 matchdiff（模式匹配器，M6 第五批）**：一张自带 Lua 驱动的 DSL
+  对拍——`matchgen.py` 生成**同一批用例的两份程序**（参考侧发原始位置、本侧发
+  平移后的位置，两侧必须指到同一个字符），参考跑真 `string.find/match/gmatch/
+  gsub`，本侧跑 `lua.str` 匹配器 + `lua.libs` 胶水，输出按字段机械映射后逐字节
+  比。为什么必须专门一张：匹配器是带回溯的状态机，ADR-0009 剩下的出口站点
+  （#718/#814/815）都在它身上，而 vmdiff 的语料是"基无关"的——位置一进去两侧
+  就必然不同，映射不了；strdiff 又只覆盖非匹配器面。
+  **两个使用要点**：① 语料要**够大**（加载期能踩进分代周期才算覆盖到
+  lua.load 那条路径，见 M6 第五批的加载期屏障）；② 驱动里每个调用点都要
+  包 pcall，两侧同时死在一处不是"一致"，是网没张开。
 - **第九张网 orderdiff（hash 可观测面，2026-10-30 补）**：短串/长串 pairs
   顺序、整数键顺序（同键集）、带洞表 `#t`。**这张网的前提是把参考侧从官方
   CLI 换成 `tools/reftable/refrun.c`**——CLI 每进程随机化 `G->seed`，而

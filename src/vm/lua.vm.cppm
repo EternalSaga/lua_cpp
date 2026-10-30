@@ -115,14 +115,21 @@ inline bool str_to_num(VM& vm, const Value* o, Value& out) {
     return true;
   }
   if (is_string(o)) {
-    const char* s = obj::gco2ts(gc_value(o))->data();
+    // **判据是"整串吃完"，不是"停在 NUL"**：参考 `luaO_str2num(s, result) ==
+    // stlen + 1`（lvm.c:99），而那个 stlen 来自 `getlstr`（lobject.h:441），
+    // 是 **Lua 串的全长**，不是 C 串长——所以等价于"尾指针必须等于 s + len"。
+    // 写成 `*e == '\0'` 会把 "3\0" 当成合法数字（实测本侧 `"3\0" + 1` 得 4，
+    // 参考报 "attempt to add a 'string' with a 'number'"）。
+    const obj::TString* ts = obj::gco2ts(gc_value(o));
+    const char* s = ts->data();
+    const char* const end = s + ts->len();
     std::int64_t i = 0;
     double n = 0;
-    if (const char* e = num::l_str2int(s, &i); e != nullptr && *e == '\0') {
+    if (const char* e = num::l_str2int(s, &i); e != nullptr && e == end) {
       set_int(&out, i);
       return true;
     }
-    if (const char* e = num::l_str2d(s, &n); e != nullptr && *e == '\0') {
+    if (const char* e = num::l_str2d(s, &n); e != nullptr && e == end) {
       set_flt(&out, n);
       return true;
     }
@@ -146,14 +153,18 @@ inline bool to_number_coerce(const Value* o, double* p) {
     return true;
   }
   if (is_string(o)) {
-    const char* s = obj::gco2ts(gc_value(o))->data();
+    // 整串吃完才算（同 str_to_num 的注释）：本函数对应 `luaV_tonumber_` →
+    // `l_strton`（lvm.c:93-100），判据同样是 `luaO_str2num(...) == stlen + 1`
+    const obj::TString* ts = obj::gco2ts(gc_value(o));
+    const char* s = ts->data();
+    const char* const end = s + ts->len();
     std::int64_t i = 0;
     double n = 0;
-    if (const char* e = num::l_str2int(s, &i); e != nullptr && *e == '\0') {
+    if (const char* e = num::l_str2int(s, &i); e != nullptr && e == end) {
       *p = static_cast<double>(i);
       return true;
     }
-    if (const char* e = num::l_str2d(s, &n); e != nullptr && *e == '\0') {
+    if (const char* e = num::l_str2d(s, &n); e != nullptr && e == end) {
       *p = n;
       return true;
     }
@@ -522,6 +533,11 @@ inline void pushclosure(VM& vm, const RProto& p, Closure& enccl, int base,
   for (std::size_t i = 0; i < uvs.size(); i++) {
     ncl->upvals[i] = uvs[i].instack ? vm.find_upval(base + uvs[i].idx)
                                     : enccl.upvals[uvs[i].idx];
+    // 参考 lfunc.c:56 每次把上值挂进闭包都上一道 objbarrier。新建的闭包
+    // 通常是白的（屏障空转），但 `find_upval` 可能**复用**一个老的上值，
+    // 而屏障判的是"父黑子白"，写错方向就是漏。
+    vm.gc_.barrier_gc(reinterpret_cast<GCObject*>(ncl),
+                      reinterpret_cast<GCObject*>(ncl->upvals[i]));
   }
 }
 

@@ -65,6 +65,16 @@ inline const RProto* load_proto(VM& vm, const proto::Proto& p) {
       case proto::Constant::Str: vm.set_str(&v, c.s); break;
     }
     rp->k.push_back(v);
+    // **屏障，不是可选项**（lundump.c:160-176 / lparser.c:780 每个常量都上
+    // 一道 luaC_objbarrier）。为什么加载期也需要：`load_safety_point` 让分代
+    // minor 能在一半构造好的 proto 上跑周期，父 proto 因此可能**先变老**，
+    // 之后才写进去的常量/子 proto 就是"老指新"——没有屏障的话下一轮 minor
+    // 直接把这个 proto 收掉（实测：--gc-gen 跑大常量表的程序，OP_CLOSURE
+    // 读已释放的 RProto，asan 报 heap-use-after-free）。锚只管"活着"，
+    // 不管"被扫到"；跨代的可达性只有屏障能保证。
+    if (v.is_collectable())
+      g.barrier_gc(reinterpret_cast<GCObject*>(rp),
+                   reinterpret_cast<GCObject*>(gc_value(&v)));
     // 安全点 #1（= 参考 llex.c:146 intern 出新短串之后的 luaC_checkGC）。
     // 位置很要紧：必须在 push_back **之后**——串还在局部 v 里的时候扫它，
     // 扫到的就是一个只活在 C++ 局部里的对象，而那正是锚点要管的窗口，
@@ -74,6 +84,9 @@ inline const RProto* load_proto(VM& vm, const proto::Proto& p) {
   for (const auto& sub : p.p) {
     const RProto* child = load_proto(vm, *sub);  // 子返回时仍锚着
     rp->p.push_back(child);                      // 挂上：rp 有锚 → 子可达
+    g.barrier_gc(reinterpret_cast<GCObject*>(rp),
+                 reinterpret_cast<GCObject*>(const_cast<RProto*>(child)));
+    // ↑ 同上一条：lundump.c:256 的 luaC_objbarrier(L, f, f->p[i])。
     g.unanchor_obj(reinterpret_cast<GCObject*>(const_cast<RProto*>(child)));
     // 安全点 #2（= 参考 lparser.c:850，close_func 末尾 shrink 完 vector 之后）。
     // 本侧没有 shrink（vector 自己管），但"一个 proto 在此收口"这个时机同构。
@@ -105,7 +118,11 @@ inline int load_main(VM& vm, std::unique_ptr<proto::Proto> p,
   UpVal* env_uv = vm.new_upval();  // 可失败分配：cl 有锚
   env_uv->closed = true;
   set_gc(&env_uv->value, reinterpret_cast<GCObject*>(env));
-  if (!cl->upvals.empty()) cl->upvals[0] = env_uv;
+  if (!cl->upvals.empty()) {
+    cl->upvals[0] = env_uv;
+    g.barrier_gc(reinterpret_cast<GCObject*>(cl),
+                 reinterpret_cast<GCObject*>(env_uv));  // lfunc.c:56
+  }
   g.load_safety_point();  // 此刻 cl->p / cl->upvals 都填完了
 
   const int slot = vm.top();

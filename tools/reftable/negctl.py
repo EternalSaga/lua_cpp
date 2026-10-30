@@ -70,6 +70,8 @@ def probes(tmp):
         # 时响时不响（实测摘掉主闭包那条锚，一步式在改进步进机后就不响了）。
         ("load-stress", [drv, "--load-gc-stress",
                          os.path.join(tmp, "load1.lua")], "fail"),
+        # 加载期**屏障**（不是锚点）：兄弟子 proto 的窗口，见 sib_proto_src
+        ("sib-proto", [drv, "--gc-gen", os.path.join(tmp, "sib.lua")], "fail"),
         ("gc_tests-anchor", [os.path.join(ASAN, "gc_tests")], "fail"),
         # 紧急回收抬根：紧急回收挂在**任意一次分配**上，不受安全点约束，
         # 所以只有内存帽能把它请出来。
@@ -80,6 +82,13 @@ def probes(tmp):
         # 分代语料：vmdiff 此前一律跑增量，而分代是另一套生死判据
         # （age + 屏障 + sweepgen）。现场证据就是它一开始没响。
         ("gen-corpus", None, "fail"),
+        # ---- M6 第五批：匹配器（第十张网 matchdiff）----
+        # 为什么单独一条：matchdiff 的语料是**一个大程序**（几千个常量 + 若干
+        # 嵌套函数），加载期就会踩进分代周期里——vmdiff 的小程序不会。
+        # 加载期屏障那条真 bug 正是它先抓到的（见 MUTATIONS 的 load-*-barrier）。
+        ("match-gen", None, "fail"),
+        # 常规档：方言站点（#718 位置捕获、#814 find 起点）改错了要在这里响。
+        ("match-plain", None, "fail"),
     ]
 
 
@@ -114,6 +123,29 @@ for i = 0, 60 do
 end
 print("done")
 """
+
+def sib_proto_src() -> str:
+    """「父 proto 已老、兄弟子 proto 未生」的靶子（加载期 p 写入屏障）。
+
+    形状是要凑的：`load_proto` 先装常量再装子 proto，**每个子 proto 收口处
+    一个安全点**，所以兄弟函数越多、每个兄弟自己的常量越多，就越可能有分代
+    minor 落在"父已被锚点表标过好几轮（老了）、这个兄弟还没出生"的窗口里。
+    窗口开了以后，父的 `p` 里那个新子 proto 没有屏障 → 下一轮 minor 收掉它
+    → 下一个兄弟的 `load_proto` 遍历父时读已释放内存。
+    **常规构建不报**（内存恰好没被复用），判据是 asan——值比对就更别提了。
+    实测：摘掉 load.cppm 里那条 `barrier_gc(rp, child)` 才响。
+    """
+    lines = ["-- 生成于 negctl.py：几十个兄弟函数，每个自带几十个常量"]
+    for i in range(60):
+        lines.append("local function f%02d(x)" % i)
+        for j in range(40):
+            lines.append('  local k%02d_%02d = "s%02d-%02d-padding-avoid-dedup"'
+                         % (i, j, i, j))
+        lines.append('  return x .. "tail-%02d"' % i)
+        lines.append("end")
+    lines.append('return #f00("z")')
+    return "\n".join(lines) + "\n"
+
 
 # 加载期锚点的靶子（缺口 ②）：一个有常量、有嵌套函数的 chunk。
 # 探针跑法是 `--load-gc-stress`——每个加载期安全点做**完整一轮**收集，
@@ -187,6 +219,51 @@ def run_caps(drv, path, caps):
 # ---------------------------------------------------------------- 变异表
 # 每条：name / 文件 / 原文 / 替换 / claim（这个机制凭什么不可省）
 MUTATIONS = [
+    dict(
+        name="load-k-barrier",
+        file="src/load/lua.load.cppm",
+        old="""    if (v.is_collectable())
+      g.barrier_gc(reinterpret_cast<GCObject*>(rp),
+                   reinterpret_cast<GCObject*>(gc_value(&v)));""",
+        new="    // NEGCTL: 摘掉「常量写进 RProto::k」的写屏障",
+        claim="加载期把常量写进 proto 常量表的前向屏障（参考 lundump.c:160-176 / "
+              "lparser.c:780 每个常量一道 objbarrier）。缺了它：分代 minor 落在"
+              "「父 proto 已老、常量未生」的窗口里，串被收掉，运行期读已释放内存",
+        probes=["match-gen"],
+    ),
+    dict(
+        name="load-p-barrier",
+        file="src/load/lua.load.cppm",
+        old="""    g.barrier_gc(reinterpret_cast<GCObject*>(rp),
+                 reinterpret_cast<GCObject*>(const_cast<RProto*>(child)));""",
+        new="    // NEGCTL: 摘掉「子 proto 挂进父表」的写屏障",
+        claim="加载期把子 proto 挂进 RProto::p 的前向屏障（参考 lundump.c:256）。"
+              "缺了它：老父 proto 指着新子 proto，minor 直接收掉子 proto，"
+              "下一个兄弟 load 时遍历父表读已释放内存。"
+              "**matchdiff 抓不到它**（语料的兄弟函数太少，窗口开不了那么久），"
+              "只有按 sib_proto_src 那个形状专门造的探针在 asan 下才响——"
+              "常规构建连崩都不崩。",
+        probes=["sib-proto"],
+        blind=["match-gen"],
+    ),
+    dict(
+        name="cap-position-plus1",
+        file="src/str/lua.str.cppm",
+        old="    return {true, ms.capture[i].init - ms.src_init(), 0};",
+        new="    return {true, ms.capture[i].init - ms.src_init() + 1, 0};  // NEGCTL",
+        claim="ADR-0009 站点 #718：位置捕获 `()` 是 0-based 偏移（参考的 +1 必须去）。"
+              "改回 +1 就是方言偏差，matchdiff 的位置捕获字段必须报差异",
+        probes=["match-plain"],
+    ),
+    dict(
+        name="find-start-plus1",
+        file="src/str/lua.str.cppm",
+        old="      out.start = s1 - ms.src_init();",
+        new="      out.start = s1 - ms.src_init() + 1;  // NEGCTL",
+        claim="ADR-0009 站点 #814：find 模式路径的起点去 +1（半开区间左端）。"
+              "留着 +1 就等于把 find 退回 1-based",
+        probes=["match-plain"],
+    ),
     dict(
         name="metatable-barrier",
         file="src/gc/lua.gc.cppm",
@@ -406,8 +483,16 @@ def main():
     ap.add_argument("--per", default="80")
     a = ap.parse_args()
 
-    muts = [m for m in MUTATIONS
-            if a.only is None or a.only in m["name"]]
+    # --only 支持逗号分隔多条（以前写成整串子串匹配，`--only=a,b` 静默筛空，
+    # 跑完还报"每个被摘掉的机制都有网响应"——0 条变异也算全过，正是本工具
+    # 立身要防的那种假绿）
+    only = set(a.only.split(",")) if a.only else None
+    muts = [m for m in MUTATIONS if only is None or m["name"] in only]
+    if only is not None:
+        missing = only - {m["name"] for m in muts}
+        if missing:
+            print(f"--only 里这些变异名不存在：{sorted(missing)}")
+            return 2
     if a.list:
         for m in muts:
             print(f"{m['name']:22s} {m['claim']}")
@@ -415,10 +500,27 @@ def main():
     if not os.path.exists(os.path.join(ASAN, "vmdriver")):
         sys.exit(f"缺 asan 构建 {ASAN}（先 ./build.sh asan）")
 
+    # **参考侧必须真的能跑**，否则语料探针会"因为起不来而失败"，于是挂在它
+    # 上面的每个变异都看起来被抓到。现场教训：/tmp 被清之后跑了一轮，四个变异
+    # 全绿，其实 matchdiff 连参考都没启动（本工具立身要防的正是这种假绿）。
+    refdir = open(os.path.join(ROOT, "tools", ".refdir")).read().strip()
+    reflua = os.path.join(refdir, "refrun")
+    if not os.path.exists(reflua):
+        reflua = os.path.join(refdir, "src", "lua")
+    probe = os.path.join(tempfile.gettempdir(), f"negctl_ref_{os.getpid()}.lua")
+    with open(probe, "w") as fh:
+        fh.write('print("ok")\n')
+    rc, out = run([reflua, probe])
+    os.unlink(probe)
+    if rc != 0 or "ok" not in out:
+        sys.exit(f"参考侧跑不起来（{reflua} 退出 {rc}）：{out.strip()[:200]}\n"
+                 f"重建：bash tools/build_ref.sh && bash tools/fetch_tests.sh")
+
     tmp = tempfile.mkdtemp(prefix="negctl.")
     for name, src in (("bar3.lua", BAR3), ("bar4.lua", BAR4),
                       ("bar5.lua", BAR5), ("load1.lua", LOAD1),
-                      ("clo1.lua", CLO1), ("wrap1.lua", WRAP1)):
+                      ("clo1.lua", CLO1), ("wrap1.lua", WRAP1),
+                      ("sib.lua", sib_proto_src())):
         open(os.path.join(tmp, name), "w").write(src)
 
     # **预检：干净构建上每个窄探针都必须安静。** 少了这一步，一条"无论如何都
@@ -428,8 +530,9 @@ def main():
     print("\n=== 预检：干净构建上探针必须全部安静 ===")
     blind0 = 0
     for name, cmd, _ in probes(tmp):
-        if name.startswith("corpus-") or name == "gen-corpus":
-            continue  # 语料类跑一遍太贵，预检跳过
+        # 语料类（cmd is None 的、以及 corpus-*/gen-corpus）跑一遍太贵，预检跳过
+        if cmd is None or name.startswith("corpus-") or name == "gen-corpus":
+            continue
         if cmd[0] == "caps":
             rc, out = run_caps(os.path.join(ASAN, "vmdriver"), cmd[1], LOAD_CAPS)
         else:
@@ -467,13 +570,19 @@ def main():
                         continue
                     if cmd is None:
                         env = dict(os.environ, LUACPP_BUILD=ASAN)
+                        net, seeds, per = "vmdiff.py", a.seeds, a.per
                         if name == "corpus-stress":
                             env["VMFLAGS"] = "--gc-stress --inv-check=8"
                         elif name == "gen-corpus":
                             env["VMFLAGS"] = "--gc-gen"
-                        cmd = [sys.executable,
-                               os.path.join(HERE, "vmdiff.py"),
-                               f"--seeds={a.seeds}", f"--per={a.per}"]
+                        elif name == "match-gen":
+                            # 分代 + 压力：加载期屏障的窗口就在这条档上
+                            env["VMFLAGS"] = "--gc-gen --gc-stress"
+                            net, seeds, per = "matchdiff.py", "1-2", "300"
+                        elif name == "match-plain":
+                            net, seeds, per = "matchdiff.py", "1-2", "300"
+                        cmd = [sys.executable, os.path.join(HERE, net),
+                               f"--seeds={seeds}", f"--per={per}"]
                         rc, out = run(cmd, env=env)
                     elif cmd[0] == "caps":
                         rc, out = run_caps(os.path.join(ASAN, "vmdriver"),
