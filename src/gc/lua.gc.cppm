@@ -181,6 +181,11 @@ class Collector {
         Emergency_roots guard{*this};
         full_gc(/*emergency=*/true);
         np = do_alloc();
+        // 这条路**必须可观察**：oom_count_ 只数真正报出去的 OOM，"失败一次、
+        // 回收腾出地方、重试成功"在原来那个口径下**一点痕迹都不留**，于是
+        // memcap 无法证明这批帽压到了这条路（波 4 实测：695 次 OOM 标记里
+        // 零次"救回"，因为救回本来就不计数）。
+        if (np != nullptr) ++retry_count_;
       }
       if (np == nullptr) raise_oom();  // 宪法 4：抛 Raise
     }
@@ -880,6 +885,8 @@ class Collector {
   /// luaB_coresume 把它变成 (false, "not enough memory")，错误串压根到不了
   /// 输出）。只看输出里有没有 "not enough memory" 会把这些误判成结果被改变。
   std::size_t oom_count() const { return oom_count_; }
+  /// "分配失败 → 紧急 full_gc → 重试成功"发生过几次（memcap 的靶心判据）
+  std::size_t retry_count() const { return retry_count_; }
 
   // ---------- 测试/验证接口 ----------
   std::size_t object_count() const {
@@ -2488,6 +2495,7 @@ class Collector {
   bool emergency_ = false;  // gcemergency：跳过终结器与收缩
   bool closing_ = false;    // GCSTPCLS
   std::size_t oom_count_ = 0;  // 本进程报过几次 OOM（含被 pcall/resume 吞掉的）
+  std::size_t retry_count_ = 0;  // 其中多少次被紧急回收救回
   std::size_t converge_rounds_ = 0;  // 测试计量：ephemeron 收敛轮数
   // 根
   Value registry_{};

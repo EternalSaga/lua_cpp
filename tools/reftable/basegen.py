@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """basegen — base 缺口的差分语料（第十五张网 basediff 的用例侧）。
 
-覆盖 `tonumber`、`warn`（波 1-A）与 `require`/`package`（波 1-B）。
+覆盖 `tonumber`、`warn`（波 1-A）、`require`/`package`（波 1-B）与
+`string.format`（波 4）。**format 没有位置参数**（`%5d` 的 5 是宽度=计数，不是下标）
+⇒ 这一族也是 sides=1，不需要任何映射。
 
 **require/package 这一族要额外守两条**：
 
@@ -405,6 +407,133 @@ PKG: list[tuple[str, str]] = [
 ]
 
 
+# ===================== string.format（波 4）=====================
+# 全部是**纯函数**：同一份程序、同一份输入 ⇒ 输出必须逐字节同。
+# `%p` 只对 nil/数字/串（lua_topointer 返回 NULL 的那几类）测 "(null)" 分支，
+# 指针值本身是地址 ⇒ 非确定性，不进网（C 档）。
+FORMAT: list[tuple[str, str]] = [
+    # ---- 整数族：d i u o x X × flags/宽度/精度 ----
+    ("fm-int-plain", 'string.format("[%d][%i][%u][%o][%x][%X]", 42, 42, 42, 8, 255, 255)'),
+    ("fm-int-neg", 'string.format("[%d][%i][%u][%o][%x]", -42, -42, -42, -8, -1)'),
+    ("fm-int-min", 'string.format("[%d][%u][%x]", math.mininteger, math.mininteger, math.mininteger)'),
+    ("fm-int-max", 'string.format("[%d][%u][%x]", math.maxinteger, math.maxinteger, math.maxinteger)'),
+    ("fm-int-zero", 'string.format("[%d][%x][%o]", 0, 0, 0)'),
+    ("fm-int-width", 'string.format("[%5d][%-5d][%05d][%+d][% d]", 42, 42, 42, 42, 42)'),
+    ("fm-int-prec", 'string.format("[%.3d][%5.3d][%05.3d][%#x][%#o]", 42, 42, 42, 255, 8)'),
+    ("fm-int-prec0", 'string.format("[%.0d][%.0x][%5.0o]", 0, 0, 0)'),
+    ("fm-int-hash", 'string.format("[%#x][%#X][%#o][%#.0x]", 255, 255, 8, 0)'),
+    ("fm-int-str", 'string.format("[%d][%x]", "42", "0x1f")'),
+    ("fm-int-floatarg", 'string.format("[%d]", 42.9)'),
+    ("fm-int-negzero", 'string.format("[%d][%x]", -0, -0)'),
+    # ---- 浮点族：e E f g G ----
+    ("fm-flt-plain", 'string.format("[%f][%e][%E][%g][%G]", 3.5, 3.5, 3.5, 3.5, 3.5)'),
+    ("fm-flt-prec", 'string.format("[%.0f][%.3f][%.10f][%.2e][%.0g]", 3.14159, 3.14159, 3.14159, 3.14159, 3.14159)'),
+    ("fm-flt-width", 'string.format("[%12.4f][%-12.4f][%012.4f][%+8.2e][% 8.2e]", 3.5, 3.5, 3.5, 3.5, 3.5)'),
+    ("fm-flt-g-bound", 'string.format("[%g][%g][%g][%g][%g]", 0.0001, 0.00001, 100000, 1000000, 1e21)'),
+    ("fm-flt-zero", 'string.format("[%f][%g][%e][%.0f]", 0, 0, 0, 0)'),
+    ("fm-flt-negzero", 'string.format("[%f][%g][%a]", -0.0, -0.0, -0.0)'),
+    ("fm-flt-inf", 'string.format("[%f][%g][%e][%x]", 1/0, 1/0, 1/0, 1/0)'),
+    ("fm-flt-ninf", 'string.format("[%f][%g][%e]", -1/0, -1/0, -1/0)'),
+    ("fm-flt-nan", 'string.format("[%f][%g][%e]", 0/0, 0/0, 0/0)'),
+    ("fm-flt-big", 'string.format("[%.99f]", 1e308)'),
+    ("fm-flt-99", 'string.format("[%.99f][%.99e][%.99g]", 0.1, 0.1, 0.1)'),
+    ("fm-flt-round", 'string.format("[%.17g][%.0f][%.1f]", 1/3, 2.5, 2.5)'),
+    ("fm-flt-hash", 'string.format("[%#.6g][%#.4e][%#8.3g]", 100, 100, 100)'),
+    ("fm-flt-str", 'string.format("[%f]", "1e3")'),
+    # ---- %a / %A（手写十六进制出码，不走 libc）----
+    ("fm-hex-plain", 'string.format("[%a][%A]", 1, 1)'),
+    ("fm-hex-frac", 'string.format("[%a]", 0.5) .. "|" .. string.format("[%a]", 1.25)'),
+    ("fm-hex-neg", 'string.format("[%a][%A]", -27.5, -27.5)'),
+    ("fm-hex-pow", 'string.format("[%a]", 2^100)'),
+    ("fm-hex-inf", 'string.format("[%a]", 1/0)'),
+    ("fm-hex-nan", 'string.format("[%a]", 0/0)'),
+    ("fm-hex-mod", 'string.format("%5a", 1)'),
+    # ---- %c ----
+    ("fm-char-plain", 'string.format("[%c][%c]", 65, 97)'),
+    ("fm-char-width", 'string.format("[%5c][%-5c]", 65, 65)'),
+    ("fm-char-wrap", 'string.format("[%c]", 256)'),
+    ("fm-char-neg", 'string.format("[%c]", -1)'),
+    ("fm-char-str", 'string.format("[%c]", "66")'),
+    ("fm-char-float", 'string.format("[%c]", 67.9)'),
+    # ---- %q ----
+    # 特殊字节一律用 string.char 拼：语料里少一层转义，就少一处会错的地方
+    ("fm-quote-str", 'string.format("[%q]", string.char(34, 92, 78, 10, 13, 9, 7, 32, 127))'),
+    ("fm-quote-ctl", 'string.format("[%q]", "x" .. string.char(1) .. "y" .. string.char(12) .. "z")'),
+    ("fm-quote-digit", 'string.format("[%q]", "a" .. string.char(1) .. "2b")'),
+    ("fm-quote-nul", 'string.format("[%q]", "a" .. string.char(0) .. "b")'),
+    ("fm-quote-utf8", 'string.format("[%q]", string.char(0xE4, 0xB8, 0xAD))'),
+    ("fm-quote-num", 'string.format("[%q %q %q]", 3, 3.5, -0.0)'),
+    ("fm-quote-int-corner", 'string.format("[%q]", math.mininteger)'),
+    ("fm-quote-inf", 'string.format("[%q %q %q]", 1/0, -1/0, 0/0)'),
+    ("fm-quote-big", 'string.format("[%q]", 1e308)'),
+    ("fm-quote-nil", 'string.format("[%q %q %q]", nil, true, false)'),
+    ("fm-quote-tab", 'string.format("%q", {})'),
+    ("fm-quote-mod", 'string.format("%5q", 1)'),
+    # ---- %s ----
+    ("fm-str-plain", 'string.format("[%s][%s]", "abc", "def")'),
+    ("fm-str-width", 'string.format("[%10s][%-10s][%.2s]", "abc", "abc", "abc")'),
+    ("fm-str-num", 'string.format("[%s][%s]", 42, 3.5)'),
+    ("fm-str-nil", 'string.format("[%s]", nil)'),
+    ("fm-str-bool", 'string.format("[%s]", true)'),
+    ("fm-str-long", 'string.format("[%s]", string.rep("x", 200))'),
+    ("fm-str-long-mod", 'string.format("[%250s]", string.rep("y", 200))'),
+    ("fm-str-100", 'string.format("[%100s]", string.rep("z", 100))'),
+    ("fm-str-99", 'string.format("[%s]", string.rep("w", 99))'),
+    # **第二道逃生门的判据是内容而不是长度**：串长 5000 远超腾出的缓冲，摘掉
+    # "无精度且 ≥100 就原样拼"那道门之后，snprintf 只写满缓冲、**返回值却是 5000**
+    # ⇒ 长度照样对，尾巴却是补出来的 0。所以这一格必须比**整条相等**，
+    # 光测 # 抓不到（波 4 负对照实测：只测长度时这条变异是盲区）。
+    ("fm-str-hatch-content",
+     'tostring(string.format("%99s", string.rep("q", 5000)) == string.rep("q", 5000))'),
+    ("fm-str-hatch-tail",
+     'tostring(string.format("%50s", string.rep("z", 3000)):sub(-8) == string.rep("z", 8))'),
+    ("fm-str-nul", 'string.format("[%s]", "a" .. string.char(0) .. "b")'),
+    ("fm-str-nul-mod", 'string.format("[%10s]", "a" .. string.char(0) .. "b")'),
+    ("fm-str-meta", 'string.format("[%s]", setmetatable({}, {__tostring = function() return "MT" end}))'),
+    ("fm-str-meta-num", 'string.format("[%s]", setmetatable({}, {__tostring = function() return 7 end}))'),
+    ("fm-str-meta-bad", 'string.format("%s", setmetatable({}, {__tostring = function() return {} end}))'),
+    # ---- %% 与字面量 ----
+    ("fm-pct-pct", 'string.format("100%%")'),
+    ("fm-pct-pct2", 'string.format("%%%%")'),
+    ("fm-plain", 'string.format("no specs here")'),
+    ("fm-empty", 'string.format("")'),
+    ("fm-trailing-pct", 'string.format("x%%")'),
+    # ---- 报错面 ----
+    ("fm-bad-spec", 'string.format("%z", 1)'),
+    ("fm-bad-spec-L", 'string.format("%L", 1)'),
+    ("fm-bad-spec-n", 'string.format("%n", 1)'),
+    ("fm-bad-spec-h", 'string.format("%h", 1)'),
+    ("fm-no-value", 'string.format("%d %d", 1)'),
+    ("fm-no-value-1", 'string.format("%d")'),
+    ("fm-arg-type", 'string.format("%d", {})'),
+    ("fm-arg-num-type", 'string.format("%f", {})'),
+    ("fm-width-lead0", 'string.format("%099d", 1)'),
+    # "宽度不许以 0 开头"这条规则**只有两位宽度的形状才分得出**：`%099s` 摘掉规则后
+    # get2digits 吃掉 "09"、停在 '9' 上，照样报 invalid（两种实现同形）；
+    # `%09s` 摘掉规则后停在 's' 上 ⇒ **放行**。波 4 负对照实测补的格子。
+    ("fm-width-lead0-two", 'string.format("%09s", "x")'),
+    ("fm-width-lead0-c", 'string.format("%05c", 65)'),
+    ("fm-too-long", 'string.format("%" .. string.rep("9", 40) .. "d", 1)'),
+    ("fm-bad-conv-spec", 'string.format("%.5d", 1)'),
+    ("fm-bad-c-prec", 'string.format("%.5c", 65)'),
+    # precision 闸门要**带宽度**的形状才分得出"跳过 . 与数字"和"只跳一个字符"：
+    # `%.5c` 两种实现都报错（前者因精度、后者因停在 '5'），`%5.3c` 只有正确实现报。
+    ("fm-bad-c-prec2", 'string.format("%5.3c", 65)'),
+    # %% 的转义：`%%d` 必须出字面 "%d"，**不许**被读成一个真规格（那会去要实参）
+    # Lua 源码里要写四个 %（两层转义：Lua 的 %%%% → 两个字符 %% → format 出字面 %）
+    ("fm-pct-d", 'string.format("%%%%%%d|%%%%%%s|%%%%%%q", 7, "x", 8)'),
+    ("fm-bad-s-flag", 'string.format("%+5s", "x")'),
+    ("fm-bad-u-flag", 'string.format("%+5u", 5)'),
+    ("fm-bad-x-flag", 'string.format("%+5x", 5)'),
+    ("fm-bad-p-flag", 'string.format("%+5p", nil)'),
+    # **%p 不进网**：串也是可回收对象 ⇒ `lua_topointer` 给的是**地址**，
+    # 每次进程都不同（实测两侧只差地址）。只测它走 "(null)" 的那条分支
+    # （nil/数/布尔），以及"修饰符作用在字符串上"的形状。
+    ("fm-pct-nil", 'string.format("[%p][%p][%10p][%-10p]", nil, 1, nil, nil)'),
+    ("fm-extra-args", 'string.format("[%d]", 1, 2, 3)'),
+]
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--seed", type=int, default=1)
@@ -417,7 +546,8 @@ def main() -> None:
     dirpath = os.path.dirname(os.path.abspath(a.out))
     write_mods(dirpath)
     prelude = PKG_PRELUDE.replace("@@DIR@@", dirpath + "/")
-    body = prelude + "\n" + "\n".join(emit(TONUMBER) + emit(WARN) + emit(PKG))
+    body = prelude + "\n" + "\n".join(
+        emit(TONUMBER) + emit(WARN) + emit(PKG) + emit(FORMAT))
     with open(a.out, "w", encoding="utf-8") as f:
         f.write(DRIVER.replace("@@CASES@@", body))
 

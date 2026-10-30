@@ -10,6 +10,7 @@
 // l_str2d 的 locale 回退分支（点号替换重试）在 C locale 下是恒等操作
 // （同串重试同结果），不移植，理由注记在 str2num。
 module;
+#include <cstdarg>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -31,6 +32,25 @@ inline constexpr std::size_t kN2SBuf = 64;           // LUA_N2SBUFFSZ (lua.h:374
 /// glibc），差分 fuzz 必须位相同。
 inline int gfmt(char* buf, std::size_t sz, const char* fmt, double n) {
   return std::snprintf(buf, sz, fmt, n);
+}
+/// **通用** snprintf 薄层（M6 波 4 起给 string.format 用）。
+///
+/// 为什么单开一条而不是让调用方直接 `std::snprintf`：模块接口里用 libc 格式化
+/// 函数会触发 `-WTU-local-entity-exposure`（AGENTS §6 那条规矩），所以 libc 的
+/// 出码入口在本仓**只有这一个**（`gfmt` 是它的定精度特例）。
+///
+/// **M7 换引擎时这条不许换成 dragon4**：`string.format("%g", x)` 的判据是
+/// "与参考逐字节同"，而参考跑的就是 libc 的 `l_sprintf`（luaconf.h:570），
+/// 且它支持 `%[flags][width][.prec][hlL]` 全套——那是 libc 的行为规格，不是
+/// 本仓 `float_tostr` 的"最短可回读"语义。两条路第 17 位就会分叉。
+inline int sfmt(char* buf, std::size_t sz, const char* fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+inline int sfmt(char* buf, std::size_t sz, const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  const int n = std::vsnprintf(buf, sz, fmt, ap);
+  va_end(ap);
+  return n;
 }
 /// 十进制/十六进制浮点解析（strtod 语义：0x 十六进制、inf/nan 词）。
 /// TODO(M7): fast_float 快路径 + hex/inf/nan 回退 strtod。

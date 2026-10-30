@@ -29,18 +29,6 @@
       "evidence": "triage：25 个官方文件的首卡点是 load/loadfile/dofile"
     },
     {
-      "id": "string-format",
-      "kind": "PLANNED",
-      "wave": "波 4",
-      "lib": "string",
-      "symbols": [
-        "format"
-      ],
-      "check": "absent",
-      "reason": "纯函数、差分网最便宜的一类，但必须与参考同一条数字出码路径（LUAI_NUMTOSTR）",
-      "evidence": "triage：25 个文件用 string.format 拼错误消息与测试数据"
-    },
-    {
       "id": "string-dump",
       "kind": "PLANNED",
       "wave": "波 3",

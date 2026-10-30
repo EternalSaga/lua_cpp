@@ -388,6 +388,150 @@ MUTATIONS = [
               "下标）。改成「不小于就换」 ⇒ max(3, 3.0) 从整数 3 变成浮点 3.0",
         probes=["math-plain"],
     ),
+    # ============ M6 波 4：string.format（lstrlib.c 的 STRING FORMAT 段）============
+    # 这一族的特色：**结果缓冲与"规格合法性"是隐式契约**。参考是 C，它把
+    # "snprintf 的返回值可能大于缓冲"这类事交给 luaL_Buffer 的扩容去兜，
+    # 一个"看起来更保守"的实现（夹住、不扩、少跳一步）反而立刻偏离逐字节。
+    dict(
+        name="format-add-shrinks-by-n",
+        file="src/lib/lua.libs.cppm",
+        old="    buf.resize(start + static_cast<std::size_t>(n));",
+        new="    buf.resize(buf.size() - static_cast<std::size_t>(n));  // NEGCTL",
+        claim="Out::add 是 luaL_addsize：收拢成'**从 start 起** n 个字节'。从尾部丢掉 n 个"
+              "（本批真实犯过的错）会让每个规格后面拖一串 resize 补出来的 0——"
+              "`[%s]` 配 abc 出来是 abc\\0\\0…。值比对一眼就看见，但**只截前 40 字节的"
+              "探针看不见**，所以语料要测整条相等。"
+              "**反面教材**：我第一版登记的这条是'夹在 room 上'，实测是等价变异——"
+              "合法规格的最坏输出（`%.99f` 配 1e308 = 409）压根不超过腾出的空间，"
+              "那道 min 永远不触发。据此把多余的余量删了（见 Out 的注释）",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="format-s-no-modifier-hatch",
+        file="src/lib/lua.libs.cppm",
+        old="        if (form.size() == 2) {  // 无修饰符 ⇒ 原样（**含内嵌 NUL 的全长**）",
+        new="        if (false) {  // NEGCTL: 无修饰符也走 sprintf",
+        claim="%s 的第一道逃生门：无修饰符时 luaL_addvalue **整条原样**。走 sprintf 就"
+              "用 C 串 ⇒ `string.format('%s', 'a\\0b')` 从 3 变 1（参考实测 3）。"
+              "顺带把 5000 字的串截到 MAX_ITEM",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="format-s-long-hatch",
+        file="src/lib/lua.libs.cppm",
+        old="        if (form.find('.') == std::string::npos && s.size() >= 100) {",
+        new="        if (false) {  // NEGCTL: 去掉'无精度且够长'那道逃生门",
+        claim="%s 的第二道逃生门（loadlib 注释原话：no precision and string is too long"
+              " to be formatted）：`%99s` 配 120 字的串，参考给 **120**（原样拼），"
+              "少了这道门就被截到缓冲里。两道门少任何一道都只错一半形状，所以要分开摘",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="format-quote-always-3digits",
+        file="src/lib/lua.libs.cppm",
+        old='          k + 1 < s.size() && c_isdigit(s[k + 1]);  // 参考读 NUL ⇒ false',
+        new="            true;  // NEGCTL: 一律补零到三位",
+        claim="addquoted 只在**下一个字符是数字**时写满三位（否则 \\1 与 \\12 读歧义）。"
+              "一律三位是'更规整'的写法，但参考实测 `string.format('%q', 'a\\1b')` 给"
+              "的是 \"a\\1b\"（6 字符），不是 \"a\\001b\"",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="format-quote-minint-decimal",
+        file="src/lib/lua.libs.cppm",
+        old="        if (v.payload.i == INT64_MIN)",
+        new="        if (false)  // NEGCTL: mininteger 也走十进制",
+        claim="参考对 mininteger 换 0x 形式（十进制那个形状 `-9223372036854775808` 会被"
+              "读成'一元负号 + 超出无符号范围'，不是合法字面量）。实测 %q 给 "
+              "0x8000000000000000。**这是 %q 的'可读回'契约**，不是显示偏好",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="format-get2digits-one-digit",
+        file="src/lib/lua.libs.cppm",
+        old="    if (p < form.size() && c_isdigit(form[p])) ++p;\n  }\n  return p;",
+        new="  }\n  return p;  // NEGCTL: 宽度只吃一位",
+        claim="get2digits 吃**两位**（所以 %99d 合法、%1000d 整条作废）。只吃一位的话 "
+              "`%99d` 会停在 '9' 上 ⇒ 报 invalid conversion specification，官方语料里"
+              "大量 %9.2f 之类的宽度全废",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="format-check-no-width0-rule",
+        file="src/lib/lua.libs.cppm",
+        old="  if (fat(p) != '0') {  // 宽度不能以 '0' 开头",
+        new="  if (true) {  // NEGCTL: 不查'宽度以 0 开头'",
+        claim="checkformat 的 `if (*spec != '0')`：宽度**不许**以 '0' 开头（'0' 只能当 "
+              "flag）。摘掉后 `%099s` 被当成合法（实测参考报 invalid conversion "
+              "specification: '%099s'）。注意 `%099d` **仍然合法**——那条走的是 '0' 是 "
+              "L_FMTFLAGSI 里的 flag，两件事别混",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="format-check-precision-always",
+        file="src/lib/lua.libs.cppm",
+        old="    if (fat(p) == '.' && precision) {",
+        new="    if (fat(p) == '.') {  // NEGCTL: 忽略 precision 参数",
+        claim="checkformat 第 4 参 precision：'c'/'s'/'p' 传 0（**不许带精度**），数字族"
+              "传 1。摘掉后 `%5.3c` 被放行（实测参考报 invalid conversion "
+              "specification: '%5.3c'）。**语料必须带宽度那一版**：`%.5c` 两种实现都"
+              "报错，只有 `%5.3c` 分得开——这是'点名生成会报错的形状'的第四种形态",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="format-p-null-uses-pointer",
+        file="src/lib/lua.libs.cppm",
+        old="            has_ptr ? hex_ptr(is_lcf ? pv.payload.p : pv.payload.gc)",
+        new="            hex_ptr(is_lcf ? pv.payload.p : pv.payload.gc)  // NEGCTL",
+        claim="参考：`if (p == NULL) { p = \"(null)\"; form[strlen(form)-1]='s'; }` ⇒ "
+              "nil/数/布尔给 (null)（实测 `[%10p]` 配 nil 得 `[    (null)]`，宽度作用在"
+              "**字符串**上）。直接喂指针给 %p 除了崩溃没有可比的形式",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="format-pct-pct-not-escaped",
+        file="src/lib/lua.libs.cppm",
+        old="    if (at(i) == '%') {  // %%\n      out.buf.push_back('%');",
+        new="    if (false) {  // NEGCTL: %% 不转义，第二个 % 交给规格解析",
+        claim="%% 必须在**主循环**里就地转义成字面 %。摘掉后第二个 % 会被当成规格开头 ⇒ "
+              "`string.format('%%d', 7)` 去要实参、输出变成 7（实测参考给 '%d'）。"
+              "语料 fm-pct-d 钉的就是这个",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="format-q-modifier-check-dropped",
+        file="src/lib/lua.libs.cppm",
+        old="        if (form.size() != 2)\n          vm.error(\"specifier '%q' cannot have modifiers\", /*skip=*/1);",
+        new="        // NEGCTL: 不查修饰符",
+        claim="参考判据是 `form[2] != '\\0'` ⇒ 任何修饰符（宽度/精度/flag）都直接报错，"
+              "而不是'忽略修饰符照样输出'。实测 `%5q` 报 specifier '%q' cannot have "
+              "modifiers。**'忽略不认识的修饰符'是这类函数最常见的错法**",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="format-quotefloat-inf-as-hex",
+        file="src/lib/lua.libs.cppm",
+        old='  if (x == HUGE_VAL) return "1e9999";',
+        new='  if (false) return "1e9999";  // NEGCTL: inf 也走 %a',
+        claim="%q 的输出必须是**Lua 能读回去的常量**：inf → 1e9999、-inf → -1e9999、"
+              "NaN → (0/0)（实测）。走 %a 会得到 libc 的 'inf'/'-nan'，那是 %a 的显示"
+              "形式，作为字面量读不回来。**同一个 inf 在 %a 与 %q 下要求不同**，"
+              "这两条各有一格语料（fm-hex-inf / fm-quote-inf）",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="format-hex-a-uses-own-float-io",
+        file="src/lib/lua.libs.cppm",
+        old="        nb = num::sfmt(buf, out.maxitem, form.c_str(), x);\n        emit_buf();\n        break;\n      }\n      case 'f':",
+        new="        nb = num::sfmt(buf, out.maxitem,\n"
+            "                       form.back() == 'A' ? \"%.17llX\" : \"%.17llx\", x);\n"
+            "        emit_buf();\n        break;\n      }\n      case 'f':",
+        claim="参考在 C99 档把 lua_number2strx 定义成 l_sprintf(\"%a\")（luaconf.h:600），"
+              "lstrlib.c:1013 那套手写十六进制**只在 C89 档编译**——照那段抄或者自己"
+              "拼一条出码路都会丢 flags/宽度/精度（实测 %+a → '+0x1p+0'、%15a 右对齐、"
+              "%.3a → '0x1.555p-2'）。这条变异把规格换成定精度，宽度/精度立刻失效",
+        probes=["base-plain", "vm_tests"],
+    ),
     # ============ M6 波 1-B：require / package（loadlib.c 逐字照抄）============
     # 这一族的特色：**消息文本本身就是判据**（not found 的整段路径清单），所以
     # "前缀簿记""切分规则""C 串截断"这类看起来无害的细节全都有格子盯着。

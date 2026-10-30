@@ -165,14 +165,32 @@ int main(int argc, char** argv) {
   // 含义也不同），而是**同一侧加帽前后输出必须相同**：加帽只该改 GC 节奏，
   // 不该改程序结果。见 tools/reftable/memcap.py。
   if (max_mem != 0) {
-    static std::size_t live_bytes = 0;  // 单实例驱动，不需要 shared_ptr
+    // **起点必须是装配期的真实堆量，不能是 0**：钩子装在 load::open/libs::open
+    // 之后，装配期分配的字符串/闭包压根没被加过，而 GC 之后会**释放**它们 ⇒
+    // `*live -= osize` 下溢成 ~2^64 ⇒ 此后每一次分配都"超帽"，程序干净地报
+    // not enough memory（波 4 实测：加了一个 string.format 就翻出这条，因为
+    // 装配期多分配了一点，某个 640 字节的对象被释放时 live 只剩 416）。
+    // Collector 自己的 total_bytes() 就是同一批 osize/nsize 累出来的，拿它当
+    // 起点是精确的（不是估的）。
+    static std::size_t live_bytes =
+        static_cast<std::size_t>(collector.total_bytes() > 0
+                                     ? static_cast<std::int64_t>(
+                                           collector.total_bytes())
+                                     : 0);
     auto* live = &live_bytes;
     collector.set_allocator([live, max_mem](void* ptr, std::size_t osize,
                                             std::size_t nsize) -> void* {
       if (nsize == 0) {
         if (ptr != nullptr) {
-          std::free(ptr);
-          *live -= osize;
+          if (osize > *live) {
+            // 记账要是不守恒，**必须吵出来**：静默回绕只会伪装成"这个帽太低"，
+            // 而这条 stderr 会让 memcap 的"加帽前后同结果"当场翻脸。
+            std::fprintf(stderr, "MEMACCT\tunderflow live=%zu osize=%zu\n",
+                         *live, osize);
+            *live = 0;
+          } else {
+            *live -= osize;
+          }
         }
         return nullptr;
       }
@@ -208,8 +226,12 @@ int main(int argc, char** argv) {
   // 这不是 bug（参考同形：luaB_coresume 把 LUA_ERRMEM 变成 (false, msg)）。
   // 见 tools/reftable/memcap.py 的 OOM 跳过条件。
   auto emit_oom = [&] {
-    if (collector.oom_count() == 0) return;
-    std::fprintf(stderr, "OOM\t%zu\n", collector.oom_count());
+    if (collector.oom_count() != 0)
+      std::fprintf(stderr, "OOM\t%zu\n", collector.oom_count());
+    // 失败后被紧急回收救回的次数。memcap 拿它当"这批帽真的压到了重试路径"的
+    // 判据；两行都是 stderr 上的机器标记，比对前会被剥掉。
+    if (collector.retry_count() != 0)
+      std::fprintf(stderr, "RETRY\t%zu\n", collector.retry_count());
   };
   int func = 0;
   try {

@@ -11,6 +11,7 @@
 // 差一条 __tostring 记在下面 open() 的注释里，不留隐蔽缺口。
 module;
 #include <cmath>
+#include <cfloat>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -84,6 +85,19 @@ inline std::int64_t check_int(VM& vm, const Value& v,
 /// luaL_checkinteger 的"按槽位 + 缺席即 no value"版（check_int 只管值）
 inline std::int64_t check_int_at(VM& vm, int base, int narg, int k) {
   return check_int(vm, arg_at(vm, base, narg, k), k, k <= narg);
+}
+/// luaL_checknumber（**含串强转**）。缺席实参报 "got no value"：参考
+/// luaL_typeerror 走 lua_type 的 LUA_TNONE 分支（实测 `math.fmod(1)` →
+/// "bad argument #2 to 'math.fmod' (number expected, got no value)"）。
+/// **住在顶层而不是 mathlib**：它与 check_int_at 是同一族（按槽位的 luaL_check*），
+/// 而 string.format 也要用它——C++ 的命名空间只能向后引用，放在 mathlib 里
+/// 排在前面的 fmtlib 就够不到（第八批把 open_* 拆开后顺序就固定了）。
+inline double check_num(VM& vm, int base, int narg, int k) {
+  if (k > narg) argerr(vm, k, "number expected, got no value");
+  const Value* v = &vm.s(base + k - 1);
+  double d = 0;
+  if (vm::to_number_coerce(v, &d)) return d;
+  argerr(vm, k, "number expected, got " + std::string(VM::typename_of(v->tt)));
 }
 /// luaL_optinteger：nil 与**缺席**都取默认值（luaL_opt 的判据）
 inline std::int64_t opt_int(VM& vm, const Value* v, bool present, int arg, std::int64_t def) {
@@ -1110,6 +1124,388 @@ inline void alias_flat(VM& vm, std::string_view libname,
 ///      否则 `"abc":upper()` 静默返回 nil（M5a 那条 TODO 到此还掉）。
 /// 元表本身是根（mark_roots_vm 扫 vm.mt），表挂上去之前先上锚：
 /// 中间每个 reg() 都 intern 一个键（缺口 ② 的同一套纪律）。
+// ============================================================
+// string.format（lstrlib.c 的 STRING FORMAT 段逐字照抄）
+// ============================================================
+//
+// **数字出码走 libc**：参考的 `l_sprintf` 就是 `snprintf`（luaconf.h:570），
+// `%f/%e/%g` 的长度修饰符是 `LUA_NUMBER_FRMLEN`（double 档为空串）、整数是
+// `LUA_INTEGER_FRMLEN`（"ll"）。本侧**不许**换用自己的 `num::float_tostr` 走
+// 这条路——那是另一条出码路径（最短可回读），第 17 位就会分叉。
+// 唯一用得上本侧数字 I/O 的地方是 `%q` 的整数分支之外的 `LUA_NUMBER_FMT`
+// （inf/NaN 走 `%g`），那里复用 `num::kNumberFmt`（M2c 钉过的常量）。
+//
+// 三条容易抄丢的东西：
+//   1. **宽度/精度各只吃两位**（`get2digits`），而 `getformat` 的 strspn 吃
+//      任意多位 ⇒ `%1000d` 会被 `checkformat` 判成
+//      "invalid conversion specification"（不是"宽度太大"）。
+//   2. **`%s` 无修饰符时原样拼接**（`luaL_addvalue`），有修饰符但**无精度且
+//      长度 ≥100** 时也原样拼接——这两条是"结果不被截到 MAX_ITEM"的逃生门，
+//      少了它 `string.format("%s", 一万字的串)` 会被截断。
+//   3. `MAX_ITEM` 是 120，但 `%f` 之前要把缓冲换成 `MAX_ITEMF`
+//      （= 110 + DBL_MAX_10_EXP = 418），否则 `%.99f` 的大数被截。
+namespace fmtlib {
+
+// emit/取参那对工具住在 strlib（根纪律，见文件头），check_num/check_int_at/
+// arg_at/tostring_value/hex_ptr 都在文件顶层。这里只借名字，不复制实现。
+using strlib::arg_str_at;
+using strlib::emit_str;
+using strlib::num_as_text;
+
+inline constexpr std::size_t kMaxItem = 120;
+inline constexpr std::size_t kMaxItemF = 110 + DBL_MAX_10_EXP;  // MAX_ITEMF
+inline constexpr std::size_t kMaxFormat = 32;
+inline constexpr std::string_view kFlagsF = "-+#0 ";  // a A e E f F g G
+inline constexpr std::string_view kFlagsX = "-#0";    // o x X
+inline constexpr std::string_view kFlagsI = "-+0 ";   // d i
+inline constexpr std::string_view kFlagsU = "-0";     // u
+inline constexpr std::string_view kFlagsC = "-";      // c s
+inline constexpr std::string_view kScanSet = "-+#0 123456789.";  // getformat 的 strspn
+inline constexpr std::string_view kIntLenMod = "ll";  // LUA_INTEGER_FRMLEN
+inline constexpr std::string_view kNumLenMod = "";    // LUA_NUMBER_FRMLEN（double 档）
+
+inline bool c_isalpha(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+inline bool c_isdigit(char c) { return c >= '0' && c <= '9'; }
+inline bool c_iscntrl(unsigned char c) {
+  return c < 0x20 || c == 0x7F;  // C locale 的 iscntrl
+}
+
+/// getformat（lstrlib.c:1255）：把 `i` 处的规格（flags/宽度/精度 + 转换字符）
+/// 连 `%` 一起抄进 form，返回**转换字符的下一个位置**。
+inline std::string get_format(VM& vm, std::string_view f, std::size_t& i,
+                              char& spec) {
+  std::size_t k = i;
+  while (k < f.size() && kScanSet.find(f[k]) != std::string_view::npos) ++k;
+  const std::size_t len = (k - i) + 1;  // 加上后面那个转换字符
+  if (len >= kMaxFormat - 10) vm.error("invalid format (too long)", /*skip=*/1);
+  std::string form = "%" + std::string(f.substr(i, std::min(len, f.size() - i)));
+  spec = i + len <= f.size() ? f[i + len - 1] : '\0';
+  i += len;
+  return form;
+}
+
+/// get2digits：最多吃两位数字。
+inline std::size_t get2digits(const std::string& form, std::size_t p) {
+  if (p < form.size() && c_isdigit(form[p])) {
+    ++p;
+    if (p < form.size() && c_isdigit(form[p])) ++p;
+  }
+  return p;
+}
+
+/// checkformat（lstrlib.c:1235）：跳过 flags 之后**宽度不许以 '0' 开头**，
+/// 且必须一路走到转换字符（`isalpha`）才算合法。
+inline void check_format(VM& vm, const std::string& form,
+                         std::string_view flags, bool precision) {
+  std::size_t p = 1;  // 跳过 '%'
+  const auto fat = [&](std::size_t k) { return k < form.size() ? form[k] : '\0'; };
+  while (p < form.size() && flags.find(form[p]) != std::string_view::npos) ++p;
+  if (fat(p) != '0') {  // 宽度不能以 '0' 开头
+    p = get2digits(form, p);
+    if (fat(p) == '.' && precision) {
+      ++p;
+      p = get2digits(form, p);
+    }
+  }
+  if (!c_isalpha(fat(p)))
+    vm.error("invalid conversion specification: '" + form + "'", /*skip=*/1);
+}
+
+/// addlenmod（lstrlib.c:1273）：把长度修饰符插在转换字符**之前**。
+inline void add_len_mod(std::string& form, std::string_view lenmod) {
+  if (form.empty()) return;
+  const char sp = form.back();
+  form.pop_back();
+  form += lenmod;
+  form.push_back(sp);
+}
+
+/// lua_number2strx（lstrlib.c:1081）：**参考在 C99 档下就是 libc 的 `%a`/`%A`**。
+/// luaconf.h:600 的 `#if !defined(LUA_USE_C89)` 把那个宏定义成
+/// `l_sprintf(b, sz, f, (LUAI_UACNUMBER)n)`，而 lstrlib.c:1013 那套手写十六进制
+/// （num2straux/adddigit/L_NBFD）只在 C89 档编译进去——**我们的参考不是 C89**。
+/// 现场证据（参考实测）：`%+a` → `+0x1p+0`、`%15a` → 右对齐补空格、`%.3a` →
+/// `0x1.555p-2`、`%a` 的 inf/NaN → `inf`/`-nan`（注意那个负号，是 glibc 的）。
+/// 手写的版本**这些全给不出**（它把 flags/宽度一律丢掉，inf 走 `%.15g`）。
+/// ⇒ 本侧同样交给 libc：见 c_format 的 'a'/'A' 分支与 quote_float。
+/// **别照着 lstrlib.c 那段"参考自己的实现"去抄**——它是死代码。
+
+/// addquoted（lstrlib.c）：`%q` 的串分支。
+inline void add_quoted(std::string& out, std::string_view s) {
+  out.push_back('"');
+  for (std::size_t k = 0; k < s.size(); ++k) {
+    const unsigned char c = static_cast<unsigned char>(s[k]);
+    if (c == '"' || c == '\\' || c == '\n') {
+      out.push_back('\\');
+      out.push_back(static_cast<char>(c));
+    } else if (c_iscntrl(c)) {
+      // 下一个字符是数字时必须写满三位，否则 "\\1" 与 "\\12" 会读歧义
+      const bool next_digit =
+          k + 1 < s.size() && c_isdigit(s[k + 1]);  // 参考读 NUL ⇒ false
+      char b[16];
+      const int n = num::sfmt(b, sizeof(b), next_digit ? "\\%03d" : "\\%d",
+                                  static_cast<int>(c));
+      out.append(b, static_cast<std::size_t>(n));
+    } else {
+      out.push_back(static_cast<char>(c));
+    }
+  }
+  out.push_back('"');
+}
+
+/// quotefloat（lstrlib.c）：`%q` 的浮点分支。inf/NaN/-inf 有专门的**可读字面量**
+/// （`1e9999`/`-1e9999`/`(0/0)`——它们必须是 Lua 能读回去的常量，而 `inf` 不是），
+/// 其余走 `%a`（= libc，见上面 lua_number2strx 那条注释）。
+/// 参考还有一步"把 locale 小数点换成 '.'"，方言恒 C locale（DIALECT §2）⇒ 恒等操作。
+inline std::string quote_float(double x) {
+  if (x == HUGE_VAL) return "1e9999";
+  if (x == -HUGE_VAL) return "-1e9999";
+  if (std::isnan(x)) return "(0/0)";
+  char b[kMaxItem + 1];
+  const int n = num::sfmt(b, sizeof(b), "%a", x);
+  return n > 0 ? std::string(b, static_cast<std::size_t>(n)) : std::string();
+}
+
+/// addliteral（lstrlib.c）：`%q` 的全部形状。
+inline void add_literal(VM& vm, int base, int narg, int arg, std::string& out) {
+  const Value& v = arg_at(vm, base, narg, arg);
+  switch (tt::novariant(v.tt)) {
+    case tt::TSTRING:
+      add_quoted(out, vm.string_view_of(v));
+      return;
+    case tt::TNUMBER: {
+      if (is_integer(&v)) {
+        char b[kMaxItem + 1];
+        // **mininteger 走十六进制**："%-9223372036854775808" 会被读成
+        // 一元负号 + 无符号字面量，参考因此换 0x 形式（经典坑）
+        if (v.payload.i == INT64_MIN)
+          num::sfmt(b, sizeof(b), "0x%llx",
+                        static_cast<unsigned long long>(v.payload.i));
+        else
+          num::sfmt(b, sizeof(b), "%lld",
+                        static_cast<long long>(v.payload.i));
+        out += b;
+      } else {
+        out += quote_float(v.payload.n);
+      }
+      return;
+    }
+    case tt::TNIL:
+      out += "nil";
+      return;
+    case tt::TBOOLEAN:
+      out += is_false(&v) ? "false" : "true";
+      return;
+    default:
+      argerr(vm, arg, "value has no literal form");
+  }
+}
+
+/// 结果累加器 = 参考的 luaL_Buffer。
+///
+/// **为什么不能"先 snprintf 进固定栈缓冲、再按返回值 append"**（我第一版就是这么写的）：
+/// `snprintf` 的返回值是"**本来要写多少**"，被 n 截断时它大于实际写入量 ⇒ 按它 append
+/// 会读到未初始化字节。实测 `string.format("%.99f", 1e308)`（要 311 字节 > MAX_ITEM=120）：
+/// 参考走 `luaL_prepbuffsize(&b, maxitem)`，**luaL_Buffer 会按需扩容**，snprintf 直接
+/// 写在缓冲尾部，所以它拿到的是完整的 311 字节；本侧照抄这个形状才同形。
+/// 参考末尾那句 `lua_assert(nb < maxitem)` 在 -DNDEBUG 下不存在（AGENTS §2），
+/// 它本来就靠"缓冲够大"而不是靠断言。
+struct Out {
+  std::string buf;
+  std::size_t maxitem = kMaxItem;  // 提示值，**不是硬上限**（参考同义）
+  std::size_t start = 0;           // 本次 prep() 的起点
+  std::size_t room = 0;            // 本次 prep() 给的空间
+
+  /// 腾出的空间 = maxitem **+ 1**（snprintf 要写结尾的 NUL），与参考
+  /// `luaL_prepbuffsize(&b, maxitem)` 同一个口径（它也额外留 1 字节）。
+  ///
+  /// **这里曾经加过一截“防返回值超出缓冲”的余量，实测是多余的，已删**：合法规格里
+  /// 唯一能超过 MAX_ITEM=120 的是 `%f`（`%.99f` 配 1e308 要 **409** 字节，实测参考就给
+  /// 409：309 位整数部分 + '.' + 99），而它拿到的正是 MAX_ITEMF=418 —— 那个常量的来历
+  /// 就是这件事；checkformat 保证宽度/精度**各只吃两位**（`%1000d` 整条作废），把其余
+  /// 规格的输出全压在 120 以内。
+  /// 留余量的理由是我**推**出来的（“snprintf 的返回值可能大于缓冲”），量出来发现在可达
+  /// 范围内不成立 ⇒ 按 AGENTS §5 的规矩，**没有判据的机制不留**（把余量改成 0，
+  /// 342 格 basediff 一格都不翻脸，这就是它不该存在的证据）。
+
+  /// luaL_prepbuffsize：把尾部腾出 room 个字节并返回起点。
+  /// **必须"腾 + 写 + add"连着做**：腾出来的那截是 0 填充的，若在它前面插入
+  /// 别的 append，那串 0 就留在结果里（第一版就在 switch 之前统一 prep，于是
+  /// `%q` 与"无修饰符的 `%s`"这两条**只 append 不 add** 的路径前面多出一段 0，
+  /// 而 `%f` 因为自己还要再 prep 一次，中间同样夹了一段 0）。
+  char* prep() {
+    start = buf.size();
+    room = maxitem + 1;
+    buf.resize(start + room);
+    return buf.data() + start;
+  }
+  /// luaL_addsize：把尾部收拢成“**从 start 起**写了 n 个字节”。
+  /// 方向写反（`buf.size() - n`：从尾部丢掉 n 个，而不是收到 start + n）是本批真实
+  /// 犯过的错：每个规格后面拖一串 resize 补出来的 0，`[%s]` 配 "abc" 出来是
+  /// `abc\0\0…`。值比对一眼就看见，但**只截前 40 字节的探针看不见** ⇒ 语料要测
+  /// 整条相等/长度，不能只测前缀（变异 format-add-shrinks-by-n 盯这条，实测翻 10 格）。
+  void add(int n) {
+    if (n < 0) n = 0;  // 编码失败：参考的 lua_assert 在 NDEBUG 下不拦，本侧也不响
+    buf.resize(start + static_cast<std::size_t>(n));
+  }
+  /// luaL_addvalue / luaL_addstring：整段原样拼（%s 的两道逃生门、%q 都走这里）
+  void append(std::string_view t) { buf.append(t); }
+};
+
+/// string.format（str_format，lstrlib.c:1283）。
+inline int c_format(VM& vm, int base, int narg) {
+  const std::string fmt = arg_str_at(vm, base, narg, 1);  // luaL_checklstring
+  const std::size_t fend = fmt.size();
+  const auto at = [&](std::size_t k) { return k < fend ? fmt[k] : '\0'; };
+  Out out;
+  std::size_t i = 0;
+  int arg = 1;  // 参考：格式串是第 1 参，循环里先 ++arg 再用
+  while (i < fend) {
+    if (fmt[i] != '%') {
+      out.buf.push_back(fmt[i++]);
+      continue;
+    }
+    ++i;
+    if (at(i) == '%') {  // %%
+      out.buf.push_back('%');
+      ++i;
+      continue;
+    }
+    std::string form;
+    char spec = '\0';
+    if (++arg > narg) argerr(vm, arg, "no value");
+    form = get_format(vm, fmt, i, spec);
+    out.maxitem = kMaxItem;
+    char* buf = nullptr;
+    int nb = 0;
+    const auto emit_buf = [&]() { out.add(nb); };
+    switch (spec) {
+      case 'c': {
+        check_format(vm, form, kFlagsC, false);
+        buf = out.prep();
+        const std::int64_t n = check_int_at(vm, base, narg, arg);
+        nb = num::sfmt(buf, out.maxitem, form.c_str(), static_cast<int>(n));
+        emit_buf();
+        break;
+      }
+      case 'd':
+      case 'i':
+      case 'u':
+      case 'o':
+      case 'x':
+      case 'X': {
+        std::string_view flags = spec == 'u'        ? kFlagsU
+                                 : (spec == 'o' || spec == 'x' || spec == 'X')
+                                     ? kFlagsX
+                                     : kFlagsI;
+        const std::int64_t n = check_int_at(vm, base, narg, arg);
+        check_format(vm, form, flags, true);
+        add_len_mod(form, kIntLenMod);
+        buf = out.prep();
+        nb = num::sfmt(buf, out.maxitem, form.c_str(),
+                           static_cast<unsigned long long>(n));
+        emit_buf();
+        break;
+      }
+      case 'a':
+      case 'A': {
+        // 参考：checkformat → addlenmod(LUA_NUMBER_FRMLEN="") → lua_number2strx。
+        // 后者在 C99 档就是 l_sprintf("%a")（见上面的注释）⇒ flags/宽度/精度**全部
+        // 由 libc 生效**（实测 %+a → "+0x1p+0"、%15a 右对齐、%.3a → "0x1.555p-2"）。
+        // 那个 "modifiers ... not implemented" 的分支属于手写实现，我们的参考不走它。
+        check_format(vm, form, kFlagsF, true);
+        add_len_mod(form, kNumLenMod);
+        buf = out.prep();
+        const double x = check_num(vm, base, narg, arg);
+        nb = num::sfmt(buf, out.maxitem, form.c_str(), x);
+        emit_buf();
+        break;
+      }
+      case 'f':
+        // %f 要更大的缓冲（MAX_ITEMF = 110 + DBL_MAX_10_EXP）。**顺序照参考**：
+        // 先改 maxitem 再重开缓冲，所以这一档的 prep 给的是 MAX_ITEMF 的空间。
+        out.maxitem = kMaxItemF;  // 参考同位：先换 maxitem，再由下面的分支 prep
+        [[fallthrough]];
+      case 'e':
+      case 'E':
+      case 'g':
+      case 'G': {
+        const double x = check_num(vm, base, narg, arg);
+        check_format(vm, form, kFlagsF, true);
+        add_len_mod(form, kNumLenMod);
+        buf = out.prep();
+        nb = num::sfmt(buf, out.maxitem, form.c_str(), x);
+        emit_buf();
+        break;
+      }
+      case 'p': {
+        // lua_topointer 只对 table/function/thread/userdata/lightuserdata 给指针，
+        // 其余（含**串**）返回 NULL ⇒ 参考把转换字符换成 's' 再喂 "(null)"
+        // lua_topointer（lapi.c）：轻 C 函数返回**函数指针本身**，其余
+        // 可回收对象（表/串/闭包/线程/userdata/轻 userdata）返回 gcvalue，
+        // 剩下（nil/数/布尔）返回 NULL。**串也算可回收**——实测
+        // `string.format("%p", "s")` 在参考给的就是地址，不是 "(null)"。
+        check_format(vm, form, kFlagsC, false);
+        buf = out.prep();
+        const Value& pv = arg_at(vm, base, narg, arg);
+        const bool is_lcf = tt::novariant(pv.tt) == tt::TFUNCTION &&
+                            (pv.tt & 0x30) == tt::VLCF;
+        const bool has_ptr = is_lcf || pv.is_collectable();
+        // 参考：`form[strlen(form)-1] = 's'` 后 `l_sprintf(buff, maxitem, form, p)`
+        // ⇒ 宽度/左对齐这些修饰符作用在**字符串**上，与 %p 自己的出码无关。
+        // 本侧指针串用 hex_ptr（glibc "%p" 的形状，vmdiff 的归一化正则按它写）。
+        std::string s = form;
+        s.back() = 's';
+        const std::string text =
+            has_ptr ? hex_ptr(is_lcf ? pv.payload.p : pv.payload.gc)
+                    : std::string("(null)");
+        nb = num::sfmt(buf, out.maxitem, s.c_str(), text.c_str());
+        emit_buf();
+        break;
+      }
+      case 'q': {
+        if (form.size() != 2)
+          vm.error("specifier '%q' cannot have modifiers", /*skip=*/1);
+        add_literal(vm, base, narg, arg, out.buf);
+        break;
+      }
+      case 's': {
+        // luaL_tolstring：**会调 __tostring**，数字走本侧那条出码路（M2c 钉过）
+        const Value& v = arg_at(vm, base, narg, arg);
+        const Value t = tostring_value(vm, v);
+        const std::string s = is_string(&t)
+                                  ? std::string(obj::gco2ts(gc_value(&t))->view())
+                                  : num_as_text(t);
+        if (form.size() == 2) {  // 无修饰符 ⇒ 原样（**含内嵌 NUL 的全长**）
+          out.append(s);
+          break;
+        }
+        if (s.find('\0') != std::string::npos)
+          argerr(vm, arg, "string contains zeros");
+        check_format(vm, form, kFlagsC, true);
+        if (form.find('.') == std::string::npos && s.size() >= 100) {
+          out.append(s);  // 无精度又够长 ⇒ 不经过 sprintf（否则被截到 MAX_ITEM）
+          break;
+        }
+        buf = out.prep();  // **在两道逃生门之后**：先腾缓冲再走 append 会留下一段 0
+        nb = num::sfmt(buf, out.maxitem, form.c_str(), s.c_str());
+        emit_buf();
+        break;
+      }
+      default:
+        vm.error("invalid conversion '" + form + "' to 'format'", /*skip=*/1);
+    }
+  }
+  // 结果串在这里一次性 intern：out 是 std::string（不是 GC 对象），中间没有
+  // "新对象只活在 C++ 局部里"的窗口，所以不需要锚点（与 gsub 的收尾同形）。
+  emit_str(vm, base, out.buf);
+  return 1;
+}
+
+}  // namespace fmtlib
+
 inline void open_string(VM& vm) {
   obj::Table* lib = vm.gc_.new_table(0, 12);
   vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(lib));
@@ -1132,6 +1528,7 @@ inline void open_string(VM& vm) {
   reg("match", &strlib::c_find_aux<false>);
   reg("gmatch", &strlib::c_gmatch);
   reg("gsub", &strlib::c_gsub);
+  reg("format", &fmtlib::c_format);
   Value gk, gv;
   vm.set_str(&gk, "string");
   set_gc(&gv, reinterpret_cast<GCObject*>(lib));
@@ -1168,16 +1565,6 @@ namespace mathlib {
 using strlib::emit_int;
 using strlib::emit_str;
 
-/// luaL_checknumber（**含串强转**）。缺席实参报 "got no value"：参考
-/// luaL_typeerror 走 lua_type 的 LUA_TNONE 分支（实测 `math.fmod(1)` →
-/// "bad argument #2 to 'math.fmod' (number expected, got no value)"）。
-inline double check_num(VM& vm, int base, int narg, int k) {
-  if (k > narg) argerr(vm, k, "number expected, got no value");
-  const Value* v = &vm.s(base + k - 1);
-  double d = 0;
-  if (vm::to_number_coerce(v, &d)) return d;
-  argerr(vm, k, "number expected, got " + std::string(VM::typename_of(v->tt)));
-}
 /// pushnumint（lmathlib.c:663）：浮点结果能整进整数就压整数，否则压浮点
 inline void push_numint(VM& vm, int slot, double d) {
   std::int64_t i = 0;

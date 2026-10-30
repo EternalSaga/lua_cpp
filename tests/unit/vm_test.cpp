@@ -3377,6 +3377,190 @@ int main() {
                "module '1' not found:") &&
               is_i(run(f, "return select('#', require('string', 1, 2))"), 0, 1));
   }
+  // **期望串用字符码拼**：%q 的结果里全是反斜杠，而 C++ 字面量里"反斜杠 001"是
+  // 八进制转义、"反斜杠 n"是换行 —— 手写四遍反斜杠必错（本批实测错了三轮）。
+  const std::string kBS(1, static_cast<char>(92));
+  const std::string kDQ(1, static_cast<char>(34));
+  const std::string kNL(1, static_cast<char>(10));
+  const std::string kQ_d3 = kDQ + "a" + kBS + "0012b" + kDQ;   // "a\0012b"
+  const std::string kQ_d2 = kDQ + "a" + kBS + "1b" + kDQ;      // "a\1b"
+  const std::string kQ_d1 = kDQ + kBS + kDQ + kBS + kBS + kBS + kNL + kDQ;
+  // ============================================================
+  // V130: string.format（M6 波 4，lstrlib.c 的 STRING FORMAT 段）。差分网是
+  // basediff（336 格），这里钉的是"以后谁把它改回合理实现"就会错的那几格。
+  // **每个期望串都取自参考实测**（/tmp/opencode/v130probe.lua 的 v130_ref.out）。
+  // ============================================================
+  {
+    // V130a **`%a`/`%A` 在参考就是 libc**：luaconf.h:600 的 `#if
+    // !defined(LUA_USE_C89)` 把 lua_number2strx 定义成 l_sprintf("%a")，而
+    // lstrlib.c:1013 那套手写十六进制（num2straux/adddigit/L_NBFD）**只在 C89 档
+    // 编译进去**——我们的参考不是 C89。照那段抄就会丢掉 flags/宽度/精度（手写版
+    // 一律不生效），inf/NaN 也会从 "inf"/"-nan" 变成 "%.15g" 的出码。
+    // **这是"参考自己的实现"不等于"参考实际跑的实现"的一格**，值得单独记。
+    CHECK("V130a %a/%A 交给 libc：flags/宽度/精度全生效，inf/NaN 是 glibc 的形状",
+          is_s(run(f, "return string.format('[%a][%A]', 1, 1)"), 0,
+               "[0x1p+0][0X1P+0]") &&
+              is_s(run(f, "return string.format('[%+a][% a][%#a]', 1, 1, 1)"), 0,
+                   "[+0x1p+0][ 0x1p+0][0x1.p+0]") &&
+              is_s(run(f, "return string.format('[%15a][%-15a][%.3a]', 1, 1, 1/3)"), 0,
+                   "[         0x1p+0][0x1p+0         ][0x1.555p-2]") &&
+              is_s(run(f, "return string.format('[%a][%a][%a]', 1/0, -1/0, 0/0)"), 0,
+                   "[inf][-inf][-nan]") &&  // 那个负号是 glibc 的，不是笔误
+              is_s(run(f, "return string.format('[%a]', -0.0)"), 0, "[-0x0p+0]") &&
+              is_s(run(f, "return string.format('[%a]', 2^100)"), 0, "[0x1p+100]"));
+    // V130b **缓冲必须跟着结果长**（luaL_Buffer 的语义）。`%.99f` 配 1e308 要
+    // 409 字节（309 位整数部分 + '.' + 99），**超过 MAX_ITEMF=418 的余量但超过
+    // MAX_ITEM=120**；而 snprintf 的**返回值**是"本来要写多少"，被 n 截断时它更大
+    // ⇒ 按返回值收拢时既不能夹在 room 上（会把 409 砍成 184），也不能读未写的字节。
+    CHECK("V130b %.99f 的大数给 409 字节（缓冲随返回值长，不夹在 MAX_ITEM）",
+          is_i(run(f, "return #string.format('%.99f', 1e308)"), 0, 409) &&
+              is_s(run(f, "return string.format('%.99f', 1e308):sub(0, 20)"), 0,
+                   "100000000000000001097") &&  // Dialect：sub 是 0-based，取 21 字符
+              is_i(run(f, "return #string.format('%.99e', 0.1)"), 0, 105));
+    // V130c `%s` 的**两道逃生门**（都为了"整条原样、不经过 sprintf"）：
+    // ① 无修饰符 ⇒ luaL_addvalue，**内嵌 NUL 也算内容**（实测长度 3）；
+    // ② 有修饰符但无精度且长度 ≥100 ⇒ 同样原样（否则被截到 MAX_ITEM=120）。
+    // 少 ① ⇒ `string.format("%s", "a\0b")` 变 1；少 ② ⇒ 5000 字的串变 120。
+    CHECK("V130c %s 的两道逃生门与'含 NUL 就不许带修饰符'",
+          is_i(run(f, "return #string.format('%s', string.rep('x', 5000))"), 0, 5000) &&
+              is_i(run(f, "return #string.format('%s', 'a' .. string.char(0) .. 'b')"), 0, 3) &&
+              is_i(run(f, "return #string.format('%99s', string.rep('z', 120))"), 0, 120) &&
+              is_i(run(f, "return #string.format('%.99s', string.rep('y', 5000))"), 0, 99) &&
+              // **测整条相等，不是测长度**：串长 5000 远超缓冲，摘掉这道门之后
+              // snprintf 只写满缓冲、返回值却是 5000 ⇒ 长度照样对，尾巴是补出来的 0。
+              // 波 4 负对照实测：只测 # 时 format-s-long-hatch 是盲区。
+              is_s(run(f, "return tostring(string.format('%99s', string.rep('q', 5000)) =="
+                          " string.rep('q', 5000))"), 0, "true") &&
+              !run(f, "return string.format('%10s', 'a' .. string.char(0) .. 'b')") &&
+              is_s(run(f, "local ok, e = pcall(string.format, '%10s', 'a' .. string.char(0) .. 'b')\n"
+                          "return e"), 0,
+                   "bad argument #2 to 'string.format' (string contains zeros)"));
+    // V130d `%q` 的四条角落：mininteger 走**十六进制**（十进制那个形状会被读成
+    // 一元负号 + 无符号字面量）；inf/-inf/NaN 写成 **Lua 能读回去的常量**；
+    // 控制字符在**下一个字符是数字时**必须写满三位（否则 "\1" 与 "\12" 读歧义）；
+    // 带任何修饰符直接报错（参考判据是 form[2] != '\0'）。
+    // —— 下面把 %q 拆成 5 条独立 CHECK：**期望串里的反斜杠是踩坑重灾区**
+    // （C++ 字面量里"反斜杠 001"是八进制转义、"反斜杠 n"是换行），
+    // 拆成独立 CHECK 才知道是哪一条红。
+    CHECK("V130d1 %q 的 mininteger 走十六进制",
+          is_s(run(f, "return string.format('%q', math.mininteger)"), 0,
+               "0x8000000000000000") &&
+              is_s(run(f, "return string.format('%q', math.maxinteger)"), 0,
+                   "9223372036854775807"));
+    CHECK("V130d2 %q 的 inf/-inf/NaN 写成 Lua 读得回的常量",
+          is_s(run(f, "return string.format('%q %q %q', 1/0, -1/0, 0/0)"), 0,
+               "1e9999 -1e9999 (0/0)") &&
+              is_s(run(f, "return string.format('%q', -0.0)"), 0, "-0x0p+0"));
+    CHECK("V130d3 %q 的三位转义（下一个字符是数字才补零）",
+          is_s(run(f, "return string.format('%q', 'a' .. string.char(1) .. '2b')"), 0,
+               kQ_d3) &&
+              is_s(run(f, "return string.format('%q', 'a' .. string.char(1) .. 'b')"), 0,
+                   kQ_d2));
+    CHECK("V130d4 %q 对引号/反斜杠走'反斜杠 + 原字符'（换行也是原字符）",
+          is_s(run(f, "return string.format('%q', string.char(34, 92, 10))"), 0,
+               kQ_d1));
+    CHECK("V130d5 %q 的 nil/bool 与修饰符闸门",
+          is_s(run(f, "return string.format('[%q %q %q]', nil, true, false)"), 0,
+               "[nil true false]") &&
+              is_s(run(f, "local ok, e = pcall(string.format, '%5q', 1) return e"), 0,
+                   "specifier '%q' cannot have modifiers") &&
+              is_s(run(f, "local ok, e = pcall(string.format, '%q', {}) return e"), 0,
+                   "bad argument #2 to 'string.format' (value has no literal form)") &&
+              // 换成"在 Lua 函数里直接调"的形状：名字从字节码的 GETFIELD 推出
+              // ⇒ 只有短名 'format'；level-1 是 Lua 帧 ⇒ **有**位置前缀。
+              // **不写死 chunk 名**（驱动是 vm、单测夹具是 vmtest）。
+              has_err(run(f, "return string.format('%q', {})"),
+                      "bad argument #2 to 'format' (value has no literal form)") &&
+              truthy(run(f, "local ok, e = pcall(function() return string.format('%q', {}) end)\n"
+                            "return e:match('^.-:%-?%d+: bad argument') ~= nil"), 0, true));
+    // V130e **宽度与精度各只吃两位**（get2digits），而 getformat 的 strspn 吃任意
+    // 多位 ⇒ `%1000d` 不是"宽度 1000"，而是"规格没走到头"⇒ 整条作废。
+    // 另一半：**'0' 是合法 flag**，所以 `%099d` 合法（宽度 99 + '0' flag ⇒ 补零到
+    // 99 字符），而 `%s` 的合法 flag 只有 '-' ⇒ 同一个 `%099s` 就作废。
+    CHECK("V130e 宽度/精度各只吃两位；'0' 是 flag 不是宽度前导",
+          is_s(run(f, "local ok, e = pcall(string.format, '%1000d', 1) return e"), 0,
+               "invalid conversion specification: '%1000d'") &&
+              is_s(run(f, "local ok, e = pcall(string.format, '%250s', 'x') return e"), 0,
+               "invalid conversion specification: '%250s'") &&
+              is_i(run(f, "return #string.format('%099d', 1)"), 0, 99) &&
+              is_s(run(f, "local ok, e = pcall(string.format, '%099s', 'x') return e"), 0,
+               "invalid conversion specification: '%099s'") &&
+              // **`%099s` 分不出这条规则**：摘掉之后 get2digits 吃掉 "09"、停在 '9' 上，
+              // 照样报 invalid（两种实现同形）。要**两位**的 `%09s` 才分得开——
+              // 摘掉规则后停在 's' 上 ⇒ 放行。波 4 负对照实测补的两格。
+              is_s(run(f, "local ok, e = pcall(string.format, '%09s', 'x') return e"), 0,
+               "invalid conversion specification: '%09s'") &&
+              is_s(run(f, "local ok, e = pcall(string.format, '%05c', 65) return e"), 0,
+               "invalid conversion specification: '%05c'"));
+    // V130f 六条报错文案（全部逐字节钉住：它们是官方语料会拼进消息的东西）
+    CHECK("V130f 报错文案：no value / 类型 / 非法转换 / 过长 / 各族 flag 集",
+          is_s(run(f, "local ok, e = pcall(string.format, '%d %d', 1) return e"), 0,
+               "bad argument #3 to 'string.format' (no value)") &&
+              is_s(run(f, "local ok, e = pcall(string.format, '%d') return e"), 0,
+               "bad argument #2 to 'string.format' (no value)") &&
+              is_s(run(f, "local ok, e = pcall(string.format, '%d', 42.9) return e"), 0,
+               "bad argument #2 to 'string.format' (number has no integer representation)") &&
+              is_s(run(f, "local ok, e = pcall(string.format, '%f', {}) return e"), 0,
+               "bad argument #2 to 'string.format' (number expected, got table)") &&
+              is_s(run(f, "local ok, e = pcall(string.format, '%z', 1) return e"), 0,
+                   "invalid conversion '%z' to 'format'") &&
+              is_s(run(f, "local ok, e = pcall(string.format, '%' .. string.rep('9', 40) .. 'd', 1) return e"),
+                   0, "invalid format (too long)") &&
+              // %.5c：'c' 的 precision 参数是 0 ⇒ 带精度就作废
+              is_s(run(f, "local ok, e = pcall(string.format, '%.5c', 65) return e"), 0,
+                   "invalid conversion specification: '%.5c'") &&
+              is_s(run(f, "local ok, e = pcall(string.format, '%+5s', 'x') return e"), 0,
+                   "invalid conversion specification: '%+5s'") &&
+              is_s(run(f, "local ok, e = pcall(string.format, '%+5u', 5) return e"), 0,
+                   "invalid conversion specification: '%+5u'") &&
+              is_s(run(f, "local ok, e = pcall(string.format, '%+5x', 5) return e"), 0,
+                   "invalid conversion specification: '%+5x'") &&
+              is_s(run(f, "local ok, e = pcall(string.format) return e"), 0,
+                   "bad argument #1 to 'string.format' (string expected, got no value)"));
+    // V130g `%p`：lua_topointer 给不了指针的三类值走 "(null)"，且参考是把转换
+    // 字符**换成 's'** 再 sprintf ⇒ 宽度/左对齐作用在字符串上（不是作用在指针上）。
+    // **指针本身不进判据**（地址非确定性，C 档）。
+    CHECK("V130g %p 的 (null) 分支与'修饰符作用在字符串上'",
+          is_s(run(f, "return string.format('[%p][%p][%p]', nil, 1, true)"), 0,
+               "[(null)][(null)][(null)]") &&
+              is_s(run(f, "return string.format('[%10p][%-10p]', nil, nil)"), 0,
+                   "[    (null)][(null)    ]"));
+    // V130h `%s` 走 luaL_tolstring：**调 __tostring**，数字用本侧那条最短可回读
+    // 出码路（M2c 钉过的 num::float_tostr，**不许**换成 libc 的 %.17g）；
+    // __tostring 返回数字合法（lua_isstring 含 cvt2str），返回表才报错。
+    CHECK("V130h %s 走 luaL_tolstring（调 __tostring，数字用本侧出码路）",
+          is_s(run(f, "return string.format('[%s][%s][%s][%s]', 42, 3.5, nil, true)"), 0,
+               "[42][3.5][nil][true]") &&
+              is_s(run(f, "return string.format('%s', setmetatable({}, {__tostring = function() return 'MT' end}))"), 0,
+                   "MT") &&
+              is_s(run(f, "return string.format('[%s]', setmetatable({}, {__tostring = function() return 7 end}))"), 0,
+                   "[7]") &&
+              is_s(run(f, "local ok, e = pcall(string.format, '%s', setmetatable({}, {__tostring = function() return {} end})) return e"), 0,
+                   "'__tostring' must return a string") &&
+              is_s(run(f, "return string.format('[%s]', 1/3)"), 0,
+                   "[0.33333333333333331]"));
+    // V130i 常规形状（各族 flag 集、宽度、精度、%%、串强转、返回值个数）
+    CHECK("V130i 整数族/字符族/字面量的常规形状",
+          is_s(run(f, "return string.format('[%d][%i][%u][%o][%x][%X]', 42, 42, 42, 8, 255, 255)"), 0,
+               "[42][42][42][10][ff][FF]") &&
+              is_s(run(f, "return string.format('[%d][%u][%x]', math.mininteger, math.mininteger, math.mininteger)"), 0,
+                   "[-9223372036854775808][9223372036854775808][8000000000000000]") &&
+              is_s(run(f, "return string.format('[%5d][%-5d][%05d][%+d][% d]', 42, 42, 42, 42, 42)"), 0,
+                   "[   42][42   ][00042][+42][ 42]") &&
+              is_s(run(f, "return string.format('[%.3d][%5.3d][%#x][%#o]', 42, 42, 255, 8)"), 0,
+                   "[042][  042][0xff][010]") &&
+              is_s(run(f, "return string.format('100%%x%%%%')"), 0, "100%x%%") &&
+              is_s(run(f, "return string.format('[%c][%c][%5c]', 65, 97, 65)"), 0,
+                   "[A][a][    A]") &&
+              is_s(run(f, "return string.format('[%s][%10s][%-10s][%.2s]', 'abc', 'abc', 'abc', 'abc')"), 0,
+                   "[abc][       abc][abc       ][ab]") &&
+              is_s(run(f, "return string.format('[%d]', '42')"), 0, "[42]") &&
+              is_i(run(f, "return select('#', string.format('%d', 1))"), 0, 1) &&
+              is_s(run(f, "return string.format(5)"), 0, "5") &&
+              is_s(run(f, "return string.format('%g %g %g', 0.0001, 0.00001, 1e21)"), 0,
+                   "0.0001 1e-05 1e+21"));
+  }
+
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);
   return g_passed == g_total ? 0 : 1;
 }

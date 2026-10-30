@@ -28,10 +28,48 @@ VMGEN = os.path.join(HERE, "vmgen.py")
 BUILD = os.environ.get("LUACPP_BUILD", os.path.join(ROOT, "build"))
 VMDRIVER = os.path.join(BUILD, "vmdriver")
 
-# 一组从宽到紧的帽：宽的那些应当全过（等于基线），紧的那些逐步逼出重试路径，
-# 最紧的直接 OOM（跳过）。步长是 1.6 倍，覆盖几个数量级。
-CAPS = [4_000_000, 2_500_000, 1_600_000, 1_000_000, 640_000,
-        400_000, 250_000, 160_000, 100_000, 64_000]
+# 帽**必须相对基线算**，不能写死。写死的那版（64K…4M）在波 4 之后已经悄悄
+# 全部高于峰值用量：装配期（load::open + libs::open）现在占 ~24-28K，语料本身
+# 只再要几 K ⇒ 没有一个帽触发失败路径，"压过了"变成空话（实测：摘掉紧急重试
+# 之后 2400 例照样全过）。**库越长越大，固定的帽会越来越松**——这条是
+# AGENTS §1.3"不可能失败的检查"在工具侧的又一个实例。
+# 现在：先量基线（`return 1` 能跑通的最小帽），再取"基线的一半 → 基线 + 几 MB"
+# 的梯子，并在收尾**要求至少有一例真的 OOM 过**（否则退出码非 0）。
+def measure_baseline():
+    """`return 1` 能跑通的最小帽 = 装配期 + 一条 return 的用量。二分。"""
+    import tempfile
+
+    with tempfile.NamedTemporaryFile("w", suffix=".lua", delete=False) as f:
+        f.write("return 1\n")
+        path = f.name
+    lo, hi = 1024, 8_000_000
+    # **判据是"跑出了 OK"，不是"没报 not enough memory"**：asan 构建下驱动可能
+    # 超时（run() 返回 TIMEOUT），按后者算会把"超时"当成"跑通"，二分直接塌到
+    # 1024，于是整轮帽都紧到什么都跑不了（实测 asan 档 2400 例只过 1 个）。
+    def fits(cap):
+        return run([VMDRIVER, f"--max-mem={cap}", path]).startswith("OK")
+    if not fits(hi):
+        raise SystemExit(f"基线量不出来：{hi} 都跑不通")
+    while lo + 512 < hi:
+        mid = (lo + hi) // 2
+        if fits(mid):
+            hi = mid
+        else:
+            lo = mid + 1
+    os.unlink(path)
+    return hi
+
+
+def caps_from(base):
+    """从"必挂"到"宽松"的梯子：一半在基线附近（逼出重试），几档在之上。"""
+    return sorted({
+        max(1024, base // 2), max(1024, base * 3 // 4), base,
+        base + 512, base + 2048, base + 8192, base + 32768,
+        base + 131072, base + 524288, base + 2_097_152,
+    }, reverse=True)
+
+
+CAPS = None  # None = 用 caps_from(measure_baseline())
 
 # **加载期被压死的那一段**（缺口 ② 的靶区）。默认不跑——一个用例要试 8 个帽，
 # 而这一段的用例几乎必然 OOM，纯开销。`--tight` 打开它。
@@ -41,9 +79,26 @@ CAPS = [4_000_000, 2_500_000, 1_600_000, 1_000_000, 640_000,
 TIGHT_CAPS = [3_200, 2_500, 2_000, 1_600, 1_200, 1_000, 800, 400]
 
 
+RETRY_RE = re.compile(r"^RETRY\t\d+", re.MULTILINE)
+MARKER = re.compile(r"^(OOM|RETRY)\t\d+\n", re.MULTILINE)
+
+
+def strip_markers(s):
+    """剥掉 stderr 上的机器标记，只留程序自己的输出（比对用）。"""
+    return MARKER.sub("", s)
+
+
 def run(args, timeout=120):
+    # asan 构建上**必须关掉 LeakSanitizer**：LSan 在退出时的报告会把 stdout 整段
+    # 吞掉（实测 `return 1` 加帽后 stdout 为空、rc=1），于是基线量不出来、
+    # 所有用例都"没输出"。本张网要的是 UAF/越界（那些照样会报），不是泄漏。
+    env = dict(os.environ)
+    if "asan" in os.path.basename(os.path.dirname(VMDRIVER)):
+        env["ASAN_OPTIONS"] = ",".join(
+            x for x in (env.get("ASAN_OPTIONS", ""), "detect_leaks=0") if x)
     try:
-        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout,
+                           env=env)
         return r.stdout + r.stderr
     except subprocess.TimeoutExpired:
         return "TIMEOUT"
@@ -64,6 +119,11 @@ def main():
             per = int(a.split("=", 1)[1])
         elif a.startswith("--caps="):
             caps = [int(x) for x in a.split("=", 1)[1].split(",")]
+    if caps is None:
+        base = measure_baseline()
+        caps = caps_from(base)
+        print(f"基线（装配期 + 一条 return）= {base} 字节；"
+              f"帽梯子 = {[c // 1000 for c in caps]}K")
     lo, _, hi = seeds.partition("-")
     lo = int(lo)
     hi = int(hi or lo)
@@ -74,6 +134,14 @@ def main():
     stress_flags = ["--load-gc-stress"] if loadstress else []
     tmp = tempfile.mkdtemp(prefix="memcap_")
     total = ok = oom = mismatch = 0
+    # **自检：这批帽到底卡到东西没有。**
+    #   oom_hit  = 出现过 OOM 标记的 (用例,帽)；一个都没有 ⇒ 帽全在峰值之上
+    #              ⇒ 这一轮的"压过了"是空的。
+    #   recovered= 其中**输出与无帽逐字节相同**的那些 ⇒ "分配失败 → 紧急 full_gc →
+    #              重试成功 → 语义不变"这条路真的走了一遍。这才是本张网的靶心：
+    #              摘掉紧急重试（--negctl）之后这个数必须塌到 0。
+    oom_hit = 0
+    recovered = 0
     succeeded_at = {}      # cap -> 跑通的用例数（negctl 要比这个）
     for seed in range(lo, hi + 1):
         cdir = os.path.join(tmp, f"s{seed}")
@@ -98,27 +166,50 @@ def main():
                 if "not enough memory" in out or re.search(r"^OOM\t", out,
                                                            re.MULTILINE):
                     oom += 1
+                    oom_hit += 1
+                    # OOM 标记出现过，但程序**照样跑完并给出同样的结果** ⇒
+                    # 失败的那次分配被紧急回收救回来了（正是被检的契约）
+                    if RETRY_RE.search(out):
+                        recovered += 1
                     continue
                 if "AddressSanitizer" in out:
                     print(f"差异 [{fn}] cap={cap}: asan 报告")
                     print("  " + "\n  ".join(out.splitlines()[:6]))
                     mismatch += 1
                     continue
+                if RETRY_RE.search(out):
+                    recovered += 1
                 ok += 1
                 succeeded_at[cap] = succeeded_at.get(cap, 0) + 1
-                if out != base:
+                if strip_markers(out) != base:
                     mismatch += 1
                     if mismatch <= 4:
                         print(f"差异 [{fn}] cap={cap}")
                         print("  无帽:", repr(base[:200]))
                         print("  加帽:", repr(out[:200]))
     print(f"\n帽下用例 {total}：跑通 {ok}，OOM 跳过 {oom}，结果被改变 {mismatch}")
+    print(f"其中报过 OOM {oom_hit} 次；压到“失败→紧急回收→重试成功”"
+          f"这条路的用例 {recovered} 个")
+    if not oom_hit:
+        print("!! 这些帽一次都没触发失败路径 ⇒ 本张网这一轮是空的。"
+              "帽要相对基线收紧（见 caps_from 的注释）")
     print("各帽跑通数：" + "  ".join(f"{c//1000}K={succeeded_at.get(c, 0)}"
                                      for c in caps))
+    if not oom_hit:
+        return 3
     if negctl:
-        # 摘掉紧急重试后，跑通数必须显著下降，否则这些帽子从没触发过失败路径
-        print(f"\n[negctl] 摘掉紧急重试后跑通 {ok} 例（基线见上一轮）")
-        return 0
+        # **判据是 recovered 而不是跑通数**：摘掉重试后"跑通"的口径会变（少了
+        # 一次紧急 GC 反而更省内存，跑通数甚至可能上升），只有"失败后被救回"
+        # 这一项必须塌掉——它就是被摘掉的那条机制。
+        print(f"\n[negctl] 摘掉紧急重试后：触发失败 {oom_hit}，"
+              f"被救回且结果不变 {recovered}（必须是 0，否则重试没被摘干净）")
+        return 0 if recovered == 0 else 4
+    if recovered == 0 and not (tight or loadstress):
+        # tight / load-stress 两档的靶区是**加载期**（用例几乎必然 OOM，见
+        # TIGHT_CAPS 的注释），那一段本来就不该有"重试成功"，不套这条判据。
+        print("!! 一次都没压到\u201c分配失败→紧急回收→重试成功\u201d那条路 ⇒ 这一轮的"
+              "\u201c压过了\u201d是空的（收紧帽：见 caps_from）")
+        return 3
     return 1 if mismatch else 0
 
 
