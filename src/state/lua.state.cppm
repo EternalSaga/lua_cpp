@@ -15,16 +15,19 @@
 //     （state→vm→ltm→state）用 call_fn/tryfunc_fn 函数指针在装配期
 //     接通（参考靠头文件互含的 C 版等价物）。
 module;
+#include <cassert>
 #include <cstdint>
 #include <deque>
 #include <expected>
 #include <format>
 #include <functional>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 export module lua.state;
@@ -47,18 +50,23 @@ struct VM;  // 前置（本模块内定义；CFn 参数用）
 /// 运行时 Proto（M5a）：编译器 Proto 的只读包装 + **interned 常量**
 /// （Constant::Str → TString*，加载期一次转换；参考在 undump/parse 期
 /// 完成同一件事）。code/lineinfo/调试信息经 src 访问。
-struct RProto {
+/// M5b-2a：可回收（lobject.h Proto 是 GCObject，LUA_VPROTO）。常量表里的串
+/// 只有把 proto 本身纳入 GC 才有人标——否则"串只被常量表引用"这一格必悬垂。
+struct RProto : GCObject {
+  GCObject* gclist = nullptr;       ///< 灰名单链接（lgc.c getgclist）
   const proto::Proto* src = nullptr;
   std::vector<Value> k;
   std::vector<const RProto*> p;
 };
 
-// 对象头 tt（lobject.h）：LUA_TUPVAL = LUA_NUMTYPES = 9；
+// 对象头 tt：值挪到 lua.core（收集器要按 tt 分发，却不能 import 本模块）。
+// 保留旧名，语义不变：LUA_TUPVAL = LUA_NUMTYPES = 9；
 // 函数三变体 VLCL/VLCF/VCCL = variant(TFUNCTION, 0/1/2)。
-inline constexpr std::uint8_t kTtUpval = tt::variant(9, 0);
-inline constexpr std::uint8_t kTtLCL = tt::variant(tt::TFUNCTION, 0);
-inline constexpr std::uint8_t kTtLCF = tt::variant(tt::TFUNCTION, 1);
-inline constexpr std::uint8_t kTtCCL = tt::variant(tt::TFUNCTION, 2);
+inline constexpr std::uint8_t kTtUpval = tt::VUPVAL;
+inline constexpr std::uint8_t kTtProto = tt::VPROTO;
+inline constexpr std::uint8_t kTtLCL = tt::VLCL;
+inline constexpr std::uint8_t kTtLCF = tt::VLCF;
+inline constexpr std::uint8_t kTtCCL = tt::VCCL;
 
 /// C 函数（lua_CFunction 的方言形态）：结果写 stack[base..)，返回个数；
 /// 可再入 VM；可抛 Raise（= luaD_throw）；不可 yield（宪法 5：普通函数
@@ -74,13 +82,12 @@ using CCont = int (*)(VM& vm, int base, int narg, bool err);
 /// 共享）；闭态值自持。与参考差异：参考用指针别名 v.p ↔ 栈槽；本侧持
 /// **索引**，免疫栈搬移（宪法 3），无需 adjustupval 杂技。open 链由 VM
 /// 按槽升序维护（参考按地址降序——同构，方向差异不外露）。
-/// M5a 非 GC：marked 恒 BLACK（收集器视其不可回收，只泄漏不悬垂），
-/// 闭环回收随 M5b GC 接线。
+/// M5b-2a 纳入 GC：开态恒灰、闭态恒黑（lgc.c reallymarkobject:352），
+/// 所以它**没有 gclist 字段**——参考的 UpVal 也没有（lobject.h:680）：
+/// 灰≠在灰名单上，开态上值由所属线程遍历，不入任何链。
 struct Thread;
 
-struct UpVal {
-  std::uint8_t tt = kTtUpval;
-  std::uint8_t marked = color::BLACK;
+struct UpVal : GCObject {
   Thread* owner = nullptr;  // 开态：槽位所属线程（协程切换后仍指向正确栈）
   int p_slot = -1;          // 开态：该线程栈的槽索引
   bool closed = false;
@@ -90,21 +97,25 @@ struct UpVal {
 
 /// 闭包（lobject.h Closure 的扁平化）：Lua 闭包持 Proto + UpVal*；
 /// C 闭包持 CFn + 值上值。轻 C 函数不建对象（指针直接存 Value）。
-struct Closure {
-  std::uint8_t tt = kTtLCL;
-  std::uint8_t marked = color::BLACK;  // M5a：恒黑
+/// M5b-2a 纳入 GC（LUA_VLCL/LUA_VCCL）。头字段顺序照抄 ClosureHeader
+/// （lobject.h:698：CommonHeader + nupvalues + gclist）。tt 由分配器
+/// （Collector::link_object）写，构造器不碰——placement new 会覆盖它。
+/// 与参考的尺寸差异（只影响 GC 步长按量计费，不影响行为）：参考把 upvals
+/// 做成柔性数组、objsize 连它一起算；本侧用 vector，堆块另计。
+struct Closure : GCObject {
   std::uint8_t nup = 0;
+  GCObject* gclist = nullptr;
   const RProto* p = nullptr;  // Lua 闭包
   std::vector<UpVal*> upvals;
   CFn f = nullptr;            // C 闭包
   std::vector<Value> upvalues;
 
-  Closure(const RProto* proto, std::size_t n) : tt(kTtLCL) {
+  Closure(const RProto* proto, std::size_t n) {
     p = proto;
     nup = static_cast<std::uint8_t>(n);
     upvals.assign(n, nullptr);
   }
-  Closure(CFn fn, std::size_t n) : tt(kTtCCL) {
+  Closure(CFn fn, std::size_t n) {
     f = fn;
     nup = static_cast<std::uint8_t>(n);
     upvalues.assign(n, Value{});
@@ -114,7 +125,11 @@ struct Closure {
 
 inline bool is_lclosure(const Value* o) { return o->tt == tt::ctb(kTtLCL); }
 inline bool is_cclosure(const Value* o) { return o->tt == tt::ctb(kTtCCL); }
-inline bool is_lcfunction(const Value* o) { return o->tt == tt::ctb(kTtLCF); }
+/// 轻 C 函数值**不带 collectable 位**（lobject.h:668 的 setfvalue 用裸
+/// LUA_VLCF，对比 setthvalue 的 ctb(LUA_VTHREAD)）：payload.f 是宿主函数指针，
+/// 不是 GCObject*。M5a 误加了 ctb，M5b-2a 接上标记路径后立刻变成"把函数指针
+/// 当对象去标"——GC 抓到的第一个真 bug。
+inline bool is_lcfunction(const Value* o) { return o->tt == kTtLCF; }
 inline bool is_function(const Value* o) {
   return tt::novariant(o->tt) == tt::TFUNCTION;
 }
@@ -132,7 +147,7 @@ inline void set_closure(Value* o, Closure* cl) {
 }
 inline void set_cfunction(Value* o, CFn f) {
   o->payload.p = reinterpret_cast<void*>(f);
-  o->tt = tt::ctb(kTtLCF);
+  o->tt = kTtLCF;  // 不带 ctb，理由见 is_lcfunction
 }
 
 /// luaF_closeupval（level 及以上全部关闭）：值从栈槽拷贝——getter 由
@@ -228,10 +243,13 @@ enum class CoStatus : std::uint8_t {
   Dead,     // 结束或出错
 };
 
-/// 一个协程 = 一份 Thread + 状态 + 待跑的 body。M5c-1：非 GC（存 VM
-/// deque，只泄漏不悬垂）；GC 接线随 M5b-2。tt 用 VTHREAD（参考 LUA_TTHREAD）。
-struct Coroutine {
-  std::uint8_t tt = tt::ctb(tt::VTHREAD);  // 值 tag（payload.p 指此）
+/// 一个协程 = 一份 Thread + 状态 + 待跑的 body。M5b-2a 纳入 GC
+/// （LUA_VTHREAD，参考的 lua_State 本来就在 allgc 里）：协程不再被 VM 持有，
+/// 只被"引用它的地方"持有——和参考一致，挂起中的协程靠 resumer 栈上的
+/// 参数槽保命，没人引用就是垃圾。tt 由分配器写 VTHREAD（**不含 collectable
+/// 位**，头字段一律是裸 tag；值里的 ctb 由 set_thread 负责）。
+struct Coroutine : GCObject {
+  GCObject* gclist = nullptr;  ///< 灰名单链接（lstate.h lua_State.gclist）
   Thread thread;
   CoStatus status = CoStatus::Suspend;
   bool started = false;
@@ -254,29 +272,47 @@ inline void set_thread(Value* o, Coroutine* co) {
   o->tt = tt::ctb(tt::VTHREAD);
 }
 
+/// 分配一个"外部可回收对象"：内存走 Collector（记账 + OOM 注入 + 紧急 fullgc
+/// 重试），构造后**立刻** link_object 入 allgc——两步之间不许有失败点。
+/// 为什么不能像参考的 luaC_newobj 那样一步到位：见 Collector::alloc_object
+/// 的注释（placement new 会覆盖刚写好的头字段）。
+template <class T, class... A>
+inline T* gc_new(gc::Collector& gc, std::uint8_t tag, A&&... a) {
+  void* p = gc.alloc_object(sizeof(T));
+  T* x = ::new (p) T(std::forward<A>(a)...);
+  gc.link_object(static_cast<GCObject*>(x), tag);
+  return x;
+}
+
 /// 当前活跃 VM（Collector::error_fn 回调找回 VM 用——error_fn 签名
 /// 只有 Collector&；M5a 单线程单活跃 VM，lua.vm::setup 置位）
 inline thread_local VM* current_vm = nullptr;
 
 /// 一个 VM = global_State + 主线程（M5e 协程线程共享 GlobalState 部分）。
 struct VM {
-  explicit VM(gc::Collector& g) : gc_(g) {}
+  explicit VM(gc::Collector& g) : gc_(g) {
+    // 主线程也是 allgc 上的普通对象（参考的 mainthread 同样在链上，每轮被
+    // 清扫翻白）。它**不能**是 VM 的值成员：成员没有"翻白"那一步，
+    // mark_object 见它恒黑就直接跳过，整条主栈永远不会被标记。
+    main_co = new_coroutine();
+    cur = main_co;
+  }
 
   gc::Collector& gc_;
   // ---- 执行上下文（当前活跃协程 + main；main 也是协程对象，
   //      coroutine.running/status 才需要它是个 thread 值） ----
-  Coroutine main_co;
-  Coroutine* cur = &main_co;
+  Coroutine* main_co = nullptr;
+  Coroutine* cur = nullptr;
   // ---- 全局状态（global_State，所有线程共享） ----
   obj::Table* globals = nullptr;  // _ENV 表
   obj::Table* mt[16] = {};        // G->mt[ttype]（ltm 装配）
   obj::TString* tmname[32] = {};  // G->tmname（luaT_init 驻留，前 25 项）
-  // ---- M5a 非 GC 对象存储（见 lua.func 文件头） ----
-  std::deque<UpVal> upval_store;
-  std::deque<Closure> closure_store;
-  std::deque<Coroutine> coroutine_store;       // M5c 协程对象（非 GC，泄漏）
-  std::vector<std::unique_ptr<Proto>> protos;  // loader 产物所有权
-  std::deque<RProto> rprotos;                  // 运行时 Proto 存储
+  // ---- 对象存储 ----
+  // M5a 的四个 deque（upval/closure/coroutine/rproto）是"只泄漏不悬垂"的
+  // 临时桩，M5b-2a 退役：它们按构造就回收不了（deque 的块不是逐对象分配，
+  // 收集器既扫不到也放不掉）。现在这些对象一律由 Collector 分配、挂在
+  // allgc 上，见 gc_new 与下面的工厂。
+  std::vector<std::unique_ptr<Proto>> protos;  // loader 产物所有权（非 GC 对象）
   int c_calls = 0;                 // LUAI_MAXCCALLS 计数
   // ---- 装配钩子（模块环断点） ----
   int (*call_fn)(VM& vm, int func, int narg, int nresults) = nullptr;  // lua.vm
@@ -416,28 +452,32 @@ struct VM {
     set_gc(o, reinterpret_cast<GCObject*>(gc_.new_string(s)));
   }
 
-  // ---------- 闭包/上值工厂（luaF_new*closure / luaF_findupval） ----------
+  // ---------- 对象工厂（luaF_new*closure / luaF_newproto / lua_newthread） ----------
+  // 一律经 Collector 分配：对象生死由收集器决定，VM 不再持有它们。
   Closure* new_lua_closure(const RProto* p) {
-    closure_store.emplace_back(p, p->src->upvalues.size());
-    return &closure_store.back();
+    return gc_new<Closure>(gc_, kTtLCL, p, p->src->upvalues.size());
   }
   Closure* new_c_closure(CFn f, std::span<const Value> ups) {
-    closure_store.emplace_back(f, ups.size());
-    Closure* cl = &closure_store.back();
+    Closure* cl = gc_new<Closure>(gc_, kTtCCL, f, ups.size());
     for (std::size_t i = 0; i < ups.size(); i++) cl->upvalues[i] = ups[i];
     return cl;
   }
-  /// luaF_findupval：同槽复用；分配归 VM（M5a 非 GC）
+  UpVal* new_upval() { return gc_new<UpVal>(gc_, kTtUpval); }
+  Coroutine* new_coroutine() { return gc_new<Coroutine>(gc_, tt::VTHREAD); }
+  RProto* new_rproto() { return gc_new<RProto>(gc_, kTtProto); }
+
+  /// luaF_findupval：同槽复用
   UpVal* find_upval(int slot) {
     for (UpVal* uv : cur->thread.openupvals)
       if (uv->p_slot == slot) return uv;
-    upval_store.emplace_back();
-    UpVal* uv = &upval_store.back();
+    UpVal* uv = new_upval();
     uv->owner = &cur->thread;
     uv->p_slot = slot;
     auto pos = cur->thread.openupvals.begin();
     while (pos != cur->thread.openupvals.end() && (*pos)->p_slot < slot) ++pos;
     cur->thread.openupvals.insert(pos, uv);
+    // 参考 luaF_findupval 不显式标色：新建的开态上值是白的，但它所属线程每轮
+    // 原子阶段都被重扫（traversethread 退回 grayagain），届时被标。
     return uv;
   }
   /// luaF_closeupval：level 及以上全部关闭（值从栈槽拷贝）
@@ -501,5 +541,169 @@ struct VM {
     }
   }
 };
+
+// ============================================================
+// 收集器扩展点（M5b-2a）
+// 依赖方向 core←obj←gc←state 让 gc 认得 tt（常量在 core）却认不得本模块的
+// struct。参考在 lgc.c 里按 tt 直接访问字段；本侧把这些访问包成下面这组
+// 无捕获函数，装配期经 Collector::set_ext 注入。结构性决策（谁该是灰的、
+// 线程要重回 grayagain、开态上值不定黑）全部留在 gc 里——它们只需要 tt。
+// ============================================================
+
+/// objsize（lgc.c:113）。参考把柔性数组一并算入（sizeLclosure(n) 等）；
+/// 本侧 vector 的堆块另计，这里只算对象本体——只影响步长按量，不影响生死。
+inline std::int64_t ext_objsize(const GCObject* o) {
+  switch (o->tt) {
+    case tt::VLCL:
+    case tt::VCCL:
+      return sizeof(Closure);
+    case tt::VUPVAL:
+      return sizeof(UpVal);
+    case tt::VTHREAD:
+      return sizeof(Coroutine);
+    case tt::VPROTO:
+      return sizeof(RProto);
+    default:
+      return 0;
+  }
+}
+
+/// getgclist（lgc.c:163）。走到 UpVal 就是 bug：开态恒灰不入链、闭态恒黑，
+/// 参考的 getgclist 同样没有它的分支（lobject.h:680 的 UpVal 没有 gclist）。
+inline GCObject** ext_gclist(GCObject* o) {
+  switch (o->tt) {
+    case tt::VLCL:
+    case tt::VCCL:
+      return &static_cast<Closure*>(o)->gclist;
+    case tt::VTHREAD:
+      return &static_cast<Coroutine*>(o)->gclist;
+    case tt::VPROTO:
+      return &static_cast<RProto*>(o)->gclist;
+    default:
+      assert(!"getgclist on a type without gclist");
+      return nullptr;
+  }
+}
+
+/// traversethread（lgc.c:695）。
+inline std::int64_t traverse_thread(gc::Collector& c, Coroutine* co) {
+  Thread& th = co->thread;
+  if (th.stack.empty()) return 0;  // 栈还没建好（参考同判据）
+  for (int i = 0; i < th.top; i++) c.mark(&th.stack[i]);
+  for (UpVal* uv : th.openupvals) c.mark(uv);  // 开态上值不可回收
+  // 本侧特有的两个根（参考的线程遍历只有上面两件事）：
+  //   * CallInfo::cont_errval —— Stage 3 刻意把它存在 CI 里而不是栈上
+  //     （见该字段注释：它必须放在待关变量之上，而那个位置随便一次 push
+  //     就冲掉了），所以栈遍历盖不到它；
+  //   * CallInfo::p —— CI 直接持一个可回收的 RProto*。
+  for (CallInfo& ci : th.cis) {
+    c.mark(&ci.cont_errval);
+    c.mark(const_cast<RProto*>(ci.p));
+  }
+  c.mark(&co->body);  // 首次 resume 要调的函数
+  c.mark(&co->err);   // 死时错误值（coroutine.close 要原样交回）
+  if (c.in_atomic()) {
+    // 最终遍历：把 top 以上的死切片清成 nil（参考 setnilvalue2s）。不清的话
+    // 那里留着的是"已经不会被标记"的指针——对象随后被释放，而 VM 只要有一次
+    // 越顶读就是 use-after-free。清它还有个副作用值得知道：它反过来暴露
+    // 任何"偷偷依赖 top 之上数据"的代码，那种代码本来就是错的。
+    for (std::size_t i = static_cast<std::size_t>(th.top); i < th.stack.size();
+         i++)
+      set_nil(&th.stack[i]);
+  }
+  return 1 + th.top;
+}
+
+/// reallymarkobject（lgc.c:339）与 propagatemark（lgc.c:727）里属于本模块的
+/// 那半边：标这个对象的全部直接引用，返回扫描的槽数（步长按量计费）。
+inline std::int64_t ext_traverse(gc::Collector& c, GCObject* o) {
+  switch (o->tt) {
+    case tt::VUPVAL:  // 只标值；定色（开态留灰/闭态转黑）由 gc 做
+      c.mark(&uv_ref(static_cast<UpVal*>(o)));
+      return 1;
+    case tt::VLCL: {
+      auto* cl = static_cast<Closure*>(o);
+      c.mark(const_cast<RProto*>(cl->p));  // 建到一半时可为空（markobjectN）
+      for (UpVal* uv : cl->upvals) c.mark(uv);
+      return 1 + static_cast<std::int64_t>(cl->upvals.size());
+    }
+    case tt::VCCL: {
+      auto* cl = static_cast<Closure*>(o);
+      for (Value& v : cl->upvalues) c.mark(&v);
+      return 1 + static_cast<std::int64_t>(cl->upvalues.size());
+    }
+    case tt::VPROTO: {
+      auto* p = static_cast<RProto*>(o);
+      for (Value& v : p->k) c.mark(&v);  // 常量表里的串只有这条路径能保住
+      for (const RProto* sub : p->p) c.mark(const_cast<RProto*>(sub));
+      return 1 + static_cast<std::int64_t>(p->k.size() + p->p.size());
+    }
+    case tt::VTHREAD:
+      return traverse_thread(c, static_cast<Coroutine*>(o));
+    default:
+      assert(!"unhandled collectable type in traverse");
+      return 0;
+  }
+}
+
+/// freeobj（lgc.c:836）里属于本模块的半边：析构 C++ 成员，再释放对象本体。
+inline void ext_destroy(gc::Collector& c, GCObject* o) {
+  switch (o->tt) {
+    case tt::VUPVAL:
+      static_cast<UpVal*>(o)->~UpVal();
+      break;
+    case tt::VLCL:
+    case tt::VCCL:
+      static_cast<Closure*>(o)->~Closure();
+      break;
+    case tt::VPROTO:
+      static_cast<RProto*>(o)->~RProto();
+      break;
+    case tt::VTHREAD: {
+      auto* co = static_cast<Coroutine*>(o);
+      // luaE_freethread 先 luaF_closeupval(L, L->stack)：线程死了，但它的开态
+      // 上值可能还被别的线程上的活闭包引用。不先把值抄进上值，上值就悬垂在
+      // 已释放的栈上。抄完 owner 仍指着这里，但 closed 的上值不会读 owner。
+      Thread& th = co->thread;
+      do_close_upvals(th.openupvals, 0,
+                      [&th](int sl) { return th.stack[sl]; });
+      co->~Coroutine();
+      break;
+    }
+    default:
+      assert(!"unhandled collectable type in destroy");
+      return;
+  }
+  c.reallocate(o, static_cast<std::size_t>(ext_objsize(o)), 0);
+}
+
+/// restartcollection（lgc.c:440）在本侧的根集 = markobject(mainthread) +
+/// markmt + 本侧多出来的 globals/tmname。
+/// **不标 cur**：正在跑的协程一定挂在 resumer 栈上那个 resume 的参数槽里，
+/// 从主线程沿栈链可达——参考也只标 mainthread，不对当前线程做特殊处理。
+inline void mark_roots_vm(gc::Collector& c) {
+  VM* vm = current_vm;
+  if (vm == nullptr || vm->cur == nullptr) return;  // VM 构造中，无物可标
+  c.mark(vm->main_co);
+  c.mark(vm->globals);  // _ENV：参考放在 l_registry 里，本侧 registry 未用
+  for (obj::Table* t : vm->mt) c.mark(t);
+  // 参考用 luaC_fix 让这 25 个元方法名永不被回收（ltm.c:51）；本侧的等价
+  // 做法是当根——效果同为"永不回收"，代价是每轮多标一次。
+  for (obj::TString* s : vm->tmname) c.mark(s);
+}
+
+/// 装配（lua.vm::setup 调）：把上面这组接进 Collector。
+inline void install_gc_hooks(gc::Collector& c) {
+  c.set_ext(gc::Collector::Ext{
+      .size = &ext_objsize,
+      .gclist = &ext_gclist,
+      .traverse = &ext_traverse,
+      .upval_open = [](const GCObject* o) {
+        return static_cast<const UpVal*>(o)->is_open();
+      },
+      .destroy = &ext_destroy,
+  });
+  c.set_roots_fn(&mark_roots_vm);
+}
 
 }  // namespace lua::state

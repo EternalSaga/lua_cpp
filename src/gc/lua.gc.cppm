@@ -137,15 +137,52 @@ class Collector {
     return np;
   }
 
-  GCObject* new_object(std::uint8_t type_tag, std::size_t size) {
-    void* p = reallocate(nullptr, 0, size);
-    auto* o = static_cast<GCObject*>(p);
+  /// luaC_newobj（lgc.c:291）拆成两步：C++ 里"先 placement new 再写头"是必须
+  /// 的顺序——构造器会覆盖 tt/marked，而基类的 next 是无初值成员。分配裸内存，
+  /// 构造完**必须** link_object 入 allgc，否则 free_all 漏掉它（泄漏）。
+  void* alloc_object(std::size_t size) { return reallocate(nullptr, 0, size); }
+  void link_object(GCObject* o, std::uint8_t type_tag) {
     o->next = allgc_;
     o->tt = type_tag;
     o->marked = white();  // luaC_newobj:297 新对象着当前白
     allgc_ = o;
+  }
+
+  GCObject* new_object(std::uint8_t type_tag, std::size_t size) {
+    auto* o = static_cast<GCObject*>(alloc_object(size));
+    link_object(o, type_tag);
     return o;
   }
+
+  // ---------- 外部可回收类型（M5b-2a） ----------
+  /// Closure/UpVal/Coroutine/RProto 定义在 lua.state，而依赖方向是
+  /// core←obj←gc←state（PLAN §3），gc 不能 import 它们。参考在 lgc.c 里按
+  /// tt 分发（getgclist:163 / reallymarkobject:339 / freeobj:836）；本处等价物
+  /// 是装配期注入的函数指针组——**结构性决策仍留在 gc**（哪些 tt 是灰的、
+  /// 线程要重回灰名单、开态上值不定黑，都只依赖 core 里的 tt 常量），钩子
+  /// 只负责"读我不认识的 struct 的字段"。用裸函数指针而非 std::function：
+  /// 实现都是无捕获函数，且这些都在分配/标记热路径上。
+  struct Ext {
+    std::int64_t (*size)(const GCObject*) = nullptr;  ///< objsize（lgc.c:113）
+    GCObject** (*gclist)(GCObject*) = nullptr;        ///< getgclist
+    /// 标记该对象的全部直接引用，返回"扫描的槽数"（propagatemark 的返回值，
+    /// 增量步长按它计费）。开态上值走这里标一次值，之后恒灰不再遍历。
+    std::int64_t (*traverse)(Collector&, GCObject*) = nullptr;
+    bool (*upval_open)(const GCObject*) = nullptr;    ///< upisopen
+    /// 析构 + 释放对象自持的子块；对象本体也由它 reallocate(…, 0) 释放
+    void (*destroy)(Collector&, GCObject*) = nullptr;
+  };
+  void set_ext(Ext h) { ext_ = h; }
+  /// 根枚举钩子：被调方对每个根调 mark_object/mark_value（参考
+  /// restartcollection:440 直接写死 mainthread/l_registry/markmt——本侧的
+  /// 线程栈与元表在 lua.state，只能注入）。
+  void set_roots_fn(void (*fn)(Collector&)) { roots_fn_ = fn; }
+
+  /// 外部遍历钩子的标记入口（lgc.c markvalue/markobject 的公开面）
+  void mark(GCObject* o) { mark_object(o); }
+  void mark(const Value* v) { mark_value(v); }
+  /// 原子阶段？（traversethread 靠它区分"最终遍历"）
+  bool in_atomic() const { return state_ == State::Atomic; }
 
   obj::Table* new_table(std::uint32_t asize = 0, std::uint32_t nsize = 0) {
     // 构造对 GC 原子化：先分配全部子块（可失败，失败自清），再分配表头
@@ -258,6 +295,17 @@ class Collector {
   void barrier_back(GCObject* o, const Value* v) {
     if (v->is_collectable() && isblack(o) && iswhite(gc_value(v)))
       barrier_back_(o);
+  }
+  /// 前向屏障的 GCObject* 形态：元表这种"字段不是 Value"的引用没有
+  /// is_collectable 可问，直接按对象判色。
+  void barrier_gc(GCObject* o, GCObject* v) {
+    if (isblack(o) && iswhite(v)) barrier_forward(o, v);
+  }
+  /// 设元表 + 跟上写屏障（lapi.c lua_setmetatable 的 luaC_barrier(L, obj, h)）。
+  /// 谁裸写 t->metatable 谁就是在赌"本轮没人把 t 涂黑"——压力模式下必输。
+  void set_metatable(obj::Table* t, obj::Table* mt) {
+    t->metatable = mt;
+    if (mt != nullptr) barrier_gc(obj2gco(t), obj2gco(mt));
   }
 
   // 数组槽写入（0-based）+ 前向屏障
@@ -411,15 +459,46 @@ class Collector {
   void clear_extra_roots() { extra_roots_.clear(); }
 
   // ---------- GC 驱动（lgc.c 状态机忠实移植） ----------
-  void check_gc() {  // luaC_condGC
+  /// luaC_condGC（lvm.c:1184 的 checkGC 宏）。**只能在安全点调用**：刚 new
+  /// 出来、还没挂到任何根上的对象在这里被扫到就变悬垂——参考正是靠"分配本身
+  /// 不触发 GC、只有安全点触发"来保证这一点，所以压力模式也挂在安全点上，
+  /// 而不是挂在分配上（挂在分配上会自己制造悬垂，测出来的全是假 bug）。
+  void check_gc() {
     if (stopped_) return;
     if (debt_ <= 0) step();
   }
+  bool stress() const { return stress_; }
   void stop(bool s = true) { stopped_ = s; }
   bool stopped() const { return stopped_; }
   void set_pause(int percent) { gcpause_ = percent; }
   State state() const { return state_; }
   Kind kind() const { return kind_; }
+  void set_stress(bool on) { stress_ = on; }
+
+  // ---------- collectgarbage（lapi.c lua_gc 的其余分支） ----------
+  /// LUA_GCRESTART：luaE_setdebt(g,0) + 清 gcstp
+  void restart() {
+    debt_ = 0;
+    stopped_ = false;
+  }
+  /// LUA_GCISRUNNING：gcrunning(g) 是 "gcstp == 0"（lgc.h:216）——问的是
+  /// "有没有被停掉"，不是"这一轮扫完了没"
+  bool running() const { return !stopped_; }
+  /// LUA_GCSTEP：先按 n 改债再条件推进一步；返回"这一步是否收尾了本轮"。
+  /// n<=0 强制一步（参考把 debt 直接归零）。期间临时解除 stopped_：
+  /// collectgarbage("step") 在 stop 之后仍要能手动推进。
+  bool step_bytes(std::int64_t n) {
+    bool old = stopped_;
+    stopped_ = false;
+    debt_ = (n <= 0) ? 0 : debt_ - n;
+    bool work = false;
+    if (debt_ <= 0) {
+      step();
+      work = true;
+    }
+    stopped_ = old;
+    return work && state_ == State::Pause;
+  }
 
   // luaC_step：增量走 incstep，分代 minor 走 youngcollection
   void step() {
@@ -551,7 +630,16 @@ class Collector {
   }
 
   // ---------- 测试观测 ----------
+  /// allgc 上指定 tt 的对象数。GC 接线的验收要按类型看"谁真的被回收了"，
+  /// 光看总数会被串的数量淹没（每次 intern 都建串）。
+  std::size_t count_of(std::uint8_t tag) const {
+    std::size_t n = 0;
+    for (GCObject* o = allgc_; o; o = o->next)
+      if (o->tt == tag) n++;
+    return n;
+  }
   Age age_of(GCObject* o) const { return static_cast<Age>(getage(o)); }
+
   bool is_finalized(GCObject* o) const { return tofinalize(o); }
 
   // ---------- 测试/验证接口 ----------
@@ -1180,7 +1268,9 @@ class Collector {
         return static_cast<std::int64_t>(
             obj::size_strlng(obj::gco2ts(o)->u.lnglen));  // objsize:149
       default:
-        return 0;
+        // 外部类型（闭包/上值/线程/proto）；没装钩子时按 0 记账——参考此处
+        // lua_assert(0)，本侧靠 really_mark 的断言兜住未知类型
+        return ext_.size ? ext_.size(o) : 0;
     }
   }
 
@@ -1199,17 +1289,35 @@ class Collector {
       case tt::VLNGSTR:
         set2black(o);  // 串无引用，直接黑
         break;
-      case tt::VTABLE:
-        link_gray(o);  // 表入灰名单，稍后遍历
+      case tt::VUPVAL:
+        // 参考 lgc.c:352：先标它的值，再定色——**开态留灰、闭态转黑**。开态
+        // 上值不进灰名单（UpVal 没有 gclist 字段，lobject.h:680），由所属线程
+        // 反复遍历。槽值中途变了会不会漏标？不会：开态的槽必在线程栈
+        // [0,top) 内，而线程每轮都会被重扫（见 propagate_one 的 VTHREAD 分支）。
+        // 所以参考的 remarkupvals 在本侧没有对应物——它补的是"线程已死、上值
+        // 还活着"那一格，而线程一死栈就不再变，值在首次标记时已经入账。
+        ext_.traverse(*this, o);
+        ext_.upval_open(o) ? set2gray(o) : set2black(o);
         break;
       default:
-        assert(!"M1a: unhandled collectable type in mark");
+        // 表/闭包/线程/proto：入灰名单，稍后遍历
+        assert(ext_.traverse != nullptr &&
+               "M1a: unhandled collectable type in mark");
+        link_gray(o);
+        break;
     }
+  }
+  /// getgclist（lgc.c:163）：灰/弱名单的链接字段按类型取。UpVal 没有这个字段
+  /// （开态恒灰不入链、闭态恒黑），Udata 的 nuvalue==0 分支也不入链。
+  GCObject** gclist_ref(GCObject* o) {
+    if (o->tt == tt::VTABLE) return &obj::gco2t(o)->gclist;
+    assert(ext_.gclist != nullptr && "M1a: gclist on unknown collectable type");
+    return ext_.gclist(o);
   }
   // linkgclist_（lgc.c:186）：入指定名单并涂灰
   void link_list(GCObject* o, GCObject** list) {
     assert(!isgray(o));  // 不能已在灰名单上
-    obj::gco2t(o)->gclist = *list;
+    *gclist_ref(o) = *list;
     *list = o;
     set2gray(o);
   }
@@ -1243,8 +1351,22 @@ class Collector {
   int propagate_one() {
     GCObject* o = gray_;
     nw2black(o);
-    gray_ = obj::gco2t(o)->gclist;  // 出灰名单
-    return traverse_table(obj::gco2t(o));
+    gray_ = *gclist_ref(o);  // 出灰名单
+    int n;
+    if (o->tt == tt::VTABLE) {
+      n = traverse_table(obj::gco2t(o));
+    } else {
+      assert(ext_.traverse != nullptr);
+      n = static_cast<int>(ext_.traverse(*this, o));
+    }
+    // 线程**没有屏障**（lgc.c traversethread:688 的注释）：本轮内它的栈还会被
+    // mutator 改写，所以每次遍历完都退回 grayagain，让原子阶段再审一遍——
+    // 那是此后唯一"mutator 不可能再动它"的时点。分代模式下老线程每轮都要重扫
+    // （它可能指向年轻对象）。参考把这段写在 traversethread 里，本侧写在
+    // 这里：名单机制归 gc，钩子只管读字段。
+    if (o->tt == tt::VTHREAD && (state_ == State::Propagate || isold(o)))
+      link_list(o, &grayagain_);
+    return n;
   }
   void propagate_all() {
     while (gray_ != nullptr) propagate_one();
@@ -1382,6 +1504,7 @@ class Collector {
 
   // ---- 根标记（lgc.c markroots/restartcollection:440） ----
   void mark_roots() {
+    if (roots_fn_) roots_fn_(*this);  // VM 侧：线程栈/CI/元表/globals
     mark_value(&registry_);
     for (Value& v : main_stack_) mark_value(&v);
     for (GCObject* o : extra_roots_) mark_object(o);
@@ -1402,7 +1525,7 @@ class Collector {
     state_ = State::Atomic;
     mark_roots();  // registry/栈可能被 API 改动
     propagate_all();
-    // （remarkupvals：无 upval，M5 后补）
+    // （参考此处 remarkupvals：本侧不需要，理由见 really_mark 的 VUPVAL 分支）
     gray_ = grayagain_;  // 遍历 grayagain（传播期屏障/弱表退回的对象）
     grayagain_ = nullptr;
     propagate_all();
@@ -1471,6 +1594,12 @@ class Collector {
         return;
       }
       default:
+        // 外部可回收类型（闭包/上值/线程/proto）：由 lua.state 负责析构与
+        // 释放自持子块（含对象本体），见 Ext::destroy
+        if (ext_.destroy != nullptr) {
+          ext_.destroy(*this, o);
+          return;
+        }
         break;
     }
     reallocate(o, sizeof(obj::Table), 0);  // 表头尺寸上界
@@ -1875,6 +2004,8 @@ class Collector {
 
   ReallocFn realloc_fn_;
   RootTable& roots_;
+  Ext ext_;                    // 外部可回收类型的字段访问器（装配期注入）
+  void (*roots_fn_)(Collector&) = nullptr;  // 线程栈/元表等 VM 侧根
   // 链表
   GCObject* allgc_ = nullptr;
   GCObject* gray_ = nullptr;
@@ -1909,6 +2040,7 @@ class Collector {
   State state_ = State::Pause;
   Kind kind_ = Kind::Inc;
   bool stopped_ = false;
+  bool stress_ = false;   // 安全点强制推进（M5b-2a 验收 + 官方 tracegc 的替身）
   bool emergency_ = false;  // gcemergency：跳过终结器与收缩
   bool closing_ = false;    // GCSTPCLS
   std::size_t converge_rounds_ = 0;  // 测试计量：ephemeron 收敛轮数

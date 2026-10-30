@@ -80,12 +80,22 @@ constexpr std::uint8_t ctb(std::uint8_t t) {  // mark a tag collectable
 constexpr std::uint8_t novariant(std::uint8_t t) { return t & 0x0F; }
 constexpr std::uint8_t withvariant(std::uint8_t t) { return t & 0x3F; }
 
+// 内部类型（lobject.h:22-23）：上值与 proto 不是值，但同样是可回收对象，
+// 需要各自的 tt 让收集器分发（lgc.c getgclist/reallymarkobject 都按它 switch）。
+inline constexpr std::uint8_t TUPVAL = 9;   // LUA_NUMTYPES
+inline constexpr std::uint8_t TPROTO = 10;  // LUA_NUMTYPES + 1
 // 对象头 tt（不含 collectable 位）
 inline constexpr std::uint8_t VSHRSTR = variant(TSTRING, 0);
 inline constexpr std::uint8_t VLNGSTR = variant(TSTRING, 1);
 inline constexpr std::uint8_t VTABLE = variant(TTABLE, 0);
 inline constexpr std::uint8_t VUSERDATA = variant(TUSERDATA, 0);
 inline constexpr std::uint8_t VTHREAD = variant(TTHREAD, 0);
+inline constexpr std::uint8_t VUPVAL = variant(TUPVAL, 0);
+inline constexpr std::uint8_t VPROTO = variant(TPROTO, 0);
+// 函数三变体（lobject.h:641-643）：轻 C 函数不建对象，但它的 tt 要占位
+inline constexpr std::uint8_t VLCL = variant(TFUNCTION, 0);
+inline constexpr std::uint8_t VLCF = variant(TFUNCTION, 1);
+inline constexpr std::uint8_t VCCL = variant(TFUNCTION, 2);
 // 值 tt
 inline constexpr std::uint8_t VNIL = variant(TNIL, 0);
 inline constexpr std::uint8_t VEMPTY = variant(TNIL, 1);  // 哈希空槽（lobject.h:186）

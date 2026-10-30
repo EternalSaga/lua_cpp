@@ -33,8 +33,10 @@ static int c_type(VM& vm, int base, int) {
   return 1;
 }
 static int c_setmt(VM& vm, int base, int) {
-  obj::gco2t(gc_value(&vm.s(base)))->metatable =
-      obj::gco2t(gc_value(&vm.s(base + 1)));
+  // 必须走 set_metatable：裸写 metatable 漏前向屏障，压力模式下元表当场被
+  // 回收，随后 register_tbc 拿到的就是野指针（实测段错误）
+  vm.gc_.set_metatable(obj::gco2t(gc_value(&vm.s(base))),
+                       obj::gco2t(gc_value(&vm.s(base + 1))));
   return 1;  // 返回首参 t（对齐 setmetatable(t,mt)→t；结果已在 base 槽）
 }
 static int c_rawset(VM& vm, int base, int) {
@@ -83,11 +85,12 @@ static void print_canonical(VM& vm, const Value& v) {
 }
 
 int main(int argc, char** argv) {
-  bool triage = false, check_globals = false;
+  bool triage = false, check_globals = false, gc_stress = false;
   int argi = 1;
   for (; argi < argc && argv[argi][0] == '-' && argv[argi][1] == '-'; ++argi) {
     if (std::strcmp(argv[argi], "--triage") == 0) triage = true;
     else if (std::strcmp(argv[argi], "--check-globals") == 0) check_globals = true;
+    else if (std::strcmp(argv[argi], "--gc-stress") == 0) gc_stress = true;
     else return 2;
   }
   if (argi >= argc) return 2;
@@ -126,8 +129,12 @@ int main(int argc, char** argv) {
     vm.set_str(&key, "__index");
     state::set_cfunction(&fn, &c_gap_probe);
     collector.t_set(mt, key, fn);
-    vm.globals->metatable = mt;
+    collector.set_metatable(vm.globals, mt);
   }
+  // GC 压力模式（M5b-2a 验收）：每个指令边界强制推进一步，等价官方 ltests 的
+  // tracegc。差分语料在两种模式下都必须与参考逐字节一致——语料本身就是预言机，
+  // 不必为 GC 另写用例。
+  collector.set_stress(gc_stress);
 
   parse::Parser::Options o;
   o.default_strict = strict;

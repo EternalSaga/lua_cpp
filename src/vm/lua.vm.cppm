@@ -18,7 +18,9 @@ module;
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -983,6 +985,7 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
     case P::OP_CONCAT:
       vm.top() = ra + b;
       concat(vm, b);
+      vm.gc_.check_gc();  // lvm.c:1637：拼出来的串已在栈上，可以扫了
       return;
     case P::OP_CLOSE:
       vm.close_upvals(ra);
@@ -1203,11 +1206,18 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
         vm.gc_.set_array(h, last - 1, val);
         last--;
       }
+      vm.gc_.check_gc();  // lvm.c:1431 checkGC(L, ra + 1)
       return;
     }
     case P::OP_CLOSURE: {
       const RProto* sub = ci.p->p[bx];
       pushclosure(vm, *sub, *cl, ci.base, ra);
+      // 参考的 checkGC(L, c) 宏在推进 GC **之前**做 L->top = (c)：新建的闭包
+      // 此刻只存在于 ra 槽，而 ra 可能还在 top 之上（活区外），不抬 top 就等于
+      // "标一个还没人引用的对象"→ 直接扫掉。漏掉这一步实测让 V35 的 __close
+      // 闭包凭空消失。只抬不降：本侧 top 还是原子阶段清死切片的界。
+      if (vm.top() < ra + 1) vm.top() = ra + 1;
+      vm.gc_.check_gc();  // lvm.c:1939
       return;
     }
     case P::OP_VARARG: {
@@ -1285,6 +1295,28 @@ inline void close_at_boundary(VM& vm, CallInfo& ci) {
 
 inline void execute(VM& vm, std::size_t entry) {
   while (vm.cis().size() > entry) {
+    // GC 压力模式（M5b-2a）：每个循环头强制推进一步。循环头是"上一条指令已
+    // 做完、结果已入栈"的点，与参考 checkGC 的落点同构；非压力模式空转。
+    //
+    // 但**必须先把 top 抬到本帧顶**再推进：参考只在 checkGC 落点扫栈，那几个
+    // 点上 L->top 天然覆盖全部活局部变量（编译器把局部排在槽位低端、临时值排
+    // 在高端）。任意指令边界不成立——`local x = 0 for i=1,5 do x = x+1 end`
+    // 全程没有一次调用，top 一直停在参数区，x 就在 top 之上，traversethread
+    // 清死切片会把它清成 nil（实测）。参考遇到同样的问题（hook 能在任意指令
+    // 中间进来）的解法就是 ldo.c:455 的
+    //   L->top.p = ci->top.p;  /* protect entire activation register */
+    // 本处照抄，扫完还原。
+    if (vm.gc_.stress() && !vm.gc_.stopped()) {
+      const int saved = vm.top();
+      const int frame_top = vm.cis().back().top;
+      struct Restore {
+        VM& v;
+        int saved;
+        ~Restore() { v.top() = saved; }
+      } restore{vm, saved};
+      if (saved < frame_top) vm.top() = frame_top;
+      vm.gc_.step();
+    }
     if (vm.pending().has_value()) {
       // 参考 findpcall + precover（ldo.c:886/957）：在本循环范围内找
       // "被 yield 穿过的保护帧"。这类帧的 C++ try/catch 已随 yield 解退，
@@ -1392,6 +1424,18 @@ inline void execute(VM& vm, std::size_t entry) {
 // ---------- base 桩库（M6 正式 base 库落地后迁入 lua.lib） ----------
 // pcall/error 必须在 VM 侧而非各驱动各自注册：M5c-2 的"可 yield 穿过的保护
 // 调用"要把续延挂在 CallInfo 上，驱动里的副本碰不到 VM 内部状态。
+/// 参数类型错误（参考 luaL_typeerror："<want> expected, got <type>"）。
+/// 放在 namespace vm 而非某个库内：base 与 co 两边都要用。
+/// 已知偏差：参考的函数名带库前缀（'coroutine.resume'），本侧只有短名——
+/// 记在 PLAN，随 M6 正式建库一起修。
+[[noreturn]] inline void argerr(VM& vm, std::string_view fname, int arg,
+                                std::string_view want, std::uint8_t got) {
+  vm.error("bad argument #" + std::to_string(arg) + " to '" + std::string(fname) +
+               "' (" + std::string(want) + " expected, got " +
+               std::string(vm.typename_of(got)) + ")",
+           /*skip=*/1);
+}
+
 namespace base {
 
 /// pcall 收尾（参考 finishpcall）：在结果前插 ok 位。err=true 时"结果"就是
@@ -1452,26 +1496,99 @@ inline int c_error(VM& vm, int base, int narg) {
   vm.raise_value(v);
 }
 
+/// luaL_checkstring 的强转语义：数字先变成它的字符串形式再比选项，所以
+/// collectgarbage(1) 是 "invalid option '1'" 而不是类型错误（实测）。
+/// 浮点这里参考用 %.14g（luaL_tolstring），本侧复用 tostring 的 %.15g——
+/// 差异只出现在"拿一个浮点当 GC 选项"这种必然报错的消息里，记在案不追。
+inline std::string option_name(VM& vm, const Value& v) {
+  if (is_string(&v)) return std::string(vm.string_view_of(v));
+  char buf[64];
+  std::size_t n = 0;
+  if (is_integer(&v))
+    n = num::int_tostr(v.payload.i, buf, sizeof(buf));
+  else if (is_float(&v))
+    n = num::float_tostr(v.payload.n, buf, sizeof(buf));
+  else
+    return {};
+  return std::string(buf, n);
+}
+
+/// collectgarbage([opt [, arg]])（参考 luaB_collectgarbage + lapi.c lua_gc）。
+/// 九个选项里只缺 "param"——它读写 gcparams 表（分代调参），随 M5b-2b 补。
+/// 与参考的已知差异：**count 的绝对值对不上**。参考统计的是它自己那套分配器
+/// 的总字节，本侧只统计走 Collector 的对象（VM 的 vector/deque 不在内）。
+/// 所以差分语料只断言它的"量级与单调性"（回收后变小、分配后变大），
+/// 不逐字节比。
+inline int c_collectgarbage(VM& vm, int base, int narg) {
+  // 顺序即 lua_gc 的选项码（参考用 opts[]/optsnum[] 两张表对出来）
+  static constexpr std::string_view opts[] = {
+      "stop", "restart", "collect", "count", "step",
+      "isrunning", "generational", "incremental"};
+  constexpr int kStop = 0, kRestart = 1, kCollect = 2, kCount = 3, kStep = 4,
+                kIsRunning = 5, kGen = 6, kInc = 7;
+  const Value o = vm.s(base);
+  // luaL_optstring：nil 或缺席都取默认值，只有"给了但不是串也不是数"才错
+  std::string name = "collect";
+  if (narg >= 1 && !is_nil(&o)) {
+    if (!is_string(&o) && !is_number(&o))
+      argerr(vm, "collectgarbage", 1, "string", o.tt);
+    name = option_name(vm, o);
+  }
+  int i = 0;
+  while (i < static_cast<int>(std::size(opts)) && opts[i] != name) i++;
+  if (i == static_cast<int>(std::size(opts)))
+    vm.error("bad argument #1 to 'collectgarbage' (invalid option '" + name +
+                 "')",
+             /*skip=*/1);
+  gc::Collector& g = vm.gc_;
+  switch (i) {
+    case kStop: g.stop(); break;
+    case kRestart: g.restart(); break;
+    case kCollect: g.full_gc(); break;
+    case kCount: {
+      // lua_gc 分两次给 KB 与余下的字节，luaB 再合成一个浮点。除数是 2^10，
+      // 所以 (tb>>10) + (tb&0x3ff)/1024 与 tb/1024.0 逐位相同。
+      set_flt(&vm.s(base), static_cast<double>(g.total_bytes()) / 1024.0);
+      return 1;
+    }
+    case kStep: {
+      std::int64_t n = 0;
+      if (narg >= 2) {
+        const Value& a = vm.s(base + 1);
+        if (is_integer(&a))
+          n = a.payload.i;
+        else if (is_float(&a))
+          n = static_cast<std::int64_t>(a.payload.n);
+      }
+      set_bool(&vm.s(base), g.step_bytes(n));
+      return 1;
+    }
+    case kIsRunning:
+      set_bool(&vm.s(base), g.running());
+      return 1;
+    case kGen:
+    case kInc: {
+      // 返回的是**切换前**的模式（pushmode 用 lua_gc 的返回值）
+      const bool was_gen = g.kind() != gc::Kind::Inc;
+      g.set_generational(i == kGen);
+      vm.set_str(&vm.s(base), was_gen ? "generational" : "incremental");
+      return 1;
+    }
+  }
+  set_int(&vm.s(base), 0);  // stop/restart/collect：lua_pushinteger(res=0)
+  return 1;
+}
+
 }  // namespace base
 
 // ---------- 协程（M5c-1：swap-free，切 cur 指针；yield 不跨 C 边界） ----------
 namespace co {
 
-/// 参数类型错误（参考 luaL_typeerror："<want> expected, got <type>"）
-[[noreturn]] inline void argerr(VM& vm, std::string_view fname, int arg,
-                                std::string_view want, std::uint8_t got) {
-  vm.error("bad argument #" + std::to_string(arg) + " to '" + std::string(fname) +
-               "' (" + std::string(want) + " expected, got " +
-               std::string(vm.typename_of(got)) + ")",
-           /*skip=*/1);
-}
-
 /// coroutine.create(f) → thread
 inline int c_create(VM& vm, int base, int narg) {
   if (narg < 1 || !state::is_function(&vm.s(base)))
     argerr(vm, "create", 1, "function", vm.s(base).tt);
-  vm.coroutine_store.emplace_back();
-  Coroutine* c = &vm.coroutine_store.back();
+  Coroutine* c = vm.new_coroutine();
   c->body = vm.s(base);
   c->status = state::CoStatus::Suspend;
   state::set_thread(&vm.s(base), c);
@@ -1486,7 +1603,7 @@ inline int c_wrap(VM& vm, int base, int narg);
 /// resume 收尾；**尾调用形态（return yield(x)）不推 CI**，故实参基址记在
 /// 协程里（参考用 ci->u2.nyield + 续延，等价）。
 inline int c_yield(VM& vm, int base, int) {
-  if (vm.cur == &vm.main_co)
+  if (vm.cur == vm.main_co)
     vm.error("attempt to yield from outside a coroutine", /*skip=*/1);
   vm.cur->yield_base = base;
   throw Raise{SlotIndex{base}, DeoptReason::Yield};
@@ -1621,7 +1738,7 @@ inline int c_close(VM& vm, int base, int narg) {
   }
   const bool self = (c == vm.cur);
   if (self) {
-    if (c == &vm.main_co) vm.error("cannot close main thread", 1);
+    if (c == vm.main_co) vm.error("cannot close main thread", 1);
   } else if (c->status == state::CoStatus::Running) {
     vm.error("cannot close a normal coroutine", 1);
   }
@@ -1676,7 +1793,7 @@ inline int c_close(VM& vm, int base, int narg) {
 inline int c_running(VM& vm, int base, int) {
   vm.ensure(base + 2);
   state::set_thread(&vm.s(base), vm.cur);
-  set_bool(&vm.s(base + 1), vm.cur == &vm.main_co);
+  set_bool(&vm.s(base + 1), vm.cur == vm.main_co);
   return 2;
 }
 
@@ -1699,19 +1816,18 @@ inline int c_status(VM& vm, int base, int) {
 inline int c_isyieldable(VM& vm, int base, int) {
   // M5c-1：只要当前在协程里（cur 非 main）即可 yield。精确判定（是否在 C
   // 函数下）依赖 resume 只在纯 Lua 链被命中，成立。
-  set_bool(&vm.s(base), vm.cur != &vm.main_co);
+  set_bool(&vm.s(base), vm.cur != vm.main_co);
   return 1;
 }
 
 inline int c_wrap(VM& vm, int base, int narg) {
   if (narg < 1 || !state::is_function(&vm.s(base)))
     argerr(vm, "wrap", 1, "function", vm.s(base).tt);
-  vm.coroutine_store.emplace_back();
-  Coroutine* c = &vm.coroutine_store.back();
+  Coroutine* c = vm.new_coroutine();
   c->body = vm.s(base);
   c->status = state::CoStatus::Suspend;
-  vm.closure_store.emplace_back(CFn{&c_wrap_call}, std::size_t{1});
-  Closure* cl = &vm.closure_store.back();
+  Value nil{};  // 先占一个上值槽，下面填协程（C 闭包按值持上值）
+  Closure* cl = vm.new_c_closure(&c_wrap_call, std::span<const Value>(&nil, 1));
   state::set_thread(&cl->upvalues[0], c);
   state::set_closure(&vm.s(base), cl);
   return 1;
@@ -1729,6 +1845,7 @@ inline void register_base_stub(VM& vm) {
   };
   reg("pcall", base::c_pcall);
   reg("error", base::c_error);
+  reg("collectgarbage", base::c_collectgarbage);  // M5b-2a：GC 的差分入口
 }
 
 /// 注册协程库到 globals（M6 正式 base 库落地后迁移）
@@ -1754,6 +1871,10 @@ inline void setup(VM& vm) {
   vm.call_fn = &vmcall;
   vm.tryfunc_fn = [](VM& v, int f) { M::tryfunc_tm(v, f); };
   vm.closeprotected_fn = [](VM& v, int b, int e) { return M::closeprotected(v, b, e); };
+  // GC 扩展点（M5b-2a）：闭包/上值/协程/proto 的字段访问器 + VM 侧根枚举。
+  // 必须在任何分配之前装好——没装钩子的对象进了 allgc，收集器既标不了也放不掉。
+  state::current_vm = &vm;  // 钩子回调要靠它找回 VM（见 error_fn 同款注释）
+  state::install_gc_hooks(vm.gc_);
   vm.gc_.set_error_fn([](gc::Collector&, const char* msg) {
     // error_fn 只从 VM 路径触发（Collector 由 VM 驱动）；找回 VM 靠
     // 线程局指针 state::current_vm（setup 置位；多 VM 并发随 M5e 改）
@@ -1770,9 +1891,8 @@ inline void setup(VM& vm) {
   register_coroutine_lib(vm);
   // main 也是协程对象：状态恒 Running（status(main) 非当前时 → "normal"，
   // 参考 auxstatus 里 lua_status(main)==LUA_OK 且有帧 → COS_NORM）
-  vm.main_co.status = state::CoStatus::Running;
-  vm.main_co.started = true;
-  state::current_vm = &vm;
+  vm.main_co->status = state::CoStatus::Running;
+  vm.main_co->started = true;
 }
 
 }  // namespace lua::vm

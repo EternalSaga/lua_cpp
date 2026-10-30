@@ -21,6 +21,10 @@ REFDIR = open(os.path.join(HERE, "..", ".refdir")).read().strip()
 REFLUA = os.path.join(REFDIR, "src", "lua")
 BUILD = os.environ.get("LUACPP_BUILD", os.path.join(ROOT, "build"))
 VMDRIVER = os.path.join(BUILD, "vmdriver")
+# VMFLAGS：附加给 vmdriver 的参数（空格分隔）。GC 压力对拍就靠它：
+#   VMFLAGS=--gc-stress python3 tools/reftable/vmdiff.py --seeds 1-20
+# 同一份语料、同一个预言机，只换本侧的 GC 节奏——语料本身就是 GC 的测试用例。
+VMFLAGS = os.environ.get("VMFLAGS", "").split()
 VMREF = os.path.join(HERE, "vmref.lua")
 VMGEN = os.path.join(HERE, "vmgen.py")
 
@@ -99,7 +103,7 @@ def main():
         for fn in files:
             path = os.path.join(cdir, fn)
             ref = norm(run([REFLUA, VMREF, path]), is_ref=True)
-            mine = norm(run([VMDRIVER, path]), is_ref=False)
+            mine = norm(run([VMDRIVER, *VMFLAGS, path]), is_ref=False)
             total += 1
             # 两侧都编译失败即算一致（编译消息文本归 parsediff/codediff 管，
             # 且消息里嵌入的 "at line N" 也差 1，不值得在此逐字比）

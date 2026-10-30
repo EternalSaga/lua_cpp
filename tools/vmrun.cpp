@@ -25,7 +25,8 @@ static int c_type(VM& vm, int base, int) {
   return 1;
 }
 static int c_setmt(VM& vm, int base, int) {
-  obj::gco2t(gc_value(&vm.s(base)))->metatable = obj::gco2t(gc_value(&vm.s(base + 1)));
+  vm.gc_.set_metatable(obj::gco2t(gc_value(&vm.s(base))),
+                       obj::gco2t(gc_value(&vm.s(base + 1))));
   return 0;
 }
 

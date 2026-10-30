@@ -103,7 +103,7 @@ lua.cli    解释器主程序
 | **M2** | **差分 fuzz harness 先行**（第一周，链接参考 liblua 对拍，双方固定 seed）+ TString（interning/短串/长串，**hash 逐位照抄**——pairs/#t 可观测，ADR-0009 判据修正）+ 浮点 I/O（**算法移植 ✅**，引擎暂 snprintf/strtod，dragon4+fast_float 延 M7 且须过同一 floatdiff）+ UTable（0-based 混合哈希，rehash 边界规则重推；lstrlib 位置站点按 ADR-0009 纪律改造） | 差分 fuzz：同语义 1-based 脚本 vs 0-based 脚本结果一致；浮点 I/O 位相同 fuzz 通过 ✅；**pairs 顺序对拍（固定 seed）+ string 位置专项 fuzz 绿**（均 ✅，匹配器站点随 M6 复用同一对换算器） | 2 周 ✅ |
 | **M3** | 词法 + 语法 → AST（RAII 展示区，`std::expected` 报错）——**M3a 词法 ✅ + M3b 解析器 ✅**（lexdiff 16024 例 + parsediff 16882 例零白名单；lex_tests 27/27、parse_tests 45/45；ADR-0010 定案） | 官方全部语法用例 parse 通过（`luac -p` 差分）✅ **达成**（34 官方文件 + 全部错误用例逐字节一致） | 2 周 ✅ |
 | **M4** | codegen + 字节码格式 + loader/dumper——**M4a 字节码格式层 ✅**（ADR-0007；dump_tests 31/31 + dumpdiff 36/36 互斥）+ **M4b codegen 织入解析器 ✅**（lua.code 移植 lcode.c + codediff 1174 例零差异 + luacpp CLI 默认严格） | `luacpp -l` 输出可读 ✅；自举编译 M6 所需脚本（M4c loader 端到端待做） | 2 周 |
-| **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike）——**M5a VM 底座 ✅**（lua.state/ltm/vm/load 四模块：execute 单循环 + Lua→Lua 压 CI 续循环 + C 函数 run_c 再入 + 可恢复展开状态机 + ltm 元方法/字符串元表 + varinfo 命名回溯 + 端到端 vm_tests 93/93）；**M5b-1 同步 `__close`/TBC ✅**（tbclist + 展开边界关变量，vm_tests 99/99）；**M5c-1 协程壳 ✅**（Thread/Coroutine，resume/yield 切 `cur` 指针；create/resume/yield/status/wrap/running/isyieldable，vm_tests 115/115）；**M5c-2 Stage 1-2 ✅**（yield 可穿 pcall：续延挂 CallInfo + 错误展开 findpcall；`coroutine.close` 全语义含"关自己不返回"/"关错死协程返原错误"，vm_tests 136/136）；**M5c-2 Stage 3 ✅**（可恢复 `__close`：关闭循环改为**数据驱动**——tbclist 本身即待关清单，`CallInfo` 记 `close_level` + 被推迟的 return，重入本帧续关后补做 poscall，等价参考的 CIST_CLSRET + u2.nres；vm_tests 145/145） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧 ✅（尾调用 O(1) 10 万层；协程嵌套/`<close>` 跨 yield/yield 穿 pcall/coroutine.close/`__close` 中 yield ✅）；**M5 只剩 GC 接线（M5b-2）+ `__gc`（M5b-3）** | 4 周 |
+| **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike）——**M5a VM 底座 ✅**（lua.state/ltm/vm/load 四模块：execute 单循环 + Lua→Lua 压 CI 续循环 + C 函数 run_c 再入 + 可恢复展开状态机 + ltm 元方法/字符串元表 + varinfo 命名回溯 + 端到端 vm_tests 93/93）；**M5b-1 同步 `__close`/TBC ✅**（tbclist + 展开边界关变量，vm_tests 99/99）；**M5c-1 协程壳 ✅**（Thread/Coroutine，resume/yield 切 `cur` 指针；create/resume/yield/status/wrap/running/isyieldable，vm_tests 115/115）；**M5c-2 Stage 1-2 ✅**（yield 可穿 pcall：续延挂 CallInfo + 错误展开 findpcall；`coroutine.close` 全语义含"关自己不返回"/"关错死协程返原错误"，vm_tests 136/136）；**M5c-2 Stage 3 ✅**（可恢复 `__close`：关闭循环改为**数据驱动**——tbclist 本身即待关清单，`CallInfo` 记 `close_level` + 被推迟的 return，重入本帧续关后补做 poscall，等价参考的 CIST_CLSRET + u2.nres；vm_tests 145/145）**M5b-2a GC 接线 ✅**（Closure/UpVal/Coroutine/RProto 纳入 allgc + 根钩子 + 遍历钩子 + `collectgarbage` + vmdriver `--gc-stress`；4000 例语料压力下零差异；vm_tests 162/162） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧 ✅（尾调用 O(1) 10 万层；协程嵌套/`<close>` 跨 yield/yield 穿 pcall/coroutine.close/`__close` 中 yield ✅）；**M5 只剩写屏障收口（M5b-2b）+ `__gc`（M5b-3）** | 4 周 |
 | **M6** | 标准库：base/string/utf8/table/math → io/os → debug/coroutine。**顺序由 triage.py 的缺口排名定**：print/assert/string/math → 加载与模块系统（load/require/package/loadfile/dofile，是一整块）→ table/pairs/next/coroutine → setmetatable/getmetatable/collectgarbage → io/os/debug | 各库单测 + triage 覆盖率上升 | 3 周 |
 | **M7** | 新 FFI + CLI（REPL、参数处理）+ **零拷贝验收基准进 CI**（ADR-0008：FFI 调用 ≤5ns+callee、Vec3 往返零分配、string_view 零拷贝）。**开工前先定 ADR-0008 的"开放提案"：可存储原生对象引用的三档生命周期（`borrowed`/`value`/`close`）**——含 `borrowed` 是否用世代句柄、`value` 门槛是否改 `trivially_copyable && trivially_destructible`、`close` 可否包引用计数（决定 `shared` 是否需第四档） | 嵌入示例：宿主注册 typed extern 并被脚本调用；microbench 达标 | 2 周 |
 | **M8** | 测试套件转换（`tools/dialect_trans.py`，用官方 lua 跑转换脚本）+ 全量绿。**风险已前置**：`triage.py` 实测参考侧 29/34 文件加 3 行前缀即可独立跑（可逐文件差分，不必先建 all.lua harness）；官方套件本身跑在 5.5 `global` 严格模式，与本方言 ADR-0011 同向 | 官方套件（转换后）100% 通过；`api/` 部分按新 FFI 重写 | 3 周 |
@@ -450,7 +450,67 @@ lua.cli    解释器主程序
 > `close_at_boundary` 末尾的 `cont_err = true`，我那行从未生效。已删。
 > 没有负对照，这段"看起来修了 bug"的代码会一直活在里面误导下一个人。
 
+> **M5b-2a：GC 接线（收集器终于看得见 VM）✅**（vm_tests 162/162，V84-V93；
+> **4000 例差分语料在 GC 压力模式下零差异**）。Closure/UpVal/Coroutine/RProto
+> 从"VM 的 deque、只泄漏不悬垂"改成 Collector 分配 + 挂 allgc；`collectgarbage`
+> 落地（stop/restart/collect/count/step/isrunning/generational/incremental）；
+> vmdriver 加 `--gc-stress`（`VMFLAGS=--gc-stress` 喂 vmdiff 就是全套件的 GC
+> 压力网）。
+>
+> 结构落点（依赖方向 core←obj←gc←state，gc 认得 tt 常量但认不得 state 的
+> struct）：**结构性决策全留在 gc**（谁该是灰的、线程要回 grayagain、开态上值
+> 不定黑——都只依赖 tt），只有"读我不认识的 struct 的字段"注入成 5 个裸函数
+> 指针（`Collector::Ext`）+ 一个根枚举钩子。参考的 `getgclist`（lgc.c:163）
+> 本来就是个按 tt 的 switch，所以这不是妥协，是同构。
+>
+> 照抄参考时挖出来的事实，每一条都是踩过的坑：
+> 1. **轻 C 函数值不带 collectable 位**（lobject.h:668 `setfvalue` 用裸
+>    `LUA_VLCF`，对比 `setthvalue` 的 `ctb(LUA_VTHREADED)`）。M5a 误加了 ctb，
+>    在"没人按位判断"的年代无害，接上标记路径立刻变成"拿宿主函数指针当
+>    GCObject 标"——直接段错误。**GC 接线上来的第一个真 bug。**
+> 2. **压力模式必须挂在安全点，不能挂在分配上。** 我第一版把 step 挂在
+>    `reallocate` 上"每次分配扫一步"，看着最激进，实际是**自己制造悬垂**：
+>    参考的不变式正是"新建对象在挂上根之前不会遇到 GC"（`luaC_newobj` 不触发
+>    GC，只有 `luaC_checkGC` 触发）。改挂 execute 循环头之后才有意义。
+> 3. **`checkGC(L, ra + 1)` 里那个 `ra + 1` 是承重的**：宏在推进 GC **之前**做
+>    `L->top = (c)`。OP_CLOSURE 建出来的闭包此刻只存在于 ra 槽、而 ra 可能在
+>    top 之上（活区外），不抬 top 就是"标一个还没人引用的对象"→ 当场扫掉
+>    （实测 V35 的 `__close` 闭包凭空消失）。
+> 4. **`traversethread` 清"top 以上死切片"的前提，是 top 覆盖全部活局部变量。**
+>    参考靠编译器把局部排在槽位低端、临时值排在高端而天然满足；压力模式在任意
+>    指令边界扫，前提就塌了（`local x = 0 for i=1,5 do x = x+1 end` 全程没有
+>    一次调用，x 被清成 nil）。参考遇到同样问题（hook 能在指令中间进来）的解法
+>    是 ldo.c:455 的 `L->top.p = ci->top.p; /* protect entire activation
+>    register */`——照抄，扫完还原。
+> 5. **`main_co` 不能是 VM 的值成员**：成员没有"被清扫翻白"那一步，
+>    `mark_object` 见它恒黑就直接跳过，整条主栈永远不会被标记。参考的
+>    mainthread 本来就在 allgc 里。
+> 6. **`remarkupvals` 在本侧没有对应物**（不是漏做）：开态上值的槽必在线程栈
+>    `[0,top)` 内，而线程每轮原子阶段都被重扫（VTHREAD 回 grayagain），值已经
+>    被标；参考补的那一格是"线程已死、上值还活着"，而线程一死栈就不再变。
+>    线程释放时先 `do_close_upvals`（= `luaE_freethread` 的 `luaF_closeupval`）
+>    才是那条路的正解，V87 钉住。
+> 7. `luaC_newobj` 在 C++ 必须拆成 `alloc_object` + `link_object`：placement new
+>    会覆盖刚写好的 tt/marked，而基类的 `next` 是无初值成员。
+>
+> 参考行为实测钉住（写下来免得以后靠猜）：**`lua.c:753-754` 独立解释器启动即
+> `lua_gc(LUA_GCRESTART)` + `lua_gc(LUA_GCGEN)`**——库默认增量、CLI 默认分代。
+> M8 的 `luacpp` 要对齐 CLI（现在没切，所以 `collectgarbage("generational")`
+> 的首次返回值两侧不同，已记为待办）。另外 `collectgarbage(nil)` 走默认值
+> "collect"（`luaL_optstring` 把 nil 当缺席），而 `collectgarbage(1)` 是
+> `invalid option '1'` 而不是类型错误（`luaL_checkstring` 会转数字）。
+> **`count` 的绝对值不可对拍**：参考统计它自己那套分配器的总字节，本侧只统计
+> 走 Collector 的对象，所以只断言类型与正负，不逐字节比。
+>
+> 已知缺口（M5b-2b 的正题，不是遗漏）：① 写屏障只覆盖 `t_set`/`set_array`/
+> `set_metatable`，VM 里其他"往黑对象里写白指针"的点还没系统扫；② 加载期没有
+> GC 安全点（参考在 llex.c:146 / lparser.c:850），所以加载期"对象已分配但还没
+> 挂上根"的窗口目前靠"那里不会触发 GC"保命，接线时要一起补 `luaD_anchorobj`
+> 的等价锚点；③ `collectgarbage("param")` 未做；④ 分配失败→紧急 fullgc 的
+> 重试路径有实现但未在 VM 层压过。
+
 ## 5. 测试策略
+
 
 - **差分测试**：同一逻辑脚本，1-based 原版（官方 lua 跑）与 0-based 转换版
   （lua_cpp 跑）输出必须逐字节一致。这是对抗 0-based off-by-one 的唯一可靠武器，
@@ -465,7 +525,10 @@ lua.cli    解释器主程序
 - **套件转换**：`tools/dialect_trans.py` 基于 AST 的源到源转换（`for i=1,n` →
   `for i=0,n-1`、`t[1]` → `t[0]`、string 库位置参数等），用官方 lua 5.5 解释器
   执行转换脚本本身。机械转换覆盖不了的白名单进 `tests/manual-review/` 人工改。
-- **GC 压力**：移植 `ltests.c`（内存分配失败注入、`gcpause`、`gc1st`），
+- **GC 压力**：`vmdriver --gc-stress`（execute 循环头每步一逼，等价官方 ltests 的
+  `luai_tracegc`）——`VMFLAGS=--gc-stress python3 tools/reftable/vmdiff.py`
+  就把整套差分语料变成 GC 压力网，**不必等 ltests.c 移植**（M5b-2a 已这么验收：
+  4000 例零差异）。仍待移植 `ltests.c`（内存分配失败注入、`gcpause`、`gc1st`），
   测试套件的 `gc/` 目录原样转换后必须全绿（这验证宪法 6：GC 行为与官方一致）。
 - **单测 harness**：自研最小宏（`CHECK`/`REQUIRE`），不引外部依赖。
 

@@ -52,8 +52,10 @@ struct Fixture {
     return 1;
   }
   static int c_setmt(VM& vm, int base, int) {
-    auto* t = obj::gco2t(gc_value(&vm.s(base)));
-    t->metatable = obj::gco2t(gc_value(&vm.s(base + 1)));
+    // 走 Collector::set_metatable：裸写 metatable 会漏前向屏障，压力模式下
+    // 元表当场被回收（实测 V35 就是这么挂的）
+    vm.gc_.set_metatable(obj::gco2t(gc_value(&vm.s(base))),
+                         obj::gco2t(gc_value(&vm.s(base + 1))));
     return 1;  // 不压返回值（测试不用返回值）
   }
 };
@@ -1412,6 +1414,184 @@ int main() {
               is_s(r83, 6, "cannot resume dead coroutine") &&
               is_s(r83, 7, "T") && is_s(r83, 8, "dead") &&
               is_s(r83, 9, "dead"));
+  }
+
+  // V84-V93: GC 接线（M5b-2a）——收集器终于看得见 VM
+  // 负对照（逐条手工验过"机制缺席必挂"）：摘掉 roots_fn 的 globals → V84 挂；
+  // 摘掉 VPROTO 遍历 → V88 挂；摘掉 Coroutine 释放时闭合上值 → V87 挂；
+  // set_metatable 退回裸赋值 → V90 挂；压力模式不抬 top → V92 挂。
+  {
+    auto& c = f.collector;
+
+    // V84: 闭包 + 上值 + 串在两次 full collect 后仍然可用（根集完整）
+    auto r84 = run(f, R"(
+      local function mk(n) local v = "v" .. n return function() return v end end
+      local a, b = mk(1), mk(2)
+      collectgarbage("collect")
+      collectgarbage("collect")
+      return a(), b()
+    )");
+    CHECK("V84 闭包/上值活过 collect",
+          r84 && is_s(r84, 0, "v1") && is_s(r84, 1, "v2"));
+
+    // V85: 死闭包真的被**回收**，不是"只泄漏不悬垂"
+    c.full_gc();
+    const auto cl0 = c.count_of(tt::VLCL);
+    run(f, "local function g() return 1 end return g()");
+    const auto cl1 = c.count_of(tt::VLCL);
+    c.full_gc();
+    const auto cl2 = c.count_of(tt::VLCL);
+    CHECK("V85 死闭包被回收", cl1 > cl0 && cl2 == cl0);
+
+    // V86: 协程对象纳入 GC——没人引用的协程被回收（M5c 之前它活在 VM deque 里，
+    // 永远回收不了；现在它只被"引用它的地方"保命，和参考一致）
+    c.full_gc();
+    const auto th0 = c.count_of(tt::VTHREAD);
+    run(f, "local co = create(function() yield(1) end) resume(co) return 1");
+    const auto thm = c.count_of(tt::VTHREAD);
+    c.full_gc();
+    const auto th1 = c.count_of(tt::VTHREAD);
+    CHECK("V86 丢弃的协程被回收", thm > th0 && th1 == th0);
+
+    // V87: 线程被回收时先闭合它的开态上值（luaE_freethread 的 luaF_closeupval）。
+    // holder 闭包引用的 i 是**已死协程栈上的开态上值**：不先把值抄进上值，
+    // 这里就是读已释放的栈。预期值按参考实测钉（1, 2, "function"）。
+    auto r87 = run(f, R"(
+      local holder
+      local function outer()
+        local i = 0
+        local co = create(function()
+          holder = function() i = i + 1 return i end
+          yield()
+          i = 99
+        end)
+        resume(co)
+        return co
+      end
+      outer()
+      collectgarbage("collect")
+      collectgarbage("collect")
+      return holder(), holder(), type(holder)
+    )");
+    CHECK("V87 线程回收后开态上值已闭合",
+          r87 && is_i(r87, 0, 1) && is_i(r87, 1, 2) && is_s(r87, 2, "function"));
+
+    // V88: proto 常量表里的长串——只有把 proto 自己也纳入 GC 才有人标它。
+    // （短串有 strt_ 索引兜着，长串不 intern，漏标就是直接悬垂。）
+    auto r88 = run(f, R"(
+      local function mk()
+        return "a long string constant that is definitely not interned 0123456789"
+      end
+      local g = mk
+      mk = nil
+      collectgarbage("collect")
+      collectgarbage("collect")
+      return #g(), g()
+    )");
+    CHECK("V88 proto 常量活过 collect",
+          r88 && is_i(r88, 0, 65) &&
+          is_s(r88, 1, "a long string constant that is definitely not interned 0123456789"));
+
+    // V89: collectgarbage 各选项（形状按参考实测钉）
+    auto r89a = run(f, R"(
+      local a = collectgarbage("isrunning")
+      local b = collectgarbage("stop")
+      local q = collectgarbage("isrunning")
+      local d = collectgarbage("restart")
+      local e = collectgarbage("isrunning")
+      return a, b, q, d, e
+    )");
+    CHECK("V89a stop/restart/isrunning",
+          r89a && truthy(r89a, 0, true) && is_i(r89a, 1, 0) &&
+          truthy(r89a, 2, false) && is_i(r89a, 3, 0) && truthy(r89a, 4, true));
+    auto r89b = run(f, "return collectgarbage(), collectgarbage(nil), collectgarbage('collect')");
+    CHECK("V89b collect 与默认值（nil 也算缺席）",
+          r89b && is_i(r89b, 0, 0) && is_i(r89b, 1, 0) && is_i(r89b, 2, 0));
+    auto r89c = run(f, "local a = collectgarbage('count') return type(a), a > 0");
+    CHECK("V89c count 是正数（KB 浮点）", r89c && is_s(r89c, 0, "number") && truthy(r89c, 1, true));
+    auto r89d = run(f, "local a, b = collectgarbage('step', 1024), collectgarbage('step') return type(a), type(b)");
+    CHECK("V89d step 返回布尔", r89d && is_s(r89d, 0, "boolean") && is_s(r89d, 1, "boolean"));
+    // 返回的是**切换前**的模式；库默认增量（lua.c:753 才替 CLI 切分代）
+    auto r89e = run(f, "local a = collectgarbage('generational') local b = collectgarbage('incremental') return a, b");
+    CHECK("V89e generational/incremental 返回旧模式",
+          r89e && is_s(r89e, 0, "incremental") && is_s(r89e, 1, "generational"));
+    auto e89f = run(f, "collectgarbage('bogus')");
+    CHECK("V89f 非法选项", !e89f && has_err(e89f, "bad argument #1 to 'collectgarbage' (invalid option 'bogus')"));
+    auto e89g = run(f, "collectgarbage(1)");
+    CHECK("V89g 数字选项先转串（不是类型错误）",
+          !e89g && has_err(e89g, "(invalid option '1')"));
+    auto e89h = run(f, "collectgarbage({})");
+    CHECK("V89h 表选项才是类型错误",
+          !e89h && has_err(e89h, "(string expected, got table)"));
+
+    // V90: 元表活过 collect（Collector::set_metatable 的前向屏障）。必须在
+    // 压力模式下测：非压力模式里 t 还是白的，屏障本来就不触发，测不出东西。
+    // 裸写 t->metatable 在压力模式下实测直接段错误——黑表指着新建的白元表，
+    // 元表当场被回收，随后 register_tbc 拿到野指针。
+    c.set_stress(true);
+    auto r90 = run(f, R"(
+      local t = setmt({}, {__index = function() return 77 end})
+      return t.anything
+    )");
+    c.set_stress(false);
+    CHECK("V90 元表活过压力扫描（前向屏障）", r90 && is_i(r90, 0, 77));
+
+    // V91: stop 只停"自动推进"，手动 collect 照做（参考 lua_gc 只对
+    // GCSTPGC/GCSTPCLS 整体拒绝，GCSTPUSR 不拦 LUA_GCCOLLECT）
+    auto r91 = run(f, R"(
+      collectgarbage("stop")
+      local q = collectgarbage("isrunning")
+      local n = collectgarbage("count")
+      collectgarbage("collect")
+      collectgarbage("restart")
+      return q, n > 0, collectgarbage("isrunning")
+    )");
+    CHECK("V91 stop 不影响手动 collect",
+          r91 && truthy(r91, 0, false) && truthy(r91, 1, true) && truthy(r91, 2, true));
+
+    // V92: 压力模式下的老对手——循环里的高槽局部变量不能被清成 nil。
+    // traversethread 清"top 以上的死切片"的前提是 top 覆盖全部活局部；
+    // 参考靠 checkGC 落点天然满足，压力模式靠把 top 抬到本帧顶满足。
+    c.set_stress(true);
+    auto r92 = run(f, R"(
+      local x = 0
+      for i = 1, 50 do x = x + i end
+      local t = {}
+      for i = 1, 20 do t[i] = "s" .. i end
+      return x, t[13], #t
+    )");
+    c.set_stress(false);
+    CHECK("V92 压力模式：高槽局部不被清栈",
+          r92 && is_i(r92, 0, 1275) && is_s(r92, 1, "s13") && is_i(r92, 2, 21));
+
+    // V93: 压力模式跑协程全家（挂起中的协程栈上也有"top 之上"的数据）
+    c.set_stress(true);
+    auto r93 = run(f, R"(
+      local log = ""
+      local function gen(n)
+        for i = 1, n do
+          log = log .. i
+          yield(i * 10)
+          log = log .. "-"
+        end
+        return "done"
+      end
+      local co = create(gen)
+      local got = {}
+      local n = 0
+      while true do
+        local ok, v = resume(co, 3)
+        if not ok then break end
+        if v == nil then break end
+        got[n] = v
+        n = n + 1
+      end
+      return got[0], got[1], n, log
+    )");
+    c.set_stress(false);
+    CHECK("V93 压力模式：挂起的协程栈不被清坏",
+          r93 && is_i(r93, 0, 10) && is_i(r93, 1, 20) && is_i(r93, 2, 4) &&
+          is_s(r93, 3, "1-2-3-"));
   }
 
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);
