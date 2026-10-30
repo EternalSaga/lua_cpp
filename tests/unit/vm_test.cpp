@@ -102,6 +102,10 @@ bool is_s(const Run_result& r, std::size_t idx, std::string_view v) {
   const Value* x = res(r, idx);
   return x != nullptr && is_string(x) && VM::string_view_of(*x) == v;
 }
+bool is_n(const Run_result& r, std::size_t idx) {
+  const Value* v = res(r, idx);
+  return v != nullptr && is_nil(v);
+}
 bool is_t(const Run_result& r, std::size_t idx) {
   const Value* x = res(r, idx);
   return x != nullptr && is_table(x);
@@ -1649,6 +1653,140 @@ int main() {
     c.set_stress(false);
     CHECK("V96 线程回收闭合上值 + GC 压力",
           r96 && is_i(r96, 0, 1) && is_i(r96, 1, 2) && is_i(r96, 2, 3));
+  }
+
+  // ---- V97-V104: `__gc` 终结器（M5b-3）+ 分代模式的根集 ----
+  {
+    // V97: 最基础的一条——不可达对象死亡时 `__gc` 跑，计数可见。
+    // 参考实测同值（10 个对象 → 10 次终结）。
+    auto r97 = run(f, R"(
+      n = 0
+      local function mk() return setmetatable({}, {__gc = function() n = n + 1 end}) end
+      for i = 0, 9 do mk() end
+      collectgarbage()
+      return n
+    )");
+    CHECK("V97 __gc 在 collect 时跑", r97 && is_i(r97, 0, 10));
+
+    // V98: 复活。参考实测：gc1 之后 res.v == 7 且 n == 1；再 collect 一次
+    // 不会又终结一遍（FINALIZED 位已经清掉，但对象被 res 钉着所以没进
+    // tobefnz；第三次 collect 时 res=nil 才真的死）。
+    auto r98 = run(f, R"(
+      res = nil
+      n = 0
+      local function mk() return setmetatable({v = 7}, {__gc = function(t) n = n + 1; res = t end}) end
+      do mk() end
+      collectgarbage()
+      local a = n
+      local b = res and res.v
+      res = nil
+      collectgarbage()
+      return a, b, n, res
+    )");
+    CHECK("V98 __gc 里存回全局 = 复活，且不重复终结",
+          r98 && is_i(r98, 0, 1) && is_i(r98, 1, 7) && is_i(r98, 2, 1) &&
+              is_n(r98, 3));
+
+    // V99: `__gc` 里报错**不许掀掉回收**。参考只发一条警告（默认 warnf==NULL
+    // → 静默丢弃），回收继续跑完。这条是"错误双通道"的反面教材：终结器跑在
+    // GC 中间，错误没有可去的调用方。
+    auto r99 = run(f, R"(
+      n = 0
+      local function mk(i) return setmetatable({}, {__gc = function(t) n = n + 1; error("boom " .. i) end}) end
+      for i = 0, 3 do mk() end
+      collectgarbage()
+      return n
+    )");
+    CHECK("V99 __gc 报错只警告，回收继续", r99 && is_i(r99, 0, 4));
+
+    // V100: 终结器**跟着对象走，不跟着元表走**。参考实测 n == 1：
+    // a 挂了 __gc 元表后摘掉元表 → 仍然进 finobj（FINALIZED 位已置），但
+    // GCTM 当场查不到 __gc → 跳过调用；b 设两次 → 只终结一次。
+    auto r100 = run(f, R"(
+      n = 0
+      local mt = {__gc = function() n = n + 1 end}
+      local a = setmetatable({}, mt)
+      setmetatable(a, nil)
+      local b = setmetatable({}, mt)
+      setmetatable(b, mt)
+      a, b = nil, nil
+      collectgarbage()
+      return n
+    )");
+    CHECK("V100 摘掉元表仍算已注册终结器；重复设不重复终结", r100 && is_i(r100, 0, 1));
+
+    // V101/V102: `__gc` 里不许 yield（参考走 luaD_callnoyield）。
+    // 两条消息**不一样**，别合：main 里 yield 报 "outside a coroutine"，
+    // 协程里的 __gc 里 yield 报 "across a C-call boundary"（参考实测）。
+    auto r101 = run(f, R"(
+      msg = "?"
+      local co = create(function()
+        do local t = setmetatable({}, {__gc = function()
+          local ok, e = pcall(yield, 1)
+          msg = tostring(ok) .. " " .. tostring(e)
+        end}) end
+        collectgarbage()
+        return "done"
+      end)
+      resume(co)
+      return msg
+    )");
+    CHECK("V101 __gc 里 yield 报 C-call boundary（不是 outside a coroutine）",
+          r101 && is_s(r101, 0, "false attempt to yield across a C-call boundary"));
+
+    // V102: isyieldable 在协程的 __gc 内是 **false**（参考实测）。
+    // 这条把"isyieldable = 我在不在协程里"那个误读彻底钉死：判据是
+    // yieldable(co) = 没有不可 yield 帧，M5c-1 记的"换宿主形态结论会变"
+    // 在这里就是活的。
+    auto r102 = run(f, R"(
+      y = true
+      local co = create(function()
+        do local t = setmetatable({}, {__gc = function() y = isyieldable() end}) end
+        collectgarbage()
+        return 1
+      end)
+      resume(co)
+      return y
+    )");
+    CHECK("V102 __gc 内 isyieldable() == false", r102 && truthy(r102, 0, false));
+  }
+  {
+    // V103: **分代模式的根集**（M5b-3 顺手挖出来的真 bug）。
+    // sweep2old 与 correct_graylist 各漏一条"线程不能涂黑"的分支：线程一黑，
+    // traversethread 从此不再跑，**主栈就不是根了**——循环里 `local keep`
+    // 指着的东西下一次 minor 直接消失。八张网一张都没响（vmdiff 从不切模式）。
+    auto r103 = run(f, R"(
+      collectgarbage("generational")
+      local keep = {}
+      for i = 0, 199 do
+        local t = {}
+        t["k" .. i] = {}
+        t[1] = {}
+        if i % 7 == 0 then keep[i] = t end
+        t["k" .. i] = nil
+      end
+      collectgarbage()
+      collectgarbage()
+      local n = 0
+      for k, v in pairs(keep) do n = n + 1 end
+      collectgarbage("incremental")
+      return n
+    )");
+    CHECK("V103 分代模式：局部变量仍是根（sweep2old/correct_graylist 不许涂黑线程）",
+          r103 && is_i(r103, 0, 29));
+
+    // V104: 分代模式下 `__gc` 也要跑（minor 的终结器路径与增量不同：
+    // finishgencycle 里一次跑完，而不是 CallFin 态每步一个）。
+    auto r104 = run(f, R"(
+      n = 0
+      collectgarbage("generational")
+      local function mk() return setmetatable({}, {__gc = function() n = n + 1 end}) end
+      for i = 0, 5 do mk() end
+      collectgarbage()
+      collectgarbage("incremental")
+      return n
+    )");
+    CHECK("V104 分代模式下 __gc 照跑", r104 && is_i(r104, 0, 6));
   }
 
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);

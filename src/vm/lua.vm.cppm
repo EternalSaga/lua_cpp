@@ -1651,6 +1651,12 @@ inline int c_wrap(VM& vm, int base, int narg);
 inline int c_yield(VM& vm, int base, int) {
   if (vm.cur == vm.main_co)
     vm.error("attempt to yield from outside a coroutine", /*skip=*/1);
+  // 参考的判据是 yieldable(co) = nCcalls 高 16 位为 0；`__gc` 走
+  // luaD_callnoyield，所以协程里的 `__gc` 内 yield 报的是这条
+  // （实测："attempt to yield across a C-call boundary"），
+  // 而 main 里 yield 报的是上面那条。两条消息不同，别合。
+  if (vm.cur->thread.n_noyield > 0)
+    vm.error("attempt to yield across a C-call boundary", /*skip=*/1);
   vm.cur->yield_base = base;
   throw Raise{SlotIndex{base}, DeoptReason::Yield};
 }
@@ -1878,7 +1884,12 @@ inline int c_isyieldable(VM& vm, int base, int narg) {
     co = state::co_value(&vm.s(base));
   }
   // M5c-1 的精确性论证仍成立：resume 只在纯 Lua 链上被命中。
-  set_bool(&vm.s(base), co != vm.main_co);
+  // M5b-3 补上另一半：`__gc` 走 callnoyield，所以**协程里的 `__gc` 内**
+  // isyieldable 也是 false（参考实测）。判据同 yieldable(co)：
+  // "不是 main" 且 "当前没有不可 yield 帧"。
+  bool y = co != vm.main_co;
+  if (y && co == vm.cur) y = co->thread.n_noyield == 0;
+  set_bool(&vm.s(base), y);
   return 1;
 }
 
@@ -1902,6 +1913,76 @@ inline int c_wrap(VM& vm, int base, int narg) {
 }
 
 }  // namespace co
+
+// ---------- 终结器：__gc（M5b-3，参考 GCTM，lgc.c:968） ----------
+namespace fin {
+
+/// **luaC_checkfinalizer** 里"判新元表带不带 `__gc`"的那一半。gc 认不得元方法
+/// 名表（依赖方向），所以整条判据做成钩子；命中才把对象迁进 finobj。
+/// 参考用 `gfasttm(g, mt, TM_GC)`——那是个带失效协议的缓存，语义上等价于
+/// 直接查字段，本侧没有缓存（少一处"改了元表忘了失效"的可观测偏差）。
+inline void check_finalizer(gc::Collector& c, GCObject* o, obj::Table* mt) {
+  VM* vm = state::current_vm;
+  if (vm == nullptr || vm->tmname[ltm::TmGc] == nullptr) return;
+  Value k;
+  set_gc(&k, reinterpret_cast<GCObject*>(vm->tmname[ltm::TmGc]));
+  if (c.t_get(mt, k) == nullptr) return;  // notm
+  c.check_finalizer(o);
+}
+
+/// GCTM 的对应物。四条规格全部来自参考，且每条都有实测依据：
+///   * **0 结果**：`dothecall` 是 `luaD_callnoyield(L, L->top.p - 2, 0)`，
+///     `__gc` 的返回值一律丢弃；
+///   * **不许 yield**：走的是 callnoyield（见 `Thread::n_noyield`）；
+///   * **报错只发警告**然后继续回收（luaE_warnerror："error in __gc (<msg>)"），
+///     **绝不**把错误抛回收流程——那会让一次 `collectgarbage()` 因为某个对象的
+///     终结器写错而整个失败；
+///   * **期间不推 GC 步**（参考 `gcstp |= GCSTPGC`）：否则 `__gc` 里一次分配
+///     就能在回收中途再插一轮回收。
+inline void call_gc(gc::Collector& c, GCObject* o) {
+  VM* vm = state::current_vm;
+  if (vm == nullptr) return;  // VM 已销毁（关闭期不跑 __gc，见 PLAN 的已知偏差）
+  Value v;
+  set_gc(&v, o);
+  const Value* tm = ltm::gettmbyobj(*vm, &v, ltm::TmGc);
+  if (tm == nullptr) return;  // 元表可能被换掉了，参考同判（notm 就跳过）
+  const Value f = *tm;  // 先拷：下面 push 可能搬栈
+  const int func = vm->top();
+  vm->ensure(func + 2);
+  vm->s(func) = f;
+  vm->s(func + 1) = v;
+  vm->top() = func + 2;
+  // 停步 + 不许 yield，两个都必须在展开里还原
+  const bool was_stopped = c.stopped();
+  c.stop(true);
+  struct Step_guard {
+    gc::Collector& c;
+    bool old;
+    ~Step_guard() { c.stop(old); }
+  } step_guard{c, was_stopped};
+  state::VM::NoYieldGuard no_yield{*vm};
+  std::string err;
+  bool failed = false;
+  try {
+    auto r = vm->try_call(func, 1, 0);
+    if (!r) {
+      failed = true;
+      const Value e = vm->s(static_cast<int>(r.error().value.raw()));
+      err = is_string(&e) ? std::string(vm->string_view_of(e))
+                          : std::string("error object is not a string");
+    }
+  } catch (const Raise& e) {  // 连 Yield 都不该漏出来（n_noyield 已挡住）
+    failed = true;
+    const Value ev = vm->s(static_cast<int>(e.err_value.raw()));
+    err = is_string(&ev) ? std::string(vm->string_view_of(ev))
+                         : std::string("error object is not a string");
+  }
+  vm->top() = func;
+  if (failed && vm->warn_fn != nullptr)
+    vm->warn_fn(*vm, "error in __gc (" + err + ")");
+}
+
+}  // namespace fin
 
 /// 注册 base 桩（pcall/error）到 globals（M6 迁入正式 base 库）
 inline void register_base_stub(VM& vm) {
@@ -1952,6 +2033,10 @@ inline void setup(VM& vm) {
   vm.call_fn = &vmcall;
   vm.tryfunc_fn = [](VM& v, int f) { M::tryfunc_tm(v, f); };
   vm.closeprotected_fn = [](VM& v, int b, int e) { return M::closeprotected(v, b, e); };
+  // 终结器（M5b-3）：`__gc` 的调用与"新元表带不带 __gc"的判据都注入给收集器。
+  // 无捕获 lambda → 函数指针，与 Ext 同一套办法（gc 认不得 VM）。
+  vm.gc_.set_callgc_fn(&fin::call_gc);
+  vm.gc_.set_checkfinalizer_fn(&fin::check_finalizer);
   // GC 扩展点（M5b-2a）：闭包/上值/协程/proto 的字段访问器 + VM 侧根枚举。
   // 必须在任何分配之前装好——没装钩子的对象进了 allgc，收集器既标不了也放不掉。
   state::current_vm = &vm;  // 钩子回调要靠它找回 VM（见 error_fn 同款注释）

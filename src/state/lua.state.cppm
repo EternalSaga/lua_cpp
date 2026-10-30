@@ -222,6 +222,13 @@ struct Thread {
   /// 据此决定要不要扫 CI 链找收口点：为 0 直接跳过，否则深递归的逐帧弹栈
   /// 会退化成 O(n²)（V15 实测 208 秒）。
   int n_cont = 0;
+  /// **不可 yield 帧**的层数（参考 nCcalls 高 16 位那套，lstate.h:104 的
+  /// `yieldable(co)`）。只有 `luaD_callnoyield` 会加它，而目前本侧唯一的
+  /// 使用者是 `__gc`（GCTM 走的就是 callnoyield）。
+  /// 实测的两条可观测后果：`__gc` 里 yield 报 **"attempt to yield across a
+  /// C-call boundary"**（不是"outside a coroutine"——那条是 main 专属），
+  /// 且 `coroutine.isyieldable()` 在协程里的 `__gc` 内返回 **false**。
+  int n_noyield = 0;
 };
 
 /// 开态上值的值引用：**始终按所属线程的栈**解析（vm.s() 走 cur，协程里
@@ -298,6 +305,15 @@ struct VM {
     main_co = new_coroutine();
     cur = main_co;
   }
+  /// 析构必须把线程局的 `current_vm` 摘掉：`~Collector` 会跑 `free_all`，
+  /// 而 free_all 跑全部待终结器 → 回调 `call_gc` → 它靠 current_vm 找回 VM。
+  /// 宿主侧的声明顺序是 Collector 在前、VM 在后（VM 持 Collector 引用），
+  /// 所以 VM 先死——不摘就是拿已析构对象当活 VM 用。
+  /// **代价（记进 PLAN 的已知偏差）**：关闭期的 `__gc` 因此不跑。参考在
+  /// `lua_close` 里是跑的；宿主想对齐，要在销毁 VM 之前自己 `collectgarbage()`。
+  ~VM() {
+    if (current_vm == this) current_vm = nullptr;
+  }
 
   gc::Collector& gc_;
   // ---- 执行上下文（当前活跃协程 + main；main 也是协程对象，
@@ -320,6 +336,10 @@ struct VM {
   void (*tryfunc_fn)(VM& vm, int func) = nullptr;                      // lua.ltm
   int (*closeprotected_fn)(VM& vm, int boundary,
                            int err_slot) = nullptr;  // lua.ltm：pcall 边界关 tbc
+  /// lua_warning 的对应物（参考：`G(L)->warnf`，**默认 NULL 就是静默丢弃**）。
+  /// 库本身不打印，打印是 CLI 的事（lua.c 的 warnfon 加 "WARNING: " 前缀）。
+  /// 所以差分两侧默认都不出声——`__gc` 报错在参考里也是静默的，别自己加戏。
+  void (*warn_fn)(VM& vm, const std::string& msg) = nullptr;
 
   // ---------- 当前线程访问器（per-协程状态经 cur） ----------
   std::vector<Value>& stack() { return cur->thread.stack; }
@@ -510,6 +530,16 @@ struct VM {
     CCallGuard guard{*this};
     return call_fn(*this, func, narg, nresults);
   }
+  /// **不可 yield 区**（参考 luaD_callnoyield 给 nCcalls 高 16 位置位）。
+  /// 目前只有 `__gc` 用。RAII：`__gc` 里报错展开也必须把计数还原，
+  /// 否则整个线程从此再也 yield 不了。
+  struct NoYieldGuard {
+    Thread& t;
+    explicit NoYieldGuard(VM& vm) : t(vm.cur->thread) { ++t.n_noyield; }
+    NoYieldGuard(const NoYieldGuard&) = delete;
+    NoYieldGuard& operator=(const NoYieldGuard&) = delete;
+    ~NoYieldGuard() { --t.n_noyield; }
+  };
   /// 保护调用（宪法 4 的转换点之一）：Raise → Expected::error。
   /// = luaD_pcall 边界：错误展开时先跑本范围内 <close> 的 __close
   /// （closeprotected_fn，lua.ltm），__close 再报错则换错误续关。

@@ -78,6 +78,7 @@ static void print_canonical(VM& vm, const Value& v) {
 int main(int argc, char** argv) {
   bool triage = false, check_globals = false, gc_stress = false;
   bool load_gc_stress = false;  // --load-gc-stress：加载期安全点强制推进一步
+  bool gen = false;             // --gc-gen：全程跑在分代模式下（M5b-3 起的第九网）
   bool inv_check = false;
   std::size_t max_mem = 0;  // --max-mem=N：内存上限，压紧急 GC 重试路径
   unsigned inv_stride = 1;
@@ -88,6 +89,7 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[argi], "--gc-stress") == 0) gc_stress = true;
     else if (std::strcmp(argv[argi], "--load-gc-stress") == 0)
       load_gc_stress = true;
+    else if (std::strcmp(argv[argi], "--gc-gen") == 0) gen = true;
     else if (std::strcmp(argv[argi], "--inv-check") == 0) inv_check = true;
     else if (std::strncmp(argv[argi], "--inv-check=", 10) == 0) {
       inv_check = true;
@@ -145,6 +147,12 @@ int main(int argc, char** argv) {
   // tracegc。差分语料在两种模式下都必须与参考逐字节一致——语料本身就是预言机，
   // 不必为 GC 另写用例。
   collector.set_stress(gc_stress);
+  // 分代模式（M5b-3 之后补的那张网）：整个用例全程跑在 minor 下。
+  // **为什么非要有这一档**：vmdiff 的语料此前一律跑增量，而分代是另一套
+  // 生死判据（age + 屏障 + sweepgen），增量下正确的东西分代下可以完全错。
+  // 现场证据：sweep2old / correct_graylist 各漏一条"线程不能涂黑"的分支，
+  // `collectgarbage("generational")` 从 M5b-2a 起就是坏的，八张网一张都没响。
+  if (gen) collector.set_generational(true);
   // 三色不变式自检（M5b-2b 缺口 ⑤）：安全点上扫 allgc，查"黑指白"。
   // 它复用标记侧同一条子对象枚举，所以覆盖闭包/上值/线程/proto，不只是表。
   // 与 --gc-stress 合用才有意义：压力模式让 GC 常驻不变式期，自检才查得到东西。

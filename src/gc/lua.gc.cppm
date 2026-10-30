@@ -366,9 +366,16 @@ class Collector {
   }
   /// 设元表 + 跟上写屏障（lapi.c lua_setmetatable 的 luaC_barrier(L, obj, h)）。
   /// 谁裸写 t->metatable 谁就是在赌"本轮没人把 t 涂黑"——压力模式下必输。
+  /// 末尾那一手是 **luaC_checkfinalizer**（参考就在 lua_setmetatable 里做）：
+  /// 新元表带 `__gc` 就把表迁进 finobj。判 `__gc` 要认得元方法名，gc 不认，
+  /// 所以走钩子；钩子没装（Collector 独立用）就等于没有终结器。
   void set_metatable(obj::Table* t, obj::Table* mt) {
     t->metatable = mt;
-    if (mt != nullptr) barrier_gc(obj2gco(t), obj2gco(mt));
+    if (mt != nullptr) {
+      barrier_gc(obj2gco(t), obj2gco(mt));
+      if (checkfinalizer_fn_ != nullptr)
+        checkfinalizer_fn_(*this, obj2gco(t), mt);
+    }
   }
 
   // 数组槽写入（0-based）+ 前向屏障
@@ -761,14 +768,15 @@ class Collector {
     }
   }
 
-  // ---------- 终结器（mock：桩掉"调 Lua __gc 闭包"，队列流转全真） ----------
+  // ---------- 终结器（M5b-3：`__gc` 真的调 Lua 闭包） ----------
   using Finalizer = std::function<void(Collector&, GCObject*)>;
-  /// 等价 luaC_checkfinalizer（ltable.c 设 __gc 元表时触发）：
-  /// 对象从 allgc 移入 finobj 链并置 FINALIZEDBIT。
-  void set_finalizer(obj::Table* t, Finalizer fn) {
-    GCObject* o = obj2gco(t);
+  /// **luaC_checkfinalizer**（lgc.c:1068）的对应物：把对象从 allgc 迁进 finobj
+  /// 并置 FINALIZEDBIT。参考在 `lua_setmetatable` 里、且只在"新元表带 `__gc`"
+  /// 时调它——判 `__gc` 要认得元方法名，那是 ltm 的事，所以本侧由
+  /// `checkfinalizer_fn_` 钩子（装配期由 lua.vm 装）判完之后进来。
+  /// 三条早退与参考逐条同：已有终结器 / 状态关闭中（GCSTPCLS）/ 无终结器。
+  void check_finalizer(GCObject* o) {
     if (tofinalize(o) || closing_) return;  // 已有终结器 / 状态关闭中
-    finalizers_[o] = std::move(fn);
     if (issweepphase(state_)) {
       makewhite(o);  // "sweep" 掉它
       if (sweepgc_ == &o->next)  // sweepgc 正指着它，不能移除
@@ -782,6 +790,25 @@ class Collector {
     o->next = finobj_;  // 入 finobj
     finobj_ = o;
     o->marked |= color::FINALIZED;
+  }
+  /// 等价 luaC_checkfinalizer **加一个 native 回调**：M1c 那时还不会"从 GC 里
+  /// 调 Lua 闭包"，于是队列流转全真、只把调用桩成 native callback。
+  /// M5b-3 之后 Lua `__gc` 走 `callgc_fn_`，这条留给单测（Collector 独立使用）。
+  void set_finalizer(obj::Table* t, Finalizer fn) {
+    GCObject* o = obj2gco(t);
+    if (tofinalize(o) || closing_) return;  // 已有终结器 / 状态关闭中
+    finalizers_[o] = std::move(fn);
+    check_finalizer(o);
+  }
+  /// `__gc` 的调用钩子（参考 GCTM，lgc.c:968——它在 lgc.c 里直接 luaD_pcall）。
+  /// 本侧 gc 认不得 VM（依赖方向 core←obj←gc←state），照 Ext 的老办法注入。
+  /// 钩子自己负责：查 `__gc`、保护调用、0 结果、**不许 yield**、
+  /// 报错只发警告然后吞掉（参考 luaE_warnerror："error in __gc (<msg>)"）。
+  void set_callgc_fn(void (*fn)(Collector&, GCObject*)) { callgc_fn_ = fn; }
+  /// "新元表带 `__gc` 吗"的判据钩子：set_metatable 末尾调，命中就 check_finalizer。
+  /// 判它要认得元方法名表，那是 ltm 的事；gc 只认 tt。
+  void set_checkfinalizer_fn(void (*fn)(Collector&, GCObject*, obj::Table*)) {
+    checkfinalizer_fn_ = fn;
   }
   std::size_t pending_finalizers() const {
     std::size_t n = 0;
@@ -877,6 +904,19 @@ class Collector {
   /// 切片反过来是暴露"越顶读"的探测器，不掩盖问题）。
   std::size_t check_invariant() {
     if (!keepinvariant(state_)) return 0;
+    // **三色不变式在分代 minor 下不成立，而且不是 GC 错了。**
+    // minor 收集结束后（finishgencycle）状态回到 Propagate，于是
+    // `keepinvariant()` 为真；但那一刻的**正常**布局就是"老对象全黑、
+    // 新对象全白"（sweepgen 把幸存者着回 white|G_SURVIVAL，老对象保持黑色）。
+    // 拿"黑不得指白"去查，查到的全是正常态——实测 --gc-gen --gc-stress
+    // --inv-check 一开就 26 例"违规"，父对象 tt=VPROTO，全是常量表。
+    //
+    // 分代下真正的不变式是**按 age 而不是按颜色**的：
+    //   "非 touched 的老对象不得指年轻对象"
+    // （屏障的职责就是违反它的瞬间把老对象降级成 TOUCHED1 挂回 grayagain）。
+    // 那条值得单独写一张网，但它不是这张，也还没写——记进 PLAN 的已知缺口，
+    // 别用"这里返回 0"糊成"分代下自检通过"。
+    if (kind_ == Kind::GenMinor) return 0;
     inv_violations_ = 0;
     inv_checking_ = true;
     for (GCObject* o = allgc_; o; o = o->next) {
@@ -2036,22 +2076,30 @@ class Collector {
   }
 
   // correctgraylist（lgc.c:1224）：minor 收集后修灰名单
+  //
+  // 三条分支的顺序照抄参考：**白 → 出链**；**TOUCHED1 → 转黑留在链上等下轮**；
+  // **线程 → 非白就留在链上**（参考 `else if (curr->tt == LUA_VTHREAD) goto
+  // remain`）。最后一条本侧漏过：漏了就把线程涂黑并摘出灰名单，和 sweep2old
+  // 那个漏的是同一类错——线程一旦被"当成普通对象处理"，它的栈就不再是根。
+  // 其余（真老对象）转黑出链；TOUCHED2 先退回 OLD。
   GCObject** correct_graylist(GCObject** p) {
     GCObject* curr;
     while ((curr = *p) != nullptr) {
-      GCObject** next = &obj::gco2t(curr)->gclist;
+      GCObject** next = gclist_ref(curr);
       if (iswhite(curr)) {  // 清扫期变白 → 出链
         *p = *next;
         continue;
       }
       if (getage(curr) == G_TOUCHED1) {  // 本周期被触碰？
-        assert(isgray(curr));
         nw2black(curr);           // 涂黑，供下个周期屏障
         setage(curr, G_TOUCHED2);
         p = next;  // 留在链上
         continue;
       }
-      assert(isold(curr));  // 年轻对象此时必白
+      if (curr->tt == tt::VTHREAD) {  // 线程留在链上，下轮继续看
+        p = next;
+        continue;
+      }
       if (getage(curr) == G_TOUCHED2) setage(curr, G_OLD);
       nw2black(curr);  // 出链并涂黑
       *p = *next;
@@ -2075,6 +2123,7 @@ class Collector {
   // finishgencycle（lgc.c:1300）
   void finishgencycle() {
     correct_graylists();
+    check_sizes();  // 参考这里有 checkSizes（串表稀疏则减半），本侧此前漏了
     state_ = State::Propagate;  // 跳过 restart，minor 常驻 Propagate
     if (tobefnz_ != nullptr && !emergency_)
       call_all_pending_finalizers();  // minor 模式一次跑完终结器
@@ -2105,6 +2154,14 @@ class Collector {
   }
 
   // sweep2old（lgc.c:1132）：进分代时全刷成老
+  //
+  // **本侧从 M5b-2a 起这里一直是错的**，注释还写着"无串/线程/开upval，全黑"
+  // ——那是 M1c 只有表和串时的老实话。协程与上值挂上 allgc 之后它就成了假话：
+  // 把线程涂黑意味着 `traversethread` 永远不会再跑，**主栈从此不是根**，
+  // 只被局部变量引用的对象在下一次 minor 就被收掉。
+  // 实测形状：`collectgarbage("generational")` 之后 `local keep = {}` 循环里
+  // 往里塞东西，再 collectgarbage —— keep 直接没了（asan 指到读已释放 Table）。
+  // 参考那两条分支一条都不能省：线程要"被反复看"，开态上值恒灰。
   void sweep2old(GCObject** p) {
     while (GCObject* curr = *p) {
       if (iswhite(curr)) {
@@ -2112,7 +2169,14 @@ class Collector {
         free_object(curr);
       } else {
         setage(curr, G_OLD);
-        nw2black(curr);  // 无串/线程/开upval，全黑
+        if (curr->tt == tt::VTHREAD) {
+          // 线程必须被看着：linkgclist(th, grayagain)（lgc.c:1147-1150）
+          link_list(curr, &grayagain_);
+        } else if (curr->tt == tt::VUPVAL && ext_.upval_open(curr)) {
+          set2gray(curr);  // 开态上值恒灰（它没有 gclist，靠所属线程遍历）
+        } else {
+          nw2black(curr);
+        }
         p = &curr->next;
       }
     }
@@ -2179,10 +2243,16 @@ class Collector {
     else if (getage(o) == G_OLD1)
       firstold1_ = o;  // 它是链上首个 OLD1
     auto it = finalizers_.find(o);
-    if (it != finalizers_.end()) {  // mock：native 回调代替 __gc 闭包
+    if (it != finalizers_.end()) {  // mock：native 回调代替 __gc 闭包（单测路径）
       Finalizer fn = std::move(it->second);
       finalizers_.erase(it);
       fn(*this, o);  // 回调可 add_root 复活 o
+    } else if (callgc_fn_ != nullptr) {
+      // 参考 GCTM：查 __gc、有就保护着调（0 结果、不许 yield、报错只警告）。
+      // **顺序要紧**：链表手术已经把它放回 allgc 并翻白了，此刻起它是
+      // "可复活"的——钩子里那次调用把它压在栈上（栈是根），所以
+      // `__gc` 里再存回全局表就能活过这一轮。
+      callgc_fn_(*this, o);
     }
   }
   void call_all_pending_finalizers() {
@@ -2285,6 +2355,8 @@ class Collector {
   friend class Emergency_roots;  // 抬根钩子的存取（见类外定义）
   Ext ext_;                    // 外部可回收类型的字段访问器（装配期注入）
   void (*roots_fn_)(Collector&) = nullptr;  // 线程栈/元表等 VM 侧根
+  void (*callgc_fn_)(Collector&, GCObject*) = nullptr;  // __gc 调用（GCTM）
+  void (*checkfinalizer_fn_)(Collector&, GCObject*, obj::Table*) = nullptr;
   int (*emergency_enter_)(Collector&) = nullptr;  // 紧急回收抬根（Emergency_roots）
   void (*emergency_leave_)(Collector&, int) = nullptr;
   // 链表

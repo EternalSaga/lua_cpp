@@ -75,6 +75,11 @@ def probes(tmp):
         # 所以只有内存帽能把它请出来。
         ("cap-closure", ("caps", os.path.join(tmp, "clo1.lua")), "fail"),
         ("cap-wrap", ("caps", os.path.join(tmp, "wrap1.lua")), "fail"),
+        # ---- M5b-3：__gc + 分代 ----
+        ("vm_tests-gen", [os.path.join(ASAN, "vm_tests")], "fail"),
+        # 分代语料：vmdiff 此前一律跑增量，而分代是另一套生死判据
+        # （age + 屏障 + sweepgen）。现场证据就是它一开始没响。
+        ("gen-corpus", None, "fail"),
     ]
 
 
@@ -314,6 +319,65 @@ MUTATIONS = [
               "后者本身就是与参考的行为偏差",
         probes=["gc_tests-anchor"],
     ),
+    # ---------------- M5b-3：__gc 终结器 + 分代模式根集 ----------------
+    dict(
+        name="gen-sweep2old-thread",
+        file="src/gc/lua.gc.cppm",
+        old="        if (curr->tt == tt::VTHREAD) {\n"
+            "          // 线程必须被看着：linkgclist(th, grayagain)（lgc.c:1147-1150）\n"
+            "          link_list(curr, &grayagain_);\n"
+            "        } else if (curr->tt == tt::VUPVAL && ext_.upval_open(curr)) {\n"
+            "          set2gray(curr);  // 开态上值恒灰（它没有 gclist，靠所属线程遍历）\n"
+            "        } else {\n"
+            "          nw2black(curr);\n"
+            "        }",
+        new="        nw2black(curr);  // NEGCTL: 线程/开态上值也一律涂黑",
+        claim="进分代时线程不许涂黑（lgc.c:1147）：一黑 traversethread 就再也不跑，"
+              "**主栈从此不是根**，只被局部变量引用的对象下一次 minor 直接消失。"
+              "M5b-2a 挂上协程之后就一直错，八张网零响应（vmdiff 从不切模式）",
+        probes=["vm_tests-gen", "gen-corpus"],
+    ),
+    dict(
+        name="gen-correctgraylist-thread",
+        file="src/gc/lua.gc.cppm",
+        old="      if (curr->tt == tt::VTHREAD) {  // 线程留在链上，下轮继续看\n"
+            "        p = next;\n"
+            "        continue;\n"
+            "      }",
+        new="      // NEGCTL: 线程也当普通老对象处理",
+        claim="minor 收尾时非白线程留在 grayagain（lgc.c:1238 的 goto remain）："
+              "漏了它，一轮 minor 之后线程就被涂黑摘链，和 sweep2old 那个漏同源",
+        probes=["vm_tests-gen", "gen-corpus"],
+    ),
+    dict(
+        name="gc-callgc-hook",
+        file="src/gc/lua.gc.cppm",
+        old="      callgc_fn_(*this, o);",
+        new="      // NEGCTL: 只流转队列，不调 __gc",
+        claim="终结器队列流转全真、但不调 Lua 闭包——这正是 M1c 的 mock 形态。"
+              "摘掉它，对象照样死、内存照样回收，**只有 __gc 的副作用没了**："
+              "值比对的测试如果只数存活对象，一个都不会挂",
+        probes=["vm_tests-gen"],
+    ),
+    dict(
+        name="gc-noyield-guard",
+        file="src/vm/lua.vm.cppm",
+        old="  state::VM::NoYieldGuard no_yield{*vm};",
+        new="  // NEGCTL: __gc 里允许 yield",
+        claim="__gc 走 luaD_callnoyield：少了守卫，协程里的 __gc 一 yield 就会"
+              "把挂起点开在回收流程中间（参考报 'across a C-call boundary'，"
+              "且 isyieldable 同步变 false——两条消息不一样，别合）",
+        probes=["vm_tests-gen"],
+    ),
+    dict(
+        name="gc-checkfinalizer-hook",
+        file="src/vm/lua.vm.cppm",
+        old="  vm.gc_.set_checkfinalizer_fn(&fin::check_finalizer);",
+        new="  // NEGCTL: setmetatable 不再检查 __gc",
+        claim="lua_setmetatable 里的 luaC_checkfinalizer 那一手：不检查，对象就"
+              "永远不进 finobj 链，__gc 一次都不跑",
+        probes=["vm_tests-gen"],
+    ),
 ]
 
 
@@ -364,8 +428,8 @@ def main():
     print("\n=== 预检：干净构建上探针必须全部安静 ===")
     blind0 = 0
     for name, cmd, _ in probes(tmp):
-        if name.startswith("corpus-"):
-            continue
+        if name.startswith("corpus-") or name == "gen-corpus":
+            continue  # 语料类跑一遍太贵，预检跳过
         if cmd[0] == "caps":
             rc, out = run_caps(os.path.join(ASAN, "vmdriver"), cmd[1], LOAD_CAPS)
         else:
@@ -403,10 +467,10 @@ def main():
                         continue
                     if cmd is None:
                         env = dict(os.environ, LUACPP_BUILD=ASAN)
-                        flags = ["--gc-stress", "--inv-check=8"] \
-                            if name == "corpus-stress" else []
-                        if flags:
-                            env["VMFLAGS"] = " ".join(flags)
+                        if name == "corpus-stress":
+                            env["VMFLAGS"] = "--gc-stress --inv-check=8"
+                        elif name == "gen-corpus":
+                            env["VMFLAGS"] = "--gc-gen"
                         cmd = [sys.executable,
                                os.path.join(HERE, "vmdiff.py"),
                                f"--seeds={a.seeds}", f"--per={a.per}"]
