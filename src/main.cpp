@@ -25,16 +25,6 @@ int usage() {
       "usage: luacpp [-p] [-l|-ll] [-o out] [--lua55-compat] file...\n");
   return 2;
 }
-// luaL_loadfilex 语义：跳 BOM；首行 '#' 则跳过并补一个 '\n'（行号保留，
-// lauxlib.c:838 skipcomment + buff 补行）
-void loadfile_semantics(std::string& src) {
-  if (src.starts_with("\xEF\xBB\xBF")) src.erase(0, 3);
-  if (!src.empty() && src[0] == '#') {
-    const auto nl = src.find('\n');
-    src = (nl == std::string::npos) ? std::string("\n")
-                                    : std::string("\n") + src.substr(nl + 1);
-  }
-}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -77,7 +67,7 @@ int main(int argc, char** argv) {
     }
     std::string text{(std::istreambuf_iterator<char>(in)),
                      std::istreambuf_iterator<char>()};
-    loadfile_semantics(text);
+    lua::parse::loadfile_semantics(text);
 
     lua::ast::Arena arena;
     lua::parse::Parser::Options opts;

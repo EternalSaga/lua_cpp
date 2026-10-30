@@ -193,6 +193,22 @@ int main() {
     CHECK("P9 arena grow + reset 复用", all_ok);
   }
 
+  // P10: loadfile_semantics（luaL_loadfilex 的 skipcomment：BOM + shebang，
+  // 行号必须保留——参考往读缓冲补一个 '\n'，lauxlib.c:838）
+  {
+    auto lf = [](std::string s) { parse::loadfile_semantics(s); return s; };
+    CHECK("P10a shebang 跳过且保留换行", lf("#!/x\nreturn 1\n") == "\nreturn 1\n");
+    CHECK("P10b shebang 无换行", lf("#!/x") == "\n");
+    CHECK("P10c BOM 剥离", lf("\xEF\xBB\xBFreturn 1") == "return 1");
+    CHECK("P10d BOM + shebang", lf("\xEF\xBB\xBF#!/x\nreturn 1") == "\nreturn 1");
+    CHECK("P10e 普通源不动", lf("return 1\n") == "return 1\n");
+    CHECK("P10f 非首字符的 # 不管", lf("x = 1\n#y\n") == "x = 1\n#y\n");
+    // 行号保真：shebang 后的第 3 物理行报错，方言 0-based 应为 2
+    const std::string src = lf("#!/x\nlocal a = 1\nlocal b = @\n");
+    const ParseResult r = run(src);
+    CHECK("P10g shebang 后行号保真", !r.ok && r.line == 2);
+  }
+
   std::print("=== M3b parse: {}/{} ===\n", g_passed, g_total);
   return g_passed == g_total ? 0 : 1;
 }

@@ -104,9 +104,9 @@ lua.cli    解释器主程序
 | **M3** | 词法 + 语法 → AST（RAII 展示区，`std::expected` 报错）——**M3a 词法 ✅ + M3b 解析器 ✅**（lexdiff 16024 例 + parsediff 16882 例零白名单；lex_tests 27/27、parse_tests 45/45；ADR-0010 定案） | 官方全部语法用例 parse 通过（`luac -p` 差分）✅ **达成**（34 官方文件 + 全部错误用例逐字节一致） | 2 周 ✅ |
 | **M4** | codegen + 字节码格式 + loader/dumper——**M4a 字节码格式层 ✅**（ADR-0007；dump_tests 31/31 + dumpdiff 36/36 互斥）+ **M4b codegen 织入解析器 ✅**（lua.code 移植 lcode.c + codediff 1174 例零差异 + luacpp CLI 默认严格） | `luacpp -l` 输出可读 ✅；自举编译 M6 所需脚本（M4c loader 端到端待做） | 2 周 |
 | **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike）——**M5a VM 底座 ✅**（lua.state/ltm/vm/load 四模块：execute 单循环 + Lua→Lua 压 CI 续循环 + C 函数 run_c 再入 + 可恢复展开状态机 + ltm 元方法/字符串元表 + varinfo 命名回溯 + 端到端 vm_tests 93/93）；**M5b-1 同步 `__close`/TBC ✅**（tbclist + 展开边界关变量，vm_tests 99/99）；**M5c-1 协程壳 ✅**（Thread/Coroutine，resume/yield 切 `cur` 指针；create/resume/yield/status/wrap/running/isyieldable，vm_tests 115/115） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧 ✅（尾调用 O(1) 10 万层；协程嵌套/`<close>` 跨 yield ✅）；待：`__close` 中 yield + yield 跨 pcall（M5c-2 CPS 续延）、GC 接线（M5b-2） | 4 周 |
-| **M6** | 标准库：base/string/utf8/table/math → io/os → debug/coroutine | 各库单测 | 3 周 |
+| **M6** | 标准库：base/string/utf8/table/math → io/os → debug/coroutine。**顺序由 triage.py 的缺口排名定**：print/assert/string/math → 加载与模块系统（load/require/package/loadfile/dofile，是一整块）→ table/pairs/next/coroutine → setmetatable/getmetatable/collectgarbage → io/os/debug | 各库单测 + triage 覆盖率上升 | 3 周 |
 | **M7** | 新 FFI + CLI（REPL、参数处理）+ **零拷贝验收基准进 CI**（ADR-0008：FFI 调用 ≤5ns+callee、Vec3 往返零分配、string_view 零拷贝） | 嵌入示例：宿主注册 typed extern 并被脚本调用；microbench 达标 | 2 周 |
-| **M8** | 测试套件转换（`tools/dialect_trans.py`，用官方 lua 跑转换脚本）+ 全量绿 | 官方套件（转换后）100% 通过；`api/` 部分按新 FFI 重写 | 3 周 |
+| **M8** | 测试套件转换（`tools/dialect_trans.py`，用官方 lua 跑转换脚本）+ 全量绿。**风险已前置**：`triage.py` 实测参考侧 29/34 文件加 3 行前缀即可独立跑（可逐文件差分，不必先建 all.lua harness）；官方套件本身跑在 5.5 `global` 严格模式，与本方言 ADR-0011 同向 | 官方套件（转换后）100% 通过；`api/` 部分按新 FFI 重写 | 3 周 |
 | **M9** | （独立项目）baseline copy-and-patch JIT，x86-64 先行 | deopt 一致性 fuzz：随机在 safepoint 强降，结果不变 | 另立项 |
 
 总计约 5 个月全职。M5 是唯一可能推翻架构的里程碑——**开工顺序上先给 M5 做
@@ -377,6 +377,30 @@ lua.cli    解释器主程序
 > `cstack.lua` 的 *nesting of resuming yielded coroutines* 形状）就此逃逸限深、
 > **原生栈溢出 core dump**。参考在 `lua_resume` 里显式 `nCcalls++`；本侧补
 > `CCallGuard`（V55 防复发，负对照=摘守卫直接 SIGSEGV）。
+>
+> **M8 风险前置：官方套件分诊 `tools/reftable/triage.py` ✅**（把"到时候才知道"
+> 变成现在的已知清单；不要求通过）。三件事：① 静态符号缺口（"我有什么"由
+> `vmdriver --check-globals` 从二进制导出，不手维护清单）→ M6 施工顺序；
+> ② 每文件"离能跑多近"（需/缺/覆盖率）；③ M5c-2/M5b 形状清单（官方压在哪）。
+> **建工具当天就回本**：查出 `main.lua`/`all.lua` 编译失败不是语言缺口，而是
+> **驱动缺口**——shebang/BOM 跳过（`luaL_loadfilex` 的 `skipcomment`）只在
+> luacpp CLI 里有、`vmdriver` 没走。已把 `loadfile_semantics` 提到 `lua.parse`
+> 共享（P10a-g 钉住"跳 shebang 但保留换行以维持行号"）。
+> **分诊结论**：
+> - 参考侧 **29/34 个官方文件加 3 行前缀即可独立跑**——M8 不必先建全 all.lua
+>   harness，可以逐文件差分（另外 5 个要 `T`/`deep` 等 harness 全局）。
+> - 官方套件**本身就跑在 5.5 的 `global` 严格模式里**（`global <const> *` 通配
+>   预声明 + 逐个 `global` 放行），且本侧解析器已支持该语法 → ADR-0011 默认
+>   严格与官方套件方向一致，M8 无需反向改造。注意 `global` 是**逐 chunk** 生效
+>   （实测：主 chunk 声明不影响被 dofile 的 chunk）。
+> - M6 顺序（需要它的文件数）：print 33 / assert 32 / string 32 / math 26 /
+>   **require 25 + load 23 + package 4 + loadfile 4 + dofile 3（模块与加载系统
+>   是一整块，比"函数库"重）** / table 22 / debug 19 / setmetatable 19 /
+>   collectgarbage 18 / _G 18 / pairs 16 / coroutine 16 / getmetatable 13。
+> - M5c-2/M5b 验收形状（出现次数）：`<close>` 108（locals 78、coroutine 15）、
+>   `__gc` 27（gc 23）、**`coroutine.close` 15（完全未实现）**、协程内 error 12、
+>   recoverable error 后 resume 10、**yield 在 `__close` 内 5**（M5b-1 明确延后
+>   的可恢复版）、yield 跨 pcall 3。
 
 ## 5. 测试策略
 

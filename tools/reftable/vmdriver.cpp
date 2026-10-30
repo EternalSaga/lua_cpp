@@ -5,7 +5,9 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <print>
+#include <set>
 #include <sstream>
 #include <string>
 
@@ -61,6 +63,19 @@ static int c_rawset(VM& vm, int base, int) {
   vm.gc_.t_set(t, vm.s(base + 1), vm.s(base + 2));
   return 1;
 }
+// ---- 分诊模式（官方套件缺口清单用，见 tools/reftable/triage.py） ----
+static std::set<std::string> g_gaps;  // --triage 期间命中的缺失全局
+
+/// 装在 _ENV 元表上的 __index：记录缺失名并报 "GAP:<name>"（带调用点行号，
+/// 即"这个文件最早在哪一行、因为缺什么跑不下去"）。
+static int c_gap_probe(VM& vm, int base, int) {
+  const Value& k = vm.s(base + 1);  // __index(t, k)
+  std::string name =
+      is_string(&k) ? std::string(vm.string_view_of(k)) : "<non-string key>";
+  g_gaps.insert(name);
+  vm.error("GAP:" + name, 1);
+}
+
 // 规范 tostring：nil/bool/num/int/串（table/function 打印类型名，语料避免）
 static void print_canonical(VM& vm, const Value& v) {
   char buff[num::kN2SBuf];
@@ -88,13 +103,21 @@ static void print_canonical(VM& vm, const Value& v) {
 }
 
 int main(int argc, char** argv) {
-  if (argc < 2) return 2;
-  std::ifstream in(argv[1], std::ios::binary);
+  bool triage = false, check_globals = false;
+  int argi = 1;
+  for (; argi < argc && argv[argi][0] == '-' && argv[argi][1] == '-'; ++argi) {
+    if (std::strcmp(argv[argi], "--triage") == 0) triage = true;
+    else if (std::strcmp(argv[argi], "--check-globals") == 0) check_globals = true;
+    else return 2;
+  }
+  if (argi >= argc) return 2;
+  std::ifstream in(argv[argi], std::ios::binary);
   std::stringstream ss;
   ss << in.rdbuf();
   std::string src = ss.str();
   bool strict = false;
   if (src.starts_with("--strict\n")) { strict = true; src = src.substr(9); }
+  parse::loadfile_semantics(src);  // BOM + shebang（luaL_loadfilex 语义）
 
   gc::RootTable roots;
   gc::Collector collector{roots};
@@ -106,6 +129,27 @@ int main(int argc, char** argv) {
   load::set_cfn(vm, "type", c_type);
   load::set_cfn(vm, "setmt", c_setmt);
   load::set_cfn(vm, "rawset", c_rawset);
+
+  // --check-globals：从 stdin 读候选全局名，打印本 VM 实际注册的那些。
+  // 分诊清单的"我有什么"由此导出，不手维护列表（防漂移）。
+  if (check_globals) {
+    std::string line;
+    while (std::getline(std::cin, line)) {
+      if (line.empty()) continue;
+      Value k;
+      vm.set_str(&k, line);
+      if (collector.t_get(vm.globals, k) != nullptr) std::printf("%s\n", line.c_str());
+    }
+    return 0;
+  }
+  if (triage) {  // _ENV 元表挂 __index 探针
+    obj::Table* mt = collector.new_table();
+    Value key, fn;
+    vm.set_str(&key, "__index");
+    state::set_cfunction(&fn, &c_gap_probe);
+    collector.t_set(mt, key, fn);
+    vm.globals->metatable = mt;
+  }
 
   parse::Parser::Options o;
   o.default_strict = strict;
@@ -121,6 +165,10 @@ int main(int argc, char** argv) {
   state::set_closure(&cv, main_cl);
   vm.push(cv);
   auto r = vm.try_call(func, 0, kMultRet);
+  auto emit_gaps = [&] {
+    if (!triage) return;
+    for (const auto& g : g_gaps) std::printf("GAP\t%s\n", g.c_str());
+  };
   if (!r) {
     const Value& e = vm.s(static_cast<int>(r.error().value.raw()));
     std::fputs("ERR\t", stdout);
@@ -131,6 +179,7 @@ int main(int argc, char** argv) {
       std::fputs("<non-string err>", stdout);
     }
     std::fputc('\n', stdout);
+    emit_gaps();
     return 0;
   }
   for (int i = func; i < vm.top(); i++) {
@@ -138,5 +187,6 @@ int main(int argc, char** argv) {
     print_canonical(vm, vm.s(i));
     std::fputc('\n', stdout);
   }
+  emit_gaps();
   return 0;
 }

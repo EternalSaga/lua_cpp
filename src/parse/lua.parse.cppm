@@ -77,6 +77,21 @@ using proto::Constant;
 using proto::Instruction;
 using proto::Proto;
 
+/// luaL_loadfilex 的 skipcomment 语义（lauxlib.c:808-818 + 838）：跳开头 BOM；
+/// 首字符是 '#' 则跳过整行 shebang，但**保留一个换行**以维持行号（参考是往
+/// 读缓冲补一个 '\n'）。属加载层职责，不在词法器（lua.lex 文件头有注）。
+/// luacpp CLI 与所有差分驱动都必须走这里——否则官方测试套件里以 `#!../lua`
+/// 开头的文件会在驱动侧报 "unexpected symbol near '#'"（triage.py 抓出的
+/// 驱动缺口：CLI 有、vmdriver 没有）。
+inline void loadfile_semantics(std::string& src) {
+  if (src.starts_with("\xEF\xBB\xBF")) src.erase(0, 3);
+  if (!src.empty() && src[0] == '#') {
+    const auto nl = src.find('\n');
+    src = (nl == std::string::npos) ? std::string("\n")
+                                    : std::string("\n") + src.substr(nl + 1);
+  }
+}
+
 class Parser {
  public:
   struct Options {
