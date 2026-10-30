@@ -15,7 +15,16 @@ export namespace lua {
 /// JIT 接缝（PLAN §7.1）+ 退出原因分类。
 enum class DeoptReason : std::uint8_t {
   None, GuardFail, Yield, Error, StackFull, Hook,
+  /// 协程内 `coroutine.close()` 关自己：参考 luaD_throwbaselevel，本协程
+  /// 就此结束（成功则 0 结果；__close 报错则以该错误结束）。与 Yield 一样
+  /// 属于"原样上抛、不转错误"的展开。
+  CoClose,
 };
+
+/// 不经错误展开、直接穿到 resume 的展开原因（漏一处就是隐蔽 bug）。
+inline bool raw_unwind(DeoptReason r) {
+  return r == DeoptReason::Yield || r == DeoptReason::CoClose;
+}
 
 /// 抛出前错误值必须已压栈（seterrorobj 模式，ldo.c:110）；
 /// 载荷只有槽索引，永不携带 GC 指针（宪法 3）。

@@ -203,7 +203,7 @@ class G:
         lit = self.rng.choice(INTS + STR)
         kind = self.rng.choice(
             ["gen", "tail", "err", "wrap", "nest", "run", "close", "upval",
-             "pcallyield"])
+             "pcallyield", "coclose"])
 
         if kind == "gen":  # 生成器：多次 resume 累加
             return (
@@ -310,6 +310,69 @@ class G:
                 f"{ind}  local o3, e3 = resume({nm})\n"
                 f"{ind}  return v1, v2, log, o3, status({nm})\n"
                 f"{ind}end)()")
+
+        if kind == "coclose":  # coroutine.close（M5c-2 Stage 2）
+            tag = self.rng.choice(["a", "b", "z"])
+            variant = self.rng.randint(0, 3)
+            head = (
+                f"{ind}local {res} = (function()\n"
+                f"{ind}  local log = \"\"\n"
+                f"{ind}  local mt = {{__close = function(s) log = log .. s.v end}}\n")
+            if variant == 0:  # 关已 yield 的协程：__close 应跑一次
+                body = (
+                    f"{ind}  local {nm} = create(function()\n"
+                    f"{ind}    local x <close> = setmt({{v = \"{tag}\"}}, mt)\n"
+                    f"{ind}    yield({n})\n"
+                    f"{ind}    return \"never\"\n"
+                    f"{ind}  end)\n"
+                    f"{ind}  local o1 = resume({nm})\n"
+                    f"{ind}  local o2, e2 = close({nm})\n"
+                    f"{ind}  local o3, e3 = close({nm})\n"
+                    f"{ind}  local o4 = resume({nm})\n"
+                    f"{ind}  return o1, o2, e2, o3, e3, o4, log, status({nm})\n")
+            elif variant == 1:  # 关因错误死亡的协程：返回它的原错误
+                body = (
+                    f"{ind}  local {nm} = create(function()\n"
+                    f"{ind}    local x <close> = setmt({{v = \"{tag}\"}}, mt)\n"
+                    f"{ind}    error(\"dead\")\n"
+                    f"{ind}  end)\n"
+                    f"{ind}  local o1, e1 = resume({nm})\n"
+                    f"{ind}  local o2, e2 = close({nm})\n"
+                    f"{ind}  return o1, type(e1), o2, type(e2), log, status({nm})\n")
+            elif variant == 2:  # 关自己：不返回，协程就此结束
+                body = (
+                    f"{ind}  local {nm} = create(function()\n"
+                    f"{ind}    local x <close> = setmt({{v = \"{tag}\"}}, mt)\n"
+                    f"{ind}    close()\n"
+                    f"{ind}    log = log .. \"unreachable\"\n"
+                    f"{ind}  end)\n"
+                    f"{ind}  local o1, v1 = resume({nm})\n"
+                    f"{ind}  local o2 = close({nm})\n"
+                    f"{ind}  return o1, v1, o2, log, status({nm})\n")
+            else:  # 成链关闭（官方 cstack.lua 的形状）：__close 里关上一个
+                body = (
+                    f"{ind}  local count = 0\n"
+                    f"{ind}  local prev = nil\n"
+                    f"{ind}  for i = 1, {n} do\n"
+                    f"{ind}    local previous = prev\n"
+                    f"{ind}    local c = create(function()\n"
+                    f"{ind}      local cc <close> = setmt({{v = \"\"}}, "
+                    f"{{__close = function(s)\n"
+                    f"{ind}        count = count + 1\n"
+                    f"{ind}        if previous then\n"
+                    f"{ind}          local ok, e = close(previous)\n"
+                    f"{ind}          if not ok then count = count * 100 end\n"
+                    f"{ind}        end\n"
+                    f"{ind}        log = log .. s.v\n"
+                    f"{ind}      end}})\n"
+                    f"{ind}      yield()\n"
+                    f"{ind}    end)\n"
+                    f"{ind}    resume(c)\n"
+                    f"{ind}    prev = c\n"
+                    f"{ind}  end\n"
+                    f"{ind}  local ok, e = close(prev)\n"
+                    f"{ind}  return ok, count, status(prev)\n")
+            return head + body + f"{ind}end)()"
 
         if kind == "pcallyield":  # yield 穿过 pcall（M5c-2 续延 + 收口关 close）
             tag = self.rng.choice(["a", "b", "z"])

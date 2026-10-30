@@ -103,7 +103,7 @@ lua.cli    解释器主程序
 | **M2** | **差分 fuzz harness 先行**（第一周，链接参考 liblua 对拍，双方固定 seed）+ TString（interning/短串/长串，**hash 逐位照抄**——pairs/#t 可观测，ADR-0009 判据修正）+ 浮点 I/O（**算法移植 ✅**，引擎暂 snprintf/strtod，dragon4+fast_float 延 M7 且须过同一 floatdiff）+ UTable（0-based 混合哈希，rehash 边界规则重推；lstrlib 位置站点按 ADR-0009 纪律改造） | 差分 fuzz：同语义 1-based 脚本 vs 0-based 脚本结果一致；浮点 I/O 位相同 fuzz 通过 ✅；**pairs 顺序对拍（固定 seed）+ string 位置专项 fuzz 绿**（均 ✅，匹配器站点随 M6 复用同一对换算器） | 2 周 ✅ |
 | **M3** | 词法 + 语法 → AST（RAII 展示区，`std::expected` 报错）——**M3a 词法 ✅ + M3b 解析器 ✅**（lexdiff 16024 例 + parsediff 16882 例零白名单；lex_tests 27/27、parse_tests 45/45；ADR-0010 定案） | 官方全部语法用例 parse 通过（`luac -p` 差分）✅ **达成**（34 官方文件 + 全部错误用例逐字节一致） | 2 周 ✅ |
 | **M4** | codegen + 字节码格式 + loader/dumper——**M4a 字节码格式层 ✅**（ADR-0007；dump_tests 31/31 + dumpdiff 36/36 互斥）+ **M4b codegen 织入解析器 ✅**（lua.code 移植 lcode.c + codediff 1174 例零差异 + luacpp CLI 默认严格） | `luacpp -l` 输出可读 ✅；自举编译 M6 所需脚本（M4c loader 端到端待做） | 2 周 |
-| **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike）——**M5a VM 底座 ✅**（lua.state/ltm/vm/load 四模块：execute 单循环 + Lua→Lua 压 CI 续循环 + C 函数 run_c 再入 + 可恢复展开状态机 + ltm 元方法/字符串元表 + varinfo 命名回溯 + 端到端 vm_tests 93/93）；**M5b-1 同步 `__close`/TBC ✅**（tbclist + 展开边界关变量，vm_tests 99/99）；**M5c-1 协程壳 ✅**（Thread/Coroutine，resume/yield 切 `cur` 指针；create/resume/yield/status/wrap/running/isyieldable，vm_tests 115/115） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧 ✅（尾调用 O(1) 10 万层；协程嵌套/`<close>` 跨 yield ✅）；待：`__close` 中 yield + yield 跨 pcall（M5c-2 CPS 续延）、GC 接线（M5b-2） | 4 周 |
+| **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike）——**M5a VM 底座 ✅**（lua.state/ltm/vm/load 四模块：execute 单循环 + Lua→Lua 压 CI 续循环 + C 函数 run_c 再入 + 可恢复展开状态机 + ltm 元方法/字符串元表 + varinfo 命名回溯 + 端到端 vm_tests 93/93）；**M5b-1 同步 `__close`/TBC ✅**（tbclist + 展开边界关变量，vm_tests 99/99）；**M5c-1 协程壳 ✅**（Thread/Coroutine，resume/yield 切 `cur` 指针；create/resume/yield/status/wrap/running/isyieldable，vm_tests 115/115）；**M5c-2 Stage 1-2 ✅**（yield 可穿 pcall：续延挂 CallInfo + 错误展开 findpcall；`coroutine.close` 全语义含"关自己不返回"/"关错死协程返原错误"，vm_tests 136/136） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧 ✅（尾调用 O(1) 10 万层；协程嵌套/`<close>` 跨 yield/yield 穿 pcall/coroutine.close ✅）；待：`__close` 中 yield（M5c-2 Stage 3）、GC 接线（M5b-2） | 4 周 |
 | **M6** | 标准库：base/string/utf8/table/math → io/os → debug/coroutine。**顺序由 triage.py 的缺口排名定**：print/assert/string/math → 加载与模块系统（load/require/package/loadfile/dofile，是一整块）→ table/pairs/next/coroutine → setmetatable/getmetatable/collectgarbage → io/os/debug | 各库单测 + triage 覆盖率上升 | 3 周 |
 | **M7** | 新 FFI + CLI（REPL、参数处理）+ **零拷贝验收基准进 CI**（ADR-0008：FFI 调用 ≤5ns+callee、Vec3 往返零分配、string_view 零拷贝）。**开工前先定 ADR-0008 的"开放提案"：可存储原生对象引用的三档生命周期（`borrowed`/`value`/`close`）**——含 `borrowed` 是否用世代句柄、`value` 门槛是否改 `trivially_copyable && trivially_destructible`、`close` 可否包引用计数（决定 `shared` 是否需第四档） | 嵌入示例：宿主注册 typed extern 并被脚本调用；microbench 达标 | 2 周 |
 | **M8** | 测试套件转换（`tools/dialect_trans.py`，用官方 lua 跑转换脚本）+ 全量绿。**风险已前置**：`triage.py` 实测参考侧 29/34 文件加 3 行前缀即可独立跑（可逐文件差分，不必先建 all.lua harness）；官方套件本身跑在 5.5 `global` 严格模式，与本方言 ADR-0011 同向 | 官方套件（转换后）100% 通过；`api/` 部分按新 FFI 重写 | 3 周 |
@@ -397,12 +397,15 @@ lua.cli    解释器主程序
 >   **require 25 + load 23 + package 4 + loadfile 4 + dofile 3（模块与加载系统
 >   是一整块，比"函数库"重）** / table 22 / debug 19 / setmetatable 19 /
 >   collectgarbage 18 / _G 18 / pairs 16 / coroutine 16 / getmetatable 13。
-> - M5c-2/M5b 验收形状（出现次数）：`<close>` 108（locals 78、coroutine 15）、
->   `__gc` 27（gc 23）、**`coroutine.close` 15（完全未实现）**、协程内 error 12、
->   recoverable error 后 resume 10、**yield 在 `__close` 内 5**（M5b-1 明确延后
->   的可恢复版）、yield 跨 pcall 3。**据此 M5c-2 实现顺序**：CPS 续延机制 →
->   `coroutine.close` → 可恢复 `__close` → yield 跨 pcall（后者官方仅 3 处，
->   排最后，与直觉相反）。
+> - M5c-2/M5b 验收形状（出现次数 → 状态）：`<close>` 108（locals 78、
+>   coroutine 15）→ 同步版已有；`__gc` 27（gc 23）→ 待做（M5b-3）；
+>   `coroutine.close` 15 → **已实现**（M5c-2 Stage 2，V65-V74 + 语料
+>   coclose 模板）；协程内 error 12 → 已有；recoverable error 后 resume 10 →
+>   已有（Stage 1 的 findpcall 收口）；**yield 在 `__close` 内 5** → 待做
+>   （M5b-1 明确延后的可恢复版）；yield 跨 pcall 3 → **已实现**（Stage 1）。
+>   据此定的 M5c-2 实现顺序：CPS 续延机制 → `coroutine.close` → 可恢复
+>   `__close` → yield 跨 pcall（后者官方仅 3 处，排最后，与直觉相反）。
+>   前三步已完成，**只剩可恢复 `__close`（`__close` 中 yield）**。
 > - 另：M5b-2 的 `UData` 布局需预留 **per-type 归属位**（外部拥有：不标记、
 >   不回收），否则 ADR-0008 开放提案的 `borrowed` 可存储句柄会被 tracer
 >   误当可回收对象。现在加零成本，事后补是 GC 触骨改动。

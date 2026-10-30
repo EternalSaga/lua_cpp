@@ -10,6 +10,7 @@ setmt = setmetatable
 create, resume, yield = coroutine.create, coroutine.resume, coroutine.yield
 status, isyieldable = coroutine.status, coroutine.isyieldable
 running, wrap = coroutine.running, coroutine.wrap
+close = coroutine.close
 local chunk, cerr = load(src, "@vm")
 if not chunk then
   io.write("COMPILE\t", tostring(cerr), "\n")

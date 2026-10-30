@@ -228,6 +228,11 @@ struct Coroutine {
   Value body{};           // 首次 resume 调的函数
   std::size_t entry = 0;  // 本协程 execute 的 cis 基（resume 重入用）
   int yield_base = 0;     // 挂起处 yield 的实参槽（尾调用不推 CI，故须记）
+  /// 因错误而死的记录：参考 lua_closethread 把 L->status 透传给
+  /// luaD_closeprotected，所以 close() 一个"错死"的协程会返回
+  /// (false, 原错误值)——即使 tbclist 早已在错误展开时清空（实测 k02）。
+  bool errored = false;
+  Value err{};
 };
 
 inline Coroutine* co_value(const Value* o) {
@@ -464,7 +469,7 @@ struct VM {
     } catch (const Raise& r) {
       // yield 穿过本保护点：不转错误、不跑 closeprotected，原样上抛给
       // resume；调用方（pcall）负责把续延挂到自己 CI 上待收尾（M5c-2）。
-      if (r.reason == DeoptReason::Yield) throw;
+      if (raw_unwind(r.reason)) throw;
       int eslot = static_cast<int>(r.err_value.raw());
       if (closeprotected_fn != nullptr) eslot = closeprotected_fn(*this, func, eslot);
       return std::unexpected(Error{SlotIndex{eslot}, r.reason});

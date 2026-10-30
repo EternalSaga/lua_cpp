@@ -1294,7 +1294,7 @@ inline void execute(VM& vm, std::size_t entry) {
       try {
         run_c(vm);
       } catch (const Raise& r) {
-        if (r.reason == DeoptReason::Yield) throw;  // 协程 yield：原样上抛
+        if (raw_unwind(r.reason)) throw;  // 协程 yield：原样上抛
         vm.pending() = state::PendingErr{static_cast<int>(r.err_value.raw()),
                                        r.reason};
       }
@@ -1304,7 +1304,7 @@ inline void execute(VM& vm, std::size_t entry) {
     try {
       step(vm, ci, i);
     } catch (const Raise& r) {
-      if (r.reason == DeoptReason::Yield) throw;  // 协程 yield：原样上抛
+      if (raw_unwind(r.reason)) throw;  // 协程 yield：原样上抛
       vm.pending() = state::PendingErr{static_cast<int>(r.err_value.raw()),
                                      r.reason};
     }
@@ -1455,13 +1455,29 @@ inline std::pair<Kind, int> resume_into(VM& vm, Coroutine* c,
       // 值在 yield 实参处（Raise 携带）；不能用 cis.back().func——尾调用不推 CI
       const int b = static_cast<int>(r.err_value.raw());
       for (int i = b; i < vm.top(); i++) out.push_back(vm.s(i));
+    } else if (r.reason == DeoptReason::CoClose) {
+      // 协程内 close() 关自己（参考 luaD_throwbaselevel）：协程已结束，结果
+      // 由 c_close 记在协程对象上——成功则 0 结果，__close 报错则以该错误结束
+      if (c->errored) {
+        kind = Kind::Errored;
+        out.push_back(c->err);
+      } else {
+        kind = Kind::Returned;
+      }
     } else {
       kind = Kind::Errored;
       out.push_back(vm.s(static_cast<int>(r.err_value.raw())));
+      // 记下来供 coroutine.close 返回原错误（参考 status 透传，实测 k02）
+      c->errored = true;
+      c->err = out.back();
     }
   }
   c->status = (kind == Kind::Yielded) ? state::CoStatus::Suspend
                                       : state::CoStatus::Dead;
+  if (kind == Kind::Returned) {
+    c->errored = false;  // 正常返回死亡：close 应返回 (true)
+    c->err = Value{};
+  }
   vm.cur = caller;  // 切回调用者
   vm.ensure(resbase + static_cast<int>(out.size()));
   for (std::size_t i = 0; i < out.size(); i++) vm.s(resbase + i) = out[i];
@@ -1503,6 +1519,76 @@ inline int c_wrap_call(VM& vm, int base, int narg) {
     vm.raise_value(e);
   }
   return n;  // wrap 不返回 ok 位（值已写在 [base..]）
+}
+
+/// 关闭协程剩余的 <close> 变量并置为 dead。
+/// 参考 luaB_close（lcorolib.c:176）+ lua_closethread → luaE_resetthread
+/// （lstate.c:329）：重置 CI 链 → YIELD 视同 OK → closeprotected(全栈) →
+/// 错误值落栈底。状态语义（实测 k01–k14 逐一钉住）：
+///   未启动 / 已 yield → 关 tbc（__close 收 1 参），成功 → (true)
+///   正常返回死亡      → (true)
+///   因错误死亡        → (false, 原错误值)：status 透传，tbclist 已空也照返
+///   normal（它 resume 了我）→ raise "cannot close a normal coroutine"
+///   关自己            → **不返回**：协程就此结束（0 结果，或 __close 的错误）
+///   关 main（当前）   → raise "cannot close main thread"
+inline int c_close(VM& vm, int base, int narg) {
+  Coroutine* c = vm.cur;  // 无参 = 关当前线程（参考 getoptco）
+  if (narg >= 1) {
+    if (!state::is_thread(&vm.s(base)))
+      argerr(vm, "close", 1, "thread", vm.s(base).tt);
+    c = state::co_value(&vm.s(base));
+  }
+  const bool self = (c == vm.cur);
+  if (self) {
+    if (c == &vm.main_co) vm.error("cannot close main thread", 1);
+  } else if (c->status == state::CoStatus::Running) {
+    vm.error("cannot close a normal coroutine", 1);
+  }
+
+  const bool was_errored = c->errored;
+  Value errval = c->err;  // 错死的协程：close 返回它的原错误
+  Coroutine* caller = self ? nullptr : vm.cur;
+  if (!self) {
+    vm.cur = c;
+    c->status = state::CoStatus::Running;  // __close 里可查 status(running())
+  }
+  // 参考 resetCI：清 CI 链（挂起帧逻辑作废）。**不动 top**——待关变量就在
+  // top 之下，call_close 的 raise_top/push 必须落在它们之上，否则踩掉后一个
+  // 变量（M5c-2 Stage 1 在 pcall 收口处踩过同一个坑）。
+  vm.cis().clear();
+  vm.pending().reset();
+  c->thread.n_cont = 0;  // 续延随帧一起作废
+  bool failed = was_errored;
+  const Value close_err = errval;
+  try {
+    // 错死的协程按参考把原错误透传给 __close（2 参形式）；其余正常关闭（1 参）
+    M::close_tbc(vm, 0, was_errored ? &close_err : nullptr);
+  } catch (const Raise& r) {
+    failed = true;
+    errval = vm.s(static_cast<int>(r.err_value.raw()));
+  }
+  // 协程已死：栈、上值、tbc、续延全部作废
+  vm.cis().clear();
+  vm.tbclist().clear();
+  vm.openupvals().clear();
+  vm.pending().reset();
+  vm.top() = 0;
+  c->status = state::CoStatus::Dead;
+  c->started = true;
+  c->errored = failed;
+  c->err = failed ? errval : Value{};
+
+  if (self) throw Raise{SlotIndex{0}, DeoptReason::CoClose};  // 不返回
+
+  vm.cur = caller;
+  vm.ensure(base + 2);
+  if (failed) {
+    set_bool(&vm.s(base), false);
+    vm.s(base + 1) = errval;
+    return 2;
+  }
+  set_bool(&vm.s(base), true);
+  return 1;
 }
 
 /// coroutine.running() → co, ismain
@@ -1573,6 +1659,7 @@ inline void register_coroutine_lib(VM& vm) {
     vm.gc_.t_set(vm.globals, k, v);
   };
   reg("create", co::c_create);
+  reg("close", co::c_close);
   reg("resume", co::c_resume);
   reg("running", co::c_running);
   reg("status", co::c_status);

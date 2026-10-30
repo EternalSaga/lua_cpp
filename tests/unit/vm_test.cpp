@@ -1043,6 +1043,173 @@ int main() {
               is_s(r64, 2, "IN") && is_s(r64, 3, "INOUT"));
   }
 
+  // ---- M5c-2 Stage 2：coroutine.close（参考 luaB_close + luaE_resetthread） ----
+  {
+    // V65 关已 yield 的协程：__close 收 1 参（正常式），协程转 dead
+    auto r65 = run(f, R"(
+      local log = ""
+      local mt = {__close = function(s, e) log = log .. s.v .. "/" .. type(e) end}
+      local co = create(function()
+        local x <close> = setmt({v = "A"}, mt)
+        yield("y")
+        return "never"
+      end)
+      local o1 = resume(co)
+      local o2, e2 = close(co)
+      return o1, o2, e2, log, status(co)
+    )");
+    CHECK("V65 close 已 yield 的协程",
+          r65 && truthy(r65, 0, true) && truthy(r65, 1, true) &&
+              res(r65, 2) != nullptr && is_nil(res(r65, 2)) &&
+              is_s(r65, 3, "A/nil") && is_s(r65, 4, "dead"));
+
+    // V66 关"因错误死亡"的协程：参考把 status 透传，故返回 (false, 原错误)，
+    // 即使 tbclist 早在错误展开时已清空
+    auto r66 = run(f, R"(
+      local log = ""
+      local mt = {__close = function(s, e) log = log .. s.v .. "/" .. type(e) end}
+      local co = create(function()
+        local x <close> = setmt({v = "A"}, mt)
+        error("boom")
+      end)
+      local o1, e1 = resume(co)
+      local o2, e2 = close(co)
+      return o1, e1, o2, e2, log
+    )");
+    CHECK("V66 close 错死的协程返回原错误",
+          r66 && truthy(r66, 0, false) && is_s(r66, 1, "vmtest:5: boom") &&
+              truthy(r66, 2, false) && is_s(r66, 3, "vmtest:5: boom") &&
+              is_s(r66, 4, "A/string"));
+
+    // V67 关正常返回死亡的协程 → (true)
+    auto r67 = run(f, R"(
+      local co = create(function() return 1 end)
+      local o1 = resume(co)
+      local o2, e2 = close(co)
+      return o1, o2, e2, status(co)
+    )");
+    CHECK("V67 close 正常死亡的协程",
+          r67 && truthy(r67, 0, true) && truthy(r67, 1, true) &&
+              res(r67, 2) != nullptr && is_nil(res(r67, 2)) &&
+              is_s(r67, 3, "dead"));
+
+    // V68 关未启动的协程：也变 dead，之后 resume 报 dead
+    auto r68 = run(f, R"(
+      local co = create(function() return 1 end)
+      local o1, e1 = close(co)
+      local o2, e2 = resume(co)
+      return o1, e1, status(co), o2, e2
+    )");
+    CHECK("V68 close 未启动的协程",
+          r68 && truthy(r68, 0, true) && res(r68, 1) != nullptr &&
+              is_nil(res(r68, 1)) && is_s(r68, 2, "dead") &&
+              truthy(r68, 3, false) &&
+              is_s(r68, 4, "cannot resume dead coroutine"));
+
+    // V69 关自己：**不返回**（参考 luaD_throwbaselevel）——return 语句根本没跑，
+    // 协程以 0 结果结束；<close> 变量照常关闭
+    auto r69 = run(f, R"(
+      local log = ""
+      local mt = {__close = function(s) log = log .. "c" end}
+      local co = create(function()
+        local x <close> = setmt({v = 1}, mt)
+        local ok, e = close()
+        return "after", ok, e
+      end)
+      local o1, a, b = resume(co)
+      return o1, a, b, log, status(co)
+    )");
+    CHECK("V69 close 自己不返回",
+          r69 && truthy(r69, 0, true) && res(r69, 1) != nullptr &&
+              is_nil(res(r69, 1)) && is_nil(res(r69, 2)) &&
+              is_s(r69, 3, "c") && is_s(r69, 4, "dead"));
+
+    // V70 关自己且 __close 报错：错误杀掉本协程
+    auto r70 = run(f, R"(
+      local mt = {__close = function(s) error("close fail") end}
+      local co = create(function()
+        local x <close> = setmt({v = 1}, mt)
+        return close()
+      end)
+      local o1, e1 = resume(co)
+      return o1, e1, status(co)
+    )");
+    CHECK("V70 close 自己 + __close 报错",
+          r70 && truthy(r70, 0, false) &&
+              is_s(r70, 1, "vmtest:1: close fail") && is_s(r70, 2, "dead"));
+
+    // V71 关 normal 协程（它 resume 了我）：raise，不是返回 false
+    auto r71 = run(f, R"(
+      local outer
+      local box = {}
+      local inner = create(function()
+        box.ok, box.e = pcall(close, outer)
+        return "i"
+      end)
+      outer = create(function()
+        resume(inner)
+        return "outer done"
+      end)
+      local o1 = resume(outer)
+      return o1, box.ok, box.e, status(outer), status(inner)
+    )");
+    CHECK("V71 close normal 协程报错",
+          r71 && truthy(r71, 0, true) && truthy(r71, 1, false) &&
+              is_s(r71, 2, "cannot close a normal coroutine") &&
+              is_s(r71, 3, "dead") && is_s(r71, 4, "dead"));
+
+    // V72 关 main（当前线程）：raise
+    auto r72 = run(f, R"(
+      local ok, e = pcall(close, running())
+      return ok, e
+    )");
+    CHECK("V72 close main 报错",
+          r72 && truthy(r72, 0, false) &&
+              is_s(r72, 1, "cannot close main thread"));
+
+    // V73 重复 close：两次都 (true)，__close 只跑一次
+    auto r73 = run(f, R"(
+      local log = ""
+      local mt = {__close = function(s) log = log .. s.v end}
+      local co = create(function()
+        local x <close> = setmt({v = "1"}, mt)
+        yield()
+      end)
+      resume(co)
+      local a1, b1 = close(co)
+      local a2, b2 = close(co)
+      return a1, b1, a2, b2, log
+    )");
+    CHECK("V73 close 两次只关一次",
+          r73 && truthy(r73, 0, true) && truthy(r73, 2, true) &&
+              is_s(r73, 4, "1"));
+
+    // V74 成链关闭（官方 cstack.lua 的形状）：__close 里关上一个协程
+    auto r74 = run(f, R"(
+      local count = 0
+      local prev = nil
+      for i = 1, 6 do
+        local previous = prev
+        local co = create(function()
+          local cc <close> = setmt({v = ""}, {__close = function(s)
+            count = count + 1
+            if previous then
+              local ok, e = close(previous)
+              if not ok then count = count * 100 end
+            end
+          end})
+          yield()
+        end)
+        resume(co)
+        prev = co
+      end
+      local ok, e = close(prev)
+      return ok, count
+    )");
+    CHECK("V74 成链 close（cstack 形状）",
+          r74 && truthy(r74, 0, true) && is_i(r74, 1, 6));
+  }
+
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);
   return g_passed == g_total ? 0 : 1;
 }
