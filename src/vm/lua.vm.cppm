@@ -1315,9 +1315,10 @@ inline void execute(VM& vm, std::size_t entry) {
         ~Restore() { v.top() = saved; }
       } restore{vm, saved};
       if (saved < frame_top) vm.top() = frame_top;
-      // 自检必须在 step() **之前**：不变式管的是"mutator 刚写完、GC 还没插手"
-      // 那一刻。放在 step 之后查，GC 会从栈根把刚写进去的白对象顺手标掉，
-      // 违规被擦掉再检查——实测负对照（摘掉 set_metatable 的屏障）因此完全不响。
+      // 自检放在 step 之前：不变式管的是"mutator 刚写完"那一刻，在这里观测最
+      // 贴近语义。**但实测这条顺序不承重**（摘掉元表屏障后，自检在 step 前/后
+      // 分别是"响/响"和"不响/不响"，随形状不随顺序）——别把它当成网能响的
+      // 理由，真正的理由是白对象是否还躺在被扫的槽里，见 negctl.py 的注释。
       vm.gc_.inv_check();
       if (vm.gc_.stress()) vm.gc_.step();
     }
