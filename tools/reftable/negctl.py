@@ -51,6 +51,10 @@ def probes(tmp):
         # 这一条引用，违规才活得过一次标记。
         ("bar3-inv", [drv, "--gc-stress", "--inv-check",
                       os.path.join(tmp, "bar3.lua")], "fail"),
+        ("bar4-inv", [drv, "--gc-stress", "--inv-check",
+                      os.path.join(tmp, "bar4.lua")], "fail"),
+        ("bar5-inv", [drv, "--gc-stress", "--inv-check",
+                      os.path.join(tmp, "bar5.lua")], "fail"),
         # **不设"只开 --inv-check、不开 --gc-stress"那种探针**：实测它是空转的
         # （本工具第一轮跑出来的）。不推 GC 时状态几乎恒为 Pause，而 Pause 期
         # 所有对象都是白的——自检压根没黑对象可查。所以 --inv-check 必须和
@@ -61,6 +65,24 @@ def probes(tmp):
         ("corpus-plain", None, "fail"),
     ]
 
+
+BAR4 = """local t = {}
+t[1] = "x"
+local function put(o, v) o.k = v end
+for i = 0, 60 do
+  put(t, {})
+end
+print("done")
+"""
+
+BAR5 = """local t = {}
+t[1] = "x"
+local function put(o, k) o[k] = 1 end
+for i = 0, 60 do
+  put(t, {})
+end
+print("done")
+"""
 
 BAR3 = """local t = {}
 t[1] = "x"
@@ -111,6 +133,23 @@ MUTATIONS = [
         # 推论进 ①：语料要真能扫屏障，得专门造"黑对象接收一个不在任何根上的
         # 新对象"的形状，现在的生成器产不出来。
         probes=["gc_tests"],
+    ),
+    dict(
+        name="hash-value-barrier",
+        file="src/gc/lua.gc.cppm",
+        old="    barrier_back(obj2gco(t), &v);  // 值屏障（C 在 OP_SETTABLE 层做）",
+        new="    // NEGCTL: 摘掉哈希值后向屏障",
+        claim="t_set 新键插入的哈希值后向屏障：黑表收白值不重访 → 值被回收",
+        probes=["bar4-inv"],
+    ),
+    dict(
+        name="hash-key-barrier",
+        file="src/gc/lua.gc.cppm",
+        old="    barrier_back(obj2gco(t), &key);  // C: luaC_barrierback(t, key)",
+        new="    // NEGCTL: 摘掉哈希键后向屏障",
+        claim="newkey 的 luaC_barrierback(t, key)：黑表收白键不重访 → 键被回收，"
+              "表里留下死键",
+        probes=["bar5-inv"],
     ),
     dict(
         name="upval-unlink",
@@ -168,7 +207,9 @@ def main():
         sys.exit(f"缺 asan 构建 {ASAN}（先 ./build.sh asan）")
 
     tmp = tempfile.mkdtemp(prefix="negctl.")
-    open(os.path.join(tmp, "bar3.lua"), "w").write(BAR3)
+    for name, src in (("bar3.lua", BAR3), ("bar4.lua", BAR4),
+                      ("bar5.lua", BAR5)):
+        open(os.path.join(tmp, name), "w").write(src)
 
     results, touched = {}, {}
     try:
