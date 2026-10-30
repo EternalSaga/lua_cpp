@@ -78,6 +78,7 @@ static void print_canonical(VM& vm, const Value& v) {
 int main(int argc, char** argv) {
   bool triage = false, check_globals = false, gc_stress = false;
   bool inv_check = false;
+  std::size_t max_mem = 0;  // --max-mem=N：内存上限，压紧急 GC 重试路径
   unsigned inv_stride = 1;
   int argi = 1;
   for (; argi < argc && argv[argi][0] == '-' && argv[argi][1] == '-'; ++argi) {
@@ -88,6 +89,8 @@ int main(int argc, char** argv) {
     else if (std::strncmp(argv[argi], "--inv-check=", 10) == 0) {
       inv_check = true;
       inv_stride = static_cast<unsigned>(std::strtoul(argv[argi] + 10, nullptr, 10));
+    } else if (std::strncmp(argv[argi], "--max-mem=", 10) == 0) {
+      max_mem = static_cast<std::size_t>(std::strtoull(argv[argi] + 10, nullptr, 10));
     } else
       return 2;
   }
@@ -139,6 +142,32 @@ int main(int argc, char** argv) {
   // 它复用标记侧同一条子对象枚举，所以覆盖闭包/上值/线程/proto，不只是表。
   // 与 --gc-stress 合用才有意义：压力模式让 GC 常驻不变式期，自检才查得到东西。
   collector.set_inv_check(inv_check, inv_stride);
+  // 内存上限（M5b-2b 缺口 ④）：超限就返回 nullptr，逼出 reallocate() 的
+  // "紧急 full_gc 后重试一次"路径（lmem.c 失败路径）。
+  // **判据是净增字节**，不是 TestAlloc 那种"新块大小"——后者在 VM 里会被
+  // 反复 realloc 放大，帽子的含义不稳定。
+  // 这个模式下的正确性判据**不是跟参考比**（两侧内存记账口径不同，帽子的
+  // 含义也不同），而是**同一侧加帽前后输出必须相同**：加帽只该改 GC 节奏，
+  // 不该改程序结果。见 tools/reftable/memcap.py。
+  if (max_mem != 0) {
+    static std::size_t live_bytes = 0;  // 单实例驱动，不需要 shared_ptr
+    auto* live = &live_bytes;
+    collector.set_allocator([live, max_mem](void* ptr, std::size_t osize,
+                                            std::size_t nsize) -> void* {
+      if (nsize == 0) {
+        if (ptr != nullptr) {
+          std::free(ptr);
+          *live -= osize;
+        }
+        return nullptr;
+      }
+      const std::size_t grow = nsize > osize ? nsize - osize : 0;
+      if (*live + grow > max_mem) return nullptr;  // 假装 OOM → 走紧急 GC 重试
+      void* np = std::realloc(ptr, nsize);
+      if (np != nullptr) *live += grow;
+      return np;
+    });
+  }
 
   parse::Parser::Options o;
   o.default_strict = strict;

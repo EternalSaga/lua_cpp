@@ -1292,8 +1292,27 @@ class Collector {
   [[noreturn]] void raise_oom() {
     // 宪法 4：分配失败是非局部退出；消息 = 参考预分配的 memerrmsg
     // （"not enough memory"，无位置前缀——error_fn 侧对 OOM 特判）。
+    // **消息串必须预先 intern 好**：这里已经分配不出来了，而 error_plain 会
+    // 去 intern 消息 → 又调 reallocate → 又失败 → 又 raise_oom，无限递归到
+    // 栈溢出（asan 实测 stack-overflow）。见 setup 里 error_fn 的 OOM 分支。
     raise_error("not enough memory");
   }
+
+ public:
+  /// 参考 luaS_init 预 intern `G->memerrmsg` 的对应物：在**内存还够**的时候
+  /// （VM 装配期）把 OOM 消息做成常驻的 interned 串，抛 OOM 时直接推它，
+  /// 全程零分配。它同时是自己的根——短串没根就会被回收。
+  void init_memerrmsg() {
+    obj::TString* ts = new_string("not enough memory");
+    GCObject* o = reinterpret_cast<GCObject*>(ts);
+    add_root(o);  // 常驻根：OOM 消息在任何时刻都必须可用
+    set_gc(&memerrmsg_, o);
+    has_memerrmsg_ = true;
+  }
+  bool has_memerrmsg() const { return has_memerrmsg_; }
+  const Value& memerrmsg() const { return memerrmsg_; }
+
+ private:
 
   // 对象尺寸（lgc.c objsize:113）——GCmarked 记账与 free 的 osize 提示
   std::int64_t objsize(GCObject* o) const {
@@ -2123,6 +2142,8 @@ class Collector {
   bool inv_check_ = false;  // 三色不变式自检（vmdriver --inv-check）
   /// 默认值照 lstate.c:380-385（LUAI_GCPAUSE/GCMUL/GCSTEPSIZE/GENMINORMUL/
   /// MINORMAJOR/MAJORMINOR），实测读回 20/50/68/250/200/9600
+  Value memerrmsg_{};       // init_memerrmsg 填；见 raise_oom 注释
+  bool has_memerrmsg_ = false;
   std::uint8_t gcparams_[6] = {  // 6 == LUA_GCPN
       code_param(20), code_param(50), code_param(68),
       code_param(250), code_param(200), code_param(9600)};

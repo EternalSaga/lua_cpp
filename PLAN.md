@@ -634,6 +634,34 @@ lua.cli    解释器主程序
 > 变成可回收。先开安全点再补锚 = 中间每个提交都带 UAF；先补锚再开安全点是唯一
 > 安全顺序，而第 2 步的完整性只能靠第 4 步的负对照证明。这件事要在上下文充裕时
 > 一口气做完。
+>
+> **④ 完成（2026-10-30）：`--max-mem` + `tools/reftable/memcap.py`，当场挖出两个真 bug。**
+> 判据先说清：**不跟参考比**（两侧内存记账口径不同，参考统计所有块、本侧只统计
+> 走 Collector 的），而是**同一侧加帽前后必须同结果**——内存上限只该改 GC 节奏，
+> 不该改程序结果。跑通用例的输出必须等于无帽输出；OOM 的用例跳过（帽低于真实
+> 需求不是 bug）。
+>
+> **Bug 1（已修）：报 OOM 的路径自己 OOM → 无限递归 → 栈溢出。**
+> `reallocate` 失败 → `raise_oom` → `raise_error` → `error_plain` → **intern 错误
+> 消息串** → `new_object` → `reallocate` 又失败 → 又 `raise_oom` → …（asan 报
+> stack-overflow）。参考的解法是 `luaS_init` 预 intern `G->memerrmsg`，抛 OOM 时
+> 零分配；本侧照做：`Collector::init_memerrmsg()` 在 VM 装配期把消息做成常驻
+> interned 串并自挂根（短串没根会被回收），`error_fn` 的 OOM 分支推它。
+> 修前 `--max-mem=4000` 直接 core dump，修后全部干净 `not enough memory`。
+>
+> **Bug 2（未修 = 缺口 ②，已坐实）**：极端帽下 `load.cppm:63`
+> （`cl->upvals[0] = env_uv`）**heap-use-after-free**，另有一例 double free。
+> 链条：加载期某次分配失败 → `reallocate` 里的紧急 full_gc → sweep 释放了加载器
+> **还握在 C++ 局部里的对象** → 随后读它。asan 栈直接指到 `ext_destroy` ←
+> `sweep_list` ← `sweeptolive`。
+> **这把 ② 从"潜在隐患"升级成"有复现路径的真 bug"**，上面 ② 的设计照做即可，
+> 而且第 4 步的负对照现在有了现成的靶：`--max-mem=200` 跑 mc.lua 那类程序。
+> 分布也自洽：帽 ≥4000 全过，失败只出现在加载期被压死的极紧区间。
+>
+> 方法论记一笔：**④ 是"给 GC 加个内存帽"这种看起来最不像测试的测试，却抓到了
+> 两个单测和语料都抓不到的 bug。** 语料从不制造分配失败，单测只在 Collector 层
+> 造（T7d），只有 VM 层加帽才会把"报错路径分配""加载期紧急回收"这两条平时
+> 走不到的路走到。
 > `upval-unlink` + `stress-topraise`，全部有网响应。新增的 bar4/bar5 探针脚本
 > 由 negctl 自己生成。
 

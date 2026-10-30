@@ -1941,16 +1941,25 @@ inline void setup(VM& vm) {
   // 必须在任何分配之前装好——没装钩子的对象进了 allgc，收集器既标不了也放不掉。
   state::current_vm = &vm;  // 钩子回调要靠它找回 VM（见 error_fn 同款注释）
   state::install_gc_hooks(vm.gc_);
-  vm.gc_.set_error_fn([](gc::Collector&, const char* msg) {
+  vm.gc_.set_error_fn([](gc::Collector& c, const char* msg) {
     // error_fn 只从 VM 路径触发（Collector 由 VM 驱动）；找回 VM 靠
     // 线程局指针 state::current_vm（setup 置位；多 VM 并发随 M5e 改）
     if (state::current_vm != nullptr) {
-      if (std::strcmp(msg, "not enough memory") == 0)
-        state::current_vm->error_plain(msg);
+      if (std::strcmp(msg, "not enough memory") == 0) {
+        // OOM 路径**绝不能再分配**。error_plain 会 intern 消息串，而 intern
+        // 又要 reallocate——此刻内存已经不够，于是 raise_oom → error_plain →
+        // new_string → reallocate → raise_oom，无限递归直到栈溢出
+        // （asan 实测 stack-overflow，是 --max-mem 压出来的，见缺口 ④）。
+        // 参考的解法是 luaS_init 预 intern G->memerrmsg；本侧照做。
+        if (c.has_memerrmsg()) state::current_vm->raise_value(c.memerrmsg());
+        state::current_vm->error_plain(msg);  // 兜底：Collector 独立使用时
+      }
       state::current_vm->error(msg);
     }
     throw Raise{SlotIndex{0}, DeoptReason::Error};
   });
+  // OOM 消息必须在"还可能 OOM 之前"备好——参考 luaS_init 的 G->memerrmsg。
+  vm.gc_.init_memerrmsg();
   M::init(vm);
   if (vm.globals == nullptr) vm.globals = vm.gc_.new_table();
   register_base_stub(vm);
