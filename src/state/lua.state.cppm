@@ -180,6 +180,12 @@ struct CallInfo {
   CFn cf = nullptr;           // C 帧的函数
   std::uint32_t pc = 0;      // 下一条指令（参考 savedpc 同款语义）
   int nextraargs = 0;        // VAHID 隐藏实参数（u.l.nextraargs）
+  /// 本帧是**穿过几个 `__call` 元方法**调起来的（参考 callstatus 里的
+  /// CIST_CCMT 字段，上限 15）。每穿一个就把被调对象塞进参数位，所以报错时
+  /// 这些实参要叫 "bad extra argument #N" 而不是 "bad argument #N"
+  /// （实测 `setmetatable({}, {__call = string.rep})("x","3x")`；官方
+  /// errors.lua 的 "__call 链" 一节专测它）。
+  int nccmt = 0;
   bool is_c = false;
   bool fresh = false;        // CIST_FRESH：宿主边界
   /// 本帧卡在"关闭 tbc"中（参考 CIST_CLSRET），>= 0 = 待关清单的下界。
@@ -322,6 +328,11 @@ struct VM {
   Coroutine* cur = nullptr;
   // ---- 全局状态（global_State，所有线程共享） ----
   obj::Table* globals = nullptr;  // _ENV 表
+  /// 参考放在 l_registry 的 LOADED 键（`package.loaded` 就是它）。本侧
+  /// registry 未用，先挂 VM 上当根。**两个消费者**：① `pushglobalfuncname`
+  /// 的搜索面（报错时给函数找点号名，见 vm::argerr）；② M6 package 那批的
+  /// `package.loaded`。形状照参考：键是库名，值是库表，`"_G"` → 全局表本身。
+  obj::Table* loaded = nullptr;
   obj::Table* mt[16] = {};        // G->mt[ttype]（ltm 装配）
   obj::TString* tmname[32] = {};  // G->tmname（luaT_init 驻留，前 25 项）
   // ---- 对象存储 ----
@@ -405,8 +416,23 @@ struct VM {
   /// lua_error：把一个**已存在**的值作为错误抛出（参考 wrap 的 raise 路径）。
   /// 抛出前错误值必须在栈上（seterrorobj 模式）。
   [[noreturn]] void raise_value(const Value& v) {
-    push(v);
+    Value obj = v;
+    // luaG_errormsg（ldebug.c:849）：错误对象是 nil 就换成固定串
+    // "<no error object>"（实测 `error()`、`error(nil)`、以及 msgh 返回 nil
+    // 都得到它）。**这条不许省**：官方 errors.lua 直接断言这句。
+    // 次序差异（记进 PLAN）：参考是"先跑 msgh 再判 nil"，本侧 msgh 在 catch
+    // 侧（libs::c_xpcall），所以 msgh 看到的是**换过之后**的串而不是 nil；
+    // 那边对 msgh 的返回值再补一次 no_error_object()，把 msgh_nil 对齐。
+    if (is_nil(&obj)) obj = no_error_object();
+    push(obj);
     throw Raise{SlotIndex{cur->thread.top - 1}, DeoptReason::Error};
+  }
+  /// 上面那句兜底串。单独一个入口是为了让 xpcall 的 msgh 返回 nil 时也能换
+  /// （参考在 luaG_errormsg 里一处覆盖两种情形，本侧的 msgh 在 catch 侧）。
+  Value no_error_object() {
+    Value v;
+    set_str(&v, "<no error object>");
+    return v;
   }
   /// 无位置前缀（OOM 等，参考 memerrmsg 形态）
   [[noreturn]] void error_plain(std::string msg) {
@@ -751,6 +777,7 @@ inline void mark_roots_vm(gc::Collector& c) {
   if (vm == nullptr || vm->cur == nullptr) return;  // VM 构造中，无物可标
   c.mark(vm->main_co);
   c.mark(vm->globals);  // _ENV：参考放在 l_registry 里，本侧 registry 未用
+  c.mark(vm->loaded);   // LOADED 等价物（pushglobalfuncname 的搜索面）
   for (obj::Table* t : vm->mt) c.mark(t);
   // 参考用 luaC_fix 让这 25 个元方法名永不被回收（ltm.c:51）；本侧的等价
   // 做法是当根——效果同为"永不回收"，代价是每轮多标一次。

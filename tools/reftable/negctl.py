@@ -39,6 +39,15 @@ ASAN = os.environ.get("NEGCTL_BUILD", os.path.join(ROOT, "build-asan"))
 
 # ---------------------------------------------------------------- 探针
 # 探针 = (名字, 命令, 期望)。期望 "fail" 表示这个机制被摘掉后它必须失败。
+XPCALL_MSGH = """local ok, m = xpcall(function() error('boom') end,
+                     function() return nil end)
+print("A", tostring(m))
+local ok2, m2 = xpcall(function() error('boom') end,
+                       function(e) return "handled" end)
+print("B", tostring(m2))
+"""
+
+
 def probes(tmp):
     drv = os.path.join(ASAN, "vmdriver")
     return [
@@ -55,6 +64,12 @@ def probes(tmp):
                       os.path.join(tmp, "bar4.lua")], "fail"),
         ("bar5-inv", [drv, "--gc-stress", "--inv-check",
                       os.path.join(tmp, "bar5.lua")], "fail"),
+        # xpcall 的 msgh：它的栈槽会被实参盖掉，此后只活在 C++ 局部里 ⇒ 必须上锚。
+        # 摘掉锚之后**值全对**（msgh 照常被调、消息照原样），只有 asan 看得见那块
+        # 内存是释放的——AGENTS §4.2"值比对型测试对 use-after-free 天生失明"的
+        # 又一个现场（第七批加 error-object 语料格时才踩到）。
+        ("xpcall-msgh-inv", [drv, "--gc-stress", "--inv-check",
+                             os.path.join(tmp, "xpcall_msgh.lua")], "fail"),
         # **不设"只开 --inv-check、不开 --gc-stress"那种探针**：实测它是空转的
         # （本工具第一轮跑出来的）。不推 GC 时状态几乎恒为 Pause，而 Pause 期
         # 所有对象都是白的——自检压根没黑对象可查。所以 --inv-check 必须和
@@ -94,6 +109,10 @@ def probes(tmp):
         # 门槛**跑，不进 negctl——目前没有哪条机制是"只有 mathdiff 压力档才抓得到"
         # 的，挂上去就是空挂（第六批实测：load-k-barrier 它就漏了）。
         ("math-plain", None, "fail"),
+        # ---- M6 第七批：报错消息里的函数名（第十二张网 namediff）----
+        # 这张网测的是**消息**，不是值，所以 GC 档不会多抓到东西（名字解析不分配
+        # 活对象跨代的形状）；只挂常规档。
+        ("name-plain", None, "fail"),
     ]
 
 
@@ -249,10 +268,10 @@ MUTATIONS = [
     dict(
         name="fmod-check-order",
         file="src/lib/lua.libs.cppm",
-        old="""  const double y = check_num(vm, base, narg, 2, f);  // 先 2 后 1，见上面注释
-  const double x = check_num(vm, base, narg, 1, f);""",
-        new="""  const double x = check_num(vm, base, narg, 1, f);
-  const double y = check_num(vm, base, narg, 2, f);  // NEGCTL: 改回左到右""",
+        old="""  const double y = check_num(vm, base, narg, 2);  // 先 2 后 1，见上面注释
+  const double x = check_num(vm, base, narg, 1);""",
+        new="""  const double x = check_num(vm, base, narg, 1);
+  const double y = check_num(vm, base, narg, 2);  // NEGCTL: 改回左到右""",
         claim="math.fmod 的两个 checknumber **先查第 2 参**：参考把它们写在同一个"
               "表达式里（lmathlib.c:141），求值顺序由构建决定，实测那个二进制从右"
               "往左（fmod() 报 #2）。改回左到右就是与参考的行为偏差（参数号错一位）",
@@ -262,10 +281,11 @@ MUTATIONS = [
         name="interror-isnumber",
         file="src/lib/lua.libs.cppm",
         old="""  double ignored = 0;
-  if (lua::vm::to_number_coerce(&v, &ignored))
-    argerr(vm, f, arg, "number has no integer representation");""",
-        new="""  if (is_number(&v))  // NEGCTL: 判存储类型而不是"能不能当数"
-    argerr(vm, f, arg, "number has no integer representation");""",
+  if (present && lua::vm::to_number_coerce(&v, &ignored))
+    argerr(vm, arg, "number has no integer representation");""",
+        new="""  double ignored = 0;
+  if (present && is_number(&v))  // NEGCTL: 判存储类型而不是"能不能当数"
+    argerr(vm, arg, "number has no integer representation");""",
         claim="checkinteger 的文案分界：参考 interror 判 **lua_isnumber（含数字串）**，"
               "所以 \"3.5\" 报 no integer representation、\"x\" 才报 number expected。"
               "判存储类型会让数字串落到后者（跨库：string.rep/sub 与 math 全中）",
@@ -300,6 +320,156 @@ MUTATIONS = [
         claim="math.max/math.min 相等时返回**先出现**的那个（参考只在严格小于时移动"
               "下标）。改成「不小于就换」 ⇒ max(3, 3.0) 从整数 3 变成浮点 3.0",
         probes=["math-plain"],
+    ),
+    # ---- M6 第七批：报错消息里的函数名（luaL_argerror 那条解析链）----
+    # 这一组的判据全是**消息文本**，namediff 是唯一逐字节比消息的网；vm_tests 的
+    # V125 矩阵是第二道（它跑得快，挂在几条最承重的上面）。
+    dict(
+        name="argerr-from-codesite",
+        file="src/vm/lua.vm.cppm",
+        old="  const char* kind = ltm::getfuncname(vm, &code_name);",
+        new="  const char* kind = nullptr;  // NEGCTL: 不回溯调用者字节码\n"
+            "  (void)code_name;",
+        claim="getfuncname 这一步是名字解析的主路：摘掉后 `string.rep(...)` 不再报 "
+              "'rep'、`local q = string.rep; q(...)` 不再报 'q'，全部退回 loaded "
+              "搜索或 '?'（本批之前的行为就是'一律打注册名'，那条偏差正在这上面）",
+        probes=["name-plain", "vm_tests"],
+    ),
+    dict(
+        name="gsearch-depth",
+        file="src/vm/lua.vm.cppm",
+        old="  if (!find_field(vm, f, vm.loaded, 2, out)) return false;",
+        new="  if (!find_field(vm, f, vm.loaded, 1, out)) return false;  // NEGCTL",
+        claim="pushglobalfuncname 的搜索深度是 **2**（loaded → 库表 → 函数）。"
+              "只搜一层 ⇒ `pcall(string.rep, ...)` 报 '?' 而不是 'string.rep'",
+        probes=["name-plain"],
+    ),
+    dict(
+        name="gsearch-gname-strip",
+        file="src/vm/lua.vm.cppm",
+        old='  if (out.rfind("_G.", 0) == 0) out = out.substr(3);',
+        new="  // NEGCTL: 不剥 _G. 前缀（参考 strncmp(name, \"_G.\", 3) 那一手）",
+        claim="参考对 `_G.` 开头的名字剥掉前缀（lauxlib.c:79），所以 "
+              "`pcall(getmetatable, ...)` 报 'getmetatable'。不剥就成 '_G.getmetatable'",
+        probes=["name-plain"],
+    ),
+    dict(
+        name="loaded-no-g",
+        file="src/lib/lua.libs.cppm",
+        old="    vm.gc_.t_set(vm.loaded, k, v);\n    set_str(vm, &k, \"_VERSION\");",
+        new="    set_str(vm, &k, \"_VERSION\");  // NEGCTL: loaded 里不登记 _G",
+        claim="loaded[\"_G\"] = 全局表本身（参考 luaL_requiref 开 base 库那一步）。"
+              "少了它，base 库函数在 pushglobalfuncname 眼里就没有名字 ⇒ '?'",
+        probes=["name-plain"],
+    ),
+    dict(
+        name="argerr-method-argdec",
+        file="src/vm/lua.vm.cppm",
+        old="      arg--;  // self 不计数",
+        new="      // NEGCTL: 冒号调用也照原样数参数",
+        claim="冒号调用时 self 不计数：`(\"x\"):rep(\"3x\")` 参考报 **#1**，"
+              "不减就报 #2",
+        probes=["name-plain", "vm_tests"],
+    ),
+    dict(
+        name="argerr-badself-wording",
+        file="src/vm/lua.vm.cppm",
+        old="      if (arg == 0)",
+        new="      if (false)  // NEGCTL: 不再走 calling ... on bad self 文案",
+        claim="self 本身出错时文案换成 `calling 'X' on bad self (...)`"
+              "（lauxlib.c:184，实测；官方 errors.lua 断言 'bad self'）",
+        probes=["name-plain", "vm_tests"],
+    ),
+    dict(
+        name="argerr-extraargs",
+        file="src/vm/lua.vm.cppm",
+        old="  const int extraargs = vm.cis().back().nccmt;",
+        new="  const int extraargs = 0;  // NEGCTL: 不记 __call 穿透计数",
+        claim="穿过 __call 转发的实参要报 `bad extra argument #N`，且常规参数的"
+              "编号要先减掉这些 extra（实测 `setmetatable({}, {__call = string.rep})("
+              "\"x\",\"3x\")`；官方 errors.lua 的 __call 链一节专测）",
+        probes=["name-plain", "vm_tests"],
+    ),
+    dict(
+        name="ccmt-limit-20",
+        file="src/vm/lua.vm.cppm",
+        old="    if (tries + nccmt0 >= 15) vm.error(\"'__call' chain too long\");",
+        new="    if (tries + nccmt0 >= 20) vm.error(\"'__call' chain too long\");  // NEGCTL",
+        claim="MAX_CCMT 的字段只有 4 位（lstate.h `0xfu << CIST_CCMT`）⇒ 上限 **15**。"
+              "写 20 时 16..20 层两侧行为不同（实测两侧同点：14 层可调用、15 层报错）",
+        probes=["name-plain", "vm_tests"],
+    ),
+    dict(
+        name="funcname-tforcall",
+        file="src/ltm/lua.ltm.cppm",
+        old="""    case proto::OP_TFORCALL: {  // 泛型 for 的迭代器
+      static const std::string kForIterator = "for iterator";
+      *name = &kForIterator;
+      return "for iterator";
+    }""",
+        new="    // NEGCTL: 少了 for 迭代器这一格",
+        claim="泛型 for 的迭代器报错，名字来自 **TFORCALL** 而不是寄存器："
+              "`for k in pairs(3) do end` 参考报 `bad argument #1 to 'for iterator'`",
+        probes=["name-plain", "vm_tests"],
+    ),
+    dict(
+        name="funcname-metamethod",
+        file="src/ltm/lua.ltm.cppm",
+        old='  *name = tmname_short(tm);\n  return "metamethod";',
+        new="  return nullptr;  // NEGCTL: 元方法调用报不出名字",
+        claim="经元方法调用时名字是**去掉 __ 的元方法名**（参考 tmname[tm] + 2）："
+              "`-a`/`#a`/`a .. b`/`a // 2` 分别报 'unm'/'len'/'concat'/'idiv'",
+        probes=["name-plain", "vm_tests"],
+    ),
+    dict(
+        name="callerror-varinfo-only",
+        file="src/ltm/lua.ltm.cppm",
+        old="  if (!vm.cis().empty()) {\n    if (const char* kind = funcname_fromcall(vm.cis().back(), &name);",
+        new="  if (false) {  // NEGCTL: 退回只看 varinfo\n    if (const char* kind = funcname_fromcall(vm.cis().back(), &name);",
+        claim="luaG_callerror 先按'**怎么调的**'找名字（funcnamefromcall 看当前帧"
+              "当前指令），找不到才 varinfo。少了前半段，`for k in nil do end` 的"
+              "`(for iterator 'for iterator')` 整段括号都没了（实测）",
+        probes=["name-plain", "vm_tests"],
+    ),
+    dict(
+        name="got-text-ignores-absent",
+        file="src/vm/lua.vm.cppm",
+        old='  return present ? std::string(VM::typename_of(tt)) : std::string("no value");',
+        new='  return std::string(VM::typename_of(tt));  // NEGCTL: 缺席不当 no value',
+        claim="缺席实参在参考里是 LUA_TNONE ⇒ 文案 'X expected, got **no value**'。"
+              "本侧此前一律先报 'value expected'，于是 `string.find(\"abc\")` 的"
+              "消息与参数号双双走偏（第七批实测矩阵）",
+        probes=["name-plain", "vm_tests"],
+    ),
+    dict(
+        name="ipairs-no-geti",
+        file="src/lib/lua.libs.cppm",
+        old="  if (p == nullptr) {  // 需要元表路径（或 t 不是表）：这条路**会报错**",
+        new="  if (false) {  // NEGCTL: 退回'非表就结束循环'的旧将就",
+        claim="参考 ipairsaux 用 lua_geti ⇒ `ipairs(3)` **报错**"
+              "（attempt to index a number value），而不是安静地零次循环；"
+              "顺带这条也管 ipairs 走不走 __index",
+        probes=["name-plain"],
+    ),
+    dict(
+        name="no-error-object",
+        file="src/state/lua.state.cppm",
+        old="    if (is_nil(&obj)) obj = no_error_object();",
+        new="    // NEGCTL: 去掉 nil 错误对象的兜底串",
+        claim="luaG_errormsg（ldebug.c:849）：错误对象是 nil 就换成 "
+              "\"<no error object>\"（实测 `error()`、`error(nil)`、msgh 返回 nil "
+              "三种情形都是它；官方 errors.lua 直接断言这句）",
+        probes=["name-plain", "vm_tests"],
+    ),
+    dict(
+        name="xpcall-msgh-anchor",
+        file="src/lib/lua.libs.cppm",
+        old="  const ScopedAnchor keep_msgh(vm.gc_, msgh);",
+        new="  // NEGCTL: 摘掉 msgh 的锚",
+        claim="xpcall 把实参整体下移时会**盖掉 msgh 原来所在的槽**，此后那个函数"
+              "只活在 C++ 局部里；被保护函数一分配就推进 GC ⇒ msgh 被收掉，"
+              "错误路径上 call1(msgh, e) 读已释放内存（asan + --gc-stress 实测）",
+        probes=["xpcall-msgh-inv"],
     ),
     dict(
         name="load-k-barrier",
@@ -352,7 +522,7 @@ MUTATIONS = [
     dict(
         name="metatable-barrier",
         file="src/gc/lua.gc.cppm",
-        old="    if (mt != nullptr) barrier_gc(obj2gco(t), obj2gco(mt));",
+        old="      barrier_gc(obj2gco(t), obj2gco(mt));",
         new="    // NEGCTL: 摘掉元表前向屏障",
         claim="set_metatable 的前向屏障：黑表挂白元表不补标 → 元表被回收",
         probes=["bar3-inv", "gc_tests"],
@@ -620,7 +790,8 @@ def main():
     for name, src in (("bar3.lua", BAR3), ("bar4.lua", BAR4),
                       ("bar5.lua", BAR5), ("load1.lua", LOAD1),
                       ("clo1.lua", CLO1), ("wrap1.lua", WRAP1),
-                      ("sib.lua", sib_proto_src())):
+                      ("sib.lua", sib_proto_src()),
+                      ("xpcall_msgh.lua", XPCALL_MSGH)):
         open(os.path.join(tmp, name), "w").write(src)
 
     # **变异里写的探针名必须真的存在。** 写错一个字母 ⇒ `wanted` 匹配不到任何
@@ -639,6 +810,24 @@ def main():
     if bad:
         print("探针名写错 = 那条变异从来没被任何网验过，先修名字")
         return 2
+    # **锚点也必须开工前核。** 变异写的是源码里的**精确文本**，源码一改（本批
+    # 摘掉 luaL_check* 的名字参数，一次就改了 125 处）就会让锚点失配；失配本身
+    # 会在 apply_mut 里响，但那要等前面几条变异跑完（每条一次重建），一条一条
+    # 撞过去。放在预检：几秒钟之内把"哪几条已经对不上"全列出来。
+    stale = []
+    for m in MUTATIONS:
+        for rel, old, _new in patches_of(m):
+            path = os.path.join(ROOT, rel)
+            if not os.path.exists(path):
+                stale.append(f"{m['name']}: 没有 {rel}")
+            elif open(path, encoding='utf-8').read().count(old) != 1:
+                stale.append(f"{m['name']}: 锚点在 {rel} 里不是恰好一次")
+    if stale:
+        print("这些变异的锚点已经对不上源码（源码改过，变异要跟着改）：")
+        for x in stale:
+            print("  " + x)
+        return 2
+
     # 反向提示（不判失败）：没人挂的探针只在预检里响过，抓不到任何东西
     used = {p for m in MUTATIONS
             for p in list(m.get("probes", [])) + list(m.get("blind", []))}
@@ -705,6 +894,8 @@ def main():
                             net, seeds, per = "matchdiff.py", "1-2", "300"
                         elif name == "math-plain":
                             net, seeds, per = "mathdiff.py", "1-2", "300"
+                        elif name == "name-plain":
+                            net, seeds, per = "namediff.py", "1-2", "200"
                         cmd = [sys.executable, os.path.join(HERE, net),
                                f"--seeds={seeds}", f"--per={per}"]
                         rc, out = run(cmd, env=env)

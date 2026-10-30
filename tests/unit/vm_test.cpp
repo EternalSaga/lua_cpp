@@ -2149,7 +2149,7 @@ int main() {
               has_err(run(f, R"lua(
             local z = "3\0"
             return string.rep("x", z)
-          )lua"), "bad argument #2 to 'string.rep' (number expected, got string)"));
+          )lua"), "bad argument #2 to 'rep' (number expected, got string)"));
     // 反面对照：合法形状必须**照收**，否则这条网就成了"一律拒绝"也过
     auto r117c = run(f, R"lua(
       return string.rep("x", "3 "), string.rep("x", "3.0"), string.rep("x", " 3"),
@@ -2169,20 +2169,20 @@ int main() {
     CHECK("V118a fmod 零实参报 #2（不是 #1）",
           has_err(run(f, R"lua(
             return math.fmod()
-          )lua"), "bad argument #2 to 'math.fmod' (number expected, got no value)"));
+          )lua"), "bad argument #2 to 'fmod' (number expected, got no value)"));
     CHECK("V118b fmod 第 1 参是表 ⇒ 报 #1（第 2 参合法时）",
           has_err(run(f, R"lua(
             return math.fmod({}, 2)
-          )lua"), "bad argument #1 to 'math.fmod' (number expected, got table)"));
+          )lua"), "bad argument #1 to 'fmod' (number expected, got table)"));
     CHECK("V118c fmod 两参都坏 ⇒ 报 #2",
           has_err(run(f, R"lua(
             return math.fmod("x", "y")
-          )lua"), "bad argument #2 to 'math.fmod' (number expected, got string)"));
+          )lua"), "bad argument #2 to 'fmod' (number expected, got string)"));
     // 对照：ldexp 是左到右（两条语句），第 1 参坏就报 #1
     CHECK("V118d 对照 ldexp 仍是左到右（别把 fmod 的特例推广开）",
           has_err(run(f, R"lua(
             return math.ldexp({}, 1)
-          )lua"), "bad argument #1 to 'math.ldexp' (number expected, got table)"));
+          )lua"), "bad argument #1 to 'ldexp' (number expected, got table)"));
   }
   {
     // V119: `check_int` 的文案分界判的是 **`lua_isnumber`（含数字串）**，不是
@@ -2243,16 +2243,16 @@ int main() {
     CHECK("V120c 缺席实参的两类文案（有/无 checkany 的函数不同）",
           has_err(run(f, R"lua(
             return math.abs()
-          )lua"), "bad argument #1 to 'math.abs' (number expected, got no value)") &&
+          )lua"), "bad argument #1 to 'abs' (number expected, got no value)") &&
               has_err(run(f, R"lua(
             return math.modf()
-          )lua"), "bad argument #1 to 'math.modf' (number expected, got no value)") &&
+          )lua"), "bad argument #1 to 'modf' (number expected, got no value)") &&
               has_err(run(f, R"lua(
             return math.max()
-          )lua"), "bad argument #1 to 'math.max' (value expected)") &&
+          )lua"), "bad argument #1 to 'max' (value expected)") &&
               has_err(run(f, R"lua(
             return math.type()
-          )lua"), "bad argument #1 to 'math.type' (value expected)"));
+          )lua"), "bad argument #1 to 'type' (value expected)"));
   }
   {
     // V121: 浮点位级细节。**log 的底数特例不是优化是规格**：log(8,2) 走
@@ -2316,7 +2316,7 @@ int main() {
     CHECK("V122b 随机数的三条错误文案（与引擎无关，照比）",
           has_err(run(f, R"lua(
             return math.random(5, 1)
-          )lua"), "bad argument #1 to 'math.random' (interval is empty)") &&
+          )lua"), "bad argument #1 to 'random' (interval is empty)") &&
               has_err(run(f, R"lua(
             return math.random(1, 2, 3)
           )lua"), "wrong number of arguments") &&
@@ -2386,6 +2386,174 @@ int main() {
     )lua");
     CHECK("V124c 小整数/浮点/NaN 的比较不受修复影响",
           r124c && is_s(r124c, 0, "true,true,true,true,false,false,true"));
+  }
+  {
+    // V125: **报错消息里的函数名是"调用点推出来的"，不是注册名**（M6 第七批）。
+    // 参考那条链：luaL_argerror → lua_getinfo("n") → getfuncname（回溯调用者的
+    // 字节码：CALL 的 A 寄存器怎么来的）→ 拿不到再 pushglobalfuncname（到 loaded
+    // 里搜函数对象，拼点号名）→ 最后才是 "?"。
+    // 下面每一行的期望值**都是在参考上实测**的（同一张矩阵的差分版见
+    // tools/reftable/fnamendiff.py；两侧都跑，所以抄错一个名字就会红）。
+    // 曾经本侧一律打注册名，于是 `string.rep(...)` 报 'string.rep'（参考报
+    // 'rep'）、`local q = string.rep; q(...)` 报 'string.rep'（参考报 'q'）。
+    struct Name_case {
+      const char* tag;
+      const char* src;
+      const char* want;
+    };
+    // clang-format off
+    constexpr Name_case kNames[] = {
+        // ---- 调用点回溯（getfuncname → getobjname） ----
+        {"点号直接调用 ⇒ 裸名", "return string.rep(\"x\",\"3x\")",
+         "bad argument #2 to 'rep' (number expected, got string)"},
+        {"局部别名 ⇒ 变量名", "local q = string.rep return q(\"x\",\"3x\")",
+         "bad argument #2 to 'q' (number expected, got string)"},
+        {"上值别名 ⇒ 上值名",
+         "local up = string.rep local function g() return up(\"x\",\"3x\") end return g()",
+         "bad argument #2 to 'up' (number expected, got string)"},
+        {"表字段 ⇒ 字段名", "local t = {r = string.rep} return t.r(\"x\",\"3x\")",
+         "bad argument #2 to 'r' (number expected, got string)"},
+        {"动态键 ⇒ 问号", "local t = {r = string.rep} local k = \"r\" return t[k](\"x\",\"3x\")",
+         "bad argument #2 to '?' (number expected, got string)"},
+        {"括号包裹（MOVE 追溯）", "return (string.rep)(\"x\",\"3x\")",
+         "bad argument #2 to 'rep' (number expected, got string)"},
+        {"尾调用（TAILCALL 也算调用点）",
+         "local function g(a,b) return string.rep(a,b) end return g(\"x\",\"3x\")",
+         "bad argument #2 to 'rep' (number expected, got string)"},
+        {"形参位 ⇒ 形参名（官方 checkerror 就是这个形状）",
+         "local function ce(msg, fn, ...) return fn(...) end return ce(\"\", string.rep, \"x\",\"3x\")",
+         "bad argument #2 to 'fn' (number expected, got string)"},
+        // ---- 调用者是 C 帧 ⇒ 退回 loaded 搜索（点号名） ----
+        {"pcall 传函数 ⇒ 点号名",
+         "local ok,m = pcall(string.rep,\"x\",\"3x\") error(m,0)",
+         "bad argument #2 to 'string.rep' (number expected, got string)"},
+        {"base 库函数 ⇒ 剥掉 _G. 前缀",
+         "local ok,m = pcall(getmetatable) error(m,0)",
+         "bad argument #1 to 'getmetatable' (value expected)"},
+        // ---- 三条文案规则 ----
+        {"冒号调用且 self 就是坏的 ⇒ calling ... on bad self",
+         "local z = setmetatable({}, {__index = string}) return z:rep(1,2)",
+         "calling 'rep' on bad self (string expected, got table)"},
+        {"冒号调用 ⇒ 参数号减一（self 不计数）", "return (\"x\"):rep(\"3x\")",
+         "bad argument #1 to 'rep' (number expected, got string)"},
+        {"穿过 __call 多出的实参 ⇒ bad extra argument",
+         "local c = setmetatable({}, {__call = string.rep}) return c(\"x\",\"3x\")",
+         "bad extra argument #1 to 'c' (string expected, got table)"},
+        // ---- 元方法调用：名字是**去掉 __ 的元方法名** ----
+        {"__unm", "local a = setmetatable({}, {__unm = string.rep}) return -a",
+         "bad argument #1 to 'unm' (string expected, got table)"},
+        {"__len", "local a = setmetatable({}, {__len = string.rep}) return #a",
+         "bad argument #1 to 'len' (string expected, got table)"},
+        {"__concat", "local a = setmetatable({}, {__concat = string.rep}) return a .. \"x\"",
+         "bad argument #1 to 'concat' (string expected, got table)"},
+        {"__le", "local a = setmetatable({}, {__le = string.rep}) return a <= \"x\"",
+         "bad argument #1 to 'le' (string expected, got table)"},
+        {"__index", "local a = setmetatable({}, {__index = string.rep}) return a.k",
+         "bad argument #1 to 'index' (string expected, got table)"},
+        {"__newindex", "local a = setmetatable({}, {__newindex = string.rep}) a.k = 1",
+         "bad argument #1 to 'newindex' (string expected, got table)"},
+        {"MMBIN 的 C 域（__idiv）",
+         "local a = setmetatable({}, {__idiv = string.rep}) return a // 2",
+         "bad argument #1 to 'idiv' (string expected, got table)"},
+        {"MMBIN 的 C 域（__shl）",
+         "local a = setmetatable({}, {__shl = string.rep}) return a << 2",
+         "bad argument #1 to 'shl' (string expected, got table)"},
+        // ---- 泛型 for 的迭代器：名字来自 TFORCALL，不是寄存器 ----
+        {"for 迭代器报错 ⇒ for iterator", "for k in pairs(3) do end",
+         "bad argument #1 to 'for iterator' (table expected, got number)"},
+        {"调用 nil（TFORCALL 处）", "local x = nil for k in x do end",
+         "attempt to call a nil value (for iterator 'for iterator')"},
+    };
+    // clang-format on
+    for (const auto& c : kNames) {
+      CHECK(std::string("V125 名字解析：") + c.tag, has_err(run(f, c.src), c.want));
+    }
+    // __call 穿透计数：参考的上限是 **15**（callstatus 里那字段只有 4 位），
+    // 本侧此前写 20。两侧实测同点：14 层可调用、15 层报错。
+    auto chain = [](int n) {
+      return "local b = setmetatable({}, {__call = function() return \"deep\" end}) "
+             "local o = b for i = 1, " +
+             std::to_string(n) + " do o = setmetatable({}, {__call = o}) end return o()";
+    };
+    auto r125c = run(f, chain(14));
+    CHECK("V125b __call 链 14 层仍可调用（第 15 次穿透才报错）",
+          r125c && is_s(r125c, 0, "deep"));
+    CHECK("V125c __call 链 15 层报错（MAX_CCMT 那字段只有 4 位）",
+          has_err(run(f, chain(15)), "'__call' chain too long"));
+    // V125d: **非尾调用**的链走的是 precall 里那一处检查，与上面 `return o()`
+    // 那条（OP_TAILCALL 里的）是两处独立代码。negctl 第一轮就把上限改成 20 没
+    // 人响——因为两条探针清一色写成尾调用形状。
+    auto chain_nt = [](int n) {
+      return "local b = setmetatable({}, {__call = function() return \"deep\" end}) "
+             "local o = b for i = 1, " +
+             std::to_string(n) +
+             " do o = setmetatable({}, {__call = o}) end local r = o() return r";
+    };
+    auto r125d = run(f, chain_nt(14));
+    CHECK("V125d 非尾调用的 __call 链同样 14 层可调用",
+          r125d && is_s(r125d, 0, "deep"));
+    CHECK("V125e 非尾调用的 __call 链同样 15 层报错",
+          has_err(run(f, chain_nt(15)), "'__call' chain too long"));
+    // V125f: **缺席实参**的文案。参考只有 luaL_checkany（14 处）与 type/max/min
+    // 三处显式 argcheck 会说 "value expected"，其余类型检查对缺席说
+    // "<类型> expected, got no value"。本侧此前到处先 err_expected，参数号还会
+    // 跟着走偏（`string.find({})` 该报 #1，报成了 #2）。
+    CHECK("V125f 缺席实参：got no value，且参数号按参考的检查顺序",
+          has_err(run(f, R"lua(
+            return string.find("abc")
+          )lua"), "bad argument #2 to 'find' (string expected, got no value)") &&
+              has_err(run(f, R"lua(
+            return string.find({})
+          )lua"), "bad argument #1 to 'find' (string expected, got table)") &&
+              has_err(run(f, R"lua(
+            return string.rep("x")
+          )lua"), "bad argument #2 to 'rep' (number expected, got no value)") &&
+              has_err(run(f, R"lua(
+            return rawlen()
+          )lua"), "bad argument #1 to 'rawlen' (table or string expected, got no value)") &&
+              has_err(run(f, R"lua(
+            return next()
+          )lua"), "bad argument #1 to 'next' (table expected, got no value)") &&
+              has_err(run(f, R"lua(
+            return xpcall(print)
+          )lua"), "bad argument #2 to 'xpcall' (function expected, got no value)") &&
+              has_err(run(f, R"lua(
+            return setmetatable({})
+          )lua"), "bad argument #2 to 'setmetatable' (nil or table expected, got no value)") &&
+              has_err(run(f, R"lua(
+            return coroutine.status()
+          )lua"), "bad argument #1 to 'status' (thread expected, got no value)") &&
+              has_err(run(f, R"lua(
+            return type()
+          )lua"), "bad argument #1 to 'type' (value expected)") &&
+              has_err(run(f, R"lua(
+            return math.max()
+          )lua"), "bad argument #1 to 'max' (value expected)"));
+    // V125g: 缺席**不许读那个槽**——base+narg 之上是上一个调用的垃圾。这条把
+    // "先调一次带串实参的函数、再零参调 rawset" 拼在一起，读垃圾就会报
+    // "got string"（实测过），正确文案是 "got no value"。
+    CHECK("V125g 缺席实参绝不读 narg 之上的槽（垃圾值会伪装成类型）",
+          has_err(run(f, R"lua(
+            string.rep("x", 1)
+            return rawset()
+          )lua"), "bad argument #1 to 'rawset' (table expected, got no value)"));
+    // V125h: nil 错误对象的兜底串（luaG_errormsg）。
+    CHECK("V125h error() / error(nil) 都得到 <no error object>",
+          has_err(run(f, "error()"), "<no error object>") &&
+              has_err(run(f, "error(nil)"), "<no error object>") &&
+              has_err(run(f, R"lua(
+                local ok, m = xpcall(function() error("boom") end,
+                                     function() return nil end)
+                error(m, 0)
+              )lua"), "<no error object>") &&
+              !has_err(run(f, "error(false)"), "<no error object>"));
+    // V125i: main 里 yield 的那句**没有位置前缀**（参考 luaG_runerror 只在
+    // isLua(ci) 时加前缀，而此刻 ci 是 coroutine.yield 这个 C 帧）。
+    {
+      auto ry = run(f, "return coroutine.yield()");
+      CHECK("V125i main 里 yield 的报错不带位置前缀",
+            !ry && err(ry) == "attempt to yield from outside a coroutine");
+    }
   }
 
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);

@@ -53,7 +53,9 @@
 `lexdiff` `parsediff` `dumpdiff` `codediff` **`vmdiff`**（VM 运行时，主力）
 **`orderdiff`**（hash 可观测面）**`matchdiff`**（模式匹配器，语料是**一个大程序**
 ——加载期的分代周期只有大程序才踩得进去，别拿小程序替代）**`mathdiff`**（math 库；
-**随机数不比值**，只比性质，见 §7 的引擎偏差）。
+**随机数不比值**，只比性质，见 §7 的引擎偏差）**`namediff`**（报错消息里的函数名：
+语料是"调用形式 × 触发器"矩阵，**每格必须是字面量 Lua**——走 helper 名字就全成了
+形参名）。
 
 ```bash
 python3 tools/reftable/vmdiff.py --seeds=1-20 --per=200      # 参数必须用 =，空格形式被忽略
@@ -186,9 +188,14 @@ src/core obj gc state vm ltm load lex parse ast proto code num str err lib
   **永远过不去**，M8 转换官方测试时那段整体删除。同文件的"重播种子复现序列"
   与逐位统计检验与引擎无关，照过。`all.lua`/`nextvar.lua` 只取种子不求值，不受影响。
   差分网这边：驱动的随机数**不进比对输出**（只比范围/类型/自洽/统计桶）。
-- 参数类型错误里的函数名：参考走 debug 库 `pushglobalfuncname` 做全局面搜索，
-  本侧用调用点字面名。coroutine 库已局部止血（写死 `'coroutine.status'` 这类限定名），
-  通用机制等 debug 库。
+- 参数类型错误里的函数名：**已修**（M6 第七批：`getfuncname` 回溯调用者字节码 +
+  `pushglobalfuncname` 搜 loaded 表 + 冒号/`__call` 两条文案规则）。剩三格：
+  ① 参考是"先跑 msgh 再判 nil 错误对象"，本侧 msgh 在 catch 侧，所以
+  `xpcall(f, msgh)` 里 msgh 看到的是 `"<no error object>"` 而不是 nil（消息本身已对齐）；
+  ② 别名（同一函数挂两个名字）报哪个，取决于遍历 loaded 的哈希序，两侧建表历史
+  不同，**不保证同序**，namediff 刻意不放别名用例；③ 参考 `funcnamefromcall` 还认
+  `CIST_HOOKED`（"hook"）与 `CIST_FIN`（"__gc"）两格，本侧没有这两个标志（debug
+  库那批补），没名字可给时直接退回全局搜索。
 - "C stack overflow" 的触发深度两侧恒定偏移 +3（每级 C++ 帧数不同）。消息与级联
   形状逐字节同形，官方 `errors.lua` 只卡 170<n<300 的窗口，不受影响。
 - `collectgarbage("count")` 的**绝对值不可对拍**（本侧只统计走 Collector 的字节）。

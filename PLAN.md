@@ -1081,6 +1081,137 @@ lua.cli    解释器主程序
 >     （也正是最该上棘轮基线的量）。
 >   * `math.lua` 第 5 行是 `local math = require "math"` —— 刚做完的 math 库，
 >     **它自己的官方测试文件一行都跑不到**，卡在 `require` 上。
+>
+> **M6 第七批（2026-10-30）：报错消息里的函数名改成"从调用点推导" + 第十二张网
+> namediff（顺带挖掉四类参数检查偏差）**
+>
+> 起因是一条实测：参考 `bad argument #N to 'X'` 里的 **X 从来不是注册名**，而是
+> 从调用点推出来的——`string.rep(...)` → `'rep'`；`pcall(string.rep, ...)` →
+> `'string.rep'`；`local q = string.rep; q(...)` → `'q'`（局部变量名！）；
+> `t[k](...)` → `'?'`；`("x"):rep("3x")` → **参数号减一**。本侧此前一律打注册名。
+>
+> **先记一条被推翻的说法**：AGENTS §7 原来写"方法调用那一格不对"，我上一批还说
+> "点号调用形态两侧逐字节一致"——**两句都错**。后者是拿
+> `pcall(string.rep, ...)` 量的，而那恰好是唯一能对上注册名的写法（点号路径 +
+> 全局搜索恰好拼出同一个串）。**教训：一条"两侧一致"的结论如果只有一种调用形状
+> 的证据，它就是没测过。** 另外我开工前断言"sort.lua 十几处 checkerror 会大面积
+> 冒出来"，实测也不成立：那些 `checkerror(msg, f, ...)` 只断言**子串**（"out of
+> range" 这种），而且 f 是被 pcall 调的，名字落到形参名上——**官方套件对"函数名"
+> 的压力远小于我的想象**。这条批还是做了，但理由换成：我们的**网**逐字节比消息，
+> 而 table 一批要新增约 30 个报错点，先修机制再抄库，比先抄库再归一化便宜。
+>
+> 机制照 `lauxlib.c` + `ldebug.c` 抄全，五块：
+>
+> 1. `funcname_fromcode`（ldebug.c:617）：看**调用者帧正在执行的那条指令**。
+>    CALL/TAILCALL → `getobjname` 回溯 A 寄存器；TFORCALL → `"for iterator"`；
+>    SELF/GET*/SET*/MMBIN*/UNM/BNOT/LEN/CONCAT/EQ/LT*/LE*/CLOSE/RETURN →
+>    **元方法名去掉 `__`**（参考是 `tmname[tm] + 2`）。两条容易抄错的：
+>    **OP_GETVARG 不在参考这张表里**（getobjname 有它、funcnamefromcode 没有）；
+>    OP_EQI/OP_EQK 不触发元方法，参考明确没有它们的 case。
+> 2. `getfuncname`：取 `cis()[size-2]`（调用者），CALL 的下标 = `caller.pc - 1`
+>    （本侧 pc 与参考 savedpc 同为"下一条"）。参考那条 `CIST_TAIL` 判据对 C 帧
+>    恒真（尾调用只复用 Lua 帧），所以不加标志位，注释里写明为什么。
+> 3. `pushglobalfuncname` + **loaded 表**：调用者是 C 帧时字节码回溯拿不到名字，
+>    改到 loaded 表里搜函数对象、拼点号名、剥 `"_G."` 前缀。本侧原来**没有
+>    registry**（globals 直接挂 VM 上），所以新建一张 `vm.loaded` 当根，
+>    `open_string`/`open_math`/`register_coroutine_lib`/base 的 `_G` 各登记一条
+>    ——这正是参考 `luaL_requiref` 干的事，也是 M6 package 那批 `package.loaded`
+>    的落点，不是为这张网造的临时结构。
+> 4. `CallInfo::nccmt`：穿过几个 `__call` 就记几个（参考 callstatus 的 CIST_CCMT
+>    字段）。`arg <= extraargs` ⇒ 文案是 `bad extra argument #N`，否则先减掉它。
+>    顺带修 **MAX_CCMT 上限：参考是 15 不是 20**（`0xfu << CIST_CCMT` 只有 4 位）。
+>    两侧实测同点：14 层可调用、15 层报 `'__call' chain too long`。
+> 5. `call_error`（luaG_callerror）：调用不可调用值时**先按"怎么调的"找名字**，
+>    找不到才 varinfo。缺了前半段，`for k in nil do end` 连整段括号都没有。
+>
+> **`argerr` 的名字参数删掉了**（125 处调用点跟着改）：参考的
+> `luaL_checkinteger(L, narg)` 之类根本没有名字参数——名字既然是推的，传进来就是
+> 死重，而"传了却不生效"的参数是留给下一个人的陷阱。`argerr` 连同 `arg_at` /
+> `got_text` 一起**搬到 lua.vm**：base 库（pcall/error）住在那儿，够不到 libs，
+> 而参考的 luaL_argerror 本来就在所有库之下。
+>
+> **顺带挖掉的四类偏差**（全是 namediff 逼出来的，不是先想到的）：
+>
+> * **缺席实参的文案**。本侧到处写 `if (narg < k) err_expected(k)`，于是
+>   `string.find("abc")` 报 "value expected"，参考报
+>   `#2 (string expected, got no value)`；而 `string.find({})` 更是**连参数号都错**
+>   （参考先查第 1 参的类型，本侧先要求第 2 参存在）。规则抄正：参考会报
+>   "value expected" 的一共 17 处——14 处 `luaL_checkany`（lbaselib 12 + lmathlib 2，
+>   含还没做的 tonumber）加 `type`/`max`/`min` 三处显式 `luaL_argcheck`；其余类型
+>   检查自己就会对缺席说 "got no value"。⇒ 新增 `arg_at`/`str_at`/`*_at` 一族。
+> * **读 `base + narg` 之上的槽**。那是上一个调用留下的垃圾：实测 `rawset()`
+>   报的是 "table expected, got **string**"。这类"缺席当值读"是悬垂指针的温床，
+>   `arg_at` 把它一次性堵住（缺席给静态 nil，且检查 present 之前绝不解引）。
+> * **`ipairs` 不走 lua_geti**。参考的 ipairsaux 就是 `lua_geti`，所以
+>   `ipairs(3)` **报错**（attempt to index a number value）而不是零次循环，而且
+>   `__index` 是要走的。本侧第一批留的那条"将就"（C 函数够不到 VM 的 GETI 路径）
+>   作废——`ltm::finishget` 本来就 export，是没人去接。
+> * **`error()` 的 nil 错误对象**。参考 luaG_errormsg 把 nil 换成
+>   `"<no error object>"`（实测 `error()`、`error(nil)`、msgh 返回 nil 三种都是）；
+>   本侧原来直接抛 nil，而 `c_error` 还**读了一个不存在的槽**（把垃圾串当错误对象
+>   抛出去，冲掉了后面的输出）。
+>
+> **已知残留（记进 AGENTS §7）**：① 参考是"先跑 msgh 再判 nil"，本侧 msgh 在
+> catch 侧，所以 `xpcall(f, msgh)` 里 msgh 看到的是**换过之后**的串而不是 nil
+> （msgh 返回 nil 那一支已补一次兜底，对齐了消息）；② 别名（同一函数挂两个名字）
+> 的搜索结果取决于 loaded 的哈希遍历序，两侧建表历史不同，**不保证同序**，网里
+> 刻意不放别名用例；③ 参考 funcnamefromcall 认 `CIST_HOOKED`（"hook"）与
+> `CIST_FIN`（"__gc"）两格，本侧没有对应标志（debug 库那批补），不假造。
+>
+> **第十二张网 namediff**：形状是"**调用形式 × 触发器**"矩阵，每个格子都写成
+> **字面量 Lua**——统一塞进一个 helper 的话名字全变成 helper 的形参名，网等于没
+> 测（官方 checkerror 正是那个形状，所以它们只敢断言 "bad argument" 前缀）。两侧
+> 跑**同一份程序**（这里没有位置参数要平移），只剥 `chunk:line: ` 前缀与地址。
+> 每个种子 208 行、跑 4 个种子。它一上线就抓出上面四类偏差里的三类（缺席文案、
+> ipairs、`error(nil)`；"读 narg 之外的槽"是跟着缺席文案一起暴露的）。
+>
+> **negctl 当场把我的语料设计打回两次（5 处盲区，值得记的是"为什么漏"）**：
+>
+> * `ccmt-limit-20` 两条探针都不响——因为**网和单测清一色写成 `return o()`**，
+>   那是尾调用，走的是 OP_TAILCALL 里那一处计数检查；被改的是 precall 里的
+>   **另一处**。两处独立代码必须各有形状（补上非尾调用版 `local r = o() return r`
+>   立刻响）。
+> * `got-text-ignores-absent` 同样两边都不响——我的触发器表只有"第一个参数就坏"
+>   和"整串都不给"两种形状，**恰好都绕过了 `present == false` 那条路**。要撞它
+>   必须是"前面的实参都好、后面那个必需的没给"（`string.find("abc")`）。
+>   ⇒ 我写的"缺席档"其实只测了"缺席被当成 nil"，没测"缺席要说 no value"。
+> * `no-error-object` 挂了 vm_tests 却没有对应单测——**挂探针不是装饰，挂了就得
+>   能响**，否则它只是在汇总里占一行 ✓。
+>
+> 三条共同点：**我以为覆盖了，实际覆盖的是相邻的另一条路径。** 判据：新增机制时
+> 先问"这段代码在哪些调用形状下才会走到"，每个形状都要有一个格子；一条机制只挂
+> 一种形状，就等于宣布"这条路径我不测"。
+>
+> 顺带两条（都是核对参考时顺手实测到的）：`coroutine.yield` 在 main 里报错，参考
+> **不带位置前缀**（luaG_runerror 只在 `isLua(ci)` 时加前缀，而此刻 ci 是那个 C
+> 帧），本侧 skip 写成了 1；`to_str` 已无调用者且数字分支 `return std::string(...)`
+> 返回悬垂视图（编译器一直在报 -Wreturn-stack-address），删除——留着一条"能编译
+> 的错路"比没有这条路更贵。
+>
+> **新语料格踩出一条 M6 第一批就埋下的 use-after-free（第七批最值钱的副产品）**：
+> 加"msgh 返回 nil"那格之后，namediff 在 `--gc-stress --inv-check=8` 档下**段错误**
+> （常规档与 asan 非压力档都是绿的——两个维度都不够）。asan + 压力档定位到：
+> `c_xpcall` 为了凑 `vm.call` 要的连续布局，把实参整体下移**盖掉了 msgh 原来所在
+> 的槽**，此后那个函数只活在 C++ 局部 `msgh` 里；被保护函数一分配就推进 GC ⇒
+> handler 被收掉 ⇒ 错误路径上 `call1(msgh, e)` 读已释放内存。修法是一句
+> `ScopedAnchor keep_msgh(vm.gc_, msgh)`（本仓为"只活在 C++ 局部里"造的那把锚）。
+> **判据是 asan，不是值比对**：摘掉锚之后 msgh 照常被调用、消息照原样返回，
+> 只有内存是死的——AGENTS §4.2 那条"值比对型测试对 use-after-free 天生失明"
+> 第三次在现场应验。已按规矩补上负对照：变异 `xpcall-msgh-anchor` + 探针
+> `xpcall-msgh-inv`（asan + `--gc-stress --inv-check`）。
+>
+> 一条方法论：**新增语料格的价值不只是"测新代码"**——它把旧库在压力档下的路径
+> 也走了一遍。这批的 use-after-free、上一批的 `check_int` 数字串分界，都是这样
+> 从"已经验收过"的库里翻出来的。
+>
+> **negctl 的第五类假绿（这次是"锚点烂在原地没人知道"）**：本批改 `argerr` 签名
+> 时一次动了 125 处，**3 条已有变异的锚点当场失配**（其中 `metatable-barrier`
+> 早在某次重排时就对不上了——它会在 apply 时抛 RuntimeError，**响是响，但要等
+> 前面每条变异重建一遍才轮到**）。修法：negctl 开工前**逐条核锚点在文件里恰好
+> 一次**，几秒内把失配的全列出来。同时新增 14 条变异挂 `name-plain`，
+> 覆盖上面每一条机制（含 `ipairs-no-geti`、`no-error-object`、`ccmt-limit-20`
+> 这三条"顺带挖掉"的）。**首轮 5 处盲区 → 补形状后复跑全绿**：盲区不是网太弱，
+> 是我给的形状压根没走到那条代码——见上面那三条。
 
 ## 5. 测试策略
 
@@ -1119,6 +1250,16 @@ lua.cli    解释器主程序
   程序（禁位置列表/#t/串位置/pairs/stdlib 全局），逐字节比返回值/错误；错误位置
   参考 1-based → 映射 -1 对齐本侧 0-based；元方法经 setmt/rawset 桥对拍。战役
   规模 6000+ 例零差异（regular + asan）。
+- **第十二张网 namediff（报错消息里的函数名，M6 第七批）**：对像不是库，是
+  `luaL_argerror` 那条"名字从调用点推"的链。语料是**调用形式 × 触发器**的矩阵
+  （点号 / 局部别名 / 上值 / 表字段 / 动态键 / 括号 / 尾调用 / pcall / 冒号 /
+  `__call` 转发 / 14 个元方法 / 泛型 for / 调用 nil / 缺席实参 / nil 错误对象），
+  **每格都写成字面量 Lua**——统一走一个 helper 的话名字全成了它的形参名，网等于
+  没测。两侧跑同一份程序（无位置参数要平移），比对前剥 `chunk:line: ` 与地址。
+  它同时是"缺席实参文案"的判据网（`arg_at` 那一族）；上线第一天就抓出三条既有
+  偏差（缺席文案与参数号、`ipairs` 不走 geti、`error(nil)` 的兜底串）。
+  **别名场景刻意不进网**：参考与本侧都靠遍历 loaded 的哈希序，建表历史不同就不
+  保证同序——写进去只会得到一条追不动的噪声。
 - **第十一张网 mathdiff（math 库，M6 第六批）**：从 matchdiff 的骨架派生——
   生成器 + 自带驱动的模板，**去掉位置映射**（math 一个位置参数都没有，两侧程序
   只差 `SEL0`），加上两条新形状：① **官方 `math.lua` 的表达式原样重放**（正因为它

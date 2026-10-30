@@ -631,7 +631,7 @@ inline void finish_return(VM& vm, CallInfo& ci) {
   poscall(vm, n);
 }
 
-inline void precall(VM& vm, int func, int nresults) {
+inline void precall(VM& vm, int func, int nresults, int nccmt0 = 0) {
   for (int tries = 0;; tries++) {
     Value& fv = vm.s(func);
     if (is_lclosure(&fv)) {
@@ -645,6 +645,7 @@ inline void precall(VM& vm, int func, int nresults) {
       ci.top = func + 1 + fsize;
       ci.nresults = nresults;
       ci.p = p;
+      ci.nccmt = tries + nccmt0;
       for (int i = narg; i < p->src->numparams; i++) {
         vm.ensure(vm.top() + 1);
         set_nil(&vm.s(vm.top()++));
@@ -659,10 +660,14 @@ inline void precall(VM& vm, int func, int nresults) {
       ci.nresults = nresults;
       ci.is_c = true;
       ci.cf = is_cclosure(&fv) ? cl_value(&fv)->f : f_value(&fv);
+      ci.nccmt = tries + nccmt0;
       vm.cis().push_back(ci);
       return;
     }
-    if (tries >= 20) vm.error("'__call' chain too long");  // MAX_CCMT
+    // MAX_CCMT 的字段是 4 位（lstate.h：`0xfu << CIST_CCMT`）⇒ **上限 15**，
+    // 不是 20。实测：15 层 __call 可调用，第 16 次穿透报
+    // "'__call' chain too long"（本侧此前写 20，16..20 层两侧行为不同）。
+    if (tries + nccmt0 >= 15) vm.error("'__call' chain too long");
     vm.tryfunc_fn(vm, func);                               // ltm __call
   }
 }
@@ -687,11 +692,11 @@ inline void run_c(VM& vm) {
 
 inline void execute(VM& vm, std::size_t entry);  // 前向
 
-inline int vmcall(VM& vm, int func, int narg, int nresults) {
+inline int vmcall(VM& vm, int func, int narg, int nresults, int nccmt0 = 0) {
   vm.ensure(func + narg + 2);
   vm.top() = func + narg + 1;
   const std::size_t entry = vm.cis().size();
-  precall(vm, func, nresults);
+  precall(vm, func, nresults, nccmt0);
   execute(vm, entry);
   return vm.top() - func;
 }
@@ -1134,12 +1139,15 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
           // 参考 precallC：尾调用 C 函数**同样推 CI**（只有 Lua 被调用者复用
           // 本帧）。省掉这个 CI 会让 ci.func 与真实帧不符——yield 穿过 pcall
           // 后续延的落点、poscall 的结果位全错（M5c-2 由 p06b 抓出）。
-          const int n = vmcall(vm, ra, nb - 1, kMultRet);
+          // nccmt 传 tries：luaD_pretailcall 的 status 是**就地累加**的，本环
+          // 穿透了几个 __call，新 C 帧就记几个（老帧的计数不带过来——上面那个
+          // Lua 分支更绝，参考连 status 都不用，复用帧保留原计数）。
+          const int n = vmcall(vm, ra, nb - 1, kMultRet, tries);
           ci.func -= delta;  // 恢复 'func'（vararg 的虚 func）
           poscall(vm, n);    // 收尾调用方：结果移到 caller 的 func
           return;
         }
-        if (tries >= 20) vm.error("'__call' chain too long");
+        if (tries >= 15) vm.error("'__call' chain too long");  // MAX_CCMT 4 位
         vm.tryfunc_fn(vm, ra);
         nb++;
       }
@@ -1494,16 +1502,127 @@ inline void execute(VM& vm, std::size_t entry) {
 // ---------- base 桩库（M6 正式 base 库落地后迁入 lua.lib） ----------
 // pcall/error 必须在 VM 侧而非各驱动各自注册：M5c-2 的"可 yield 穿过的保护
 // 调用"要把续延挂在 CallInfo 上，驱动里的副本碰不到 VM 内部状态。
+// ---------- luaL_check* 的名字解析（lauxlib.c 的 argerror 那半） ----------
+// 住在 lua.vm 而不是 lua.libs：参考的 luaL_argerror 在 lauxlib，位于**所有库
+// 之下**；本侧 base 库（pcall/error）在 lua.vm，够不到 libs 里的 helper。
+// 类型检查那半边（check_type/check_int/…）留在 libs，靠 using 拿 argerr。
+/// findfield（lauxlib.c:41）：在表 t 里（连同向下 level-1 层）搜值 obj，
+/// 命中就把点号名写进 out。参考用 lua_next 逐对走、lua_rawequal 比值，
+/// 命中即拼 `外层名.内层名`。
+///
+/// **顺序是哈希序**：同一个函数挂在两个名字下（别名）时，答案取决于遍历顺序。
+/// 参考遍历 loaded、本侧也遍历 loaded，键集相同才谈得上同序——还取决于建表
+/// 历史（大小与碰撞链），所以别名场景不保证逐字节复现，namediff 刻意不放
+/// 别名用例。库函数（`string.rep` 这类）不受影响：一层就命中。
+inline bool find_field(VM& vm, const Value& obj, obj::Table* t, int level,
+                       std::string& out) {
+  if (level == 0 || t == nullptr) return false;
+  Value key{};  // lua_pushnil：从第一个键开始
+  Value nk, nv;
+  while (vm.gc_.t_next(t, key, nk, nv)) {
+    key = nk;  // 游标留一份（nk/nv 每轮被覆写）
+    if (tt::novariant(nk.tt) != tt::TSTRING) continue;  // 忽略非字符串键
+    // 全程不分配（t_next/equalobj/string_view_of 都不 intern），所以不会
+    // 中途推进 GC 把 nv 里的白对象收掉。
+    if (equalobj(vm, &obj, &nv, /*raw=*/true)) {
+      out = std::string(vm.string_view_of(nk));
+      return true;
+    }
+    if (tt::novariant(nv.tt) == tt::TTABLE) {
+      std::string sub;
+      if (find_field(vm, obj, obj::gco2t(gc_value(&nv)), level - 1, sub)) {
+        out = std::string(vm.string_view_of(nk)) + "." + sub;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/// pushglobalfuncname（lauxlib.c:74）：字节码回溯拿不到名字时（调用者是 C 帧，
+/// 典型是 `pcall(table.insert, ...)`），改到 **loaded 表**里搜当前函数对象，
+/// 拼出点号名，并剥掉参考特判的 `"_G."` 前缀（`pcall(print,...)` → `'print'`）。
+inline bool pushglobalfuncname(VM& vm, std::string& out) {
+  if (vm.loaded == nullptr || vm.cis().empty()) return false;
+  const Value& f = vm.s(vm.cis().back().func);  // 参考 lua_getinfo("f")
+  if (!find_field(vm, f, vm.loaded, 2, out)) return false;
+  if (out.rfind("_G.", 0) == 0) out = out.substr(3);
+  return true;
+}
+
+/// luaL_argerror（lauxlib.c:169）的对应物。
+///
+/// **名字是调用点推出来的，不是注册名**：参考走 lua_getinfo("n") →
+/// getfuncname（回溯调用者的字节码），拿不到再 pushglobalfuncname（在 loaded
+/// 里搜），最后才是 `"?"`。所以 `string.rep(...)` 报 `'rep'`、
+/// `pcall(string.rep, ...)` 报 `'string.rep'`、`local q = string.rep; q(...)`
+/// 报 `'q'`。实测矩阵钉在 tests/unit/vm_test.cpp 与 tools/reftable/namediff.py。
+///
+/// 三条文案规则（都是实测）：
+///   * `arg <= extraargs`（穿过 `__call` 转发多出的实参）→ `bad extra argument #N`；
+///   * namewhat == "method"（冒号调用）→ 参数号减一（self 不计数）；减到 0
+///     说明错在 self 本身 → `calling 'X' on bad self (<what>)`；
+///   * 完全没有帧（宿主直接调 C 函数）→ `bad argument #N (<what>)`，**没有 to 'X'**。
+///
+/// **没有名字参数**（参考的 luaL_checkinteger 也一样）：名字既然是推出来的，
+/// 再传一个"传了却不生效"的名字进来，就是留给下一个人的陷阱。
+[[noreturn]] inline void argerr(VM& vm, int arg, std::string_view what) {
+  if (vm.cis().empty())  // 参考：!lua_getstack(L, 0, &ar)
+    vm.error("bad argument #" + std::to_string(arg) + " (" + std::string(what) + ")",
+             /*skip=*/1);
+  const int extraargs = vm.cis().back().nccmt;
+  const std::string* code_name = nullptr;
+  const char* kind = ltm::getfuncname(vm, &code_name);
+  std::string_view argword = "argument";
+  if (arg <= extraargs) {
+    argword = "extra argument";
+  } else {
+    arg -= extraargs;
+    if (kind != nullptr && std::string_view(kind) == "method") {
+      arg--;  // self 不计数
+      if (arg == 0)
+        vm.error(std::string("calling '") +
+                     (code_name != nullptr ? *code_name : std::string("?")) +
+                     "' on bad self (" + std::string(what) + ")",
+                 /*skip=*/1);
+    }
+  }
+  std::string name;
+  if (kind != nullptr && code_name != nullptr)
+    name = *code_name;
+  else if (!pushglobalfuncname(vm, name))
+    name = "?";
+  vm.error("bad " + std::string(argword) + " #" + std::to_string(arg) + " to '" +
+               name + "' (" + std::string(what) + ")",
+           /*skip=*/1);
+}
+[[noreturn]] inline void err_expected(VM& vm, int arg) {
+  argerr(vm, arg, "value expected");
+}
+/// 第 k 个实参（1 基）的值，**缺席时给 nil 而不是去读那个槽**。
+/// 为什么必须这样：C 函数拿到的 `base + narg` 之上是上一个调用留下的垃圾，
+/// 读它等于拿悬垂指针当值（实测：`rawset()` 曾报 "table expected, got string"，
+/// 那个 string 就是同一条栈上更早一次调用的残留）。参考侧不会踩到，因为
+/// `lua_type(L, k)` 对缺席返回 LUA_TNONE。
+inline const Value& arg_at(VM& vm, int base, int narg, int k) {
+  static const Value kAbsent{};  // 全零 = nil，不含 GC 指针
+  return k <= narg ? vm.s(base + k - 1) : kAbsent;
+}
+/// "got <X>" 的 X：缺席就是 "no value"（参考 LUA_TNONE 的名字）。
+inline std::string got_text(std::uint8_t tt, bool present) {
+  return present ? std::string(VM::typename_of(tt)) : std::string("no value");
+}
+
 /// 参数类型错误（参考 luaL_typeerror："<want> expected, got <type>"）。
 /// 放在 namespace vm 而非某个库内：base 与 co 两边都要用。
-/// 已知偏差：参考的函数名带库前缀（'coroutine.resume'），本侧只有短名——
-/// 记在 PLAN，随 M6 正式建库一起修。
-[[noreturn]] inline void argerr(VM& vm, std::string_view fname, int arg,
-                                std::string_view want, std::uint8_t got) {
-  vm.error("bad argument #" + std::to_string(arg) + " to '" + std::string(fname) +
-               "' (" + std::string(want) + " expected, got " +
-               std::string(vm.typename_of(got)) + ")",
-           /*skip=*/1);
+/// **它只填括号里那段文案，名字仍由上面那个 argerr 从调用点推**——本函数此前
+/// 自己拼整条消息并写死 'coroutine.resume' 这类限定名（通用机制没落地时的局部
+/// 止血），第七批拆掉。`present` 是"这个实参到底给了没有"：缺席要说
+/// "got no value"，而且**绝不能**去读那个槽（上一个调用的垃圾；实测
+/// `coroutine.resume()` 曾报 "thread expected, got string"）。
+[[noreturn]] inline void argerr(VM& vm, int arg, std::string_view want,
+                                std::uint8_t got, bool present = true) {
+  argerr(vm, arg, std::string(want) + " expected, got " + got_text(got, present));
 }
 
 namespace base {
@@ -1520,6 +1639,7 @@ inline int c_pcall_cont(VM& vm, int base, int, bool err) {
 
 /// pcall(f, ...) → ok, ...（参考 luaB_pcall + finishpcall）
 inline int c_pcall(VM& vm, int base, int narg) {
+  if (narg < 1) err_expected(vm, 1);  // 参考 luaB_pcall 的 luaL_checkany(L, 1)
   // deque 端插不失效**引用**（标准保证，迭代器才失效），故 self 跨 call 有效
   CallInfo* self = &vm.cis().back();
   bool failed = false;
@@ -1553,7 +1673,11 @@ inline int c_pcall(VM& vm, int base, int narg) {
 /// error(msg [, level])：字符串且 level>0 才加位置前缀；非串值原样抛出
 /// （参考 luaB_error：luaL_where(level) .. msg → lua_error）
 inline int c_error(VM& vm, int base, int narg) {
-  const Value v = vm.s(base);
+  // **不能直接读 vm.s(base)**：`error()` 一个参数都没有，那个槽是上一个调用
+  // 留下的垃圾（实测本侧曾把垃圾串当错误对象抛出去，把后面的输出都冲掉了）。
+  // 参考的 lua_settop(L, 1) 让"缺席"变成 nil，再由 luaG_errormsg 换成
+  // "<no error object>"（实测 `error()` 与 `error(nil)` 都得到那句）。
+  const Value v = arg_at(vm, base, narg, 1);
   std::int64_t level = 1;
   if (narg >= 2) {
     const Value& lv = vm.s(base + 1);
@@ -1601,7 +1725,7 @@ inline int c_collectgarbage(VM& vm, int base, int narg) {
   std::string name = "collect";
   if (narg >= 1 && !is_nil(&o)) {
     if (!is_string(&o) && !is_number(&o))
-      argerr(vm, "collectgarbage", 1, "string", o.tt);
+      argerr(vm, 1, "string", o.tt);
     name = option_name(vm, o);
   }
   int i = 0;
@@ -1658,7 +1782,7 @@ inline int c_collectgarbage(VM& vm, int base, int narg) {
                  /*skip=*/1);
       const Value& nm = vm.s(base + 1);
       if (!is_string(&nm) && !is_number(&nm))
-        argerr(vm, "collectgarbage", 2, "string", nm.tt);
+        argerr(vm, 2, "string", nm.tt);
       const std::string pname = option_name(vm, nm);
       int j = 0;
       while (j < static_cast<int>(std::size(params)) && params[j] != pname) j++;
@@ -1694,7 +1818,7 @@ namespace co {
 /// coroutine.create(f) → thread
 inline int c_create(VM& vm, int base, int narg) {
   if (narg < 1 || !state::is_function(&vm.s(base)))
-    argerr(vm, "coroutine.create", 1, "function", vm.s(base).tt);
+    argerr(vm, 1, "function", arg_at(vm, base, narg, 1).tt, narg >= 1);
   Coroutine* c = vm.new_coroutine();
   c->body = vm.s(base);
   c->status = state::CoStatus::Suspend;
@@ -1711,7 +1835,11 @@ inline int c_wrap(VM& vm, int base, int narg);
 /// 协程里（参考用 ci->u2.nyield + 续延，等价）。
 inline int c_yield(VM& vm, int base, int) {
   if (vm.cur == vm.main_co)
-    vm.error("attempt to yield from outside a coroutine", /*skip=*/1);
+    // **skip=0**：参考是 lua_yieldk（ldo.c:1019）里的 luaG_runerror，而
+    // luaG_runerror 只在 `isLua(ci)` 时加位置前缀——此刻 ci 是 coroutine.yield
+    // 这个 **C 帧**，所以参考打的是**没有前缀**的一句（实测）。本侧此前
+    // skip=1 取调用点，多出一段 "x.lua:3: "。
+    vm.error("attempt to yield from outside a coroutine", /*skip=*/0);
   // 参考的判据是 yieldable(co) = nCcalls 高 16 位为 0；`__gc` 走
   // luaD_callnoyield，所以协程里的 `__gc` 内 yield 报的是这条
   // （实测："attempt to yield across a C-call boundary"），
@@ -1805,7 +1933,7 @@ inline int c_resume(VM& vm, int base, int narg) {
     return 2;
   };
   if (narg < 1 || !state::is_thread(&vm.s(base)))
-    argerr(vm, "coroutine.resume", 1, "thread", vm.s(base).tt);
+    argerr(vm, 1, "thread", arg_at(vm, base, narg, 1).tt, narg >= 1);
   Coroutine* c = state::co_value(&vm.s(base));
   if (auto e = resumable_err(c); !e.empty()) return fail(e);
   std::vector<Value> args;
@@ -1846,7 +1974,7 @@ inline int c_close(VM& vm, int base, int narg) {
   Coroutine* c = vm.cur;  // 无参 = 关当前线程（参考 getoptco）
   if (narg >= 1) {
     if (!state::is_thread(&vm.s(base)))
-      argerr(vm, "coroutine.close", 1, "thread", vm.s(base).tt);
+      argerr(vm, 1, "thread", vm.s(base).tt);
     c = state::co_value(&vm.s(base));
   }
   const bool self = (c == vm.cur);
@@ -1911,9 +2039,11 @@ inline int c_running(VM& vm, int base, int) {
 }
 
 /// coroutine.status(co) → "running"|"suspended"|"normal"|"dead"
-inline int c_status(VM& vm, int base, int) {
-  if (!state::is_thread(&vm.s(base)))
-    argerr(vm, "coroutine.status", 1, "thread", vm.s(base).tt);
+inline int c_status(VM& vm, int base, int narg) {
+  // 参考是 luaL_checktype(L, 1, LUA_TTHREAD) ⇒ `coroutine.status()` 报
+  // "thread expected, got no value"（实测），所以这里**要**看 narg
+  if (narg < 1 || !state::is_thread(&vm.s(base)))
+    argerr(vm, 1, "thread", arg_at(vm, base, narg, 1).tt, narg >= 1);
   Coroutine* c = state::co_value(&vm.s(base));
   std::string_view s;
   if (c == vm.cur) s = "running";
@@ -1941,7 +2071,7 @@ inline int c_isyieldable(VM& vm, int base, int narg) {
   state::Coroutine* co = vm.cur;
   if (narg >= 1) {
     if (!state::is_thread(&vm.s(base)))
-      argerr(vm, "coroutine.isyieldable", 1, "thread", vm.s(base).tt);
+      argerr(vm, 1, "thread", vm.s(base).tt);
     co = state::co_value(&vm.s(base));
   }
   // M5c-1 的精确性论证仍成立：resume 只在纯 Lua 链上被命中。
@@ -1956,7 +2086,7 @@ inline int c_isyieldable(VM& vm, int base, int narg) {
 
 inline int c_wrap(VM& vm, int base, int narg) {
   if (narg < 1 || !state::is_function(&vm.s(base)))
-    argerr(vm, "coroutine.wrap", 1, "function", vm.s(base).tt);
+    argerr(vm, 1, "function", arg_at(vm, base, narg, 1).tt, narg >= 1);
   Coroutine* c = vm.new_coroutine();
   // **锚**：`new_c_closure` 是又一次可失败分配，而它一旦走进紧急回收，此刻
   // 只活在 C++ 局部里的 `c` 会被 sweep 掉——参考不给它设锚是因为
@@ -2086,12 +2216,15 @@ inline void register_coroutine_lib(VM& vm) {
   vm.set_str(&gk, "coroutine");
   set_gc(&gv, reinterpret_cast<GCObject*>(lib));
   vm.gc_.t_set(vm.globals, gk, gv);  // globals 是根
+  vm.gc_.t_set(vm.loaded, gk, gv);   // loaded 登记（参考 luaL_requiref）
   vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(lib));
 }
 
 // ---------- 装配 ----------
 inline void setup(VM& vm) {
-  vm.call_fn = &vmcall;
+  // vmcall 多了个默认参数（尾调用要传 __call 穿透计数），函数指针类型对不上，
+  // 用无捕获 lambda 包一层（与 tryfunc_fn 同一套办法）。
+  vm.call_fn = [](VM& v, int f, int a, int r) { return vmcall(v, f, a, r); };
   vm.tryfunc_fn = [](VM& v, int f) { M::tryfunc_tm(v, f); };
   vm.closeprotected_fn = [](VM& v, int b, int e) { return M::closeprotected(v, b, e); };
   // 终结器（M5b-3）：`__gc` 的调用与"新元表带不带 __gc"的判据都注入给收集器。
@@ -2127,6 +2260,10 @@ inline void setup(VM& vm) {
   vm.gc_.init_anchor_table();
   M::init(vm);
   if (vm.globals == nullptr) vm.globals = vm.gc_.new_table();
+  // loaded 与 globals 同一时刻建：两者都是"装配期就要有"的根，晚一步就会遇到
+  // "intern 一个字符串触发 GC，而库表只活在 C++ 局部里"的窗口（见
+  // register_coroutine_lib 的锚点注释）。
+  if (vm.loaded == nullptr) vm.loaded = vm.gc_.new_table();
   register_base_stub(vm);
   register_coroutine_lib(vm);
   // main 也是协程对象：状态恒 Running（status(main) 非当前时 → "normal"，

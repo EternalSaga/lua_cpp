@@ -10,6 +10,7 @@
 // 名）。跨调用点只使用索引；指针在"可能重分配栈"的调用之后不再解引
 // 用——参考注释（ltm.c:169）保证无元方法路径不碰栈，成立。
 module;
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -250,6 +251,100 @@ inline const char* getobjname(const proto::Proto& p, int lastpc, int reg,
   return nullptr;
 }
 
+/// 元方法名的短形。参考是 `getshrstr(G(L)->tmname[tm]) + 2`——**跳过 "__"
+/// 前缀**，所以 `__lt` 报错写的是 `'lt'`（实测：`setmetatable({}, {__lt =
+/// string.rep}) < "x"` → "bad argument #1 to 'lt'"）。
+inline const std::string* tmname_short(int event) {
+  // 越界夹取：event 来自 OP_MMBIN 的 C 域，正常字节码只可能是合法事件号，但
+  // **手造/加载来的字节码可以写任何数**。参考直接 `tmname[tm]` 也越界，我们不跟
+  // 它比谁崩得更好看——这一条是避免 UB，不是对齐行为（ nets 覆盖不到，也不该覆盖）。
+  if (event < 0 || event >= TmN) event = 0;
+  static const std::array<std::string, TmN> kShort = [] {
+    std::array<std::string, TmN> a{};
+    for (int i = 0; i < TmN; i++) a[i] = std::string(kTmName[i]).substr(2);
+    return a;
+  }();
+  return &kShort[static_cast<std::size_t>(event)];
+}
+
+/// funcnamefromcode（ldebug.c:617）：给"**调用者帧正在执行的那条指令**"找一个
+/// 名字。返回 namewhat（"local"/"global"/"field"/"upvalue"/"constant"/
+/// "method"/"metamethod"/"for iterator"），name 输出名字本身。
+///
+/// 两条容易抄错的地方，都是实测：
+///   * **OP_GETVARG 不在表里**（参考的 getobjname 有它、funcnamefromcode 没有），
+///     所以经变参索引触发 __index 时报不出名字，退回全局搜索。
+///   * OP_EQI/OP_EQK 不触发元方法，参考明确注释没有它们的 case。
+inline const char* funcname_fromcode(const proto::Proto& p, int pc,
+                                     const std::string** name) {
+  const Instruction i = p.code[static_cast<std::size_t>(pc)];
+  int tm = -1;
+  switch (const int op = proto::get_op(i)) {
+    case proto::OP_CALL: case proto::OP_TAILCALL:
+      return getobjname(p, pc, proto::get_a(i), name);
+    case proto::OP_TFORCALL: {  // 泛型 for 的迭代器
+      static const std::string kForIterator = "for iterator";
+      *name = &kForIterator;
+      return "for iterator";
+    }
+    case proto::OP_SELF: case proto::OP_GETTABUP: case proto::OP_GETTABLE:
+    case proto::OP_GETI: case proto::OP_GETFIELD:
+      tm = TmIndex;
+      break;
+    case proto::OP_SETTABUP: case proto::OP_SETTABLE: case proto::OP_SETI:
+    case proto::OP_SETFIELD:
+      tm = TmNewindex;
+      break;
+    case proto::OP_MMBIN: case proto::OP_MMBINI: case proto::OP_MMBINK:
+      tm = proto::get_c(i);
+      break;
+    case proto::OP_UNM: tm = TmUnm; break;
+    case proto::OP_BNOT: tm = TmBnot; break;
+    case proto::OP_LEN: tm = TmLen; break;
+    case proto::OP_CONCAT: tm = TmConcat; break;
+    case proto::OP_EQ: tm = TmEq; break;
+    case proto::OP_LT: case proto::OP_LTI: case proto::OP_GTI:
+      tm = TmLt;
+      break;
+    case proto::OP_LE: case proto::OP_LEI: case proto::OP_GEI:
+      tm = TmLe;
+      break;
+    case proto::OP_CLOSE: case proto::OP_RETURN:
+      tm = TmClose;
+      break;
+    default:
+      (void)op;
+      return nullptr;  // 找不到合理的名字
+  }
+  *name = tmname_short(tm);
+  return "metamethod";
+}
+
+/// funcnamefromcall（ldebug.c:659）：按"这个帧是怎么调起来的"给帧找名字。
+/// 参考还认两个标志，本侧**没有对应物，先不假造**（记进 PLAN）：
+///   * CIST_HOOKED → "?" / "hook"（debug 库的钩子里报错，M6 debug 那批）；
+///   * CIST_FIN    → "__gc" / "metamethod"（终结器里报错；本侧 __gc 报错是
+///     静默丢弃的，见 vm.cppm 的 call_gc）。
+/// 参考的签名要 `lua_State *L`，只为那两个分支服务；两条都不做，所以本函数
+/// **不接 VM**（接了就是个没人用的参数）。
+inline const char* funcname_fromcall(const CallInfo& ci,
+                                     const std::string** name) {
+  if (ci.is_c || ci.p == nullptr) return nullptr;  // C 帧没有可走的字节码
+  // ci.pc 是**下一条**指令（参考 savedpc 同款），所以正在执行的是 pc-1。
+  return funcname_fromcode(*ci.p->src, static_cast<int>(ci.pc) - 1, name);
+}
+
+/// getfuncname（ldebug.c:323）：给**报错函数的调用者**找名字。
+/// 前提：`cis().back()` 是报错函数自己的帧（库 C 函数满足——run_c 先推帧再调用）。
+/// 参考还有一条 `!(ci->callstatus & CIST_TAIL)`：尾调用只复用 **Lua** 帧
+/// （luaD_pretailcall 里只有 Lua 分支置 CIST_TAIL，C 目标走 precallC 新推帧），
+/// 而这条路只被 C 函数走到，所以对本侧恒真，不必加标志位。
+inline const char* getfuncname(VM& vm, const std::string** name) {
+  const auto& cis = vm.cis();
+  if (cis.size() < 2) return nullptr;  // 没有调用者帧
+  return funcname_fromcall(cis[cis.size() - 2], name);
+}
+
 /// varinfo（ldebug.c:727）：" (upvalue 'x')" / " (local 'y')" / ... / ""
 inline std::string varinfo(VM& vm, const Value* o) {
   if (vm.cis().empty()) return {};
@@ -283,6 +378,22 @@ inline std::string varinfo(VM& vm, const Value* o) {
                                    std::string_view op) {
   vm.error(std::string("attempt to ").append(op) + " a " + vm.objtypename(*o) +
            " value" + varinfo(vm, o));
+}
+/// luaG_callerror（ldebug.c:767）：调用不可调用值时，先按"**怎么调的**"找名字
+/// （funcnamefromcall 看当前帧的当前指令，所以 `for k in nil` 报 "for iterator"；
+/// varinfo 只会看到那个 nil 来自哪个寄存器，报不出），找不到才退回 varinfo。
+/// 实测：参考对 `for k in nil do end` 报
+/// "attempt to call a nil value (for iterator 'for iterator')"，本侧此前只报
+/// "attempt to call a nil value"（整段括号是缺的）。
+[[noreturn]] inline void call_error(VM& vm, const Value* o) {
+  const std::string* name = nullptr;
+  if (!vm.cis().empty()) {
+    if (const char* kind = funcname_fromcall(vm.cis().back(), &name);
+        kind != nullptr && name != nullptr)
+      vm.error(std::string("attempt to call a ") + vm.objtypename(*o) +
+               " value (" + kind + " '" + *name + "')");
+  }
+  typeerror(vm, o, "call");
 }
 [[noreturn]] inline void opinterror(VM& vm, const Value* p1, const Value* p2,
                                     std::string_view op) {
@@ -480,7 +591,7 @@ inline void tryconcat_tm(VM& vm) {
 /// __call（luaD_tryfuncTM）：元方法插到 func 槽下；参数上移一位
 inline void tryfunc_tm(VM& vm, int func) {
   const Value* tm = gettmbyobj(vm, &vm.s(func), TmCall);
-  if (tm == nullptr) typeerror(vm, &vm.s(func), "call");
+  if (tm == nullptr) call_error(vm, &vm.s(func));  // luaG_callerror，不是 typeerror
   const Value tmv = *tm;  // 拷贝：shift 可能覆盖 tm 所在栈槽
   vm.ensure(vm.top() + 2);
   for (int p = vm.top(); p > func; p--) vm.s(p) = vm.s(p - 1);

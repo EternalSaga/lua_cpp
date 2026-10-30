@@ -37,25 +37,25 @@ export namespace lua::libs {
 
 using state::CFn;
 using state::VM;
+// argerr / err_expected 住在 lua.vm（见那里面的注释），这里只借名字。
+// arg_at / got_text 是它俩的近邻工具（缺席实参的读法与文案），一起搬过去了。
+using lua::vm::arg_at;
+using lua::vm::argerr;
+using lua::vm::err_expected;
+using lua::vm::got_text;
 
 // ---------- luaL_check* 族（lauxlib.c） ----------
-// 消息形状逐字照抄：bad argument #N to 'f' (<what>)
-[[noreturn]] inline void argerr(VM& vm, std::string_view fname, int arg,
-                                std::string_view what) {
-  vm.error("bad argument #" + std::to_string(arg) + " to '" + std::string(fname) +
-               "' (" + std::string(what) + ")",
-           /*skip=*/1);
-}
-[[noreturn]] inline void err_expected(VM& vm, std::string_view f, int arg) {
-  argerr(vm, f, arg, "value expected");
-}
-/// luaL_checktype："<T> expected, got <U>"
-inline void check_type(VM& vm, const Value& v, std::uint8_t want,
-                       std::string_view f, int arg) {
-  if (tt::novariant(v.tt) != want)
-    argerr(vm, f, arg,
-           std::string(VM::typename_of(want)) + " expected, got " +
-               std::string(VM::typename_of(v.tt)));
+
+/// luaL_checktype："<T> expected, got <U>"。
+/// **缺席实参不是 "value expected"**：只有参考用 `luaL_checkany` 的地方才给那句
+/// （实测矩阵在 namegen.py 的缺席档），`luaL_checktype`/`checklstring`/
+/// `checkinteger` 对缺席报的是 "<类型> expected, got no value"。
+inline void check_type(VM& vm, const Value& v, std::uint8_t want, int arg,
+                       bool present = true) {
+  if (present && tt::novariant(v.tt) == want) return;
+  argerr(vm, arg,
+         std::string(VM::typename_of(want)) + " expected, got " +
+             got_text(v.tt, present));
 }
 /// luaL_checkinteger（lauxlib.c）的对应物。参考这条路是
 /// `lua_tointegerx` → `tointeger`（lvm.h:62，**含串强转**）→
@@ -66,8 +66,8 @@ inline void check_type(VM& vm, const Value& v, std::uint8_t want,
 /// 本侧此前写成"浮点截断 + 拒收数字串"，两条都是与参考的行为偏差
 /// （实测：`string.sub("hello", 2.7)` 参考报错、本侧返回 "llo"）。
 /// 差分锚点：vmdiff 的 numcoerce 模板 + tests/unit/vm_test.cpp 的 V105。
-inline std::int64_t check_int(VM& vm, const Value& v, std::string_view f,
-                              int arg) {
+inline std::int64_t check_int(VM& vm, const Value& v,
+                              int arg, bool present = true) {
   std::int64_t r = 0;
   if (lua::vm::to_integer_coerce(vm, &v, &r, lua::vm::kF2Ieq)) return r;
   // 参考 `interror`（lauxlib.c）判的是 **`lua_isnumber`**，而它对数字串也真：
@@ -76,15 +76,18 @@ inline std::int64_t check_int(VM& vm, const Value& v, std::string_view f,
   // `is_number(&v)`（看的是**存储类型**）判，数字串就分错到了后者——实测
   // `string.rep("x","3.5")` 参考报前者、本侧曾报后者（mathdiff 抓到）。
   double ignored = 0;
-  if (lua::vm::to_number_coerce(&v, &ignored))
-    argerr(vm, f, arg, "number has no integer representation");
-  argerr(vm, f, arg, "number expected, got " + std::string(VM::typename_of(v.tt)));
+  if (present && lua::vm::to_number_coerce(&v, &ignored))
+    argerr(vm, arg, "number has no integer representation");
+  argerr(vm, arg, "number expected, got " + got_text(v.tt, present));
+}
+/// luaL_checkinteger 的"按槽位 + 缺席即 no value"版（check_int 只管值）
+inline std::int64_t check_int_at(VM& vm, int base, int narg, int k) {
+  return check_int(vm, arg_at(vm, base, narg, k), k, k <= narg);
 }
 /// luaL_optinteger：nil 与**缺席**都取默认值（luaL_opt 的判据）
-inline std::int64_t opt_int(VM& vm, const Value* v, bool present,
-                            std::string_view f, int arg, std::int64_t def) {
+inline std::int64_t opt_int(VM& vm, const Value* v, bool present, int arg, std::int64_t def) {
   if (!present || is_nil(v)) return def;
-  return check_int(vm, *v, f, arg);
+  return check_int(vm, *v, arg);
 }
 
 inline void set_str(VM& vm, Value* o, std::string_view s) {
@@ -96,14 +99,14 @@ inline void set_str(VM& vm, Value* o, std::string_view s) {
 /// type(v)（luaB_type）：**零实参是错误**（luaL_checkany → "value expected"），
 /// 不是"取到 nil"。
 inline int c_type(VM& vm, int base, int narg) {
-  if (narg < 1) err_expected(vm, "type", 1);
+  if (narg < 1) err_expected(vm, 1);
   set_str(vm, &vm.s(base), VM::typename_of(vm.s(base).tt));
   return 1;
 }
 
 /// next(t [, k])（luaB_next）。键是**值**不是位置，所以 0-based 不改动它。
 inline int c_next(VM& vm, int base, int narg) {
-  check_type(vm, vm.s(base), tt::TTABLE, "next", 1);
+  check_type(vm, arg_at(vm, base, narg, 1), tt::TTABLE, 1, narg >= 1);
   Value key{};  // lua_settop(L,2)：缺第二参就是 nil
   if (narg >= 2) key = vm.s(base + 1);
   Value nk, nv;
@@ -119,16 +122,14 @@ inline int c_next(VM& vm, int base, int narg) {
 
 /// rawlen(t|s)（luaB_rawlen）：只接受表与串。
 inline int c_rawlen(VM& vm, int base, int narg) {
-  if (narg < 1) err_expected(vm, "rawlen", 1);
-  const Value& v = vm.s(base);
+  const Value& v = arg_at(vm, base, narg, 1);
   std::int64_t n;
   if (tt::novariant(v.tt) == tt::TTABLE)
     n = static_cast<std::int64_t>(vm.gc_.t_len(obj::gco2t(gc_value(&v))));
   else if (tt::novariant(v.tt) == tt::TSTRING)
     n = static_cast<std::int64_t>(obj::gco2ts(gc_value(&v))->len());
   else
-    argerr(vm, "rawlen", 1, "table or string expected, got " +
-                                std::string(VM::typename_of(v.tt)));
+    argerr(vm, 1, "table or string expected, got " + got_text(v.tt, narg >= 1));
   set_int(&vm.s(base), n);
   return 1;
 }
@@ -136,8 +137,8 @@ inline int c_rawlen(VM& vm, int base, int narg) {
 // ---------- rawget / rawset / rawequal / getmetatable / setmetatable ----------
 
 inline int c_rawget(VM& vm, int base, int narg) {
-  check_type(vm, vm.s(base), tt::TTABLE, "rawget", 1);
-  if (narg < 2) err_expected(vm, "rawget", 2);
+  check_type(vm, arg_at(vm, base, narg, 1), tt::TTABLE, 1, narg >= 1);
+  if (narg < 2) err_expected(vm, 2);
   const Value* p = vm.gc_.t_get(obj::gco2t(gc_value(&vm.s(base))), vm.s(base + 1));
   if (p != nullptr)
     vm.s(base) = *p;
@@ -148,16 +149,16 @@ inline int c_rawget(VM& vm, int base, int narg) {
 
 /// rawset(t, k, v) → t（luaB_rawset：settop(3) + rawset 后返回栈顶，即 t）
 inline int c_rawset(VM& vm, int base, int narg) {
-  check_type(vm, vm.s(base), tt::TTABLE, "rawset", 1);
-  if (narg < 2) err_expected(vm, "rawset", 2);
-  if (narg < 3) err_expected(vm, "rawset", 3);
+  check_type(vm, arg_at(vm, base, narg, 1), tt::TTABLE, 1, narg >= 1);
+  if (narg < 2) err_expected(vm, 2);
+  if (narg < 3) err_expected(vm, 3);
   vm.gc_.t_set(obj::gco2t(gc_value(&vm.s(base))), vm.s(base + 1), vm.s(base + 2));
   return 1;  // base 槽仍是 t
 }
 
 inline int c_rawequal(VM& vm, int base, int narg) {
-  if (narg < 1) err_expected(vm, "rawequal", 1);
-  if (narg < 2) err_expected(vm, "rawequal", 2);
+  if (narg < 1) err_expected(vm, 1);
+  if (narg < 2) err_expected(vm, 2);
   // equalobj 的 raw 形：不走 __eq，但保留 int/float 数值相等。
   // 写全 lua::vm::——形参名 vm 遮蔽了同名命名空间。
   set_bool(&vm.s(base), lua::vm::equalobj(vm, &vm.s(base), &vm.s(base + 1), true));
@@ -165,7 +166,7 @@ inline int c_rawequal(VM& vm, int base, int narg) {
 }
 
 inline int c_getmetatable(VM& vm, int base, int narg) {
-  if (narg < 1) err_expected(vm, "getmetatable", 1);
+  if (narg < 1) err_expected(vm, 1);
   obj::Table* mt = vm.metatable_of(vm.s(base));
   if (mt == nullptr) {
     set_nil(&vm.s(base));
@@ -184,11 +185,10 @@ inline int c_getmetatable(VM& vm, int base, int narg) {
 
 /// setmetatable(t, mt) → t（luaB_setmetatable）
 inline int c_setmetatable(VM& vm, int base, int narg) {
-  check_type(vm, vm.s(base), tt::TTABLE, "setmetatable", 1);
-  const Value mtv = narg >= 2 ? vm.s(base + 1) : Value{};
-  if (narg >= 2 && !is_nil(&mtv) && tt::novariant(mtv.tt) != tt::TTABLE)
-    argerr(vm, "setmetatable", 2, "nil or table expected, got " +
-                                      std::string(VM::typename_of(mtv.tt)));
+  check_type(vm, arg_at(vm, base, narg, 1), tt::TTABLE, 1, narg >= 1);
+  const Value mtv = arg_at(vm, base, narg, 2);
+  if (narg < 2 || (!is_nil(&mtv) && tt::novariant(mtv.tt) != tt::TTABLE))
+    argerr(vm, 2, "nil or table expected, got " + got_text(mtv.tt, narg >= 2));
   obj::Table* t = obj::gco2t(gc_value(&vm.s(base)));
   // 保护元表：已有元表上带 __metatable 字段就不许换（luaL_getmetafield 查
   // 的是**旧**元表，所以要先判空）
@@ -268,12 +268,27 @@ inline bool call_metafield(VM& vm, const Value& o, std::string_view name,
   return call_metafield(vm, o, name, 1, &one);
 }
 
+/// 上锚的 RAII：中途 Raise（OOM 展开）也不把对象永久钉在锚点表里。
+class ScopedAnchor {
+ public:
+  ScopedAnchor(gc::Collector& c, const Value& v) : c_(c), o_(gc_value(&v)) {
+    c_.anchor_obj(o_);
+  }
+  ScopedAnchor(const ScopedAnchor&) = delete;
+  ScopedAnchor& operator=(const ScopedAnchor&) = delete;
+  ~ScopedAnchor() { c_.unanchor_obj(o_); }
+
+ private:
+  gc::Collector& c_;
+  GCObject* o_;
+};
+
 // ---------- pairs / ipairs（DIALECT.md §1：ipairs 迭代 0,1,…） ----------
 
 /// pairs(t)（luaB_pairs）。**返回 4 个值**：迭代器、状态、初值、待关对象
 /// （参考第 4 个恒 nil，是给 `<close>` 用的）。有 `__pairs` 则调它拿 4 个值。
 inline int c_pairs(VM& vm, int base, int narg) {
-  if (narg < 1) err_expected(vm, "pairs", 1);
+  if (narg < 1) err_expected(vm, 1);
   const Value t = vm.s(base);
   Value r[4];
   vm.ensure(base + 4);
@@ -294,24 +309,32 @@ inline int c_pairs(VM& vm, int base, int narg) {
 /// 元表路径，退化为"取不到值 ⇒ 只返回下标 ⇒ 循环立刻结束"。将就，记在 open()
 /// 的 TODO 里（官方套件没有依赖 ipairs 走 __index 的用例）。
 inline int c_ipairsaux(VM& vm, int base, int narg) {
-  if (narg < 2) err_expected(vm, "for iterator", 2);
   // **先把表拷出来**：CFn 的契约是结果写回 base，而 base 正是第一个实参
   // （表）所在的槽。先写回下标再回头读 base，读到的是刚写进去的整数
   // （实测 ipairs 循环里 v 恒 nil）。
-  const Value t = vm.s(base);
-  const std::int64_t i = check_int(vm, vm.s(base + 1), "for iterator", 2) + 1;
-  if (tt::novariant(t.tt) != tt::TTABLE) {
-    set_nil(&vm.s(base));
-    return 1;
-  }
+  const Value t = arg_at(vm, base, narg, 1);
+  const std::int64_t i = check_int_at(vm, base, narg, 2) + 1;
   Value key;
   set_int(&key, i);
-  const Value* p = vm.gc_.t_get(obj::gco2t(gc_value(&t)), key);
+  // lua_geti 的等价物：表先走 raw，落空或对象压根不是表就交给 finishget——
+  // 它管 __index 链，也对不可索引的值报 "attempt to index a <类型> value"。
+  // 参考的 ipairsaux 用的就是 lua_geti，所以 `ipairs(3)` 是**报错**而不是
+  // "零次循环"（实测；本侧此前退化成零次循环，那条将就随这次改动作废）。
+  const Value* p = tt::novariant(t.tt) == tt::TTABLE
+      ? vm.gc_.t_get(obj::gco2t(gc_value(&t)), key)
+      : nullptr;
+  vm.ensure(base + 2);
   if (p != nullptr && !is_nil(p)) {
-    vm.ensure(base + 2);
     set_int(&vm.s(base), i);
     vm.s(base + 1) = *p;
     return 2;
+  }
+  if (p == nullptr) {  // 需要元表路径（或 t 不是表）：这条路**会报错**
+    ltm::finishget(vm, &t, &key, base + 1);
+    if (!is_nil(&vm.s(base + 1))) {
+      set_int(&vm.s(base), i);
+      return 2;
+    }
   }
   // **返回 nil，不是下标。** 参考 `return (lua_geti(L,1,i) == LUA_TNIL) ? 1 : 2`
   // 里的 `1` 指的是"栈顶那 1 个值"，而 lua_geti 已经把取到的值压上去了——所以
@@ -322,7 +345,7 @@ inline int c_ipairsaux(VM& vm, int base, int narg) {
 }
 
 inline int c_ipairs(VM& vm, int base, int narg) {
-  if (narg < 1) err_expected(vm, "ipairs", 1);
+  if (narg < 1) err_expected(vm, 1);
   const Value t = vm.s(base);
   vm.ensure(base + 3);
   state::set_cfunction(&vm.s(base), &c_ipairsaux);
@@ -337,17 +360,16 @@ inline int c_ipairs(VM& vm, int base, int narg) {
 /// 负数 -k 取末尾 k 个（不随 0-based 变）。
 /// 另一个照抄的细节：'#' 判定只看**首字符**，所以 select("#xyz", …) 也返回计数。
 inline int c_select(VM& vm, int base, int narg) {
-  if (narg < 1) err_expected(vm, "select", 1);
-  const Value v0 = vm.s(base);
+  const Value v0 = arg_at(vm, base, narg, 1);
   const int n_va = narg - 1;  // 去掉选择子本身
   if (is_string(&v0) && !obj::gco2ts(gc_value(&v0))->view().empty() &&
       *obj::gco2ts(gc_value(&v0))->view().data() == '#') {
     set_int(&vm.s(base), n_va);
     return 1;
   }
-  const std::int64_t k = check_int(vm, v0, "select", 1);
+  const std::int64_t k = check_int(vm, v0, 1, narg >= 1);
   const std::int64_t start = k < 0 ? n_va + k : k;
-  if (start < 0) argerr(vm, "select", 1, "index out of range");
+  if (start < 0) argerr(vm, 1, "index out of range");
   const std::int64_t from = start > n_va ? n_va : start;
   const int out = static_cast<int>(n_va - from);
   for (int i = 0; i < out; i++) vm.s(base + i) = vm.s(base + 1 + from + i);
@@ -359,7 +381,7 @@ inline int c_select(VM& vm, int base, int narg) {
 /// 当错误值原样抛（非串不加位置前缀），没有第 2 参才用 "assertion failed!"，
 /// 多余实参丢弃。
 inline int c_assert(VM& vm, int base, int narg) {
-  if (narg < 1) err_expected(vm, "assert", 1);
+  if (narg < 1) err_expected(vm, 1);
   if (!is_false(&vm.s(base)) && !is_nil(&vm.s(base))) return narg;  // 真：原样返回
   if (narg >= 2) {
     const Value msg = vm.s(base + 1);
@@ -427,7 +449,7 @@ inline Value tostring_value(VM& vm, const Value& v) {
 }
 
 inline int c_tostring(VM& vm, int base, int narg) {
-  if (narg < 1) err_expected(vm, "tostring", 1);
+  if (narg < 1) err_expected(vm, 1);
   vm.s(base) = tostring_value(vm, vm.s(base));
   return 1;  // 多余实参忽略（参考 return 1）
 }
@@ -453,20 +475,28 @@ inline int c_print(VM& vm, int base, int narg) {
 ///     需要往 CallInfo 上挂续延并把 msgh 一起存进去，随 M6 后段补；
 ///   * msgh 自己报错会直接抛出（参考把它也纳入保护，返回 false + 新错误）。
 inline int c_xpcall(VM& vm, int base, int narg) {
-  if (narg < 2) err_expected(vm, "xpcall", 2);
-  const Value msgh = vm.s(base + 1);
-  if (tt::novariant(msgh.tt) != tt::TFUNCTION)
-    argerr(vm, "xpcall", 2,
-           "function expected, got " + std::string(VM::typename_of(msgh.tt)));
+  const Value msgh = arg_at(vm, base, narg, 2);
+  check_type(vm, msgh, tt::TFUNCTION, 2, narg >= 2);
   // 参考用 lua_rotate 排 <f, msgh, true, f, args>；本侧把实参整体下移一格盖掉
   // msgh（已拷走），凑成 vm.call 要的 <f, args...> 连续布局。
   const int nargs = narg - 2;
+  // **锚住 msgh**：下面这行把实参整体下移，会**盖掉 base+1**（msgh 原来所在的
+  // 槽），于是它此后只活在 C++ 局部里；而 `try_call` 里被保护函数一分配就会
+  // 推进 GC。实测：`--gc-stress` + asan 下 `xpcall(f, msgh)`（f 报错）→ msgh 被
+  // 收掉 → 之后 call1(msgh, e) 读已释放内存。**这是 M6 第一批就埋下的根遗漏**，
+  // 第七批加"msgh 返回 nil"那格语料才踩到（值比对看不见它，判据是 asan）。
+  const ScopedAnchor keep_msgh(vm.gc_, msgh);
   for (int i = 0; i < nargs; i++) vm.s(base + 1 + i) = vm.s(base + 2 + i);
   state::CallInfo* self = &vm.cis().back();
   auto r = vm.try_call(base, nargs, state::kMultRet, self);
   if (!r) {
     const Value e = vm.s(static_cast<int>(r.error().value.raw()));
-    const Value handled = call1(vm, msgh, e);
+    // msgh 返回 nil 也要换成 "<no error object>"：参考在 luaG_errormsg 里
+    // **先跑 msgh 再判 nil**，一处覆盖两种情形；本侧的 msgh 在这里，所以补一次
+    // （实测 `xpcall(function() error("boom") end, function() return nil end)`
+    // 参考给的是那句串，不是 nil）。
+    Value handled = call1(vm, msgh, e);
+    if (is_nil(&handled)) handled = vm.no_error_object();
     vm.ensure(base + 2);
     set_bool(&vm.s(base), false);
     vm.s(base + 1) = handled;
@@ -495,28 +525,13 @@ namespace strlib {
 using str::getendpos0;
 using str::posrelat0;
 
-inline void check_str(VM& vm, const Value& v, std::string_view f, int arg) {
-  if (!is_string(&v))
-    argerr(vm, f, arg,
-           "string expected, got " + std::string(VM::typename_of(v.tt)));
-}
-/// luaL_checkstring 的强转语义：**数字会被转成串**（"5" .. 的那套），
-/// 其余类型才报错。
-inline std::string_view to_str(VM& vm, const Value& v, std::string_view f,
-                               int arg) {
-  if (is_string(&v)) return obj::gco2ts(gc_value(&v))->view();
-  if (is_integer(&v) || is_float(&v)) {
-    char nb[num::kN2SBuf];
-    const std::size_t n = is_integer(&v)
-        ? num::int_tostr(v.payload.i, nb, sizeof(nb))
-        : num::float_tostr(v.payload.n, nb, sizeof(nb));
-    return std::string(nb, n);  // 数字情形返回临时串（调用方只用一次）
-  }
-  argerr(vm, f, arg, "string expected, got " + std::string(VM::typename_of(v.tt)));
+inline void check_str(VM& vm, const Value& v, int arg, bool present = true) {
+  if (present && is_string(&v)) return;
+  argerr(vm, arg, "string expected, got " + got_text(v.tt, present));
 }
 /// 需要**稳定字节指针**的场合用这个：数字情形先 intern 成真串。
-inline std::string_view to_str_keep(VM& vm, const Value& v, std::string_view f,
-                                    int arg) {
+inline std::string_view to_str_keep(VM& vm, const Value& v,
+                                    int arg, bool present = true) {
   if (is_string(&v)) return obj::gco2ts(gc_value(&v))->view();
   if (is_integer(&v) || is_float(&v)) {
     char nb[num::kN2SBuf];
@@ -528,23 +543,29 @@ inline std::string_view to_str_keep(VM& vm, const Value& v, std::string_view f,
     vm.push(out);  // 栈是根：串不能被人收掉
     return obj::gco2ts(gc_value(&out))->view();
   }
-  argerr(vm, f, arg, "string expected, got " + std::string(VM::typename_of(v.tt)));
+  argerr(vm, arg, "string expected, got " + got_text(v.tt, present));
+}
+/// **按槽位**取字符串实参（luaL_checklstring 的对应物）：缺席报
+/// "string expected, got no value"，且绝不读 base+narg 之上的槽。
+/// 本批之前这里是 `if (narg < k) err_expected(...)`，于是
+/// `string.find("abc")` 报 "value expected"（参考报 "string expected, got no
+/// value"），而 `string.find({})` 更是连参数号都错（参考先查第 1 参的类型）。
+inline std::string_view str_at(VM& vm, int base, int narg, int k) {
+  return to_str_keep(vm, arg_at(vm, base, narg, k), k, k <= narg);
 }
 
 // ---------- 简单函数 ----------
 
 /// string.len（str_len:88）
 inline int c_len(VM& vm, int base, int narg) {
-  if (narg < 1) err_expected(vm, "string.len", 1);
-  const std::string_view s = to_str_keep(vm, vm.s(base), "string.len", 1);
+  const std::string_view s = str_at(vm, base, narg, 1);
   set_int(&vm.s(base), static_cast<std::int64_t>(s.size()));
   return 1;
 }
 
 /// string.reverse（str_reverse:112）：逐字节交换，NUL 安全（显式长度）。
 inline int c_reverse(VM& vm, int base, int narg) {
-  if (narg < 1) err_expected(vm, "string.reverse", 1);
-  const std::string_view s = to_str_keep(vm, vm.s(base), "string.reverse", 1);
+  const std::string_view s = str_at(vm, base, narg, 1);
   std::string r(s.rbegin(), s.rend());
   set_str(vm, &vm.s(base), r);
   return 1;
@@ -554,9 +575,8 @@ inline int c_reverse(VM& vm, int base, int narg) {
 /// 参考用 `ltolower/ltoupper`（lctype.h），那只对 A-Z/a-z 起作用；
 /// 换成 std::toupper 会吃 locale，换成 Unicode 会改 `#s`——都不许。
 template <bool upper>
-inline int c_case(VM& vm, int base, int narg, std::string_view f) {
-  if (narg < 1) err_expected(vm, f, 1);
-  const std::string_view s = to_str_keep(vm, vm.s(base), f, 1);
+inline int c_case(VM& vm, int base, int narg) {
+  const std::string_view s = str_at(vm, base, narg, 1);
   std::string r(s);
   for (char& c : r) {
     if constexpr (upper) {
@@ -569,10 +589,10 @@ inline int c_case(VM& vm, int base, int narg, std::string_view f) {
   return 1;
 }
 inline int c_upper(VM& vm, int base, int narg) {
-  return c_case<true>(vm, base, narg, "string.upper");
+  return c_case<true>(vm, base, narg);
 }
 inline int c_lower(VM& vm, int base, int narg) {
-  return c_case<false>(vm, base, narg, "string.lower");
+  return c_case<false>(vm, base, narg);
 }
 
 /// string.rep(s, n [, sep])（str_rep:136）。参考的两条规格都容易漏：
@@ -580,13 +600,14 @@ inline int c_lower(VM& vm, int base, int narg) {
 ///     不是"循环 0 次"——差别在 sep：n==0 时连分隔符都不出现）；
 ///   * 溢出检查 `n > (MAX_SIZE - l) / l` → "resulting string too large"。
 inline int c_rep(VM& vm, int base, int narg) {
-  if (narg < 1) err_expected(vm, "string.rep", 1);
-  const std::string_view s = to_str_keep(vm, vm.s(base), "string.rep", 1);
-  const std::int64_t n =
-      narg >= 2 ? check_int(vm, vm.s(base + 1), "string.rep", 2) : 0;
+  const std::string_view s = str_at(vm, base, narg, 1);
+  // 参考 str_rep：第 2 参是 **luaL_checkinteger（必需）**，缺席报
+  // "number expected, got no value"（本侧此前当可选，`string.rep("x")` 于是
+  // 静默返回空串）；第 3 参才是 optlstring。
+  const std::int64_t n = check_int_at(vm, base, narg, 2);
   std::string_view sep;
   if (narg >= 3)
-    sep = to_str_keep(vm, vm.s(base + 2), "string.rep", 3);
+    sep = to_str_keep(vm, vm.s(base + 2), 3);
   if (n <= 0) {
     set_str(vm, &vm.s(base), "");
     return 1;
@@ -613,9 +634,9 @@ inline int c_char(VM& vm, int base, int narg) {
   std::string r;
   r.reserve(static_cast<std::size_t>(narg));
   for (int i = 0; i < narg; i++) {
-    const std::int64_t c = check_int(vm, vm.s(base + i), "string.char", i + 1);
+    const std::int64_t c = check_int(vm, vm.s(base + i), i + 1);
     if (c < 0 || c > 255)
-      argerr(vm, "string.char", i + 1, "value out of range");
+      argerr(vm, i + 1, "value out of range");
     r += static_cast<char>(c);
   }
   set_str(vm, &vm.s(base), r);
@@ -625,13 +646,12 @@ inline int c_char(VM& vm, int base, int narg) {
 /// string.byte(s [, i [, j]])（str_byte:170）：0-based 闭区间，
 /// 空区间 = **0 个返回值**（不是返回 nil！）。换算器与 sub 共用。
 inline int c_strbyte(VM& vm, int base, int narg) {
-  if (narg < 1) err_expected(vm, "string.byte", 1);
-  const std::string_view s = to_str_keep(vm, vm.s(base), "string.byte", 1);
+  const std::string_view s = str_at(vm, base, narg, 1);
   const std::int64_t i =
-      narg >= 2 ? check_int(vm, vm.s(base + 1), "string.byte", 2) : 0;
+      narg >= 2 ? check_int(vm, vm.s(base + 1), 2) : 0;
   const std::int64_t start = posrelat0(i, s.size());
   const std::int64_t end =
-      getendpos0(narg >= 3 ? check_int(vm, vm.s(base + 2), "string.byte", 3) : i,
+      getendpos0(narg >= 3 ? check_int(vm, vm.s(base + 2), 3) : i,
                  s.size());
   if (start > end) return 0;  // 空区间：无值
   const std::int64_t n = end - start + 1;
@@ -644,12 +664,11 @@ inline int c_strbyte(VM& vm, int base, int narg) {
 
 /// string.sub(s, i [, j])（str_sub:88）：0-based **闭**区间。
 inline int c_strsub(VM& vm, int base, int narg) {
-  if (narg < 1) err_expected(vm, "string.sub", 1);
-  const std::string_view s = to_str_keep(vm, vm.s(base), "string.sub", 1);
+  const std::string_view s = str_at(vm, base, narg, 1);
   const std::int64_t i =
-      narg >= 2 ? check_int(vm, vm.s(base + 1), "string.sub", 2) : 0;
+      narg >= 2 ? check_int(vm, vm.s(base + 1), 2) : 0;
   const std::int64_t j =
-      narg >= 3 ? check_int(vm, vm.s(base + 2), "string.sub", 3) : -1;
+      narg >= 3 ? check_int(vm, vm.s(base + 2), 3) : -1;
   const std::int64_t start = posrelat0(i, s.size());
   const std::int64_t end = getendpos0(j, s.size());
   if (start > end) {
@@ -704,16 +723,22 @@ inline std::string num_as_text(const Value& v) {
 
 /// luaL_checklstring 的对应物（数字按 lua_tolstring 转串），返回**拥有**的副本。
 /// 为什么拷：见上面根纪律第 1 条。
-inline std::string arg_str(VM& vm, const Value& v, std::string_view f, int arg) {
+inline std::string arg_str(VM& vm, const Value& v, int arg,
+                           bool present = true) {
   if (is_string(&v)) return std::string(obj::gco2ts(gc_value(&v))->view());
   if (is_number(&v)) return num_as_text(v);
-  argerr(vm, f, arg,
-         "string expected, got " + std::string(VM::typename_of(v.tt)));
+  argerr(vm, arg, "string expected, got " + got_text(v.tt, present));
+}
+
+/// 按槽位的 luaL_checklstring（拥有副本版），缺席 ⇒ "string expected, got no value"
+inline std::string arg_str_at(VM& vm, int base, int narg, int k) {
+  return arg_str(vm, arg_at(vm, base, narg, k), k, k <= narg);
 }
 
 /// luaL_checklstring 但返回**串值**（数字参数转成真串）。gmatch 要的是值
 /// 而不是视图：那两个参数得存进闭包上值，迭代期靠它们当根。
-inline Value str_arg_value(VM& vm, const Value& v, std::string_view f, int arg) {
+inline Value str_arg_value(VM& vm, const Value& v, int arg,
+                           bool present = true) {
   if (is_string(&v)) return v;
   if (is_number(&v)) {
     const std::string t = num_as_text(v);
@@ -721,24 +746,14 @@ inline Value str_arg_value(VM& vm, const Value& v, std::string_view f, int arg) 
     set_str(vm, &out, t);
     return out;
   }
-  argerr(vm, f, arg,
-         "string expected, got " + std::string(VM::typename_of(v.tt)));
+  argerr(vm, arg, "string expected, got " + got_text(v.tt, present));
 }
 
-/// 上锚的 RAII：中途 Raise（OOM 展开）也不把对象永久钉在锚点表里。
-class ScopedAnchor {
- public:
-  ScopedAnchor(gc::Collector& c, const Value& v) : c_(c), o_(gc_value(&v)) {
-    c_.anchor_obj(o_);
-  }
-  ScopedAnchor(const ScopedAnchor&) = delete;
-  ScopedAnchor& operator=(const ScopedAnchor&) = delete;
-  ~ScopedAnchor() { c_.unanchor_obj(o_); }
+/// 按槽位的 str_arg_value（缺席 ⇒ "string expected, got no value"）
+inline Value str_arg_value_at(VM& vm, int base, int narg, int k) {
+  return str_arg_value(vm, arg_at(vm, base, narg, k), k, k <= narg);
+}
 
- private:
-  gc::Collector& c_;
-  GCObject* o_;
-};
 
 /// 写结果串并立刻让 top 盖住它（根纪律第 2 条）。
 inline void emit_str(VM& vm, int slot, std::string_view text) {
@@ -768,13 +783,10 @@ inline void emit_str_or_int(VM& vm, int slot, const str::CapVal& c,
 /// 方言：区间**半开** [start, end)（DIALECT §2）、init 0-based、位置捕获 0-based。
 template <bool find>
 inline int c_find_aux(VM& vm, int base, int narg) {
-  const std::string_view f = find ? "string.find" : "string.match";
-  if (narg < 1) err_expected(vm, f, 1);
-  if (narg < 2) err_expected(vm, f, 2);
-  const std::string s = arg_str(vm, vm.s(base), f, 1);
-  const std::string p = arg_str(vm, vm.s(base + 1), f, 2);
+  const std::string s = arg_str_at(vm, base, narg, 1);
+  const std::string p = arg_str_at(vm, base, narg, 2);
   const std::int64_t init = str::posrelat0(
-      opt_int(vm, &vm.s(base + 2), narg >= 3, f, 3, 0), s.size());
+      opt_int(vm, &vm.s(base + 2), narg >= 3, 3, 0), s.size());
   // plain：参考是 lua_toboolean(L, 4)——只有 nil 与 false 算假，缺省也算假
   const bool plain =
       find && narg >= 4 && !is_false(&vm.s(base + 3)) && !is_nil(&vm.s(base + 3));
@@ -861,18 +873,17 @@ inline int c_gmatch_aux(VM& vm, int base, int narg) {
 
 /// string.gmatch(s, pattern [, init])（gmatch，lstrlib.c:862）
 inline int c_gmatch(VM& vm, int base, int narg) {
-  const std::string_view f = "string.gmatch";
-  if (narg < 1) err_expected(vm, f, 1);
-  if (narg < 2) err_expected(vm, f, 2);
+  // 顺序照参考：先 checklstring(1) 再 checklstring(2)。`string.gmatch("a")`
+  // 报 #2 "string expected, got no value"，`string.gmatch({})` 报 #1。
   // 参数转成**真串值**存进上值：参考靠 `lua_settop(L, 2)` 让那两个参数留在
   // 闭包里，迭代期它们就是根。
-  const Value s = str_arg_value(vm, vm.s(base), f, 1);
+  const Value s = str_arg_value_at(vm, base, narg, 1);
   const ScopedAnchor a_s(vm.gc_, s);  // **立刻**上锚：下面 str_arg_value(p)
   const std::int64_t ls =             // 又是一次可失败分配
       static_cast<std::int64_t>(obj::gco2ts(gc_value(&s))->len());
   const std::int64_t init =
-      str::posrelat0(opt_int(vm, &vm.s(base + 2), narg >= 3, f, 3, 0), ls);
-  const Value p = str_arg_value(vm, vm.s(base + 1), f, 2);
+      str::posrelat0(opt_int(vm, &vm.s(base + 2), narg >= 3, 3, 0), ls);
+  const Value p = str_arg_value_at(vm, base, narg, 2);
   const ScopedAnchor a_p(vm.gc_, p);
   // 参考：init 超过串尾时把游标放到 ls + 1，让 `src <= src_end` 一次都不进
   const std::int64_t src = init > ls ? ls + 1 : init;
@@ -891,11 +902,8 @@ inline int c_gmatch(VM& vm, int base, int narg) {
 
 /// string.gsub(s, pattern, repl [, n])（str_gsub，lstrlib.c:946）
 inline int c_gsub(VM& vm, int base, int narg) {
-  const std::string_view f = "string.gsub";
-  if (narg < 1) err_expected(vm, f, 1);
-  if (narg < 2) err_expected(vm, f, 2);
-  const std::string s = arg_str(vm, vm.s(base), f, 1);
-  const std::string p = arg_str(vm, vm.s(base + 1), f, 2);
+  const std::string s = arg_str_at(vm, base, narg, 1);
+  const std::string p = arg_str_at(vm, base, narg, 2);
   // 替换者：string / number / function / table，其余报错。
   // **注意第 3 参缺席不是 "value expected"**：参考取 `tr = lua_type(L, 3)`
   // 再 luaL_argexpected，报的是 "(string/function/table expected, got no value)"。
@@ -904,15 +912,15 @@ inline int c_gsub(VM& vm, int base, int narg) {
   const bool is_str = tr == tt::TSTRING, is_num = tr == tt::TNUMBER;
   const bool is_fn = tr == tt::TFUNCTION, is_tab = tr == tt::TTABLE;
   if (!is_str && !is_num && !is_fn && !is_tab)
-    argerr(vm, f, 3,
+    argerr(vm, 3,
            "string/function/table expected, got " +
                std::string(narg >= 3 ? VM::typename_of(repl.tt)
                                      : std::string_view("no value")));
   const std::int64_t max_s =
-      opt_int(vm, &vm.s(base + 3), narg >= 4, f, 4,
+      opt_int(vm, &vm.s(base + 3), narg >= 4, 4,
               static_cast<std::int64_t>(s.size()) + 1);
   const std::string repl_str =
-      (is_str || is_num) ? arg_str(vm, repl, f, 3) : std::string();
+      (is_str || is_num) ? arg_str(vm, repl, 3) : std::string();
 
   std::string buf;
   std::int64_t src = 0;      // 已抄写到 s 的哪个偏移
@@ -1097,6 +1105,9 @@ inline void open_string(VM& vm) {
   vm.set_str(&gk, "string");
   set_gc(&gv, reinterpret_cast<GCObject*>(lib));
   vm.gc_.t_set(vm.globals, gk, gv);
+  // loaded 登记（参考 luaL_requiref 的 `lua_setfield(L, LUA_LOADED_TABLE, "string")`）：
+  // pushglobalfuncname 靠它把 `pcall(string.rep, ...)` 的报错名拼成 'string.rep'。
+  vm.gc_.t_set(vm.loaded, gk, gv);
   // 字符串元表的 __index 换成这张表（ltm::init 里那个空表就是给这一刻留的）
   if (obj::Table* sm = vm.mt[tt::TSTRING]; sm != nullptr) {
     Value k;
@@ -1129,18 +1140,12 @@ using strlib::emit_str;
 /// luaL_checknumber（**含串强转**）。缺席实参报 "got no value"：参考
 /// luaL_typeerror 走 lua_type 的 LUA_TNONE 分支（实测 `math.fmod(1)` →
 /// "bad argument #2 to 'math.fmod' (number expected, got no value)"）。
-inline double check_num(VM& vm, int base, int narg, int k, std::string_view f) {
-  if (k > narg) argerr(vm, f, k, "number expected, got no value");
+inline double check_num(VM& vm, int base, int narg, int k) {
+  if (k > narg) argerr(vm, k, "number expected, got no value");
   const Value* v = &vm.s(base + k - 1);
   double d = 0;
   if (vm::to_number_coerce(v, &d)) return d;
-  argerr(vm, f, k, "number expected, got " + std::string(VM::typename_of(v->tt)));
-}
-/// luaL_checkinteger 的"按槽位 + 缺席即 no value"版（check_int 只管值）
-inline std::int64_t check_int_at(VM& vm, int base, int narg, int k,
-                                 std::string_view f) {
-  if (k > narg) argerr(vm, f, k, "number expected, got no value");
-  return check_int(vm, vm.s(base + k - 1), f, k);
+  argerr(vm, k, "number expected, got " + std::string(VM::typename_of(v->tt)));
 }
 /// pushnumint（lmathlib.c:663）：浮点结果能整进整数就压整数，否则压浮点
 inline void push_numint(VM& vm, int slot, double d) {
@@ -1197,7 +1202,6 @@ inline void rng_set_seed(VM& vm, std::uint64_t s1, std::uint64_t s2) {
 /// math.random([m [, n]])（lmathlib.c:582）。**先取随机数再检查参数**是参考
 /// 的顺序（nextrand 在 switch 之前），照抄——错误路径也会消耗一个随机数。
 inline int c_random(VM& vm, int base, int narg) {
-  constexpr std::string_view f = "math.random";
   const std::uint64_t rv = rng_next(vm);
   if (narg > 2) {  // default 支：luaL_error "wrong number of arguments"
     vm.error("wrong number of arguments", /*skip=*/1);
@@ -1210,7 +1214,7 @@ inline int c_random(VM& vm, int base, int narg) {
     return 1;
   }
   std::int64_t low = 1;
-  std::int64_t up = check_int_at(vm, base, narg, 1, f);
+  std::int64_t up = check_int_at(vm, base, narg, 1);
   if (narg == 1) {
     if (up == 0) {  // 单个 0 ⇒ 整个值域的随机整数
       emit_int(vm, base, static_cast<std::int64_t>(rv));
@@ -1218,9 +1222,9 @@ inline int c_random(VM& vm, int base, int narg) {
     }
   } else {
     low = up;
-    up = check_int_at(vm, base, narg, 2, f);
+    up = check_int_at(vm, base, narg, 2);
   }
-  if (low > up) argerr(vm, f, 1, "interval is empty");
+  if (low > up) argerr(vm, 1, "interval is empty");
   const std::uint64_t p = rng_project(
       vm, rv, static_cast<std::uint64_t>(up) - static_cast<std::uint64_t>(low));
   emit_int(vm, base, static_cast<std::int64_t>(p + static_cast<std::uint64_t>(low)));
@@ -1231,15 +1235,14 @@ inline int c_random(VM& vm, int base, int narg) {
 /// （不是旧状态），所以官方"取回再重播"那段能过。无参时参考掺
 /// luaL_makeseed（时间与地址）；本侧推进一步状态当熵——初值本身掺了 ASLR。
 inline int c_randomseed(VM& vm, int base, int narg) {
-  constexpr std::string_view f = "math.randomseed";
   std::uint64_t n1 = 0, n2 = 0;
   if (narg < 1) {
     n1 = rng_next(vm);
     n2 = rng_next(vm);
   } else {
-    n1 = static_cast<std::uint64_t>(check_int_at(vm, base, narg, 1, f));
+    n1 = static_cast<std::uint64_t>(check_int_at(vm, base, narg, 1));
     n2 = static_cast<std::uint64_t>(
-        opt_int(vm, &vm.s(base + 1), narg >= 2, f, 2, 0));
+        opt_int(vm, &vm.s(base + 1), narg >= 2, 2, 0));
   }
   rng_set_seed(vm, n1, n2);
   emit_int(vm, base, static_cast<std::int64_t>(n1));
@@ -1265,8 +1268,8 @@ inline double d_ceil(double x) { return std::ceil(x); }
 inline double d_floor(double x) { return std::floor(x); }
 
 template <double (*Fn)(double)>
-inline int mathop1(VM& vm, int base, int narg, std::string_view name) {
-  const double x = check_num(vm, base, narg, 1, name);
+inline int mathop1(VM& vm, int base, int narg) {
+  const double x = check_num(vm, base, narg, 1);
   vm.ensure(base + 1);
   set_flt(&vm.s(base), Fn(x));
   if (vm.top() < base + 1) vm.top() = base + 1;
@@ -1277,7 +1280,6 @@ inline int mathop1(VM& vm, int base, int narg, std::string_view name) {
 /// 还是 mininteger，不是错误也不是 inf）；其余 checknumber → fabs（**串会
 /// 被强转成浮点**，所以 abs("3") 是 3.0 不是 3）。
 inline int c_abs(VM& vm, int base, int narg) {
-  constexpr std::string_view f = "math.abs";
   // 参考这里**没有 checkany**：缺席直接落到 luaL_checknumber，报
   // "number expected, got no value"（不是 "value expected"，实测）。
   const Value& v = vm.s(base);
@@ -1290,18 +1292,18 @@ inline int c_abs(VM& vm, int base, int narg) {
     return 1;
   }
   vm.ensure(base + 1);
-  set_flt(&vm.s(base), std::fabs(check_num(vm, base, narg, 1, f)));
+  set_flt(&vm.s(base), std::fabs(check_num(vm, base, narg, 1)));
   if (vm.top() < base + 1) vm.top() = base + 1;
   return 1;
 }
 /// math.ceil / math.floor：整数是自身（参考 lua_settop 直接返回原值），
 /// 浮点取整后**能整进整数就变整数**（pushnumint）。
 template <double (*Fn)(double)>
-inline int round1(VM& vm, int base, int narg, std::string_view name) {
+inline int round1(VM& vm, int base, int narg) {
   // 同 abs：无 checkany，缺席由 checknumber 报 "got no value"
   const Value& v = vm.s(base);
   if (narg >= 1 && is_integer(&v)) return 1;  // 原值就在 base，什么都不做
-  const double x = check_num(vm, base, narg, 1, name);
+  const double x = check_num(vm, base, narg, 1);
   push_numint(vm, base, Fn(x));
   return 1;
 }
@@ -1316,20 +1318,19 @@ inline int round1(VM& vm, int base, int narg, std::string_view name) {
 /// 而 `fmod({},2)` 报 #1）。同族的 ult/ldexp/atan/log 是分开两条语句，左到右，
 /// 本侧照它们写就行——**只有 fmod 要反着来**。
 inline int c_fmod(VM& vm, int base, int narg) {
-  constexpr std::string_view f = "math.fmod";
   if (narg >= 2 && is_integer(&vm.s(base)) && is_integer(&vm.s(base + 1))) {
     const std::int64_t a = vm.s(base).payload.i;
     const std::int64_t d = vm.s(base + 1).payload.i;
     if (static_cast<std::uint64_t>(d) + 1 <= 1) {  // d == 0 或 d == -1
-      if (d == 0) argerr(vm, f, 2, "zero");
+      if (d == 0) argerr(vm, 2, "zero");
       emit_int(vm, base, 0);
       return 1;
     }
     emit_int(vm, base, a % d);
     return 1;
   }
-  const double y = check_num(vm, base, narg, 2, f);  // 先 2 后 1，见上面注释
-  const double x = check_num(vm, base, narg, 1, f);
+  const double y = check_num(vm, base, narg, 2);  // 先 2 后 1，见上面注释
+  const double x = check_num(vm, base, narg, 1);
   vm.ensure(base + 1);
   set_flt(&vm.s(base), std::fmod(x, y));
   if (vm.top() < base + 1) vm.top() = base + 1;
@@ -1338,7 +1339,6 @@ inline int c_fmod(VM& vm, int base, int narg) {
 /// math.modf（lmathlib.c:245）：整数 → (自身, 0.0)；浮点 → 向零取整的整数部分
 /// + 小数部分（**inf 的那一格要特判**，否则 inf-inf 出 NaN）。
 inline int c_modf(VM& vm, int base, int narg) {
-  constexpr std::string_view f = "math.modf";
   // 同 abs：无 checkany，缺席由 checknumber 报 "got no value"
   const Value v = narg >= 1 ? vm.s(base) : Value{};
   if (narg >= 1 && is_integer(&v)) {
@@ -1348,7 +1348,7 @@ inline int c_modf(VM& vm, int base, int narg) {
     if (vm.top() < base + 2) vm.top() = base + 2;
     return 2;
   }
-  const double n = check_num(vm, base, narg, 1, f);
+  const double n = check_num(vm, base, narg, 1);
   const double ip = n < 0 ? std::ceil(n) : std::floor(n);
   push_numint(vm, base, ip);
   const double frac = (n == ip) ? 0.0 : n - ip;
@@ -1359,8 +1359,7 @@ inline int c_modf(VM& vm, int base, int narg) {
 }
 /// math.frexp（lmathlib.c:237）：两个返回值（浮点尾数 + 整数指数）
 inline int c_frexp(VM& vm, int base, int narg) {
-  constexpr std::string_view f = "math.frexp";
-  const double x = check_num(vm, base, narg, 1, f);
+  const double x = check_num(vm, base, narg, 1);
   int e = 0;
   const double m = std::frexp(x, &e);
   vm.ensure(base + 2);
@@ -1372,9 +1371,8 @@ inline int c_frexp(VM& vm, int base, int narg) {
 /// math.ldexp（lmathlib.c:262）：指数是 `(int)luaL_checkinteger`——**截断到
 /// int**，所以 ldexp(1, 2^32) 的指数变成 0（实测形状，别自作聪明改成 64 位）
 inline int c_ldexp(VM& vm, int base, int narg) {
-  constexpr std::string_view f = "math.ldexp";
-  const double x = check_num(vm, base, narg, 1, f);
-  const int e = static_cast<int>(check_int_at(vm, base, narg, 2, f));
+  const double x = check_num(vm, base, narg, 1);
+  const int e = static_cast<int>(check_int_at(vm, base, narg, 2));
   vm.ensure(base + 1);
   set_flt(&vm.s(base), std::ldexp(x, e));
   if (vm.top() < base + 1) vm.top() = base + 1;
@@ -1386,8 +1384,8 @@ inline int c_ldexp(VM& vm, int base, int narg) {
 /// 比较走 lua_compare ⇒ **会跑 __lt，也会为"数字 vs 串"报错**（实测
 /// max(1,"2") → attempt to compare number with string）。
 template <bool IsMax>
-inline int extreme(VM& vm, int base, int narg, std::string_view name) {
-  if (narg < 1) err_expected(vm, name, 1);
+inline int extreme(VM& vm, int base, int narg) {
+  if (narg < 1) err_expected(vm, 1);
   int best = 1;
   for (int i = 2; i <= narg; i++) {
     const Value* a = &vm.s(base + (IsMax ? best - 1 : i - 1));
@@ -1400,9 +1398,8 @@ inline int extreme(VM& vm, int base, int narg, std::string_view name) {
 }
 /// math.ult（lmathlib.c:276）：两个整数按无符号比
 inline int c_ult(VM& vm, int base, int narg) {
-  constexpr std::string_view f = "math.ult";
-  const std::int64_t a = check_int_at(vm, base, narg, 1, f);
-  const std::int64_t b = check_int_at(vm, base, narg, 2, f);
+  const std::int64_t a = check_int_at(vm, base, narg, 1);
+  const std::int64_t b = check_int_at(vm, base, narg, 2);
   vm.ensure(base + 1);
   set_bool(&vm.s(base), static_cast<std::uint64_t>(a) < static_cast<std::uint64_t>(b));
   if (vm.top() < base + 1) vm.top() = base + 1;
@@ -1412,13 +1409,12 @@ inline int c_ult(VM& vm, int base, int narg) {
 /// （**这两个分支的结果与 log(x)/log(base) 逐位不同**，不是优化，是规格），
 /// 其余换底。
 inline int c_log(VM& vm, int base, int narg) {
-  constexpr std::string_view f = "math.log";
-  const double x = check_num(vm, base, narg, 1, f);
+  const double x = check_num(vm, base, narg, 1);
   double res;
   if (narg < 2 || is_nil(&vm.s(base + 1))) {
     res = std::log(x);
   } else {
-    const double b = check_num(vm, base, narg, 2, f);
+    const double b = check_num(vm, base, narg, 2);
     res = b == 2.0     ? std::log2(x)
           : b == 10.0  ? std::log10(x)
                        : std::log(x) / std::log(b);
@@ -1430,11 +1426,10 @@ inline int c_log(VM& vm, int base, int narg) {
 }
 /// math.atan（lmathlib.c:88）：两参是 atan2(y, x)
 inline int c_atan(VM& vm, int base, int narg) {
-  constexpr std::string_view f = "math.atan";
-  const double y = check_num(vm, base, narg, 1, f);
+  const double y = check_num(vm, base, narg, 1);
   const double r =
       (narg >= 2 && !is_nil(&vm.s(base + 1)))
-          ? std::atan2(y, check_num(vm, base, narg, 2, f))
+          ? std::atan2(y, check_num(vm, base, narg, 2))
           : std::atan(y);
   vm.ensure(base + 1);
   set_flt(&vm.s(base), r);
@@ -1444,8 +1439,8 @@ inline int c_atan(VM& vm, int base, int narg) {
 /// math.deg / math.rad：乘 180/PI 与 PI/180（PI 是那个 39 位十进制字面量的
 /// double 值，**不是** M_PI——两者在本平台同值，但字面量是参考写的）
 template <bool ToDeg>
-inline int convert(VM& vm, int base, int narg, std::string_view name) {
-  const double x = check_num(vm, base, narg, 1, name);
+inline int convert(VM& vm, int base, int narg) {
+  const double x = check_num(vm, base, narg, 1);
   constexpr double kPi = 3.141592653589793238462643383279502884;
   vm.ensure(base + 1);
   set_flt(&vm.s(base),
@@ -1456,8 +1451,7 @@ inline int convert(VM& vm, int base, int narg, std::string_view name) {
 /// math.type（lmathlib.c:283）：数字 → "integer"/"float"；**非数字要过
 /// luaL_checkany**（缺席报 value expected，nil 报 nil）然后压 fail。
 inline int c_math_type(VM& vm, int base, int narg) {
-  constexpr std::string_view f = "math.type";
-  if (narg < 1) err_expected(vm, f, 1);
+  if (narg < 1) err_expected(vm, 1);
   const Value& v = vm.s(base);
   if (is_number(&v)) {
     emit_str(vm, base, is_integer(&v) ? "integer" : "float");
@@ -1469,8 +1463,7 @@ inline int c_math_type(VM& vm, int base, int narg) {
 /// math.tointeger（lmathlib.c:294）：lua_tointegerx ⇒ **含串强转**（实测
 /// tointeger("3") == 3），转不了时先 checkany 再压 fail。
 inline int c_tointeger(VM& vm, int base, int narg) {
-  constexpr std::string_view f = "math.tointeger";
-  if (narg < 1) err_expected(vm, f, 1);
+  if (narg < 1) err_expected(vm, 1);
   std::int64_t i = 0;
   if (vm::to_integer_coerce(vm, &vm.s(base), &i, vm::kF2Ieq)) {
     emit_int(vm, base, i);
@@ -1483,19 +1476,19 @@ inline int c_tointeger(VM& vm, int base, int narg) {
 // 注册用的薄包装：每个一行，代价是 13 行样板，换来的是"报错文案里的限定名
 // 就写在注册处旁边"——上一批 string.char 的文案凭记忆写错被差分抓住（PLAN M6
 // 第四批），名字集中在这里正好让 eyeball 一遍。
-inline int c_sin(VM& v, int b, int n) { return mathop1<d_sin>(v, b, n, "math.sin"); }
-inline int c_cos(VM& v, int b, int n) { return mathop1<d_cos>(v, b, n, "math.cos"); }
-inline int c_tan(VM& v, int b, int n) { return mathop1<d_tan>(v, b, n, "math.tan"); }
-inline int c_asin(VM& v, int b, int n) { return mathop1<d_asin>(v, b, n, "math.asin"); }
-inline int c_acos(VM& v, int b, int n) { return mathop1<d_acos>(v, b, n, "math.acos"); }
-inline int c_exp(VM& v, int b, int n) { return mathop1<d_exp>(v, b, n, "math.exp"); }
-inline int c_sqrt(VM& v, int b, int n) { return mathop1<d_sqrt>(v, b, n, "math.sqrt"); }
-inline int c_ceil(VM& v, int b, int n) { return round1<d_ceil>(v, b, n, "math.ceil"); }
-inline int c_floor(VM& v, int b, int n) { return round1<d_floor>(v, b, n, "math.floor"); }
-inline int c_deg(VM& v, int b, int n) { return convert<true>(v, b, n, "math.deg"); }
-inline int c_rad(VM& v, int b, int n) { return convert<false>(v, b, n, "math.rad"); }
-inline int c_max(VM& v, int b, int n) { return extreme<true>(v, b, n, "math.max"); }
-inline int c_min(VM& v, int b, int n) { return extreme<false>(v, b, n, "math.min"); }
+inline int c_sin(VM& v, int b, int n) { return mathop1<d_sin>(v, b, n); }
+inline int c_cos(VM& v, int b, int n) { return mathop1<d_cos>(v, b, n); }
+inline int c_tan(VM& v, int b, int n) { return mathop1<d_tan>(v, b, n); }
+inline int c_asin(VM& v, int b, int n) { return mathop1<d_asin>(v, b, n); }
+inline int c_acos(VM& v, int b, int n) { return mathop1<d_acos>(v, b, n); }
+inline int c_exp(VM& v, int b, int n) { return mathop1<d_exp>(v, b, n); }
+inline int c_sqrt(VM& v, int b, int n) { return mathop1<d_sqrt>(v, b, n); }
+inline int c_ceil(VM& v, int b, int n) { return round1<d_ceil>(v, b, n); }
+inline int c_floor(VM& v, int b, int n) { return round1<d_floor>(v, b, n); }
+inline int c_deg(VM& v, int b, int n) { return convert<true>(v, b, n); }
+inline int c_rad(VM& v, int b, int n) { return convert<false>(v, b, n); }
+inline int c_max(VM& v, int b, int n) { return extreme<true>(v, b, n); }
+inline int c_min(VM& v, int b, int n) { return extreme<false>(v, b, n); }
 
 inline void set_field(VM& vm, obj::Table* lib, std::string_view k, CFn f) {
   Value key, v;
@@ -1560,6 +1553,7 @@ inline void open_math(VM& vm) {
   vm.set_str(&gk, "math");
   set_gc(&gv, reinterpret_cast<GCObject*>(lib));
   vm.gc_.t_set(vm.globals, gk, gv);
+  vm.gc_.t_set(vm.loaded, gk, gv);  // loaded 登记，见 open_string
   vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(lib));
 }
 
@@ -1600,6 +1594,10 @@ inline void open(VM& vm) {
     set_str(vm, &k, "_G");
     set_gc(&v, reinterpret_cast<GCObject*>(vm.globals));
     vm.gc_.t_set(vm.globals, k, v);
+    // loaded["_G"] = 全局表本身（参考的 luaopen_base 返回 _G，requiref 顺手
+    // 登记）。**这条决定 `pcall(print, ...)` 报 'print' 而不是 '_G.print'**：
+    // pushglobalfuncname 搜到 loaded["_G"]["print"] 拼出 "_G.print"，再剥前缀。
+    vm.gc_.t_set(vm.loaded, k, v);
     set_str(vm, &k, "_VERSION");
     set_str(vm, &v, "Lua 5.5");
     vm.gc_.t_set(vm.globals, k, v);
