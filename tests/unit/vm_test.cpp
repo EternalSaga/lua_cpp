@@ -44,6 +44,8 @@ struct Fixture {
   Fixture() {
     load::open(vm);
     libs::open(vm);
+    libs::alias_flat(vm, "coroutine", {"create", "close", "resume", "running",
+                             "status", "wrap", "yield", "isyieldable"});
     load::set_cfn(vm, "setmt", c_setmt);
   }
 

@@ -11,7 +11,9 @@
 // 差一条 __tostring 记在下面 open() 的注释里，不留隐蔽缺口。
 module;
 #include <cstdint>
+#include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include <string>
 #include <string_view>
 
@@ -170,15 +172,87 @@ inline int c_setmetatable(VM& vm, int base, int narg) {
   return 1;  // 返回 t
 }
 
+// ---------- 按名字查元方法（luaL_getmetafield / luaL_callmeta） ----------
+// 为什么不在 lua.ltm 里做：参考的 __tostring/__pairs/__name/__metatable **不是
+// fast event**（ltm.h 的事件表里没有它们，是 luaL_getmetafield 按名字查普通字段），
+// 本侧 ltm 的 25 项事件表与之一致。所以这里直接查元表的普通字段，不动事件表。
+// 已知简化：lua_getmetatable 遇到"保护元表"（带 __metatable 字段）时会把
+// __metatable 的值当元表返回，本侧拿的是真元表。影响面是"给保护了元表的对象
+// 调 tostring"这种组合，官方套件没有；记进 M6 待办。
+/// glibc "%p" 的形状：小写、带 0x、不补前导零。vmdiff 的归一化正则
+/// `0x[0-9a-f]+` 按这个形状写。
+inline std::string hex_ptr(const void* p) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  const auto v = static_cast<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(p));
+  std::string out = "0x";
+  bool started = false;
+  for (int sh = static_cast<int>(8 * sizeof(v) - 4); sh >= 0; sh -= 4) {
+    const auto nib = static_cast<std::uint8_t>((v >> sh) & 0xFu);
+    if (nib != 0) started = true;
+    if (started || sh == 0) out += kHex[nib];
+  }
+  return out;
+}
+
+inline const Value* metafield(VM& vm, const Value& o, std::string_view name) {
+  obj::Table* mt = vm.metatable_of(o);
+  if (mt == nullptr) return nullptr;
+  Value k;
+  set_str(vm, &k, name);
+  return vm.gc_.t_get(mt, k);
+}
+
+/// 从 C 里调一个函数值（1 参 1 结果）。栈纪律：在**当前 top 之上**搭
+/// <f, arg>，调完把结果取走、top 复位——不碰调用方的槽位区。
+inline Value call1(VM& vm, const Value& f, const Value& a) {
+  const int func = vm.top();
+  vm.ensure(func + 2);
+  vm.s(func) = f;
+  vm.s(func + 1) = a;
+  vm.top() = func + 2;
+  vm.call(func, 1, 1);
+  const Value r = vm.s(func);
+  vm.top() = func;
+  return r;
+}
+
+/// luaL_callmeta：有元方法则调用它（1 参，nres 结果，写到 out[0..nres)）。
+/// 参考只判"是不是 nil"，非函数的元方法照调——错误消息因此是 "attempt to call
+/// a X value"，本侧由 vm.call 自然给出，不另写。
+/// **不支持 yield 穿过元方法**（参考的 __pairs 用 lua_callk + pairscont 做到）：
+/// 本侧 C 函数要接住 yield 得往 CallInfo 上挂续延，见文件头 TODO。
+inline bool call_metafield(VM& vm, const Value& o, std::string_view name,
+                           int nres, Value* out) {
+  const Value* f = metafield(vm, o, name);
+  if (f == nullptr || is_nil(f)) return false;
+  const int func = vm.top();
+  vm.ensure(func + 2);
+  vm.s(func) = *f;
+  vm.s(func + 1) = o;
+  vm.top() = func + 2;
+  vm.call(func, 1, nres);
+  for (int i = 0; i < nres; i++) out[i] = vm.s(func + i);
+  vm.top() = func;
+  return true;
+}
+inline bool call_metafield(VM& vm, const Value& o, std::string_view name,
+                           Value& one) {
+  return call_metafield(vm, o, name, 1, &one);
+}
+
 // ---------- pairs / ipairs（DIALECT.md §1：ipairs 迭代 0,1,…） ----------
 
 /// pairs(t)（luaB_pairs）。**返回 4 个值**：迭代器、状态、初值、待关对象
-/// （参考第 4 个恒 nil，是给 `<close>` 用的）。__pairs 元方法本批未接，
-/// 见文件头。
+/// （参考第 4 个恒 nil，是给 `<close>` 用的）。有 `__pairs` 则调它拿 4 个值。
 inline int c_pairs(VM& vm, int base, int narg) {
   if (narg < 1) err_expected(vm, "pairs", 1);
   const Value t = vm.s(base);
+  Value r[4];
   vm.ensure(base + 4);
+  if (call_metafield(vm, t, "__pairs", 4, r)) {
+    for (int i = 0; i < 4; i++) vm.s(base + i) = r[i];
+    return 4;
+  }
   state::set_cfunction(&vm.s(base), &c_next);
   vm.s(base + 1) = t;
   set_nil(&vm.s(base + 2));
@@ -268,33 +342,65 @@ inline int c_assert(VM& vm, int base, int narg) {
   vm.error("assertion failed!", /*skip=*/1);
 }
 
-// ---------- tostring / print（本批：无 __tostring） ----------
-/// 值的字符串形式（luaL_tolstring 的无元方法分支）。数字走 M2c 钉过的
-/// num::int_tostr/float_tostr——**不许另写一套**，否则 vmdiff 逐字节比会假
-/// 失败（PLAN §4 M6 红线）。其余类型是 "tname: 0xADDR"，地址由 harness 归一化。
-inline std::string tostring_of(VM& vm, const Value& v) {
+// ---------- tostring / print ----------
+/// luaL_tolstring 的对应物，返回**值**（不是 string）：`__tostring` 的返回值
+/// 原样交回，但只接受串或数字（数字转串），其余报错——判据是 lua_isstring，
+/// 见下面注释。参考 5.5 的 luaL_tolstring 里**没有重入保护**（那是更早版本的
+/// buffer 形态才有的，别照记忆加）。
+/// 数字走 M2c 钉过的 num::int_tostr/float_tostr——**不许另写一套**，否则
+/// vmdiff 逐字节比会假失败（PLAN §4 M6 红线）。其余类型是 "kind: 0xADDR"，
+/// kind 可被 `__name` 元字段替换（luaL_tolstring 的 default 分支），地址由
+/// harness 归一化。
+inline Value tostring_value(VM& vm, const Value& v) {
+  Value r;
+  if (call_metafield(vm, v, "__tostring", r)) {
+    // 参考这里判的是 **lua_isstring**——它不是宏而是 lapi.c 的函数，
+    // `(t == LUA_TSTRING || t == LUA_TNUMBER)`，因为末尾的 lua_tolstring 能把
+    // 数字转串。实测（5.5.1）：__tostring 返回 42 → tostring 得 "42"；返回
+    // true/nil/表 → 报 '__tostring' must return a string。
+    // 只看 is_string 会把"返回数字"这种合法用法误判成错误。
+    if (is_string(&r)) return r;
+    if (is_number(&r)) {
+      char nb[num::kN2SBuf];
+      const std::size_t n = is_integer(&r)
+              ? num::int_tostr(r.payload.i, nb, sizeof(nb))
+              : num::float_tostr(r.payload.n, nb, sizeof(nb));
+      Value out;
+      set_str(vm, &out, std::string_view(nb, n));
+      return out;
+    }
+    vm.error("'__tostring' must return a string", /*skip=*/1);
+  }
   char buf[num::kN2SBuf];
+  std::string s;
   switch (tt::novariant(v.tt)) {
-    case tt::TNIL: return "nil";
-    case tt::TBOOLEAN: return is_false(&v) ? "false" : "true";
+    case tt::TNIL: s = "nil"; break;
+    case tt::TBOOLEAN: s = is_false(&v) ? "false" : "true"; break;
     case tt::TNUMBER:
-      if (is_integer(&v))
-        return std::string(buf, num::int_tostr(v.payload.i, buf, sizeof(buf)));
-      return std::string(buf, num::float_tostr(v.payload.n, buf, sizeof(buf)));
-    case tt::TSTRING: return std::string(obj::gco2ts(gc_value(&v))->view());
+      s = is_integer(&v)
+              ? std::string(buf, num::int_tostr(v.payload.i, buf, sizeof(buf)))
+              : std::string(buf, num::float_tostr(v.payload.n, buf, sizeof(buf)));
+      break;
+    case tt::TSTRING: s = std::string(obj::gco2ts(gc_value(&v))->view()); break;
     default: {
-      // 参考用 "%s: %p"；glibc 的 %p 自带 0x 前缀，与 vmdiff 的归一化正则同形
-      char a[64];
-      std::snprintf(a, sizeof(a), "%s: %p", std::string(VM::typename_of(v.tt)).c_str(),
-                    v.payload.p);
-      return std::string(a);
+      // "%s: %p"：glibc 的 %p 自带 0x 前缀，与 vmdiff 的归一化正则同形
+      const Value* nm = metafield(vm, v, "__name");
+      std::string kind =
+          (nm != nullptr && is_string(nm))
+              ? std::string(obj::gco2ts(gc_value(nm))->view())
+              : std::string(VM::typename_of(v.tt));
+      s = kind + ": " + hex_ptr(v.payload.p);
+      break;
     }
   }
+  Value out;
+  set_str(vm, &out, s);
+  return out;
 }
 
 inline int c_tostring(VM& vm, int base, int narg) {
   if (narg < 1) err_expected(vm, "tostring", 1);
-  set_str(vm, &vm.s(base), tostring_of(vm, vm.s(base)));
+  vm.s(base) = tostring_value(vm, vm.s(base));
   return 1;  // 多余实参忽略（参考 return 1）
 }
 
@@ -302,20 +408,75 @@ inline int c_tostring(VM& vm, int base, int narg) {
 inline int c_print(VM& vm, int base, int narg) {
   for (int i = 0; i < narg; i++) {
     if (i > 0) std::fputs("\t", stdout);
-    const std::string s = tostring_of(vm, vm.s(base + i));
-    std::fwrite(s.data(), 1, s.size(), stdout);
+    const Value s = tostring_value(vm, vm.s(base + i));
+    const std::string_view sv = obj::gco2ts(gc_value(&s))->view();
+    std::fwrite(sv.data(), 1, sv.size(), stdout);
   }
   std::fputc('\n', stdout);
   std::fflush(stdout);  // 差分 harness 靠管道读，块缓冲会把顺序打乱
   return 0;
 }
 
+// ---------- xpcall ----------
+/// xpcall(f, msgh, ...)（luaB_xpcall）：出错时把错误值交给 msgh，返回
+/// (false, msgh 的返回值)；成功时和 pcall 一样在结果前插 true。
+/// 两处已知简化（记在 open() 的 TODO）：
+///   * **yield 不穿 xpcall**：参考用 lua_pcallk + finishpcall 续延做到，本侧
+///     需要往 CallInfo 上挂续延并把 msgh 一起存进去，随 M6 后段补；
+///   * msgh 自己报错会直接抛出（参考把它也纳入保护，返回 false + 新错误）。
+inline int c_xpcall(VM& vm, int base, int narg) {
+  if (narg < 2) err_expected(vm, "xpcall", 2);
+  const Value msgh = vm.s(base + 1);
+  if (tt::novariant(msgh.tt) != tt::TFUNCTION)
+    argerr(vm, "xpcall", 2,
+           "function expected, got " + std::string(VM::typename_of(msgh.tt)));
+  // 参考用 lua_rotate 排 <f, msgh, true, f, args>；本侧把实参整体下移一格盖掉
+  // msgh（已拷走），凑成 vm.call 要的 <f, args...> 连续布局。
+  const int nargs = narg - 2;
+  for (int i = 0; i < nargs; i++) vm.s(base + 1 + i) = vm.s(base + 2 + i);
+  state::CallInfo* self = &vm.cis().back();
+  auto r = vm.try_call(base, nargs, state::kMultRet, self);
+  if (!r) {
+    const Value e = vm.s(static_cast<int>(r.error().value.raw()));
+    const Value handled = call1(vm, msgh, e);
+    vm.ensure(base + 2);
+    set_bool(&vm.s(base), false);
+    vm.s(base + 1) = handled;
+    return 2;
+  }
+  // 成功路径与 pcall 完全相同（插 ok 位），直接复用 VM 侧那份收尾
+  return lua::vm::base::c_pcall_cont(vm, base, 0, false);
+}
+
 // ---------- 装配 ----------
+/// 测试驱动专用：把某个库表的字段**复制**成扁平全局名。
+/// 存在的唯一理由：vmdiff 的语料（vmgen 生成）与参考侧 runner（vmref.lua 里
+/// `create = coroutine.create` 那几行）都用扁平名，两侧靠它对齐。
+/// **VM 自己不提供扁平名**——参考没有，塞进 VM 只会让"官方文件能不能跑"失真。
+inline void alias_flat(VM& vm, std::string_view libname,
+                       std::initializer_list<std::string_view> names) {
+  Value gk;
+  set_str(vm, &gk, libname);
+  const Value* libv = vm.gc_.t_get(vm.globals, gk);
+  if (libv == nullptr || tt::novariant(libv->tt) != tt::TTABLE) return;
+  obj::Table* lib = obj::gco2t(gc_value(libv));
+  for (std::string_view n : names) {
+    Value k;
+    set_str(vm, &k, n);
+    const Value* p = vm.gc_.t_get(lib, k);
+    if (p == nullptr) continue;
+    Value gv;
+    set_str(vm, &gv, n);
+    vm.gc_.t_set(vm.globals, gv, *p);
+  }
+}
+
 /// 注册本批 base 函数到 globals。
-/// TODO(M6)：__tostring（tostring/print）、__pairs（pairs）、xpcall 的 msgh、
-/// tonumber、warn、rawlen 的 __len、ipairsaux 的 __index 路径——都要先在
-/// lua.ltm 补"按名字查元方法"的入口（参考的 __tostring/__pairs 不是 fast
-/// event，走 luaL_getmetafield，见文件头）。
+/// TODO(M6 后段)：① yield 穿过 __pairs / xpcall 的 msgh——要往 CallInfo 上挂
+/// 续延（参考是 lua_callk/lua_pcallk + 续延），本侧 C 函数目前会让 yield 直接
+/// 解退过它们；② msgh 自身报错要纳入保护；③ ipairsaux 走 __index（参考用
+/// lua_geti，本侧 C 函数够不到 VM 的 GETI 元表路径）；④ tonumber / warn /
+/// rawlen 的 __len / lua_getmetatable 的 __metatable 保护语义。
 inline void open(VM& vm) {
   auto reg = [&](std::string_view n, CFn f) {
     Value k, v;
@@ -337,6 +498,18 @@ inline void open(VM& vm) {
   reg("setmetatable", &c_setmetatable);
   reg("tostring", &c_tostring);
   reg("print", &c_print);
+  reg("xpcall", &c_xpcall);
+  // luaopen_base 末尾的两个占位：_G 指向全局表本身，_VERSION 是版本串。
+  // 官方套件里 _G 用得不少（coroutine.lua 第 31 行就撞它）。
+  {
+    Value k, v;
+    set_str(vm, &k, "_G");
+    set_gc(&v, reinterpret_cast<GCObject*>(vm.globals));
+    vm.gc_.t_set(vm.globals, k, v);
+    set_str(vm, &k, "_VERSION");
+    set_str(vm, &v, "Lua 5.5");
+    vm.gc_.t_set(vm.globals, k, v);
+  }
 }
 
 }  // namespace lua::libs

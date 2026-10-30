@@ -1850,11 +1850,15 @@ inline void register_base_stub(VM& vm) {
 
 /// 注册协程库到 globals（M6 正式 base 库落地后迁移）
 inline void register_coroutine_lib(VM& vm) {
+  // 注册成 **coroutine 表**（与参考一致：官方套件写的是 coroutine.create）。
+  // 之前只挂扁平全局名，官方文件第一行 coroutine.running() 就撞墙。
+  // 扁平名仍要保留的话走 libs::alias_flat，由测试驱动自己加，不塞进 VM。
+  obj::Table* lib = vm.gc_.new_table();
   auto reg = [&](std::string_view n, CFn f) {
     Value k, v;
     vm.set_str(&k, n);
     state::set_cfunction(&v, f);
-    vm.gc_.t_set(vm.globals, k, v);
+    vm.gc_.t_set(lib, k, v);
   };
   reg("create", co::c_create);
   reg("close", co::c_close);
@@ -1864,6 +1868,10 @@ inline void register_coroutine_lib(VM& vm) {
   reg("wrap", co::c_wrap);
   reg("yield", co::c_yield);
   reg("isyieldable", co::c_isyieldable);
+  Value gk, gv;
+  vm.set_str(&gk, "coroutine");
+  set_gc(&gv, reinterpret_cast<GCObject*>(lib));
+  vm.gc_.t_set(vm.globals, gk, gv);
 }
 
 // ---------- 装配 ----------

@@ -35,6 +35,9 @@ int main(int argc, char** argv) {
   ast::Arena arena;
   load::open(vm);
   libs::open(vm);  // M6：base 库（type/next/pairs/assert/print…）
+  libs::alias_flat(vm, "coroutine", {"create", "close", "resume", "running",
+                             "status", "wrap", "yield", "isyieldable"});
+  // ↑ 语料用扁平名（vmref.lua 那侧同样 alias），VM 本身只给 coroutine 表
   load::set_cfn(vm, "setmt", c_setmt);
 
   std::string src;
