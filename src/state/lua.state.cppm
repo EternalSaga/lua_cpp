@@ -569,6 +569,20 @@ struct VM {
 
   /// 调 func 槽的函数（实参在 func+1..func+narg）：结果落 func..，
   /// 返回结果数。C 函数/宿主再入用（C++ 递归，c_calls 限深）。
+  ///
+  /// **已知偏差（第八批实测，改它要一批，不是补两行）**：本函数是参考
+  /// `lua_call` 的对应物，而参考的 `lua_call` 是**不可让出的 C 边界**
+  /// （`luaD_callnoyield` 给 nCcalls 高 16 位置位 ⇒ `yieldable(co)` 从此为假），
+  /// 只有带续延的 `lua_callk`/`lua_pcallk` 才可让出。本侧这里只加了 `CCallGuard`
+  /// （限深），**没有同时进不可让出区** ⇒ 库函数回调 Lua 时 yield 会安静地穿过：
+  /// `table.sort` 的比较器、`table.concat`/`table.unpack` 的 `__index`、
+  /// `table.insert` 的 `__newindex`、`string.gsub` 的替换函数，参考一律报
+  /// "attempt to yield across a C-call boundary"，本侧 resume 返回 true 加
+  /// 元方法的返回值（五个实测形状记在 PLAN 第八批那段）。
+  /// 机制是现成的（下面的 `NoYieldGuard`，M5b-3 为 `__gc` 建的），但判据要挂在
+  /// 本函数上，而本函数是**所有**库回调的入口 ⇒ 必须同时证明 `pcall`/`xpcall`/
+  /// `coroutine.resume` 那三条**该让出**的路径没被误伤（M5c-2 刚做完"yield 可跨
+  /// pcall"）。排期与理由见 docs/长程计划-M6收尾与M8.md §7 债-2。
   int call(int func, int narg, int nresults) {
     CCallGuard guard{*this};
     return call_fn(*this, func, narg, nresults);

@@ -89,6 +89,17 @@ inline std::int64_t opt_int(VM& vm, const Value* v, bool present, int arg, std::
   if (!present || is_nil(v)) return def;
   return check_int(vm, *v, arg);
 }
+/// 按槽位的 opt_int。**为什么还要单独一个**：调用方写
+/// `opt_int(vm, &vm.s(base + k - 1), k <= narg, ...)` 时，那个取地址表达式在
+/// 实参缺席时**已经算出来了**——栈短就是越界引用（第七批"绝不读 base+narg 之上
+/// 的槽"那条规矩的同一族，只是这里踩在指针而不是踩在值上）。
+inline std::int64_t opt_int_at(VM& vm, int base, int narg, int k,
+                               std::int64_t def) {
+  if (k > narg) return def;
+  const Value& v = vm.s(base + k - 1);
+  if (is_nil(&v)) return def;
+  return check_int(vm, v, k);
+}
 
 inline void set_str(VM& vm, Value* o, std::string_view s) {
   vm.set_str(o, s);
@@ -314,27 +325,17 @@ inline int c_ipairsaux(VM& vm, int base, int narg) {
   // （实测 ipairs 循环里 v 恒 nil）。
   const Value t = arg_at(vm, base, narg, 1);
   const std::int64_t i = check_int_at(vm, base, narg, 2) + 1;
-  Value key;
-  set_int(&key, i);
-  // lua_geti 的等价物：表先走 raw，落空或对象压根不是表就交给 finishget——
-  // 它管 __index 链，也对不可索引的值报 "attempt to index a <类型> value"。
-  // 参考的 ipairsaux 用的就是 lua_geti，所以 `ipairs(3)` 是**报错**而不是
-  // "零次循环"（实测；本侧此前退化成零次循环，那条将就随这次改动作废）。
-  const Value* p = tt::novariant(t.tt) == tt::TTABLE
-      ? vm.gc_.t_get(obj::gco2t(gc_value(&t)), key)
-      : nullptr;
+  // lua_geti 的等价物：表先走 raw，落空或压根不是表就交给 finishget（它管
+  // __index 链，也对不可索引的值报 "attempt to index a <类型> value"，所以
+  // `ipairs(3)` 是**报错**而不是"零次循环"）。第七批这里手抄了一份，第八批
+  // 收口成 vm::geti——手抄两份的代价是"改一处漏一处"，而 negctl 的变异只能
+  // 钉住其中一份。
   vm.ensure(base + 2);
-  if (p != nullptr && !is_nil(p)) {
+  if (vm.top() < base + 2) vm.top() = base + 2;
+  vm::geti(vm, t, i, base + 1);
+  if (!is_nil(&vm.s(base + 1))) {
     set_int(&vm.s(base), i);
-    vm.s(base + 1) = *p;
     return 2;
-  }
-  if (p == nullptr) {  // 需要元表路径（或 t 不是表）：这条路**会报错**
-    ltm::finishget(vm, &t, &key, base + 1);
-    if (!is_nil(&vm.s(base + 1))) {
-      set_int(&vm.s(base), i);
-      return 2;
-    }
   }
   // **返回 nil，不是下标。** 参考 `return (lua_geti(L,1,i) == LUA_TNIL) ? 1 : 2`
   // 里的 `1` 指的是"栈顶那 1 个值"，而 lua_geti 已经把取到的值压上去了——所以
@@ -734,6 +735,15 @@ inline std::string arg_str(VM& vm, const Value& v, int arg,
 inline std::string arg_str_at(VM& vm, int base, int narg, int k) {
   return arg_str(vm, arg_at(vm, base, narg, k), k, k <= narg);
 }
+/// luaL_optlstring 的按槽位版：缺席或 nil 取默认串，其余走 checklstring
+/// （数字按 lua_tolstring 转串，实测 `table.concat({1,2}, 5)` 得 "152"）。
+inline std::string opt_str_at(VM& vm, int base, int narg, int k,
+                              std::string_view def) {
+  if (k > narg) return std::string(def);
+  const Value& v = vm.s(base + k - 1);
+  if (is_nil(&v)) return std::string(def);
+  return arg_str(vm, v, k);
+}
 
 /// luaL_checklstring 但返回**串值**（数字参数转成真串）。gmatch 要的是值
 /// 而不是视图：那两个参数得存进闭包上值，迭代期靠它们当根。
@@ -837,7 +847,7 @@ inline int c_find_aux(VM& vm, int base, int narg) {
 /// 自己的上值槽**：`Closure::upvalues` 是逐条被标记路径扫的 `vector<Value>`，
 /// 写整数不需要屏障，而且除了这个闭包没人碰得到它——与"闭包独占的 userdata"
 /// 同形。上值 [0]=s [1]=p [2]=游标 [3]=上次匹配的尾端（-1 = 参考的 NULL）。
-inline int c_gmatch_aux(VM& vm, int base, int narg) {
+inline int c_gmatch_aux(VM& vm, int base, int /*narg*/) {
   state::Closure* cl = state::cl_value(&vm.s(base - 1));
   const std::string_view s = obj::gco2ts(gc_value(&cl->upvalues[0]))->view();
   const std::string_view p = obj::gco2ts(gc_value(&cl->upvalues[1]))->view();
@@ -1050,6 +1060,26 @@ inline int c_gsub(VM& vm, int base, int narg) {
 }  // namespace strlib
 
 // ---------- 装配 ----------
+// 库表注册的公共两笔：写一个函数 / 写一个常量。三个 open_* 共用（此前住在
+// mathlib 里，于是 open_table 想复用就得"为了一个 helper 依赖 math 库"——与
+// ADR-0008 的逐库可裁剪正好相反）。
+/// 写一个 C 函数字段。
+inline void set_field(VM& vm, obj::Table* lib, std::string_view k, CFn f) {
+  Value key, v;
+  set_str(vm, &key, k);
+  state::set_cfunction(&v, f);
+  vm.gc_.t_set(lib, key, v);
+  vm.gc_.stress_only_point();  // 证明 lib 那条锚承重
+}
+/// 写一个常量字段（math.pi 那一族）。
+inline void set_const(VM& vm, obj::Table* lib, std::string_view k,
+                      const Value& v) {
+  Value key;
+  set_str(vm, &key, k);
+  vm.gc_.t_set(lib, key, v);
+  vm.gc_.stress_only_point();
+}
+
 /// 测试驱动专用：把某个库表的字段**复制**成扁平全局名。
 /// 存在的唯一理由：vmdiff 的语料（vmgen 生成）与参考侧 runner（vmref.lua 里
 /// `create = coroutine.create` 那几行）都用扁平名，两侧靠它对齐。
@@ -1490,20 +1520,6 @@ inline int c_rad(VM& v, int b, int n) { return convert<false>(v, b, n); }
 inline int c_max(VM& v, int b, int n) { return extreme<true>(v, b, n); }
 inline int c_min(VM& v, int b, int n) { return extreme<false>(v, b, n); }
 
-inline void set_field(VM& vm, obj::Table* lib, std::string_view k, CFn f) {
-  Value key, v;
-  set_str(vm, &key, k);
-  state::set_cfunction(&v, f);
-  vm.gc_.t_set(lib, key, v);
-  vm.gc_.stress_only_point();  // 证明 lib 那条锚承重
-}
-inline void set_const(VM& vm, obj::Table* lib, std::string_view k,
-                      const Value& v) {
-  Value key;
-  set_str(vm, &key, k);
-  vm.gc_.t_set(lib, key, v);
-  vm.gc_.stress_only_point();
-}
 
 }  // namespace mathlib
 
@@ -1557,13 +1573,521 @@ inline void open_math(VM& vm) {
   vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(lib));
 }
 
-/// 注册本批 base 函数到 globals。
+// ============================================================
+// ---- table 库（M6 第八批：ltablib.c 照抄）----
+//
+// **站点清单与实测依据在 ADR-0012**（§2 那张 23 行的表）。这里只写读代码时
+// 必须提醒的三件事：
+//   1. `#t` 是**计数**，两侧同值；参考把它当"末元素下标"用的 5 处（insert /
+//      remove / concat / unpack / sort）全部 −1。而 `pack.n`、`create` 的容量、
+//      `sort` 的 `n > 1` 门是计数，**不平移**。
+//   2. 表键平移对**全体整数**成立（含负数与 0），所以参考里那几处"无符号减一"
+//      的界检查要连技巧一起抄（`in_range`），否则负数那一半会漏。
+//   3. `sort` 是**算法逐位规格**：比较器被调的次数、顺序、每次收到的两个值都是
+//      可观察行为。不许换实现、不许"换个更稳的再对拍结果"。
+//
+// 元方法是规格的一部分：本库所有读写都走 vm::geti/vm::seti（lua_geti/lua_seti
+// 的等价物），实测 `insert` 的移位会把 `__index` 的值物化进表、`concat` 会读
+// `__index`、`remove` 收尾的写 nil 会撞 `__newindex`。
+// ============================================================
+namespace tablilib {
+
+using strlib::emit_str;
+using strlib::num_as_text;
+using strlib::opt_str_at;
+
+enum : int { kTabR = 1, kTabW = 2, kTabL = 4 };  // ltablib.c:28 TAB_R/TAB_W/TAB_L
+
+/// 临时槽窗口：把 [from, from+n) 划给本函数当栈用。两件事都必须做：
+///   * **抬 top** —— 本侧的挂根方式就是"在 [0, top) 里"（AGENTS §4.3），窗口里
+///     常常是刚 intern 出来的新对象，而下面任何一次调用都可能推进 GC；
+///     **诚实记录（第八批负对照）**：这条目前**没有任何探针能验证**。本侧 GC 不挂
+///     分配点（gc.cppm:289），C 函数体内也没有 VM 指令边界 ⇒ 窗口内唯一可能推进
+///     GC 的是"分配失败后的紧急回收"，而 `--gc-stress` 推的是指令边界、
+///     `--max-mem` 的八档帽实测要么压不到那次 rehash、要么紧到整程序 OOM。
+///     机制**保留**（它保证局部不变式，且紧急回收这条路确实存在），
+///     缺的那件工具记在 docs/长程计划-M6收尾与M8.md §7 债-6b。
+///   * **先清成 nil** —— 这些槽位是上一个调用留下的**旧 GC 指针**，抬了 top
+///     却不清，等于让 GC 去扫已释放的对象。
+/// **析构刻意不还原 top**：`vm.error` 是把错误对象压在当前 top 上再抛的，展开
+/// 途中还原 top 会把错误对象甩出根集合（值比对看不出来，判据是 asan——第七批
+/// 那条 xpcall 的 msgh 锚就是同一类）。正常返回时 run_c 自己把 top 收成
+/// base + nres，错误路径由 pcall 边界收。
+class Scratch {
+ public:
+  Scratch(VM& vm, int from, int n) : vm_(vm) {
+    vm_.ensure(from + n);
+    for (int i = from; i < from + n; i++) set_nil(&vm_.s(i));
+    if (vm_.top() < from + n) vm_.top() = from + n;
+  }
+  Scratch(const Scratch&) = delete;
+  Scratch& operator=(const Scratch&) = delete;
+
+ private:
+  VM& vm_;
+};
+
+/// 参考那套"无符号减一"的区间判定：`pos - lo <= hi - lo`（无符号）。
+/// 一个比较同时覆盖上下界——负数会变成巨大值。写成 `u(pos - lo)` 是**有符号
+/// 溢出 UB**，必须先转无符号再减（照抄 ltablib.c 的 cast）。
+inline bool in_range(std::int64_t pos, std::int64_t lo, std::int64_t hi) {
+  const auto u = [](std::int64_t x) { return static_cast<std::uint64_t>(x); };
+  return u(pos) - u(lo) <= u(hi) - u(lo);
+}
+
+/// checkfield（ltablib.c:37）：元表里 rawget 一个字段，**存 nil 等于没有**。
+inline bool has_field(VM& vm, obj::Table* mt, std::string_view key) {
+  Value k;
+  set_str(vm, &k, key);
+  const Value* p = vm.gc_.t_get(mt, k);
+  return p != nullptr && !is_nil(p);
+}
+
+/// checktab（ltablib.c:47）。**表无条件通过**：那圈元方法检查整个包在
+/// `if (tp != LUA_TTABLE)` 里（实测 ADR-0012 站点 #22——给只带 `__index` 的表
+/// 调 insert 不报错）。非表要"表现得像表"才放行：有元表，且按 what 带齐
+/// `__index` / `__newindex` / `__len`（串免 `__len`，串本来就有长度）。
+inline void check_tab(VM& vm, int base, int narg, int k, int what) {
+  const Value& v = arg_at(vm, base, narg, k);
+  const std::uint8_t tp = tt::novariant(v.tt);
+  if (tp == tt::TTABLE) return;
+  obj::Table* mt = vm.metatable_of(v);
+  const bool like_table =
+      mt != nullptr &&
+      ((what & kTabR) == 0 || has_field(vm, mt, "__index")) &&
+      ((what & kTabW) == 0 || has_field(vm, mt, "__newindex")) &&
+      ((what & kTabL) == 0 || tp == tt::TSTRING ||
+       has_field(vm, mt, "__len"));
+  if (!like_table)
+    check_type(vm, v, tt::TTABLE, k, k <= narg);  // 参考：luaL_checktype 强制报错
+}
+
+/// luaL_len（lauxlib.c）：`lua_len` 之后 `lua_tointegerx`，失败报
+/// "object length is not an integer"。
+///
+/// **这里做的是"带串强转"的那一支**（lvm.h:61 的注释原话是 "including string
+/// coercion"；不转的是 `tointegerns`）。我第一版按字面把 tointeger 当成"只认
+/// 整数与整值浮点"，用错了 to_integer_ns，是 tablediff 的 `__len` 返回 "3"
+/// 那一格把它打出来的。实测（`__len` 的返回值 → 长度）：
+///   "3" → 3      " 3" → 3       "1e1" → 10     "0x10" → 16
+///   "3.5" / "3x" / "" / 2.5 / nil / true → object length is not an integer
+///   2.0 → 2（整值浮点合法，实测 C18）
+inline std::int64_t obj_len(VM& vm, const Value& v, int scratch) {
+  vm.ensure(scratch + 1);
+  set_nil(&vm.s(scratch));
+  if (vm.top() < scratch + 1) vm.top() = scratch + 1;  // __len 的结果要挂在根上
+  vm::objlen(vm, scratch, &v);
+  std::int64_t r = 0;
+  if (!vm::to_integer_coerce(vm, &vm.s(scratch), &r, vm::kF2Ieq))
+    vm.error("object length is not an integer", /*skip=*/1);
+  return r;
+}
+
+/// addfield（ltablib.c:160）：取元素，**串或数字才要**（lua_isstring 含数字），
+/// 其余报错。站点 #10：文案里的下标是**方言下标**（参考 C9 的 "index 2" ↔
+/// 方言 "index 1"），所以这里直接打 `i`，不额外 +1。
+inline void add_field(VM& vm, const Value& t, std::int64_t i, int scratch,
+                      std::string& out) {
+  vm::geti(vm, t, i, scratch);
+  const Value v = vm.s(scratch);  // 拷一份：下面报错要 intern 消息串，栈可能重排
+  if (is_string(&v)) {
+    out.append(obj::gco2ts(gc_value(&v))->view());
+    return;
+  }
+  if (is_number(&v)) {
+    out.append(num_as_text(v));
+    return;
+  }
+  vm.error("invalid value (" + std::string(VM::typename_of(v.tt)) +
+               ") at index " + std::to_string(i) + " in table for 'concat'",
+           /*skip=*/1);
+}
+
+/// table.concat(t [, sep [, i [, j]]])（tconcat:169）
+inline int c_concat(VM& vm, int base, int narg) {
+  check_tab(vm, base, narg, 1, kTabR | kTabL);
+  const Value t = arg_at(vm, base, narg, 1);
+  const int scratch = base + narg;
+  Scratch win(vm, scratch, 1);
+  // 检查次序照抄：len → sep(2) → i(3) → j(4)。次序错了参数号就错（C19/C20）。
+  std::int64_t last = obj_len(vm, t, scratch) - 1;  // 站点 #9：末下标 = #t - 1
+  const std::string sep = opt_str_at(vm, base, narg, 2, "");
+  const std::int64_t i = opt_int_at(vm, base, narg, 3, 0);  // 站点 #9：默认 0
+  last = opt_int_at(vm, base, narg, 4, last);
+  // 缓冲用 std::string：语义与 luaL_Buffer 等价（结果只有一个串），差别只在
+  // 内存记账口径——那条本来就是已知不可对拍面（AGENTS §7 的 count 那行）。
+  std::string out;
+  // 参考写的是 `for (; i < last; i++) …` 然后 `if (i == last) addfield(i)`——
+  // **判据用的是循环变量本身**。区间为空（i > last）时循环一步不走、i 还是初值，
+  // 于是 `i == last` 为假，什么都不取（实测 C5/C6 返回空串）。用**原始** i 判就
+  // 变成"永远不取最后一个"（实测：`__len` 给 3 而表里只有两格时，参考报
+  // "invalid value (nil) at index 3"，错版安静地返回了 "0,0,"）。
+  std::int64_t k = i;
+  for (; k < last; k++) {
+    add_field(vm, t, k, scratch, out);
+    out.append(sep);
+  }
+  if (k == last) add_field(vm, t, k, scratch, out);  // 站点 #11：空区间不取
+  emit_str(vm, base, out);
+  return 1;
+}
+
+/// table.create(count [, ec])（tcreate:64，5.5 新增）。**两个参数都是容量不是
+/// 下标 ⇒ 完全不平移**（站点 #21）。参考用**无符号**比较，所以负数直接算超界。
+inline int c_create(VM& vm, int base, int narg) {
+  const std::int64_t seq = check_int_at(vm, base, narg, 1);
+  const std::int64_t rest = opt_int_at(vm, base, narg, 2, 0);
+  constexpr std::uint64_t kIntMax = 0x7FFFFFFFull;  // cast_uint(INT_MAX)
+  if (static_cast<std::uint64_t>(seq) > kIntMax) argerr(vm, 1, "out of range");
+  if (static_cast<std::uint64_t>(rest) > kIntMax) argerr(vm, 2, "out of range");
+  // 容量闸门（"table overflow"）在 Collector 里：参考把它放在 luaH_resize /
+  // setnodevector，**在分配之前**，本侧同位（gc.cppm 的 check_array_size /
+  // checked_hash_size）。
+  // 已知内存口径差异（不影响可观测行为，官方套件最大只 create(10000)）：参考
+  // 的数组部分把 tag 与值分开存、清空新切片只写 tag 字节，本侧 Value[] 每槽
+  // 16B 全写，所以 create(2^31-1) 这种"申请 34GB"的量级上本侧更吃内存。
+  obj::Table* t = vm.gc_.new_table(static_cast<std::uint32_t>(seq),
+                                   static_cast<std::uint32_t>(rest));
+  vm.ensure(base + 1);
+  set_gc(&vm.s(base), reinterpret_cast<GCObject*>(t));
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  return 1;
+}
+
+/// table.insert(t, v) / table.insert(t, pos, v)（tinsert:74）
+inline int c_insert(VM& vm, int base, int narg) {
+  check_tab(vm, base, narg, 1, kTabW | kTabR | kTabL);
+  const Value t = arg_at(vm, base, narg, 1);
+  const int scratch = base + narg;
+  Scratch win(vm, scratch, 1);
+  // 站点 #2：参考的 e = #t + 1 是"首个空位下标"，方言里首个空位就是 #t。
+  const std::int64_t e = obj_len(vm, t, scratch);
+  std::int64_t pos;
+  if (narg == 2) {
+    pos = e;  // 站点 #3：追加到 t[#t]
+  } else if (narg == 3) {
+    pos = check_int_at(vm, base, narg, 2);
+    // 站点 #4：合法区间 [0, e]（参考 [1, e]，它的 e 已经含那个 +1）
+    if (!in_range(pos, 0, e)) argerr(vm, 2, "position out of bounds");
+    for (std::int64_t i = e; i > pos; i--) {  // 站点 #5：形状不变，下标全体 −1
+      vm::geti(vm, t, i - 1, scratch);
+      vm::seti(vm, t, i, vm.s(scratch));
+    }
+  } else {
+    // 参考按 lua_gettop 判 2/3，**显式写的 nil 也计数**（实测 A10b：
+    // `insert(t,1,2,nil)` 报的是"参数个数"而不是越界）。
+    vm.error("wrong number of arguments to 'insert'", /*skip=*/1);
+  }
+  // 参考从栈顶取值：2 参时值是第 2 个实参、3 参时是第 3 个 ⇒ 永远是最后一个
+  vm::seti(vm, t, pos, arg_at(vm, base, narg, narg));
+  return 0;
+}
+
+/// table.remove(t [, pos])（tremove:104）
+inline int c_remove(VM& vm, int base, int narg) {
+  check_tab(vm, base, narg, 1, kTabW | kTabR | kTabL);
+  const Value t = arg_at(vm, base, narg, 1);
+  const int scratch = base + narg;
+  Scratch win(vm, scratch, 2);
+  // 站点 #7：参考的 size = #t 就是末元素下标；方言末下标 = #t - 1
+  const std::int64_t last = obj_len(vm, t, scratch) - 1;
+  std::int64_t pos = opt_int_at(vm, base, narg, 2, last);
+  // 站点 #8：只有"显式给了 pos 且不等于默认"才校验，合法区间 [0, last+1]
+  if (pos != last && !in_range(pos, 0, last + 1))
+    argerr(vm, 2, "position out of bounds");
+  vm::geti(vm, t, pos, scratch);  // 参考先取结果，再移位（顺序可观察）
+  for (; pos < last; pos++) {
+    vm::geti(vm, t, pos + 1, scratch + 1);
+    vm::seti(vm, t, pos, vm.s(scratch + 1));
+  }
+  Value nil;
+  set_nil(&nil);
+  vm::seti(vm, t, pos, nil);  // 循环退出时 pos == last（或那个"多一格"的合法值）
+  vm.s(base) = vm.s(scratch);  // 结果落 base（参考靠调用机制把栈顶那个值搬下去）
+  return 1;
+}
+
+/// table.move(a1, f, e, t [, a2])（tmove:128）
+inline int c_move(VM& vm, int base, int narg) {
+  // 次序照抄：f/e/t 三个 checkinteger **先于** checktab（实测 E13：
+  // `move(nil, "a", 1, 1)` 报的是 #2 number expected，不是 #1 table expected）。
+  const std::int64_t f = check_int_at(vm, base, narg, 2);
+  const std::int64_t e = check_int_at(vm, base, narg, 3);
+  const std::int64_t t = check_int_at(vm, base, narg, 4);
+  const int dstarg = (narg >= 5 && !is_nil(&arg_at(vm, base, narg, 5))) ? 5 : 1;
+  check_tab(vm, base, narg, 1, kTabR);
+  check_tab(vm, base, narg, dstarg, kTabW);
+  const Value src = arg_at(vm, base, narg, 1);
+  const Value dst = arg_at(vm, base, narg, dstarg);
+  const int scratch = base + narg;
+  Scratch win(vm, scratch, 1);
+  if (e >= f) {  // 站点 #15：三个位置参数各 −1；站点 #16/#17：判据同形
+    const std::int64_t kMaxInt = std::numeric_limits<std::int64_t>::max();
+    if (!(f > 0 || e < kMaxInt + f))  // 短路保住了 kMaxInt + f 不溢出
+      argerr(vm, 3, "too many elements to move");
+    const std::int64_t n = e - f + 1;
+    if (!(t <= kMaxInt - n + 1)) argerr(vm, 4, "destination wrap around");
+    // 升序条件：目标在原区间右侧、或严格在左侧、或跨表且 `==` 不成立。
+    // **`lua_compare(LUA_OPEQ)` 走 __eq**，而它是这一族里唯一可观察的面
+    // （实测 E15：同表 0 次、异表恰好 1 次；方向本身在两表不同时看不出来）。
+    const bool ascending =
+        t > e || t <= f ||
+        (dstarg != 1 && !vm::equalobj(vm, &src, &dst, /*raw=*/false));
+    for (std::int64_t i = 0; i < n; i++) {
+      const std::int64_t k = ascending ? i : n - 1 - i;
+      vm::geti(vm, src, f + k, scratch);
+      vm::seti(vm, dst, t + k, vm.s(scratch));
+    }
+  }
+  vm.s(base) = dst;  // 参考 lua_pushvalue(L, tt); return 1
+  return 1;
+}
+
+/// table.pack(...)（tpack:194）
+inline int c_pack(VM& vm, int base, int narg) {
+  // 站点 #14：元素下标全体 −1（写进 t[0..n-1]），但 **n 字段是计数，不平移**。
+  obj::Table* t = vm.gc_.new_table(static_cast<std::uint32_t>(narg), 1);
+  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(t));  // 每个 t_set 都可能 rehash
+  for (std::int64_t i = narg - 1; i >= 0; i--) {
+    Value k;
+    set_int(&k, i);
+    vm.gc_.t_set(t, k, vm.s(base + i));  // 新表无元表 ⇒ lua_seti 等价 rawset
+  }
+  Value nk, nv;
+  set_str(vm, &nk, "n");
+  set_int(&nv, narg);
+  vm.gc_.t_set(t, nk, nv);
+  vm.ensure(base + 1);
+  set_gc(&vm.s(base), reinterpret_cast<GCObject*>(t));
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(t));
+  return 1;
+}
+
+/// table.unpack(t [, i [, j]])（tunpack:207）
+inline int c_unpack(VM& vm, int base, int narg) {
+  check_tab(vm, base, narg, 1, kTabR | kTabL);
+  const Value t = arg_at(vm, base, narg, 1);
+  const int scratch = base + narg;
+  Scratch win(vm, scratch, 1);
+  const std::int64_t last = obj_len(vm, t, scratch) - 1;  // 站点 #12
+  const std::int64_t i = opt_int_at(vm, base, narg, 2, 0);
+  const std::int64_t e = opt_int_at(vm, base, narg, 3, last);
+  if (i > e) return 0;  // 空区间：0 个值（实测 D9/D10/D13）
+  const std::uint64_t n =
+      static_cast<std::uint64_t>(e) - static_cast<std::uint64_t>(i);  // 个数−1
+  // 参考：`n >= (unsigned)INT_MAX || !lua_checkstack(L, ++n)`。本侧的栈上限
+  // kMaxStack 与参考的 MAXSTACK(1000000) 本来就差着一截（既有偏差，不是这批
+  // 引入），这里只保证**报的是同一句话**。
+  if (n >= static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
+      n + 1 > static_cast<std::uint64_t>(state::kMaxStack - base))
+    vm.error("too many results to unpack", /*skip=*/1);
+  // 结果直接落在 base..，会**盖掉表所在的槽** ⇒ 先把表锚住。参考把结果压在
+  // 参数之上、表始终留在索引 1，所以它不需要这一步；本侧的等价物就是这一枚锚。
+  const ScopedAnchor keep(vm.gc_, t);
+  std::int64_t k = i;
+  int slot = base;
+  for (; k < e; k++) {  // 参考那句 "to avoid overflows"：最后一次单独取
+    vm::geti(vm, t, k, slot);
+    slot++;
+    vm.ensure(slot + 1);
+    if (vm.top() < slot + 1) vm.top() = slot + 1;
+  }
+  vm::geti(vm, t, e, slot);
+  if (vm.top() < slot + 1) vm.top() = slot + 1;
+  return static_cast<int>(slot - base + 1);  // 站点 #13：个数，不平移
+}
+
+// ---------- sort（Quicksort，ltablib.c:297-407 逐字照抄） ----------
+
+/// auxsort/partition 的驱动。**为什么必须逐字照抄**：比较器是 Lua 函数，它被
+/// 调用的次数、顺序、每次收到的两个值都是可观察行为（ADR-0012 §3；官方
+/// sort.lua 与真实代码都靠这个诊断比较器）。
+///
+/// 栈纪律也照抄：参考用 Lua 栈当临时区（"P 在栈顶"是 partition 的前提），本侧
+/// 用 base+2 之上的槽位区间，`sp` 就是参考的 `L->top`。用栈槽而不是 C++ 局部，
+/// 是为了让"临时值挂在根上"这件事由 top 自动保证（AGENTS §4.3）——比较器一调用
+/// 就可能推进 GC，而那时 pivot 与两个待比较值必须都是根。
+struct Sorter {
+  VM& vm;
+  const int base;  // base+0 = 表，base+1 = 比较器（nil = 用默认 <）
+  int sp;          // 下一个可用槽（参考的 L->top）
+
+  static constexpr std::int64_t kRanLimit = 100;  // RANLIMIT
+
+  explicit Sorter(VM& vm, int base) : vm(vm), base(base), sp(base + 2) {
+    vm.ensure(base + 3);
+    if (vm.top() < base + 3) vm.top() = base + 3;
+  }
+  void sync() {
+    vm.ensure(sp + 1);
+    if (vm.top() < sp + 1) vm.top() = sp + 1;
+  }
+  /// lua_geti(L, 1, idx) 压栈
+  void push_geti(std::int64_t idx) {
+    sync();
+    vm::geti(vm, vm.s(base), idx, sp);
+    sp++;
+    sync();
+  }
+  /// lua_pushvalue(L, -1)
+  void push_top() {
+    sync();
+    vm.s(sp) = vm.s(sp - 1);
+    sp++;
+    sync();
+  }
+  void pop(int n = 1) { sp -= n; }
+  /// set2（ltablib.c:264）：两次 lua_seti，每次弹栈顶
+  void set2(std::int64_t i, std::int64_t j) {
+    vm::seti(vm, vm.s(base), i, vm.s(sp - 1));
+    sp--;
+    vm::seti(vm, vm.s(base), j, vm.s(sp - 1));
+    sp--;
+    sync();
+  }
+  /// sort_comp（ltablib.c:274）：sa 处的值 < sb 处的值？（比较器存在时调它）
+  bool sort_comp(int sa, int sb) {
+    const Value comp = vm.s(base + 1);  // 先拷：ensure 可能重排栈
+    if (is_nil(&comp)) return vm::lessthan(vm, &vm.s(sa), &vm.s(sb));
+    const Value a = vm.s(sa), b = vm.s(sb);
+    vm.ensure(sp + 3);
+    vm.s(sp) = comp;
+    vm.s(sp + 1) = a;
+    vm.s(sp + 2) = b;
+    vm.top() = sp + 3;
+    vm.call(sp, 2, 1);
+    const Value r = vm.s(sp);
+    vm.top() = sp;  // 参考 lua_pop(L, 1)：净消耗 0
+    return !is_false(&r);  // lua_toboolean
+  }
+  /// choosePivot（ltablib.c:333）：在 [lo,up] 的中段（2nd–3rd 四分位）挑一个
+  static std::int64_t choose_pivot(std::int64_t lo, std::int64_t up,
+                                   std::uint32_t rnd) {
+    const std::int64_t r4 = (up - lo) / 4;
+    const auto u = [](std::int64_t x) {
+      return static_cast<std::uint32_t>(static_cast<std::uint64_t>(x));
+    };
+    return static_cast<std::int64_t>(
+               (rnd ^ u(lo) ^ u(up)) % static_cast<std::uint32_t>(r4 * 2)) +
+           (lo + r4);
+  }
+  /// partition（ltablib.c:297）。前提：a[lo] <= P == a[up-1] <= a[up]，P 在栈顶。
+  std::int64_t partition(std::int64_t lo, std::int64_t up) {
+    std::int64_t i = lo;  // 先用后加
+    std::int64_t j = up - 1;
+    for (;;) {
+      for (;;) {  // repeat ++i while a[i] < P
+        i++;
+        push_geti(i);
+        if (!sort_comp(sp - 1, sp - 2)) break;
+        if (i == up - 1)  // a[up-1] < P == a[up-1]：比较器自相矛盾
+          vm.error("invalid order function for sorting", /*skip=*/1);
+        pop();
+      }
+      for (;;) {  // repeat --j while P < a[j]
+        j--;
+        push_geti(j);
+        if (!sort_comp(sp - 3, sp - 1)) break;
+        if (j < i) vm.error("invalid order function for sorting", /*skip=*/1);
+        pop();
+      }
+      if (j < i) {
+        pop();            // 弹掉 a[j]
+        set2(up - 1, i);  // 交换 pivot（a[up-1]）与 a[i]，顺带消耗掉栈顶的 P
+        return i;
+      }
+      set2(i, j);  // 交换 a[i] 与 a[j]，P 留在栈顶
+    }
+  }
+  /// auxsort（ltablib.c:344）
+  void auxsort(std::int64_t lo, std::int64_t up, std::uint32_t rnd) {
+    while (lo < up) {  // 尾递归改循环
+      std::int64_t p;
+      std::int64_t n;
+      push_geti(lo);
+      push_geti(up);
+      if (sort_comp(sp - 1, sp - 2))  // a[up] < a[lo]?
+        set2(lo, up);
+      else
+        pop(2);
+      if (up - lo == 1) return;  // 只有 2 个元素，已排好
+      if (up - lo < kRanLimit || rnd == 0)
+        p = (lo + up) / 2;  // 小区间或没有随机源：中间元素当主元
+      else
+        p = choose_pivot(lo, up, rnd);
+      push_geti(p);
+      push_geti(lo);
+      if (sort_comp(sp - 2, sp - 1)) {  // a[p] < a[lo]?
+        set2(p, lo);
+      } else {
+        pop();
+        push_geti(up);
+        if (sort_comp(sp - 1, sp - 2))  // a[up] < a[p]?
+          set2(p, up);
+        else
+          pop(2);
+      }
+      if (up - lo == 2) return;  // 只有 3 个元素，已排好
+      push_geti(p);              // 取主元
+      push_top();                // 再压一份：一份当比较用的 P，一份归位
+      push_geti(up - 1);
+      set2(p, up - 1);  // 主元换到 up-1
+      p = partition(lo, up);
+      if (p - lo < up - p) {  // 下半区更小
+        auxsort(lo, p - 1, rnd);
+        n = p - lo;
+        lo = p + 1;
+      } else {
+        auxsort(p + 1, up, rnd);
+        n = up - p;
+        up = p - 1;
+      }
+      if ((up - lo) / 128 > n) rnd = randomize_pivot();  // 分区太失衡，换个随机源
+    }
+  }
+  /// l_randomizePivot = luaL_makeseed：**参考是每进程随机的**，所以 n > 128 的
+  /// 排序连参考自己都不复现（AGENTS §7 的不可对拍面）。本侧接自己的引擎
+  /// （mathlib 那台，见 AGENTS §7 的随机数条目）——反正这一档两侧都不复现。
+  std::uint32_t randomize_pivot() {
+    return static_cast<std::uint32_t>(mathlib::rng_next(vm));
+  }
+};
+
+/// table.sort(t [, comp])（sort:397）
+inline int c_sort(VM& vm, int base, int narg) {
+  check_tab(vm, base, narg, 1, kTabW | kTabR | kTabL);
+  const Value t = arg_at(vm, base, narg, 1);
+  const std::int64_t n = obj_len(vm, t, base + 2);
+  if (n > 1) {  // 站点 #19：这道门在**类型检查之前**（实测 F1/F2：
+                // `table.sort({1}, 3)` 与 `table.sort({}, 3)` 都不报错）
+    if (n >= static_cast<std::int64_t>(0x7FFFFFFF))
+      argerr(vm, 1, "array too big");
+    // 参考：`if (!lua_isnoneornil(L, 2)) luaL_checktype(L, 2, LUA_TFUNCTION)`
+    // ——**缺席与 nil 都跳过检查**（判据是"给没给"，不是"对不对"）。写成
+    // `if (!(present && is_nil))` 会把缺席也送去检查，于是 `table.sort(t)`
+    // 直接报 "function expected, got no value"（tablediff 用例 69 抓到）。
+    if (narg >= 2 && !is_nil(&arg_at(vm, base, narg, 2)))
+      check_type(vm, arg_at(vm, base, narg, 2), tt::TFUNCTION, 2, true);
+    // 参考 lua_settop(L, 2)：把第二参规整成"存在，缺席就是 nil"（5.4 起
+    // settop 会把新槽位清成 nil，实测确认）
+    vm.ensure(base + 2);
+    if (narg < 2) set_nil(&vm.s(base + 1));
+    Sorter(vm, base).auxsort(0, n - 1, 0);  // 站点 #18：区间 [0, n-1]
+  }
+  return 0;
+}
+
+}  // namespace tablilib
+
+/// luaopen_base：全局函数 + `_G` + `_VERSION`。
 /// TODO(M6 后段)：① yield 穿过 __pairs / xpcall 的 msgh——要往 CallInfo 上挂
 /// 续延（参考是 lua_callk/lua_pcallk + 续延），本侧 C 函数目前会让 yield 直接
-/// 解退过它们；② msgh 自身报错要纳入保护；③ ipairsaux 走 __index（参考用
-/// lua_geti，本侧 C 函数够不到 VM 的 GETI 元表路径）；④ tonumber / warn /
-/// rawlen 的 __len / lua_getmetatable 的 __metatable 保护语义。
-inline void open(VM& vm) {
+/// 解退过它们；② msgh 自身报错要纳入保护；④ tonumber / warn /
+/// lua_getmetatable 的 __metatable 保护语义。
+/// （③ ipairsaux 走 __index 已在第七批收口；第八批再把它手抄的那段换成 vm::geti，
+/// 于是 rawlen 的 __len 与 ipairsaux 的 geti 都归到那一条 TODO 之外了。）
+inline void open_base(VM& vm) {
   auto reg = [&](std::string_view n, CFn f) {
     Value k, v;
     set_str(vm, &k, n);
@@ -1585,8 +2109,6 @@ inline void open(VM& vm) {
   reg("tostring", &c_tostring);
   reg("print", &c_print);
   reg("xpcall", &c_xpcall);
-  open_string(vm);  // M6 第四批：string 库（不依赖匹配器的那八个）
-  open_math(vm);    // M6 第六批：math 库（+ 本侧自己的随机数引擎，见 AGENTS §7）
   // luaopen_base 末尾的两个占位：_G 指向全局表本身，_VERSION 是版本串。
   // 官方套件里 _G 用得不少（coroutine.lua 第 31 行就撞它）。
   {
@@ -1602,6 +2124,40 @@ inline void open(VM& vm) {
     set_str(vm, &v, "Lua 5.5");
     vm.gc_.t_set(vm.globals, k, v);
   }
+}
+
+/// luaopen_table（ltablib.c:425）：八个函数一张表，**没有常量**。
+/// 注册形状与 open_string/open_math 一致：globals["table"] 与 loaded["table"]
+/// 都写（后者是 pushglobalfuncname 的搜索面，见 vm::argerr）。
+inline void open_table(VM& vm) {
+  using namespace tablilib;
+  obj::Table* lib = vm.gc_.new_table(0, 8);
+  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(lib));
+  set_field(vm, lib, "concat", &c_concat);
+  set_field(vm, lib, "create", &c_create);
+  set_field(vm, lib, "insert", &c_insert);
+  set_field(vm, lib, "pack", &c_pack);
+  set_field(vm, lib, "unpack", &c_unpack);
+  set_field(vm, lib, "remove", &c_remove);
+  set_field(vm, lib, "move", &c_move);
+  set_field(vm, lib, "sort", &c_sort);
+  Value gk, gv;
+  vm.set_str(&gk, "table");
+  set_gc(&gv, reinterpret_cast<GCObject*>(lib));
+  vm.gc_.t_set(vm.globals, gk, gv);
+  vm.gc_.t_set(vm.loaded, gk, gv);
+  vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(lib));
+}
+
+/// 装配全部标准库。**逐库一个入口**是 ADR-0008 的可裁剪要求：宿主只要
+/// base + table 就调 open_base() + open_table()，不必整包吞下（io/os 那两批
+/// 之后这条才真正值钱，但现在拆最便宜）。base 必须最先（它建 _G 与
+/// loaded["_G"]），其余之间没有依赖。
+inline void open(VM& vm) {
+  open_base(vm);
+  open_table(vm);
+  open_string(vm);  // M6 第四批：string 库（含第五批的匹配器）
+  open_math(vm);    // M6 第六批：math 库（+ 本侧自己的随机数引擎，见 AGENTS §7）
 }
 
 }  // namespace lua::libs

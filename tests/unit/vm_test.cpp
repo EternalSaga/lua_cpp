@@ -2556,6 +2556,385 @@ int main() {
     }
   }
 
+  // ============================================================
+  // V126: table 库（M6 第八批）。站点清单在 ADR-0012 §2，差分网是
+  // tools/reftable/tablediff.py；这里钉的是"网红了以后要一眼看出是哪条站点"
+  // 的那几格，外加两条**本批挖出来的既有偏差**的回归（V126j/V126k）。
+  // 注意测试源码写的是**方言惯用法**：追加是 `t[#t] = v`（参考是 `t[#t+1]`），
+  // 这正是 M8 转换工具要吃掉的那一格。
+  // ============================================================
+  {
+    // V126a insert：追加落 `#t`（站点 #2/#3），pos 合法区间 `[0, #t]`（#4）
+    CHECK("V126a insert 追加到 #t，pos 区间 [0,#t]，越界文案与参数号",
+          is_s(run(f, R"lua(
+            local t = {'a','b','c'}
+            table.insert(t, 'x')
+            -- 方言里"末尾"是 t[#t - 1]；参考写的 t[#t] 正是 M8 要改写的那一格
+            return t[#t - 1] .. tostring(#t)
+          )lua"), 0, "x4") &&
+              is_s(run(f, R"lua(
+            local t = {'a','b','c'}
+            table.insert(t, 0, 'X')
+            return t[0] .. t[1]
+          )lua"), 0, "Xa") &&
+              truthy(run(f, R"lua(
+            local t = {'a','b','c'}
+            table.insert(t, 3, 'Z')      -- pos == #t 合法（追加到末格之后）
+            return t[3] == 'Z' and #t == 4
+          )lua"), 0, true) &&
+              has_err(run(f, R"lua(
+            local t = {'a','b','c'}
+            table.insert(t, 4, 'Z')      -- pos == #t+1 越界
+          )lua"), "bad argument #2 to 'insert' (position out of bounds)") &&
+              has_err(run(f, R"lua(
+            local t = {'a','b','c'}
+            table.insert(t, -1, 'Z')
+          )lua"), "bad argument #2 to 'insert' (position out of bounds)"));
+    // V126b remove：默认删 `#t-1`（站点 #7），合法区间 `[0, #t]`（#8）
+    CHECK("V126b remove 默认末格、pos 区间 [0,#t]、空表两侧同点",
+          is_s(run(f, "local t = {'a','b','c'} return table.remove(t)"), 0, "c") &&
+              truthy(run(f, R"lua(
+            local t = {'a','b','c'}
+            table.remove(t)
+            return #t == 2 and t[2] == nil
+          )lua"), 0, true) &&
+              is_s(run(f, "local t = {'a','b','c'} return table.remove(t, 0)"), 0,
+                   "a") &&
+              // pos == #t 是"多一格"的合法值：返回 nil，不动表
+              is_n(run(f, "local t = {'a','b','c'} return table.remove(t, 3)"), 0) &&
+              has_err(run(f, "local t = {'a','b','c'} table.remove(t, 4)"),
+                      "bad argument #2 to 'remove' (position out of bounds)") &&
+              is_n(run(f, "local t = {} return table.remove(t, 0)"), 0) &&
+              has_err(run(f, "local t = {} table.remove(t, 1)"),
+                      "bad argument #2 to 'remove' (position out of bounds)"));
+    // V126c concat：默认区间 `0..#t-1`（#9），报错文案打**方言下标**（#10）
+    CHECK("V126c concat 默认 0..#t-1，文案下标是方言下标",
+          is_s(run(f, "return table.concat({'a','b','c'})"), 0, "abc") &&
+              is_s(run(f, "return table.concat({'a','b','c'}, '-', 1)"), 0, "b-c") &&
+              is_s(run(f, "return table.concat({'a','b','c'}, '-', 1, 1)"), 0, "b") &&
+              is_s(run(f, "return '[' .. table.concat({'a','b','c'}, '-', 2, 1) .. ']'"),
+                   0, "[]") &&
+              has_err(run(f, "return table.concat({'a', {}, 'c'})"),
+                      "invalid value (table) at index 1 in table for 'concat'") &&
+              // 参考在同样的位置报 "at index 2"（实测 C9）⇒ 站点 #10 的 −1
+              // `{'a','b',nil}` 的 #t 是 2（border），默认区间读不到那个洞；
+              // 点名 [0,2] 才撞得上 ⇒ 文案里的下标是**方言下标**（同形的参考
+              // 用例实测报 "at index 3"）
+              has_err(run(f, "return table.concat({'a','b', nil}, ',', 0, 2)"),
+                      "invalid value (nil) at index 2 in table for 'concat'"));
+    // V126d unpack：默认 `0, #t-1`（#12），空区间 0 个值（#13）
+    CHECK("V126d unpack 默认 0..#t-1，i>e 返回 0 个值",
+          is_s(run(f, "local a,b,c = table.unpack({'x','y','z'}) return a..b..c"), 0,
+               "xyz") &&
+              is_i(run(f, "return select('#', table.unpack({'x','y','z'}, 1, 0))"), 0,
+                   0) &&
+              is_i(run(f, "return select('#', table.unpack({'x','y','z'}, 0, 1))"), 0,
+                   2) &&
+              is_s(run(f, "return table.unpack({'x','y','z'}, 2)"), 0, "z") &&
+              has_err(run(f, "return table.unpack({}, 0, math.maxinteger)"),
+                      "too many results to unpack"));
+    // V126e pack：元素落 `0..n-1`，而 **n 是计数不平移**（#14）
+    CHECK("V126e pack 元素 0..n-1 且 n 是计数",
+          truthy(run(f, R"lua(
+            local t = table.pack('a', nil, 'c')
+            -- t.n 是**计数**（不平移，恒 3）；而 #t 是 border，被中间那个 nil
+            -- 压回 1 —— 两侧同值（实测），这正是"n 与 #t 是两回事"
+            return t[0] == 'a' and t[1] == nil and t[2] == 'c' and t.n == 3
+                   and #t == 1
+          )lua"), 0, true) &&
+              truthy(run(f, "local t = table.pack() return t.n == 0 and t[0] == nil"),
+                     0, true));
+    // V126f move：三个位置各 −1（#15），方向判据同形（#17），`__eq` 恰好一次
+    CHECK("V126f move 位置平移、重叠方向、返回目标表、__eq 计数",
+          is_s(run(f, R"lua(
+            local t = {1,2,3,4}
+            table.move(t, 0, 2, 1)       -- 同表重叠：走降序分支
+            return tostring(t[0]) .. tostring(t[1]) .. tostring(t[2]) ..
+                   tostring(t[3])
+          )lua"), 0, "1123") &&
+              is_s(run(f, R"lua(
+            local t = {1,2,3,4}
+            table.move(t, 0, 1, 3)       -- 目标在右侧：走升序分支
+            return tostring(t[2]) .. tostring(t[3]) .. tostring(t[4])
+          )lua"), 0, "312") &&
+              truthy(run(f, R"lua(
+            local d = {}
+            return table.move({'a','b'}, 0, 1, 0, d) == d and d[1] == 'b'
+          )lua"), 0, true) &&
+              is_s(run(f, R"lua(
+            local n = 0
+            local src = setmetatable({'a','b','c'}, {__eq = function()
+              n = n + 1 return false end})
+            table.move(src, 0, 2, 1, setmetatable({}, {__eq = function()
+              n = n + 1 return false end}))
+            return tostring(n)
+          )lua"), 0, "1") &&
+              is_s(run(f, R"lua(
+            local t = table.move({'a','b','c'}, 0, 2, -2)
+            return tostring(t[-2]) .. tostring(t[0])
+          )lua"), 0, "ac"));
+    // V126g sort：区间 `[0, n-1]`（#18），比较序列逐位（#20），
+    //            `n > 1` 门在类型检查**之前**（#19）
+    CHECK("V126g sort 排 0..n-1，比较次数逐位对齐参考",
+          is_s(run(f, R"lua(
+            local t = {3,1,2}
+            table.sort(t)
+            return tostring(t[0]) .. tostring(t[1]) .. tostring(t[2])
+          )lua"), 0, "123") &&
+              is_i(run(f, R"lua(
+            local n = 0
+            table.sort({2,1}, function(a,b) n = n + 1 return a < b end)
+            return n
+          )lua"), 0, 1) &&
+              is_i(run(f, R"lua(
+            local n = 0
+            table.sort({3,2,1}, function(a,b) n = n + 1 return a < b end)
+            return n
+          )lua"), 0, 3) &&
+              is_i(run(f, R"lua(
+            local n = 0
+            table.sort({4,3,2,1}, function(a,b) n = n + 1 return a < b end)
+            return n
+          )lua"), 0, 7) &&
+              is_i(run(f, R"lua(
+            local n = 0
+            table.sort({5,4,3,2,1}, function(a,b) n = n + 1 return a < b end)
+            return n
+          )lua"), 0, 9) &&
+              // 完整比较序列（参考实测：10<5 1<5 4<5 …，值对与坐标系无关）
+              is_s(run(f, R"lua(
+            local log = {}
+            local t = {5,4,3,2,1,6,7,8,9,10}
+            table.sort(t, function(a,b)
+              log[#log] = a .. '<' .. tostring(b)
+              return a < b end)
+            return table.concat(log, ' ')
+          )lua"), 0,
+                   "10<5 1<5 4<5 3<5 2<5 9<5 5<8 5<7 5<6 5<9 5<2 2<1 4<1 2<4 3<2 "
+                   "2<3 2<1 4<3 10<6 8<6 10<8 7<8 9<8 8<9 8<7 10<9 7<6") &&
+              // 门在类型检查之前：n<=1 时第二参压根不看（实测 F1/F2/F3）
+              truthy(run(f, "table.sort({1}, 3); table.sort({}, 3) return true"), 0,
+                     true) &&
+              has_err(run(f, "table.sort({1,2}, 3)"),
+                      "bad argument #2 to 'sort' (function expected, got number)"));
+    // V126h sort 的两条 invalid order function（partition 里两处，少一处就是假宽容）
+    CHECK("V126h 恒 true 的比较器撞 partition 的自检；恒 false 不撞",
+          has_err(run(f, R"lua(
+            local t = {}
+            for i = 0, 19 do t[#t] = i end
+            table.sort(t, function() return true end)
+          )lua"), "invalid order function for sorting") &&
+              truthy(run(f, R"lua(
+            local t = {}
+            for i = 0, 9 do t[#t] = i end
+            table.sort(t, function() return false end)
+            return true
+          )lua"), 0, true) &&
+              has_err(run(f, R"lua(
+            local t = {}
+            for i = 0, 29 do t[#t] = i end
+            local n = 0
+            table.sort(t, function(a, b) n = n + 1 if n % 7 == 0 then
+              return false end return a < b end)
+          )lua"), "invalid order function for sorting"));
+    // V126i create：参数是**容量**（#21，完全不平移），界检查用无符号比较
+    CHECK("V126i create 容量不平移、负数即超界、table overflow 无位置前缀",
+          truthy(run(f, "local t = table.create(5) return #t == 0 and t[0] == nil"),
+                 0, true) &&
+              is_i(run(f, "return #table.create(0, 0)"), 0, 0) &&
+              has_err(run(f, "return table.create(-1)"),
+                      "bad argument #1 to 'create' (out of range)") &&
+              has_err(run(f, "return table.create(0, -1)"),
+                      "bad argument #2 to 'create' (out of range)") &&
+              has_err(run(f, "return table.create(2147483648)"),
+                      "bad argument #1 to 'create' (out of range)") &&
+              has_err(run(f, "return table.create(0, 2147483647)"), "table overflow") &&
+              has_err(run(f, "return table.create(0, 1073741825)"), "table overflow") &&
+              // 闸门是 MAXHBITS=30（ltable.c:91），不是更小的数：2^20 个哈希槽
+              // 必须**做得动**（把 kMaxHBits 改小到 19/20 的变异只有这格会响）
+              is_t(run(f, "return table.create(0, 1048576)"), 0) &&
+              has_err(run(f, "return table.create()"),
+                      "bad argument #1 to 'create' (number expected, got no value)"));
+    {
+      // "table overflow" 出自 luaG_runerror，而此刻 ci 是 create 这个 **C 帧**
+      // ⇒ 参考**不带位置前缀**（实测 tp4）。本侧 pos_prefix(0) 对 C 帧返回空。
+      auto r = run(f, "return table.create(0, 2147483647)");
+      CHECK("V126i2 table overflow 不带位置前缀",
+            !r && err(r) == "table overflow");
+    }
+    // V126j checktab **只对非表生效**：只带 __index 的表照样能 insert（#22）
+    CHECK("V126j checktab 对表无条件通过，对非表才查元方法",
+          truthy(run(f, R"lua(
+            local t = setmetatable({}, {__index = function() return 1 end})
+            table.insert(t, 'x')
+            return t[0] == 'x'
+          )lua"), 0, true) &&
+              has_err(run(f, "table.insert('s', 1, 'x')"),
+                      "bad argument #1 to 'insert' (table expected, got string)") &&
+              has_err(run(f, "table.insert(3, 1, 'x')"),
+                      "bad argument #1 to 'insert' (table expected, got number)") &&
+              // 串有 __index（string 库）⇒ concat 放行，死在第一个非串元素上
+              has_err(run(f, "return table.concat('abc', ',')"),
+                      "invalid value (nil) at index 0 in table for 'concat'"));
+    // V126k `#t` 不是"最大键"而是**搜索算法的输出**：hint 从 asize/2 起步
+    CHECK("V126k lenhint：#t 的搜索起点可观察（M1 起就错的那条的回归）",
+          is_i(run(f, "return #{1,nil,nil,4,5,6,7,8}"), 0, 8) &&
+              is_i(run(f, "return #{1,nil,3}"), 0, 1) &&
+              is_i(run(f, "return #{1,nil,nil,nil,5}"), 0, 1) &&
+              is_i(run(f, "local t = table.create(9) return #t"), 0, 0) &&
+              is_i(run(f, R"lua(
+                local t = table.create(9)
+                t[4] = 'x'
+                return #t
+              )lua"), 0, 0) &&
+              is_i(run(f, R"lua(
+                local t = table.create(9)
+                t[4] = 'x'
+                t[0] = 'y'
+                return #t
+              )lua"), 0, 1));
+    // V126l **空槽算缺席**：写回一个被置 nil 的数组内槽必须走 __newindex
+    // （参考 luaH_fastseti：`checknoTM(mt, TM_NEWINDEX) || !tagisempty(tag)`）
+    CHECK("V126l 数组内空槽写回走 __newindex（已删除的哈希键同理）",
+          is_s(run(f, R"lua(
+            local t = {'a','b','c'}
+            local log = ''
+            t = setmetatable(t, {__newindex = function(tt, k, v)
+              log = log .. tostring(k) .. '=' .. tostring(v) .. ';'
+              rawset(tt, k, v) end})
+            t[1] = nil
+            log = log .. 'erase;'
+            t[1] = 'X'
+            return log .. t[1]
+          )lua"), 0, "erase;1=X;X") &&
+              is_s(run(f, R"lua(
+            local t = {[9] = 'a'}
+            local log = ''
+            t = setmetatable(t, {__newindex = function(tt, k, v)
+              log = log .. 'ni;' rawset(tt, k, v) end})
+            t[9] = nil
+            t[9] = 'b'
+            return log .. t[9]
+          )lua"), 0, "ni;b"));
+    // V126m `object length is not an integer`：aux_getn 的 5 个消费者都要能报
+    CHECK("V126m __len 返回非整数 ⇒ object length is not an integer",
+          has_err(run(f, R"lua(
+            local t = setmetatable({}, {__len = function() return 'x' end})
+            table.insert(t, 1)
+          )lua"), "object length is not an integer") &&
+              has_err(run(f, R"lua(
+            local t = setmetatable({}, {__len = function() return 2.5 end})
+            table.remove(t)
+          )lua"), "object length is not an integer") &&
+              has_err(run(f, R"lua(
+            local t = setmetatable({}, {__len = function() return 'x' end})
+            table.concat(t)
+          )lua"), "object length is not an integer") &&
+              has_err(run(f, R"lua(
+            local t = setmetatable({}, {__len = function() return 'x' end})
+            table.unpack(t)
+          )lua"), "object length is not an integer") &&
+              has_err(run(f, R"lua(
+            local t = setmetatable({}, {__len = function() return 'x' end})
+            table.sort(t)
+          )lua"), "object length is not an integer") &&
+              // 整值浮点是合法的长度（实测 C18）
+              is_s(run(f, R"lua(
+            local t = setmetatable({'a','b','c'}, {__len = function()
+              return 2.0 end})
+            return table.concat(t, ',')
+          )lua"), 0, "a,b") &&
+              // __len 返回**数字串**也合法：luaL_len 用的是 tointeger，而
+              // lvm.h:61 的注释原话是 "including string coercion"（不转的那支
+              // 叫 tointegerns）。我第一版按字面理解、错用了 ns 版，只有这两格
+              // 会响——'0x10' 那格连十六进制都验（16 ⇒ 读到第 3 格才撞 nil）。
+              is_s(run(f, R"lua(
+            local t = setmetatable({'a','b','c'}, {__len = function()
+              return '2' end})
+            return table.concat(t, ',')
+          )lua"), 0, "a,b") &&
+              has_err(run(f, R"lua(
+            local t = setmetatable({'a','b','c'}, {__len = function()
+              return '0x10' end})
+            return table.concat(t, ',')
+          )lua"), "invalid value (nil) at index 3 in table for 'concat'"));
+    // V126n insert 的参数个数按 lua_gettop 判：**显式 nil 也计数**（#6）
+    CHECK("V126n insert 参数个数含显式 nil；一参/四参报 wrong number",
+          has_err(run(f, "table.insert({'a'})"),
+                  "wrong number of arguments to 'insert'") &&
+              has_err(run(f, "table.insert({'a'}, 1, 2, nil)"),
+                      "wrong number of arguments to 'insert'") &&
+              truthy(run(f, "local t = {} table.insert(t, nil) return #t == 0"), 0,
+                     true));
+    // V126o insert 把 __index 的值**物化进表**（geti 走元方法是规格）
+    CHECK("V126o insert 的移位会把 __index 的值物化进表",
+          is_s(run(f, R"lua(
+            local t = {1, nil, 3}
+            t = setmetatable(t, {__index = function(_, k)
+              return 'Z' .. tostring(k) end})
+            table.insert(t, 0, 'X')
+            return tostring(t[0]) .. ',' .. tostring(t[1]) .. ',' ..
+                   tostring(t[2]) .. ',' .. tostring(t[3])
+          )lua"), 0, "X,1,3,Z3"));
+    // V126q geti 的**落空路径**：被移区间里的洞要由 __index 补上并**物化进表**。
+    // （第八批负对照：table-geti-no-metamethod 当时只被网抓到，单测全漏——因为
+    // 原先那格的洞在 #t 之外，移位压根没读到它。#t 停在第一个洞，所以"洞在
+    // 区间内"必须靠 lenhint 的形状造出来：{1,nil,nil,4,5,6,7,8} 的 #t 是 8。）
+    CHECK("V126q insert 的移位会读 __index 补洞（geti 的落空路径）",
+          is_s(run(f, R"lua(
+            local t = {1,nil,nil,4,5,6,7,8}
+            t = setmetatable(t, {__index = function(_, k)
+              return 'Z' .. tostring(k) end})
+            table.insert(t, 0, 'X')
+            return tostring(t[0]) .. ',' .. tostring(t[1]) .. ',' ..
+                   tostring(t[2]) .. ',' .. tostring(t[3]) .. ',' ..
+                   tostring(t[4]) .. ',' .. tostring(t[5])
+          )lua"), 0, "X,1,Z1,Z2,4,5") &&
+              // 参考同形用例（键 +1）实测 "X,1,Z2,Z3,4,5" ⇒ 逐格对得上
+              is_i(run(f, "local t = {1,nil,nil,4,5,6,7,8} return #t"), 0, 8));
+    // V126r ipairs 也走 vm::geti：洞由 __index 补，返回 nil 才停
+    CHECK("V126r ipairs 的洞走 __index（同一个 geti 的第二种调用形状）",
+          is_s(run(f, R"lua(
+            local t = {1, nil, 3}
+            t = setmetatable(t, {__index = function(_, k)
+              if k == 1 then return 'Z1' end end})
+            local s = ''
+            for i, v in ipairs(t) do s = s .. i .. '=' .. tostring(v) .. ';' end
+            return s
+          )lua"), 0, "0=1;1=Z1;2=3;"));
+    // V126s seti 的落空路径：**追加到空表会调 __newindex**，键是方言键 0
+    // （第八批负对照：table-seti-raw-only 当时只被网抓到）
+    CHECK("V126s insert 追加走 __newindex，键是方言键 0",
+          is_s(run(f, R"lua(
+            local log = ''
+            local t = setmetatable({}, {__newindex = function(tt, k, v)
+              log = log .. tostring(k) .. '=' .. tostring(v) .. ';'
+              rawset(tt, k, v) end})
+            table.insert(t, 'x')
+            return log .. tostring(t[0])
+          )lua"), 0, "0=x;x") &&
+              // 参考同形用例实测 "1=x;x"（键 +1）⇒ 元方法收到的键是**方言键**
+              is_s(run(f, R"lua(
+            local log = ''
+            local t = setmetatable({1}, {__newindex = function(tt, k, v)
+              log = log .. tostring(k) .. ';' rawset(tt, k, v) end,
+              __len = function() return 1 end})
+            table.insert(t, 0, 'y')
+            return log .. tostring(t[0]) .. ',' .. tostring(t[1])
+          )lua"), 0, "1;y,1"));
+    // V126p 表库注册面：八个函数，没有 get/set（5.5.1 的 tab_funcs）
+    CHECK("V126p table 库的注册面恰好八项",
+          is_s(run(f, R"lua(
+            local o = {}
+            for k in pairs(table) do o[#o] = k end
+            table.sort(o)
+            return table.concat(o, ' ')
+          )lua"), 0,
+               "concat create insert move pack remove sort unpack") &&
+              is_n(run(f, "return rawget(table, 'get')"), 0) &&
+              is_n(run(f, "return rawget(table, 'set')"), 0));
+  }
+
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);
   return g_passed == g_total ? 0 : 1;
 }

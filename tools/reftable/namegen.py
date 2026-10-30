@@ -105,11 +105,16 @@ COLON_CASES = [
     'return ({}):rep("x", 1)',
 ]
 
-# **等 table 库落地再放回 COLON_CASES**（M6 第八批）：
-#   'local z = setmetatable({}, {__index = table}) return z:insert(1)'
-# 参考侧它返回 nil（`z:insert(1)` 往空表尾部插一个），本侧现在只会报
-# "attempt to call a nil value (method 'insert')"。语料必须两侧**都跑或都不跑**
-# （行数要配得上），所以先摘出来写在这里，别悄悄删掉。
+# 第八批落地 table 之后放回的两格。**写法必须是"位置无关"的**：namediff 两侧跑
+# 同一份程序（没有映射），所以 `z:insert(1)` 那种"参考合法、方言越界"的形状不能
+# 用（它会把方言的 position out of bounds 与参考的无错摆在一起，变成假差异）。
+# 挑的是两侧同形的两个报错点：参数个数（gettop 判 1 ⇒ wrong number）与
+# 数字转换（self 是表 ⇒ bad self 文案，顺带钉住冒号调用的 self 计数）。
+COLON_CASES += [
+    'local z = setmetatable({}, {__index = table}) return z:insert()',
+    'local z = setmetatable({}, {__index = table}) return z:create("x")',
+    'local z = setmetatable({}, {__index = table}) return z:concat({1, {}}, ",")',
+]
 
 CALL_CASES = [
     # (穿透层数, 元方法目标, 实参)

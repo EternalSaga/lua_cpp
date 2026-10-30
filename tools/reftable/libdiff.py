@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""libdiff — 差分网的公共骨架（M6 第八批之后抽出来，用户 2026-10-30 指定）。
+
+**为什么现在抽**：matchdiff / mathdiff / namediff / tablediff 四张网里有约 40 行
+逐字相同的壳——`.refdir` 定位、refrun 与锁种子、`LUACPP_BUILD`/`VMFLAGS`、
+binary+latin-1 读取、`chunk:line:` 归一化、逐行比对与 FAIL 打印、`--keep`、
+种子区间解析。剩下 utf8 → io → os → debug → package 五张网，每张都该只写
+"一个生成器 + 一份判据"，而不是再抄一遍壳。
+
+**一张网 = 生成器（gen 脚本）+ 判据（本模块的钩子）**：
+
+    sys.exit(libdiff.run_net(
+        name="tablediff", gen="tablegen.py",
+        sides=2,                      # 2 = 生成两份程序；1 = 两侧同一份
+        seeds_default="1-6", per_default=200,
+        norm_our=map_our, norm_ref=strip_ref,   # 省略就是默认剥位置+掩地址
+        gen_extra=lambda seed, n, side: [],     # 生成器的额外参数
+        budget_s=90,                  # 墙钟预算，见下
+    ))
+
+**刻意没有抽象的东西**（把它们塞进同一个骨架只会让骨架说谎）：
+
+  * `vmdiff` / `orderdiff`：语料不是"一份程序打很多用例"，而是随机程序生成器与
+    专用驱动（`refdriver`/`ourdriver`），比对的是多层中间产物。
+  * 索引映射本身：字符串库是 `p>0 → p-1`（条件式），表库是**全体整数键 −1**
+    （ADR-0012 §1），math 库没有位置参数。映射属于判据，留在各网的 gen/norm 里。
+  * "随机数不比值"那类**性质档**判据（mathdiff 的区间/重播/逐位）：那是判据，
+    不是壳。
+
+**墙钟预算是判据，不是日志**（用户 2026-10-30 的启发式："测试时间过长很可能代表
+潜在错误"）。本批的现场证据有两条：`table.create(2^31-1)` 在参考上跑 9 秒，顺着
+它挖出了内存口径差异（AGENTS §7）；`closure.lua` 在本侧**超时**，顺着它挖出了
+"弱表从来没生效"这个 M1 遗留洞（长程计划 §7b）。所以超线默认算失败，
+`--slow-ok` 只能降级成警告，且降级要写在提交信息里。
+
+用法：`prog.py [--seeds=1-6] [--per=200] [--keep] [--slow-ok]`
+     （**参数必须用 `=`**，空格形式会被忽略——AGENTS §2 的老坑，这里统一处理）
+环境：`LUACPP_BUILD` 指定 build 目录（默认 `build`）；`VMFLAGS` 透传给 vmdriver
+     （`VMFLAGS="--gc-stress --inv-check=8"` 就把任何一张网变成 GC 压力档）。
+"""
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+
+SEP = "\x01"
+# 报错消息里的位置前缀：两侧 chunkname 不同源（参考是 /tmp/xxx/ref.lua，本侧是
+# vm），不剥掉就每一行都是假差异。
+LOC = re.compile(r"^[^\x01:]*?:\d+: ")
+ADDR = re.compile(r"0x[0-9a-fA-F]+")
+
+
+def _paths():
+    """定位两侧可执行文件；参考侧**必须**走 refrun（锁 hash 种子，AGENTS §3）。"""
+    refdir = open(os.path.join(HERE, "..", ".refdir")).read().strip()
+    refrun = os.path.join(refdir, "refrun")
+    reflua = refrun if os.path.exists(refrun) else os.path.join(refdir, "src", "lua")
+    build = os.environ.get("LUACPP_BUILD", os.path.join(ROOT, "build"))
+    return reflua, os.path.join(build, "vmdriver")
+
+
+def default_norm(line: str) -> str:
+    """默认判据：剥位置前缀 + 把地址掩成 ADDR（两侧地址必然不同）。"""
+    return ADDR.sub("ADDR", LOC.sub("", line, count=1))
+
+
+def parse_args(argv, seeds_default, per_default, extra_defaults=None):
+    """统一 CLI：**只有 `--k=v` 形式有效**（空格形式历史上被静默忽略过）。
+
+    `extra_defaults={"official": 200}` 让各网声明自己的整数选项，不必重抄解析。
+    未知选项**直接报错**而不是忽略——"写了没生效"比"写不了"难查十倍。
+    """
+    extra = dict(extra_defaults or {})
+    seedspec, per, keep, slow_ok = seeds_default, per_default, False, False
+    for a in argv:
+        if a.startswith("--seeds="):
+            seedspec = a.split("=", 1)[1]
+        elif a.startswith("--per="):
+            per = int(a.split("=", 1)[1])
+        elif a == "--keep":
+            keep = True
+        elif a == "--slow-ok":
+            slow_ok = True
+        elif a.startswith("--") and a[2:].split("=", 1)[0] in extra \
+                and "=" in a:
+            key, val = a[2:].split("=", 1)
+            extra[key] = int(val)
+        else:
+            raise SystemExit(f"{a}：未知参数（提醒：值要用 = 连接，如 --per=200）")
+    lo, _, hi = seedspec.partition("-")
+    return range(int(lo), int(hi or lo) + 1), per, keep, slow_ok, extra
+
+
+def run_side(cmd: list[str], timeout: int = 180) -> list[str]:
+    """跑一侧，返回行列表。
+
+    **binary + latin-1**：语料打印的字段里可能有任意字节（`string.char(0)`、
+    非 UTF-8 串），utf-8 解码会炸——这是第三张网就踩过的坑。
+    超时不是"跳过"，是一行 `TIMEOUT`：它必须让比对失败。
+    """
+    t0 = time.monotonic()
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return ["TIMEOUT"], time.monotonic() - t0
+    out = r.stdout.decode("latin-1").splitlines()
+    if r.returncode != 0 and not out:
+        raise RuntimeError(f"{cmd} rc={r.returncode}: {r.stderr[:300]}")
+    return (out + [f"STDERR{SEP}{ln}"
+                   for ln in r.stderr.decode("latin-1").splitlines()
+                   if ln]), time.monotonic() - t0
+
+
+def run_net(*, name: str, gen: str, sides: int = 2, seeds_default="1-6",
+            per_default=200, norm_ref=None, norm_our=None, gen_extra=None,
+            extra_defaults=None, budget_s: float = 90.0, timeout: int = 180,
+            argv=None) -> int:
+    """跑一张网。返回进程退出码（0 = 全绿且在预算内）。
+
+    `sides=2` 时生成器要接 `--side=ref|our --seed N --n M --out PATH`；
+    `sides=1` 时只生成一份（不给 `--side`），两侧跑同一个文件。
+    `gen_extra(seed, n, side, extra)` 返回生成器的额外参数（如 mathdiff 的
+    `["--official", "200"]`），`extra` 是 `extra_defaults` 声明的命令行选项。
+    """
+    gen_path = os.path.join(HERE, gen)
+    reflua, vmdriver = _paths()
+    seeds, per, keep, slow_ok, extra = parse_args(
+        argv if argv is not None else sys.argv[1:], seeds_default, per_default,
+        extra_defaults)
+    for path, hint in ((vmdriver, "./build.sh"), (reflua, "bash tools/build_ref.sh"),
+                       (gen_path, None)):
+        if not os.path.exists(path):
+            print(f"缺 {path}" + (f"\n先跑：{hint}" if hint else ""))
+            return 2
+
+    tmp = tempfile.mkdtemp(prefix=name + "_")
+    total = fails = 0
+    slow = []
+    t_start = time.monotonic()
+
+    def gen_run(side: str, seed: int, out: str) -> None:
+        cmd = [sys.executable, gen_path, "--seed", str(seed), "--n", str(per),
+               "--out", out]
+        if sides == 2:
+            cmd += ["--side", side]
+        if gen_extra:
+            cmd += list(gen_extra(seed, per, side, extra))
+        subprocess.run(cmd, check=True)
+
+    for seed in seeds:
+        if sides == 2:
+            refp = os.path.join(tmp, "ref.lua")
+            ourp = os.path.join(tmp, "our.lua")
+            gen_run("ref", seed, refp)
+            gen_run("our", seed, ourp)
+        else:
+            refp = ourp = os.path.join(tmp, "cases.lua")
+            gen_run("ref", seed, refp)
+        ref, t_ref = run_side([reflua, refp], timeout)
+        our, t_our = run_side([vmdriver, *_vmflags(), ourp], timeout)
+        nr = norm_ref or default_norm
+        no = norm_our or default_norm
+        ref = [nr(x) for x in ref]
+        our = [no(x) for x in our]
+        bad = 0
+        if len(ref) != len(our):
+            print(f"FAIL[seed={seed}] 行数 {len(ref)} vs {len(our)}")
+            bad += 1
+        for ln, (a, b) in enumerate(zip(ref, our)):
+            if a != b:
+                bad += 1
+                if bad <= 10:
+                    print(f"FAIL[seed={seed}] L{ln}\n  ref|{a[:220]!r}\n"
+                          f"  our|{b[:220]!r}")
+        n = max(len(ref), len(our))
+        total += n
+        fails += bad
+        print(f"seed={seed}: {n - bad}/{n} 行一致")
+        # 墙钟预算：记**每个种子的两侧耗时**，慢的那一侧点名到种子
+        if max(t_ref, t_our) > budget_s / max(len(seeds), 1):
+            slow.append((seed, t_ref, t_our))
+
+    elapsed = time.monotonic() - t_start
+    print(f"== {name}: {'全部通过' if not fails else str(fails) + ' 处差异'} "
+          f"== 用时 {elapsed:.1f}s（预算 {budget_s:.0f}s）")
+    if slow:
+        for seed, a, b in slow:
+            print(f"SLOW seed={seed}：参考 {a:.1f}s / 本侧 {b:.1f}s "
+                  f"——超线就是判据，去查最慢的那个用例为什么慢")
+        if not slow_ok:
+            fails += len(slow)
+    if keep:
+        print("语料：", tmp)
+    return 1 if fails else 0
+
+
+def _vmflags() -> list[str]:
+    return os.environ.get("VMFLAGS", "").split()

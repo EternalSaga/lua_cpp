@@ -48,6 +48,25 @@ print("B", tostring(m2))
 """
 
 
+TABLE_SCRATCH = """-- __index 每次现造一个新串；insert 的移位把它放在临时槽里，
+-- 再交给 __newindex -> rawset -> t_set（可能 rehash => 分配 => GC）。
+-- Scratch 不抬 top 的话，那个串只活在**没被 top 盖住的栈槽**里 => 被收掉
+-- => barrier_back 读已释放内存（AGENTS 4.3 的根纪律）。
+local t = setmetatable({}, {
+  __index = function(_, k) return ("v"):rep(4000) .. tostring(k) end,
+  __len = function() return 8 end,
+  __newindex = function(tt, k, v) rawset(tt, k, v) end})
+for i = 1, 8 do
+  table.insert(t, 0, "x")
+end
+print("n", #t)
+local s = table.concat(setmetatable({}, {
+  __index = function(_, k) return ("c"):rep(3000) .. tostring(k) end,
+  __len = function() return 6 end}), ",")
+print("len", #s)
+"""
+
+
 def probes(tmp):
     drv = os.path.join(ASAN, "vmdriver")
     return [
@@ -109,6 +128,23 @@ def probes(tmp):
         # 门槛**跑，不进 negctl——目前没有哪条机制是"只有 mathdiff 压力档才抓得到"
         # 的，挂上去就是空挂（第六批实测：load-k-barrier 它就漏了）。
         ("math-plain", None, "fail"),
+        # ---- M6 第八批：table 库（第十三张网 tablediff）----
+        # 语料档：预言机是参考。本批变异绝大多数是「差一格下标」级别的语义，
+        # 只有逐字节对拍才盯得住（单测只钉得住我点名写进断言的那几格）。
+        ("table-plain", None, "fail"),
+        # 压力档：摘掉 Scratch 的抬 top 之后**值全对**（临时槽里的串照样读得
+        # 出来），只有 asan + 每指令推 GC 才看得见那块内存是释放的。
+        ("table-stress", None, "fail"),
+        # insert 的移位会把 __index 现造的新串放在临时槽里，再交给 t_set
+        # （可能 rehash ⇒ 分配 ⇒ GC）。Scratch 不抬 top 就撞这条。
+        # **为什么不是 --gc-stress**（第八批实测：那条档下两个探针全漏）：
+        # gc-stress 为了照 ldo.c:455 会把 top 抬到 ci->top，当前 C 帧的临时槽
+        # 于是**全都成了根**，抬不抬 top 看不出区别——AGENTS §4.1"gc-stress
+        # 系统性掩盖屏障 bug"盖住的第三样东西（前两次是屏障与自检顺序）。
+        # 紧急回收挂在**任意一次分配**上、不受安全点约束，只有内存帽请得动它
+        # （与 cap-closure/cap-wrap 同一族）。
+        ("table-scratch-inv", ("caps", os.path.join(tmp, "table_scratch.lua"),
+                               TABLE_CAPS), "fail"),
         # ---- M6 第七批：报错消息里的函数名（第十二张网 namediff）----
         # 这张网测的是**消息**，不是值，所以 GC 档不会多抓到东西（名字解析不分配
         # 活对象跨代的形状）；只挂常规档。
@@ -218,6 +254,10 @@ return n
 # 失败"）只在个别帽上响——实测 800 响、900 起全安静。帽列表按 1.35× 铺密一点，
 # 别把窗口漏掉。
 LOAD_CAPS = [700, 800, 900, 1000, 1150, 1300, 1500, 1800, 2200, 2700, 3400]
+# 表库探针的帽：语料活内存 ~60KB（实测 collectgarbage("count") 在加帽后仍报
+# 59-67KB），帽压到那个量级以下才会"每次分配都撞紧急回收"，而**仍然跑得通**
+# （干净构建必须过：30000 以下开始误伤，第八批实测）。
+TABLE_CAPS = [40000, 34000, 28000, 22000]
 
 
 def run(cmd, env=None, timeout=1800):
@@ -229,9 +269,9 @@ def run(cmd, env=None, timeout=1800):
         return 124, "TIMEOUT"
 
 
-def run_caps(drv, path, caps):
+def run_caps(drv, path, caps=None):
     """在若干内存帽下跑一遍；只要有一次 asan 响，就算这张网抓到了。"""
-    for cap in caps:
+    for cap in (caps or LOAD_CAPS):
         rc, out = run([drv, f"--max-mem={cap}", path])
         if "AddressSanitizer" in out or "UndefinedBehaviorSanitizer" in out:
             return 1, f"cap={cap} asan 响"
@@ -320,6 +360,261 @@ MUTATIONS = [
         claim="math.max/math.min 相等时返回**先出现**的那个（参考只在严格小于时移动"
               "下标）。改成「不小于就换」 ⇒ max(3, 3.0) 从整数 3 变成浮点 3.0",
         probes=["math-plain"],
+    ),
+    # ============ M6 第八批：table 库（ADR-0012 站点表逐行）============
+    # 这一族绝大多数是「差一格下标」，网（table-plain）是唯一能逐字节盯住它的
+    # 探针；vm_tests 只钉我点名写进断言的那几格。两条都挂，是为了让「只有单测
+    # 响」或「只有网响」都能被发现——第七批的教训是**只挂一种探针会漏掉整条路径**。
+    dict(
+        name="table-insert-bounds",
+        file="src/lib/lua.libs.cppm",
+        old="    if (!in_range(pos, 0, e)) argerr(vm, 2, \"position out of bounds\");",
+        new="    if (!in_range(pos, 1, e)) argerr(vm, 2, \"position out of bounds\");",
+        claim="insert 的 pos 合法区间是 [0, #t]（站点 #4，参考是 [1, #t+1]）。"
+              "抄成 [1,e] 就是 1-based 残留：table.insert(t, 0, v) 会假报错",
+        probes=["table-plain", "vm_tests"],
+    ),
+    dict(
+        name="table-remove-default",
+        file="src/lib/lua.libs.cppm",
+        old="  const std::int64_t last = obj_len(vm, t, scratch) - 1;\n  std::int64_t pos = opt_int_at(vm, base, narg, 2, last);",
+        new="  const std::int64_t last = obj_len(vm, t, scratch);\n  std::int64_t pos = opt_int_at(vm, base, narg, 2, last);",
+        claim="remove 的默认位置是 #t-1（站点 #7：参考的 #t 同时是末元素下标）。"
+              "少减这一格，table.remove(t) 删的是**不存在的那一格**",
+        probes=["table-plain", "vm_tests"],
+    ),
+    dict(
+        name="table-concat-msg-index",
+        file="src/lib/lua.libs.cppm",
+        old="               \") at index \" + std::to_string(i) + \" in table for 'concat'\",",
+        new="               \"at index \" + std::to_string(i + 1) + \" in table for 'concat'\",",
+        claim="concat 报错文案里的下标是**方言下标**（站点 #10，实测参考同形用例"
+              "报 index 2 => 本侧必须报 1）。这是可观测面，不是内部细节",
+        probes=["table-plain", "vm_tests"],
+    ),
+    dict(
+        name="table-concat-loopvar",
+        file="src/lib/lua.libs.cppm",
+        old="  if (k == last) add_field(vm, t, k, scratch, out);  // 站点 #11：空区间不取",
+        new="  if (i == last) add_field(vm, t, i, scratch, out);",
+        claim="参考的 `if (i == last)` 判的是**循环变量**（走完区间才相等）。"
+              "用原始 i 判就永远不取最后一个元素——这是本批实现时真犯过的错，"
+              "tablediff 的 __len 给 3 而表里只有两格那一例抓出来的",
+        probes=["table-plain", "vm_tests"],
+    ),
+    dict(
+        name="table-unpack-defaults",
+        file="src/lib/lua.libs.cppm",
+        old="  const std::int64_t i = opt_int_at(vm, base, narg, 2, 0);\n  const std::int64_t e = opt_int_at(vm, base, narg, 3, last);",
+        new="  const std::int64_t i = opt_int_at(vm, base, narg, 2, 1);\n  const std::int64_t e = opt_int_at(vm, base, narg, 3, last);",
+        claim="unpack 的 i 默认 0（站点 #12，参考默认 1）。抄成 1 就整体错一格，"
+              "table.unpack(t) 少返回首元素",
+        probes=["table-plain", "vm_tests"],
+    ),
+    dict(
+        name="table-pack-n-is-count",
+        file="src/lib/lua.libs.cppm",
+        old="  set_int(&nv, narg);\n  vm.gc_.t_set(t, nk, nv);",
+        new="  set_int(&nv, narg - 1);\n  vm.gc_.t_set(t, nk, nv);",
+        claim="pack 的 n 字段是**计数**，不平移（站点 #14）。元素下标要减一而 n "
+              "不要，这一对最容易一起改掉",
+        probes=["table-plain", "vm_tests"],
+    ),
+    dict(
+        name="table-pack-index-shift",
+        file="src/lib/lua.libs.cppm",
+        old="  for (std::int64_t i = narg - 1; i >= 0; i--) {\n    Value k;",
+        new="  for (std::int64_t i = narg; i >= 1; i--) {\n    Value k;",
+        claim="pack 的元素落在 t[0..n-1]（站点 #14 的另一半：参考是 t[1..n]）",
+        probes=["table-plain", "vm_tests"],
+    ),
+    dict(
+        name="table-move-eq-dropped",
+        file="src/lib/lua.libs.cppm",
+        old="        (dstarg != 1 && !vm::equalobj(vm, &src, &dst, /*raw=*/false));",
+        new="        (dstarg != 1);",
+        claim="move 的方向判据里那次 lua_compare(LUA_OPEQ) **走 __eq**，而异表时"
+              "它是唯一可观察面（实测：同表 0 次、异表恰好 1 次；方向本身在两表"
+              "区间不重叠时看不出来）",
+        probes=["table-plain", "vm_tests"],
+    ),
+    dict(
+        name="table-sort-gate-ge1",
+        file="src/lib/lua.libs.cppm",
+        old="  if (n > 1) {  // 站点 #19：这道门在**类型检查之前**（实测 F1/F2：",
+        new="  if (n >= 1) {  // 站点 #19：这道门在**类型检查之前**（实测 F1/F2：",
+        claim="sort 的 n>1 门在第二参类型检查之前 => table.sort({1}, 3) 与 "
+              "table.sort({}, 3) 都**不报错**（实测 F1/F2/F3）",
+        probes=["table-plain", "vm_tests"],
+    ),
+    dict(
+        name="table-sort-pivot-i",
+        file="src/lib/lua.libs.cppm",
+        old="        if (i == up - 1)  // a[up-1] < P == a[up-1]：比较器自相矛盾",
+        new="        if (false)  // a[up-1] < P == a[up-1]：比较器自相矛盾",
+        claim="partition 的**第一条** invalid order function 自检。摘掉就变成"
+              "「比较器写错了但不报错」的假宽容（实测触发形状：恒 true 的比较器"
+              "在 n>=10 时报）",
+        probes=["table-plain"],
+    ),
+    dict(
+        name="table-sort-pivot-j",
+        file="src/lib/lua.libs.cppm",
+        old="        if (j < i) vm.error(\"invalid order function for sorting\", /*skip=*/1);",
+        new="        if (false) vm.error(\"invalid order function for sorting\", /*skip=*/1);",
+        claim="partition 的**第二条**自检（j < i 那处）。两条是独立代码，"
+              "只测一条等于另一条没测（第七批的 ccmt 两格教训）",
+        probes=["table-plain"],
+    ),
+    dict(
+        name="table-sort-pivot-choice",
+        file="src/lib/lua.libs.cppm",
+        old="        p = (lo + up) / 2;  // 小区间或没有随机源：中间元素当主元",
+        new="        p = lo + 1;  // 小区间或没有随机源：中间元素当主元",
+        claim="主元选择是**算法逐位规格**：比较器被调的次数/顺序/实参都可观察"
+              "（实测 n=2,3,4,5 的比较次数是 1,3,7,9）",
+        probes=["table-plain", "vm_tests"],
+    ),
+    dict(
+        name="table-checktab-checks-tables",
+        # **第一版是等价变异，两个探针全漏**：把 `if (tp == TTABLE) return;` 改成
+        # `if (false) return;` 之后，表会落到最后那行 `check_type(v, TTABLE)`——
+        # 而 v **本来就是表**，检查照样通过 ⇒ 行为一个字节都没变。"没人抓到"有
+        # 两种含义：网有洞，或者变异是假的。这次是后者（第八批实测）。
+        # 现在两处一起改：① 带元表的表不再提前返回；② 让 like_table 为假时**真的**
+        # 报错（把 check_type 的目标类型换成这里永远撞不上的 TTHREAD）。合起来的
+        # 语义才是"给表也查元方法"，V126j 与 table-plain 的 checktab 族才抓得到。
+        patches=[
+            ("src/lib/lua.libs.cppm",
+             "  const std::uint8_t tp = tt::novariant(v.tt);\n"
+             "  if (tp == tt::TTABLE) return;",
+             "  const std::uint8_t tp = tt::novariant(v.tt);\n"
+             "  if (tp == tt::TTABLE && vm.metatable_of(v) == nullptr)\n"
+             "    return;  // NEGCTL: 带元表的表也要凑齐元方法"),
+            ("src/lib/lua.libs.cppm",
+             "    check_type(vm, v, tt::TTABLE, k, k <= narg);",
+             "    check_type(vm, v, tt::TTHREAD, k, k <= narg);  // NEGCTL"),
+        ],
+        claim="checktab **只对非表生效**（站点 #22，实测：只带 __index 的表调 "
+              "insert 不报错）。给表也查元方法就是把 8 个函数的入口全改严了",
+        probes=["table-plain", "vm_tests"],
+    ),
+    dict(
+        name="table-objlen-no-coerce",
+        file="src/lib/lua.libs.cppm",
+        old="  if (!vm::to_integer_coerce(vm, &vm.s(scratch), &r, vm::kF2Ieq))",
+        new="  if (!to_integer_ns(&vm.s(scratch), &r))",
+        claim="luaL_len 用的是 tointeger，**含串强转**（lvm.h:61 注释原话；不转的"
+              "那支叫 tointegerns）。本批第一版按字面理解用了 ns 版，实测 __len "
+              "返回 3 字符串参考给 3、返回 0x10 给 16 —— 只有 __len 返回数字串"
+              "那几格会响",
+        probes=["table-plain", "vm_tests"],
+    ),
+    dict(
+        name="table-unpack-stack-check",
+        file="src/lib/lua.libs.cppm",
+        old="  if (n >= static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||\n      n + 1 > static_cast<std::uint64_t>(state::kMaxStack - base))",
+        new="  if (false)",
+        claim="unpack 先查「个数会不会撑爆栈」再动手，报的是 too many results to "
+              "unpack（参考 lua_checkstack 失败那一支）。摘掉就变成 ensure 的 "
+              "stack overflow，文案不同（官方 sort.lua 断言这句）",
+        probes=["table-plain", "vm_tests"],
+    ),
+    dict(
+        name="table-insert-argcount",
+        file="src/lib/lua.libs.cppm",
+        old="  } else if (narg == 3) {\n    pos = check_int_at(vm, base, narg, 2);",
+        new="  } else if (narg >= 3) {\n    pos = check_int_at(vm, base, narg, 2);",
+        claim="insert 按 lua_gettop 判 2/3，四个实参（含显式 nil）报的是 wrong "
+              "number of arguments（站点 #6，实测 A10b）",
+        probes=["table-plain", "vm_tests"],
+    ),
+    dict(
+        name="table-geti-no-metamethod",
+        file="src/vm/lua.vm.cppm",
+        old="  M::finishget(vm, &t, &key, slot);\n}\n/// lua_seti：键已存在就 raw 写",
+        new="  set_nil(&vm.s(slot));  // NEGCTL: 库函数不走元方法\n}\n/// lua_seti：键已存在就 raw 写",
+        claim="lua_geti 的等价物必须走 __index 链：实测 insert 的移位会把 __index "
+              "的值**物化进表**、concat 会读 __index、ipairs(3) 要报错而不是零次循环",
+        probes=["table-plain", "vm_tests", "corpus-plain", "name-plain"],
+        miss_why={"corpus-plain": "vmdiff 语料不生成「洞 + __index」的调用形状"
+                                  "（补它是 vmgen 的活，已记长程计划 §7）"},
+    ),
+    dict(
+        name="table-seti-raw-only",
+        file="src/vm/lua.vm.cppm",
+        old="      vm.gc_.t_set_existing(obj::gco2t(gc_value(&t)), key, v))\n    return;\n  M::finishset(vm, &t, &key, &v);",
+        new="      vm.gc_.t_set_existing(obj::gco2t(gc_value(&t)), key, v))\n    return;\n  vm.gc_.t_set(obj::gco2t(gc_value(&t)), key, v);  // NEGCTL",
+        claim="lua_seti 的等价物必须走 __newindex（实测 insert 追加到空表会调 "
+              "__newindex，键是方言键 0）",
+        probes=["table-plain", "vm_tests"],
+    ),
+    dict(
+        name="tset-empty-slot-is-present",
+        file="src/gc/lua.gc.cppm",
+        old="        if (is_empty(&slot)) return false;  // 空槽 = 缺席（tagisempty）",
+        new="        // NEGCTL: 退回「数组范围内恒存在」",
+        claim="**本批挖到的既有偏差**：luaH_fastseti（ltable.h:61）只在 "
+              "checknoTM(mt, TM_NEWINDEX) || !tagisempty(tag) 时才直接写。"
+              "本侧此前「数组范围内恒存在」，于是「把元素置 nil 再写回来」绕过了 "
+              "__newindex（tablediff 用例 45 抓到；影响面是所有 t[k]=v）",
+        probes=["table-plain", "vm_tests", "corpus-plain"],
+        miss_why={"corpus-plain": "同上：vmdiff 语料不生成带 __newindex 的表"},
+    ),
+    dict(
+        name="tset-deleted-hash-is-present",
+        file="src/gc/lua.gc.cppm",
+        old="    if (const Value* old = getgeneric(t, key, false);\n        old != nullptr && !is_empty(old)) {",
+        new="    if (const Value* old = getgeneric(t, key, false);\n        old != nullptr) {",
+        claim="已删除的哈希键（键在、值 empty）**算缺席**：finishnodeset 判的是 "
+              "!ttisnil(slot)，而 LUA_VEMPTY 是 nil 的变体 => 写回要走 __newindex",
+        probes=["table-plain", "vm_tests"],
+    ),
+    dict(
+        name="new-table-hint-zero",
+        file="src/gc/lua.gc.cppm",
+        old="    t->lenhint = asize / 2u;",
+        new="    t->lenhint = 0;",
+        claim="**M1 起就存在的偏差**：参考的 hint 由 luaH_resize 设成 asize/2"
+              "（ltable.c:742），本侧 new_table 是 new+resize 融合却漏了这一行。"
+              "后果是可观察的：#{1,nil,nil,4,5,6,7,8} 参考 8、漏时 1（border 不是"
+              "最大键，是搜索算法的输出）。orderdiff 的带洞表用例没覆盖「洞在上半"
+              "区」这种形状，所以它一直绿着",
+        probes=["table-plain", "vm_tests"],
+    ),
+    dict(
+        name="hash-size-gate-19",
+        file="src/gc/lua.gc.cppm",
+        old="  static constexpr std::uint32_t kMaxHBits = 30;",
+        new="  static constexpr std::uint32_t kMaxHBits = 19;",
+        claim="哈希部分的容量闸门 MAXHBITS（ltable.c:91）决定 table overflow。"
+              "改小之后合法容量也报错——官方 sort.lua:41 断言的就是这条边界",
+        probes=["table-plain", "vm_tests"],
+    ),
+    dict(
+        name="table-scratch-no-top",
+        file="src/lib/lua.libs.cppm",
+        old="    if (vm_.top() < from + n) vm_.top() = from + n;",
+        new="    // NEGCTL: 不抬 top（临时槽只活在 C++ 里）",
+        claim="Scratch 抬 top = 把临时槽挂上根（AGENTS 4.3）。insert 的移位会把 "
+              "__index 现造的新串放在临时槽里，再交给 t_set（可能 rehash => 分配 "
+              "=> GC）=> 不抬 top 就是 UAF，且**值层面也会变**：原子阶段会把 top "
+              "以上的槽清成 nil（state.cppm:684），于是表里出现 nil",
+        # **第八批实测：现有探针形态全都进不了这个窗口**，两条探针（--gc-stress
+        # 压力档 + 四档内存帽）在摘掉机制后依然全绿。查到的因果链：
+        #   1. 本侧的 GC **不挂分配点**（gc.cppm:289 明写"分配路径不触发 GC 步进"），
+        #      而 C 函数体内没有 VM 指令边界 ⇒ 库函数执行期间唯一能让 GC 动的东西
+        #      是**分配失败后的紧急回收**；
+        #   2. --gc-stress 推的是 Lua 指令边界上的步，压根不进这个窗口；
+        #   3. --max-mem 的帽按 Collector 的记账算，实测（41B/4KB 两版语料 ×
+        #      3000..40000 八档）紧急回收要么没落在那次 rehash 上，要么紧到整个
+        #      程序直接 OOM——**没有一档能稳定落在窗口里**。
+        # 所以这条不是"网有洞"，是"缺一件工具"：要一条**第 N 次分配必失败**的
+        # 确定性探针（vm_tests 里 set_allocator 数着次数返 nullptr）。已记
+        # 长程计划 §7 债-6b。机制本身**保留**：它保证的是局部不变式，
+        # 而紧急回收这条路确实存在（memcap.py 整张网就是为它建的）。
+        uncatchable="缺'第 N 次分配必失败'的确定性探针（长程计划 §7 债-6b）",
+        probes=[],
     ),
     # ---- M6 第七批：报错消息里的函数名（luaL_argerror 那条解析链）----
     # 这一组的判据全是**消息文本**，namediff 是唯一逐字节比消息的网；vm_tests 的
@@ -441,16 +736,8 @@ MUTATIONS = [
               "消息与参数号双双走偏（第七批实测矩阵）",
         probes=["name-plain", "vm_tests"],
     ),
-    dict(
-        name="ipairs-no-geti",
-        file="src/lib/lua.libs.cppm",
-        old="  if (p == nullptr) {  // 需要元表路径（或 t 不是表）：这条路**会报错**",
-        new="  if (false) {  // NEGCTL: 退回'非表就结束循环'的旧将就",
-        claim="参考 ipairsaux 用 lua_geti ⇒ `ipairs(3)` **报错**"
-              "（attempt to index a number value），而不是安静地零次循环；"
-              "顺带这条也管 ipairs 走不走 __index",
-        probes=["name-plain"],
-    ),
+    # （第七批的 ipairs-no-geti 已删：它锚的那段手抄 geti 在第八批收口成
+    #  vm::geti，覆盖面由 table-geti-no-metamethod 接手。）
     dict(
         name="no-error-object",
         file="src/state/lua.state.cppm",
@@ -791,7 +1078,8 @@ def main():
                       ("bar5.lua", BAR5), ("load1.lua", LOAD1),
                       ("clo1.lua", CLO1), ("wrap1.lua", WRAP1),
                       ("sib.lua", sib_proto_src()),
-                      ("xpcall_msgh.lua", XPCALL_MSGH)):
+                      ("xpcall_msgh.lua", XPCALL_MSGH),
+                      ("table_scratch.lua", TABLE_SCRATCH)):
         open(os.path.join(tmp, name), "w").write(src)
 
     # **变异里写的探针名必须真的存在。** 写错一个字母 ⇒ `wanted` 匹配不到任何
@@ -846,7 +1134,8 @@ def main():
         if cmd is None or name.startswith("corpus-") or name == "gen-corpus":
             continue
         if cmd[0] == "caps":
-            rc, out = run_caps(os.path.join(ASAN, "vmdriver"), cmd[1], LOAD_CAPS)
+            rc, out = run_caps(os.path.join(ASAN, "vmdriver"), cmd[1],
+                               cmd[2] if len(cmd) > 2 else None)
         else:
             rc, out = run(cmd)
         ok = rc == 0
@@ -896,19 +1185,32 @@ def main():
                             net, seeds, per = "mathdiff.py", "1-2", "300"
                         elif name == "name-plain":
                             net, seeds, per = "namediff.py", "1-2", "200"
+                        elif name in ("table-plain", "table-stress"):
+                            net, seeds, per = "tablediff.py", "1-2", "200"
+                            if name == "table-stress":
+                                env["VMFLAGS"] = "--gc-stress --inv-check=8"
                         cmd = [sys.executable, os.path.join(HERE, net),
                                f"--seeds={seeds}", f"--per={per}"]
                         rc, out = run(cmd, env=env)
                     elif cmd[0] == "caps":
                         rc, out = run_caps(os.path.join(ASAN, "vmdriver"),
-                                           cmd[1], LOAD_CAPS)
+                                           cmd[1],
+                                           cmd[2] if len(cmd) > 2 else None)
                     else:
                         rc, out = run(cmd)
                     want = "blind" not in m or name not in m.get("blind", [])
-                    ok = (rc != 0) == want
+                    # miss_why：报名"这张探针本来就抓不到这个机制"（附原因）。
+                    # 报名要写清为什么，且**它响的时候照样打印**（只是不算盲区）——
+                    # 悄悄少一条判据与悄悄多一条判据一样糟（AGENTS §1.3）。
+                    why = m.get("miss_why", {}).get(name) or \
+                          ("**整条变异已登记为压不到**：" + m["uncatchable"]
+                           if "uncatchable" in m else None)
+                    ok = (rc != 0) == want or bool(why and rc == 0)
                     caught[name] = ok
                     tag = ("抓到" if rc != 0 else "漏了") if want else \
                           ("如期变瞎" if rc == 0 else "不该还响!")
+                    if why and rc == 0:
+                        tag = "如期漏（已报名）：" + why
                     print(f"  {'✓' if ok else '✗ 盲区':4s} {name}：{tag}"
                           f"（退出 {rc}）")
                     if not ok:

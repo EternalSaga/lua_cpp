@@ -251,7 +251,8 @@ class Collector {
     // C 靠 luaH_new 入链后不分配、子块在锚定后 resize 来规避，此处等价达成。
     Value* a = nullptr;
     obj::Node* nd = nullptr;
-    if (nsize) nsize = 1u << ceillog2(nsize);  // setnodevector：向上取整到 2 的幂
+    check_array_size(asize);                      // luaH_resize:720
+    nsize = checked_hash_size(nsize);             // setnodevector 的闸门 + 取整
     try {
       if (asize) a = static_cast<Value*>(reallocate(nullptr, 0, asize * sizeof(Value)));
       if (nsize)
@@ -278,7 +279,13 @@ class Collector {
     t->node = nd;
     t->nsize = nsize;
     t->lastfree = nd + nsize;  // setnodevector：全部位置空闲
-    t->lenhint = 0;
+    // **`asize / 2`，不是 0**：参考的 `luaH_new` 不碰 hint，但 `lua_createtable`
+    // 与表构造器的预分配都走 `luaH_resize`，而它写 `*lenhint(t) = newasize / 2u`
+    // （ltable.c:742）。本侧 new_table 是"new+resize 融合"，漏掉这一行会让
+    // **带洞表的 `#t` 搜到另一个 border**（实测：`#{1,nil,nil,4,5,6,7,8}` 参考 8、
+    // 漏时 1——hint=0 让搜索从键 0 起步，一步就撞上洞）。M1 起就存在，orderdiff
+    // 的带洞表用例没覆盖"洞在上半区"这种形状所以一直没响。
+    t->lenhint = asize / 2u;
     // 注意：分配路径**不**触发 GC 步进——C 的 luaC_newobj 同样不触发。
     // luaC_condGC 只在对象已锚定（入栈/入表）的安全点调用（M5 VM 负责）。
     return t;
@@ -427,14 +434,26 @@ class Collector {
     newkey(t, key, &v);
     barrier_back(obj2gco(t), &v);  // 值屏障（C 在 OP_SETTABLE 层做）
   }
-  /// luaH_pset（finishset 链内用）：键已存在则写并返回 true；缺席不建，
-  /// 返回 false（调用方走 __newindex 链或下一环）。数组范围内恒"存在"。
+  /// luaH_pset（finishset 链内用）：键已存在则写并返回 true；**缺席**返回 false
+  /// （调用方走 __newindex 链或下一环）。
+  ///
+  /// "缺席"看的是**槽位内容**，不是键的位置——这条抄漏过一次：
+  ///   * 数组部分：`luaH_fastseti`（ltable.h:61）只在
+  ///     `checknoTM(mt, TM_NEWINDEX) || !tagisempty(tag)` 时才直接写，即
+  ///     **空槽 + 有 __newindex ⇒ 走元方法**。本侧此前"数组范围内恒存在"，于是
+  ///     "把元素置 nil 再写回来"绕过了 __newindex（tablediff 用例 45 抓到）。
+  ///   * 哈希部分：`finishnodeset` 判的是 `!ttisnil(slot)`，而
+  ///     `LUA_VEMPTY = makevariant(LUA_TNIL, 1)` 是 nil 的变体 ⇒ **已删除的键算
+  ///     缺席**，同样走元方法。
+  /// 没有 __newindex 时两条路殊途同归（finishset 的 `tm == nullptr` 分支直接
+  /// t_set 写进去），所以这个改动只影响"带 __newindex 的表"。
   bool t_set_existing(obj::Table* t, const Value& key0, const Value& v) {
     Value key = normkey(key0, /*forset=*/true);
     if (key.tt == tt::VNUMINT) {
       const auto k = key.payload.i;
       if (k >= 0 && static_cast<std::uint64_t>(k) < t->asize) {
         Value& slot = t->array[k];
+        if (is_empty(&slot)) return false;  // 空槽 = 缺席（tagisempty）
         if (is_nil(&v))
           set_nil(&slot);
         else
@@ -443,7 +462,9 @@ class Collector {
         return true;
       }
     }
-    if (const Value* old = getgeneric(t, key, false)) {
+    // 已删除的节点（键在、值空）同样是缺席：getgeneric 只看键，这里补内容判据
+    if (const Value* old = getgeneric(t, key, false);
+        old != nullptr && !is_empty(old)) {
       Value* slot = const_cast<Value*>(old);
       if (is_nil(&v))
         set_empty(slot);
@@ -1065,7 +1086,27 @@ class Collector {
   //     物理落位逐位对齐是 pairs 顺序对拍的前提。
   // 布局简化（记录在案）：Node={Value,Value,int}（参考紧凑 NodeKey）、
   // 数组用 Value[] 且 nil=空（参考分离 tag 字节 + Limbox lastfree 前置）。
-  static constexpr std::uint64_t MAXASIZE = 1ull << 31;  // 近似，测试不可达
+  static constexpr std::uint64_t MAXASIZE = 1ull << 31;  // ltable.c:84（2^MAXABITS）
+  /// MAXHBITS（ltable.c:91 = MAXABITS - 1）：哈希部分的上限。
+  static constexpr std::uint32_t kMaxHBits = 30;
+
+  /// setnodevector（ltable.c）的容量闸门：`ceillog2(size) > MAXHBITS` 直接报
+  /// "table overflow"，**必须在分配之前**——否则 `table.create(0, 2^30+1)` 会先
+  /// 去申请 2^31 个节点并把它们逐个初始化（实测参考在分配前就报错）。
+  /// 这条从 Lua 侧可达，是 M6 第八批 `table.create` 带来的（ADR-0012 站点 #21）：
+  /// 官方 sort.lua:41 `checkerror("table overflow", table.create, 0, 2^31-1)`。
+  std::uint32_t checked_hash_size(std::uint32_t nsize) {
+    if (nsize == 0) return 0;
+    const std::uint32_t lsize = ceillog2(nsize);
+    if (lsize > kMaxHBits) raise_error("table overflow");
+    return 1u << lsize;  // 向上取整到 2 的幂
+  }
+  /// luaH_resize:720 的数组闸门。`table.create` 把参数夹在 INT_MAX 以内，而
+  /// MAXASIZE = 2^31 > INT_MAX，所以这条**从 Lua 侧不可达**；照抄是为了让
+  /// "容量→报错"这条机制在本侧存在（negctl 有变异），不是为了让网跑到它。
+  void check_array_size(std::uint64_t asize) {
+    if (asize > MAXASIZE) raise_error("table overflow");
+  }
 
   static std::uint32_t ceillog2(std::uint32_t x) {  // luaO_ceillog2（lobject.c）
     return x <= 1 ? 0 : 32u - static_cast<std::uint32_t>(__builtin_clz(x - 1));
@@ -1332,8 +1373,8 @@ class Collector {
 
   // ---- resize 族（ltable.c:602-748） ----
   obj::Node* alloc_nodes(std::uint32_t& size) {  // setnodevector 分配半部
+    size = checked_hash_size(size);
     if (size == 0) return nullptr;
-    size = 1u << ceillog2(size);
     auto* nd = static_cast<obj::Node*>(
         reallocate(nullptr, 0, size * sizeof(obj::Node)));
     for (std::uint32_t i = 0; i < size; i++) {
@@ -1368,6 +1409,7 @@ class Collector {
   /// luaH_resize（ltable.c:715）：操作次序与 C 严格一致（落位依赖表状态）
   void resize(obj::Table* t, std::uint32_t newasize, std::uint32_t nhsize) {
     const std::uint32_t oldasize = t->asize;
+    check_array_size(newasize);  // luaH_resize:720（在动任何东西之前）
     obj::Node* onode = t->node;
     const std::uint32_t onsize = t->nsize;
     // 1. 新哈希部分（setnodevector 进 newt；失败上抛，表原封不动）

@@ -405,6 +405,46 @@ inline void objlen(VM& vm, int ra, const Value* rb) {
   M::call_tmres(vm, tm, rb, rb, ra);
 }
 
+// ---------- 库函数用的 lua_geti / lua_seti（OP_GETI / OP_SETI 同形） ----------
+/// 为什么库函数要单独有一份：ltablib.c 全靠 lua_geti/lua_seti，**元方法是规格
+/// 的一部分**——实测 `table.insert` 的移位会把 `__index` 的值**物化进表**、
+/// `table.concat` 会读 `__index`、`table.remove` 的收尾写 nil 会撞 `__newindex`。
+/// 第七批 ipairsaux 那条"C 函数够不到 GETI 路径"的将就，到这里收口成一个原语
+/// （negctl 的 geti-no-metamethod 变异就钉在这一处，不散着复制）。
+/// 调用方负责：slot 已在栈容量内且被 top 盖住（见 libs 的 Scratch）。
+inline void geti(VM& vm, const Value& t0, std::int64_t i, int slot) {
+  // **先拷**：下面那次 ensure 可能重分配栈，而 `t` 是**调用方栈槽的引用**
+  // （库函数传的是 `vm.s(base)`/`arg_at(...)`）。本仓同一条纪律在 call_tm
+  // （ltm.cppm:430/445 "先拷贝（同上）"）与 add_field 里都写明了。
+  // 眼下所有调用者都已先 ensure 过同一区间（tablilib 的 Scratch 干的就是这件
+  // 事），所以这行今天不改变行为；留着不抄是因为"靠调用方兜着的隐式契约"
+  // 正是下一批写 io/os 库时最容易踩空的那种。
+  const Value t = t0;
+  Value key;
+  set_int(&key, i);
+  const Value* p = tt::novariant(t.tt) == tt::TTABLE
+      ? vm.gc_.t_get(obj::gco2t(gc_value(&t)), key)
+      : nullptr;
+  vm.ensure(slot + 1);
+  if (p != nullptr) {
+    vm.s(slot) = *p;
+    return;
+  }
+  // 落空（含"表里是 nil"）或压根不是表：交给 finishget，它管 __index 链，
+  // 也对不可索引的值报 "attempt to index a X value"（实测 ipairs(3) 报错）。
+  M::finishget(vm, &t, &key, slot);
+}
+/// lua_seti：键已存在就 raw 写，否则交给 finishset（__newindex 链；无元方法
+/// 时它自己 rawset，含 rehash 与屏障）。
+inline void seti(VM& vm, const Value& t, std::int64_t i, const Value& v) {
+  Value key;
+  set_int(&key, i);
+  if (tt::novariant(t.tt) == tt::TTABLE &&
+      vm.gc_.t_set_existing(obj::gco2t(gc_value(&t)), key, v))
+    return;
+  M::finishset(vm, &t, &key, &v);
+}
+
 // ---------- 数值 for（forprep/floatforloop，lvm.c:176-285） ----------
 [[noreturn]] inline void forerror(VM& vm, const Value* o,
                                   std::string_view what) {

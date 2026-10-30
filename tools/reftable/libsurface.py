@@ -35,7 +35,9 @@ REF_LIBS = [
 ]
 # 本侧：库 → 注册它的函数体名（在 lua.libs.cppm / lua.vm.cppm 里）
 OUR_SCOPES = {
-    "base":      [("src/lib/lua.libs.cppm", "open"),
+    # base 的注册体在 open_base（第八批把 open() 拆成逐库入口时，这里跟着搬；
+    # 指错的话 base 会显示 3/24——脚本自己不会报错，只会安静地少算）
+    "base":      [("src/lib/lua.libs.cppm", "open_base"),
                   ("src/vm/lua.vm.cppm", "register_base_stub")],
     "coroutine": [("src/vm/lua.vm.cppm", "register_coroutine_lib")],
     "string":    [("src/lib/lua.libs.cppm", "open_string")],
