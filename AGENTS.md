@@ -1,0 +1,197 @@
+# AGENTS.md — 在这个仓库里工作
+
+**Lua 5.5.1 的 C++23 重写，彻底的 0-based 方言。** 不是移植，是方言：语言语义层
+没有任何 1-based 例外。最终验收标准是**转换后的官方测试与参考逐字节对得上**。
+
+三份真相来源，冲突时以它们为准（本文件只讲怎么干活，不重复规格）：
+
+- `DIALECT.md` — 0-based 规范（表、字符串、`select`、`ipairs`、`#t`、错误位置）
+- `PLAN.md` — 里程碑进度、已知缺口、**已作废的结论**（读它，别重新发明）
+- `docs/adr/` — 11 条架构决策，尤其 `0009`（字符串/hash 可观测面）、
+  `0011`（默认严格、禁隐式全局，`global` 语句**逐 chunk 生效**）
+
+---
+
+## 一、不可谈判的四条
+
+1. **0-based 无例外。** 表、字符串、C 栈槽、错误位置、源码行/列全 0-based，
+   行号哨兵是 `-1`。遇到具体函数该不该改，答案永远是"改"。
+2. **差分对拍是命根子。** 可观测行为必须与参考逐字节一致（经索引映射后）。
+   "可观测"的范围由 ADR-0009 界定——它包含 `pairs` 顺序与带洞表的 `#t`。
+3. **每个正向断言都要配"机制缺席必挂"的负对照。** 一个不可能失败的检查比没有
+   检查更糟：它造出假的信心。这条不是口号，见第五节。
+4. **提交门槛 = 常规 + asan 双构建全绿 + 八网 + 相关差分网 + 负对照。**
+   少一项就别提交。提交完 `git push origin master`。
+
+标准库的定位（用户定的，别自作主张加戏）：**纯粹为了过测试写的薄壳**，实际部署
+里这些能力来自宿主 FFI。默认档是够用即可。但有两处是**规格**不是质量，不许将就：
+`lstrlib` 保持**字节语义**（不引任何 Unicode 库），UTF-8 内核只属于 `utf8lib`
+且已定 simdutf。详见 PLAN 的"M6 开工前的定位"。
+
+---
+
+## 二、构建与验证
+
+```bash
+./build.sh          # 常规 → build/
+./build.sh asan     # ASan+UBSan → build-asan/
+```
+
+**两个构建都是 `RelWithDebInfo`，命令行里带 `-DNDEBUG`，`assert` 被整个编掉。**
+所以：任何"用 assert 兜住"的检查在我们将要跑的两个构建里都等于不存在。需要
+真的会响的检查，就走返回值 + 显式 abort（`Collector::check_invariant` 是范例）。
+
+八网（`./build/<name>`，`LUACPP_BUILD=build-asan` 换 asan 侧）：
+
+| 网 | 覆盖 |
+|---|---|
+| `gc_tests` `str_tests` `num_tests` | GC 状态机 / 字符串 / 数字 I/O |
+| `lex_tests` `parse_tests` `dump_tests` `code_tests` | 前端四段 |
+| `vm_tests` | VM 端到端（V1…V9x，每条一个断言） |
+
+差分网（`tools/reftable/`，逐层对参考）：`difftest` `floatdiff` `strdiff`
+`lexdiff` `parsediff` `dumpdiff` `codediff` **`vmdiff`**（VM 运行时，主力）
+**`orderdiff`**（hash 可观测面）。
+
+```bash
+python3 tools/reftable/vmdiff.py --seeds=1-20 --per=200      # 参数必须用 =，空格形式被忽略
+VMFLAGS="--gc-stress --inv-check=8" python3 tools/reftable/vmdiff.py --seeds=1-20 --per=200
+LUACPP_BUILD=build-asan python3 tools/reftable/vmdiff.py --seeds=1-20 --per=200
+```
+
+`vmdriver` 的开关：`--gc-stress`（每个指令边界推进一步 GC，等价官方 tracegc）、
+`--inv-check[=N]`（三色不变式自检，**必须和 `--gc-stress` 成对**，单独开是空转：
+不推 GC 时状态几乎恒为 Pause，而 Pause 期所有对象都是白的）、
+`--max-mem=N`（内存帽，压紧急回收重试路径）。
+
+---
+
+## 三、参考侧的 hash 种子必须锁
+
+**这是踩过的大坑。** `G->seed`（`lstate.c:359`）是 `lua_newstate` 第三参，而官方
+CLI 走 `luaL_newstate → luai_makeseed`，**每进程随机**。它恰好是两个可观测面的
+上游：`luaS_hash`（串桶位 → `pairs` 顺序）和 `hash_search`（带洞表 `#t` 的随机
+探测）。用 CLI 跑参考，这两个面就不可复现。
+
+所以参考侧一律用 **`$REFDIR/refrun`**（`tools/reftable/refrun.c`，
+`build_ref.sh` 自动产出），默认种子 `0x55aa1234`，与本侧 `Collector` 默认值一致；
+`LUA_SEED` 可覆盖。**改种子要两边一起改。**
+
+`/tmp` 可能被清。资产路径在 `tools/.refdir`、`tools/.testsdir`；重建：
+`bash tools/build_ref.sh && bash tools/fetch_tests.sh`。参考树
+（`../lua-5.5.1`）**只读**，要插桩请复制到别处。
+
+**整数键的 `pairs` 顺序跨方言不可比**（`hashpow2 = k&(size-1)`，平移键集会改碰撞；
+0-based 又让数组部分边界本身移动）。"参考键 k ↔ 本侧键 k-1"这个映射只保 `#t`、
+不保顺序。顺序对拍只对**串键**成立。别拿未映射的键去比然后报"发现偏差"。
+
+---
+
+## 四、GC 的四条实地结论
+
+1. **`--gc-stress` 不是屏障探测器，它系统性掩盖屏障 bug。** 那个块为了照
+   `ldo.c:455` 把 top 抬到 `ci->top`，当前帧的临时槽于是全成了根——刚 new 出来
+   还躺在槽里的对象下一次 step 就标了。要暴露漏屏障，白对象必须**只活在没被扫的
+   槽里**（放进被调函数的帧，返回后只剩那条字段引用；`negctl.py` 里的 bar3/4/5
+   就是这个形状）。
+2. **值比对型测试对 use-after-free 天生失明。** 释放后的内存常还留着旧值，断言
+   照样成立（本项目已两次现场复现）。**"free 之后还要读"的根遗漏，判据是 asan，
+   不是 CHECK。** 负对照脚本必须跑 asan 构建 + 语料。
+3. **GC 压力模式挂安全点，不挂分配点。** 参考不变式：新建对象在挂上根之前不会
+   遇到 GC。推进 GC 前要抬 top 覆盖新对象（`checkGC(L, ra+1)` 里那个 `+1` 是承重的）。
+4. **报 OOM 的路径自己不许分配。** 消息串必须预 intern（`Collector::init_memerrmsg`，
+   对应参考 `luaS_init` 的 `G->memerrmsg`），否则 `raise_oom → error_plain →
+   intern → reallocate 失败 → raise_oom` 无限递归到栈溢出。
+
+`--max-mem` 的判据**不是跟参考比**（两侧内存记账口径不同），而是**同一侧加帽前后
+必须同结果**。`tools/reftable/memcap.py` 就是干这个的——它抓到了两个单测和语料
+都抓不到的 bug。
+
+---
+
+## 五、负对照：怎么算做过
+
+`tools/reftable/negctl.py` 是编排器：逐个把机制摘掉（源码级变异）→ 增量重建
+**asan** → 跑一组探针 → **每个都必须失败**，没人抓到的就是盲区。
+
+```bash
+python3 tools/reftable/negctl.py --list
+python3 tools/reftable/negctl.py --only=metatable-barrier
+python3 tools/reftable/negctl.py            # 全跑，慢：每个变异一次重建
+```
+
+它已经抓到过三类东西，都记在 PLAN 里，别重新踩：
+
+- **一张从 M1 起从未响过的网**（`check_invariant` 用 assert，被 -DNDEBUG 编掉）
+- **一条我自己写错的因果**：曾断言"自检必须挂在 `step()` 之前，否则 GC 擦掉违规"。
+  反向断言打出来了——当时那个探针的白对象挂在当前帧槽里，**两种顺序都不响**。
+  真正承重的是白对象的**可达形状**，不是顺序。
+- **一个不可能会响的探针**：`--inv-check` 单独开是空转（见第二节）。
+
+**方法论：观察到一次失败，先问"换个形状还成立吗"。** 单次观察到的相关性写成因果
+之前，必须有第二个形状做对照。这一条我错过一次，代价是污染了三处文档和注释。
+
+新增机制时，同步在 `MUTATIONS` 里加一条变异 + 一个探针。没有负对照的机制等于没测。
+
+---
+
+## 六、代码位置
+
+```
+src/core obj gc state vm ltm load lex parse ast proto code num str err lib
+```
+
+依赖方向 `core ← obj ← gc ← state ← vm`，所以 **gc 认得 `tt` 常量但认不得 state
+的 struct**。结构性决策留在 gc，跨模块读字段走 `Collector::Ext` 的裸函数指针
+（`size/gclist/traverse/upval_open/destroy` + `set_roots_fn`）。
+
+- `src/lib/lua.libs.cppm` — 标准库（M6 主战场）。`open()` 里有 TODO 清单，
+  已知简化都写在那儿，别当新发现
+- `src/gc/lua.gc.cppm` — GC 主体 + `check_invariant` + GC 参数量化编码
+- `src/state/lua.state.cppm` — VM/协程/CallInfo/UpVal + GC 钩子实现
+- `src/vm/lua.vm.cppm` — `execute` 循环、`base::` / `co::` 库函数
+- `tools/reftable/` — 全部差分网与驱动
+
+几条已经付过学费的规矩：
+
+- **没有 STL modules**，标准库一律 GMF `#include`。C++20 modules 编译慢是固有的，
+  不值得为它优化 `-j`。
+- 模块接口里用 libc 格式化函数（`snprintf`）会触发 `-WTU-local-entity-exposure`，
+  手写小工具替代（见 `hex_ptr`）。
+- CFn 契约：**结果写回 base，而 base 同时是第一个实参所在槽**——凡"先写结果、
+  再读实参"必错。
+- 协程是 cooperative 单 OS 线程（ADR-0002）。普通 C 函数**不可 yield**，但 yield
+  可以**穿过**它（Raise 传播 + CallInfo 上挂续延）。
+- 探针只能用参考侧和本侧**都有的原语**。string 库没做的时候拿 `string.rep` 写
+  探针会假失败。
+
+---
+
+## 七、已知偏差（不修，但要知道）
+
+- 参数类型错误里的函数名：参考走 debug 库 `pushglobalfuncname` 做全局面搜索，
+  本侧用调用点字面名。coroutine 库已局部止血（写死 `'coroutine.status'` 这类限定名），
+  通用机制等 debug 库。
+- "C stack overflow" 的触发深度两侧恒定偏移 +3（每级 C++ 帧数不同）。消息与级联
+  形状逐字节同形，官方 `errors.lua` 只卡 170<n<300 的窗口，不受影响。
+- `collectgarbage("count")` 的**绝对值不可对拍**（本侧只统计走 Collector 的字节）。
+  语料只断言量级与单调性。
+- 独立解释器启动即 `LUA_GCRESTART + LUA_GCGEN`（`lua.c:753`）：库默认增量、
+  CLI 默认分代。`luacpp` 到 M8 要对齐 CLI；现在没切，所以
+  `collectgarbage("generational")` 首次返回值两侧不同。
+
+**`global` 语句逐 chunk 生效**：把 triage 的 PRELUDE 和测试文件拼成一个文件，会把
+人家从非严格拽进严格（实测报 `variable 'print' not declared`，参考同样报，
+**不是本侧偏差**）。
+
+---
+
+## 八、收尾习惯
+
+- 提交信息写**为什么**和**踩过的坑**，不只写做了什么。否定的结论（"这条不成立，
+  因为……"）和正面实现一样值钱，别省。
+- 把结论写进 PLAN/ADR 之前先问：这是测出来的，还是我推的？**推的要标出来。**
+  好几种"我以为我读对了"最后被跑参考对账推翻（`__tostring` 返回数字合法、
+  5.5 的 `luaL_tolstring` 没有重入保护、`__name` 会替换地址串里的类型名）。
+- 发现某条文档/注释是错的，**当场改掉并说明怎么错的**，别只在提交信息里提一句。
+- 派遣了子 agent 就别并发抢跑同一批文件，让它干完。
