@@ -1528,9 +1528,9 @@ inline int c_collectgarbage(VM& vm, int base, int narg) {
   // 顺序即 lua_gc 的选项码（参考用 opts[]/optsnum[] 两张表对出来）
   static constexpr std::string_view opts[] = {
       "stop", "restart", "collect", "count", "step",
-      "isrunning", "generational", "incremental"};
+      "isrunning", "generational", "incremental", "param"};
   constexpr int kStop = 0, kRestart = 1, kCollect = 2, kCount = 3, kStep = 4,
-                kIsRunning = 5, kGen = 6, kInc = 7;
+                kIsRunning = 5, kGen = 6, kInc = 7, kParam = 8;
   const Value o = vm.s(base);
   // luaL_optstring：nil 或缺席都取默认值，只有"给了但不是串也不是数"才错
   std::string name = "collect";
@@ -1577,6 +1577,43 @@ inline int c_collectgarbage(VM& vm, int base, int narg) {
       const bool was_gen = g.kind() != gc::Kind::Inc;
       g.set_generational(i == kGen);
       vm.set_str(&vm.s(base), was_gen ? "generational" : "incremental");
+      return 1;
+    }
+    case kParam: {
+      // collectgarbage("param", name[, value])（lbaselib.c:236-247 +
+      // lapi.c:1235-1243）。name 走 luaL_checkoption 且 def==NULL，所以缺席报
+      // "string expected, got no value"；**数字会被转成串**，实测 param(1) 报
+      // invalid option '1'。value 走 luaL_optinteger，缺席/nil 记 -1，而
+      // lapi.c:1240 只在 value >= 0 时写——所以 -1 语义上是"纯读"。
+      static constexpr std::string_view params[] = {
+          "minormul", "majorminor", "minormajor", "pause", "stepmul", "stepsize"};
+      if (narg < 2)
+        vm.error("bad argument #2 to 'collectgarbage' "
+                 "(string expected, got no value)",
+                 /*skip=*/1);
+      const Value& nm = vm.s(base + 1);
+      if (!is_string(&nm) && !is_number(&nm))
+        argerr(vm, "collectgarbage", 2, "string", nm.tt);
+      const std::string pname = option_name(vm, nm);
+      int j = 0;
+      while (j < static_cast<int>(std::size(params)) && params[j] != pname) j++;
+      if (j == static_cast<int>(std::size(params)))
+        vm.error("bad argument #2 to 'collectgarbage' (invalid option '" +
+                     pname + "')",
+                 /*skip=*/1);
+      std::int64_t v = -1;  // luaL_optinteger 的默认值
+      if (narg >= 3) {
+        const Value& a = vm.s(base + 2);
+        if (is_integer(&a))
+          v = a.payload.i;
+        else if (is_float(&a))
+          v = static_cast<std::int64_t>(a.payload.n);
+        else if (!is_nil(&a))
+          vm.error("bad argument #3 to 'collectgarbage' (number expected, got " +
+                       std::string(VM::typename_of(a.tt)) + ")",
+                   /*skip=*/1);
+      }
+      set_int(&vm.s(base), g.set_gc_param(j, v));
       return 1;
     }
   }

@@ -718,6 +718,30 @@ int main() {
     CHECK("T31e 负对照：裸写元表，自检必须响", f.c.check_invariant() > 0);
   }
 
+  // T32: GC 参数的 8 位量化编码（lobject.c:62/89）。**读回的不是写进去的值**，
+  // 所以"存原值返回原值"这种省事写法会直接错。下面每个期望值都取自参考实测，
+  // 不是从代码推的：33→32、77→75、409600→396800（饱和到 0xFF）。
+  {
+    auto rt = [](unsigned v) {
+      return static_cast<long>(Collector::apply_param(Collector::code_param(v), 100));
+    };
+    CHECK("T32a 默认值原样读回", rt(20) == 20 && rt(50) == 50 && rt(68) == 68 &&
+                              rt(250) == 250 && rt(200) == 200 && rt(9600) == 9600);
+    CHECK("T32b 量化：33→32、77→75（参考实测）", rt(33) == 32 && rt(77) == 75);
+    CHECK("T32c 饱和上限 0xFF → 396800", rt(409600) == 396800 &&
+                                         Collector::code_param(10000000) == 0xFF);
+    CHECK("T32d 0 与 1 是次正规区，无损", rt(0) == 0 && rt(1) == 1);
+    // 单调不减：量化可以丢精度，但不能把大值编成小值
+    bool mono = true;
+    unsigned prev = 0;
+    for (unsigned v = 0; v <= 20000; v += 7) {
+      const unsigned cur = static_cast<unsigned>(rt(v));
+      if (cur < prev) mono = false;
+      prev = cur > prev ? cur : prev;
+    }
+    CHECK("T32e 编码单调不减（量化只丢精度不反转）", mono);
+  }
+
   std::print("== M1 GC: {}/{} ==\n", g_passed, g_total);
   return g_passed == g_total ? 0 : 1;
 }

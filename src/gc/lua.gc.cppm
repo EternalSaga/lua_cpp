@@ -2121,6 +2121,11 @@ class Collector {
   bool stopped_ = false;
   bool stress_ = false;   // 安全点强制推进（M5b-2a 验收 + 官方 tracegc 的替身）
   bool inv_check_ = false;  // 三色不变式自检（vmdriver --inv-check）
+  /// 默认值照 lstate.c:380-385（LUAI_GCPAUSE/GCMUL/GCSTEPSIZE/GENMINORMUL/
+  /// MINORMAJOR/MAJORMINOR），实测读回 20/50/68/250/200/9600
+  std::uint8_t gcparams_[6] = {  // 6 == LUA_GCPN
+      code_param(20), code_param(50), code_param(68),
+      code_param(250), code_param(200), code_param(9600)};
   mutable std::size_t inv_violations_ = 0;  // 本轮 check_invariant 数到的违规
   mutable int inv_first_bad_ = -1;          // 首个违规的父对象 tt
   unsigned inv_tick_ = 0;   // 安全点计数，用于按步长摊薄 O(allgc) 的自检
@@ -2141,6 +2146,64 @@ class Collector {
   static constexpr std::size_t MAXSHORTLEN = 40;     // LUAI_MAXSHORTLEN
   std::vector<obj::TString*> strt_{MINSTRTABSIZE, nullptr};
   std::size_t strt_nuse_ = 0;
+  // ---- GC 参数（lstate.c:380-385 + lobject.c:62/89）----
+  /// GC 参数存成 8 位"5 位尾数 + 4 位指数（excess-7）"的**浮点式量化编码**
+  /// （`lu_byte gcparams[LUA_GCPN]`）。所以 `collectgarbage("param", n)` 读回
+  /// 的是量化后的值，**不是**写进去的那个：实测 33→32、77→75。这个量化是
+  /// 可观测规格，逐位照抄，不许"存原值返回原值"图省事。
+  /// 索引序 = LUA_GCP*：minormul, majorminor, minormajor, pause, stepmul, stepsize
+  static constexpr int kGcpMinormul = 0, kGcpMajorminor = 1, kGcpMinormajor = 2,
+                       kGcpPause = 3, kGcpStepmul = 4, kGcpStepsize = 5;
+  static constexpr std::int64_t kMaxLmem =
+      std::numeric_limits<std::int64_t>::max();
+
+ public:  // code_param/apply_param 是纯函数，开放给单测钉量化表
+  /// luaO_ceillog2：最小的 e 使 x <= 2^e
+  static unsigned ceil_log2(unsigned x) {
+    unsigned e = 0;
+    while ((1ULL << e) < x && e < 32) e++;
+    return e;
+  }
+
+  static std::uint8_t code_param(unsigned p) {
+    if (p >= (static_cast<std::int64_t>(0x1F) << (0xF - 7 - 1)) * 100)
+      return 0xFF;  // 溢出 → 编码上限
+    const std::uint32_t q = (static_cast<std::uint32_t>(p) * 128 + 99) / 100;
+    if (q < 0x10) return static_cast<std::uint8_t>(q);  // 次正规
+    const unsigned log = ceil_log2(q + 1) - 5u;
+    return static_cast<std::uint8_t>(((q >> log) - 0x10) | ((log + 1) << 4));
+  }
+
+  static std::int64_t apply_param(std::uint8_t p, std::int64_t x) {
+    int m = p & 0xF;  // 尾数
+    int e = p >> 4;   // 指数
+    if (e > 0) {
+      e--;        // 正规数：指数偏 1
+      m += 0x10;  // 尾数补隐含位（上限 0x1F）
+    }
+    e -= 7;  // excess-7
+    if (e >= 0) {
+      if (x < (kMaxLmem / 0x1F) >> e) return (x * m) << e;
+      return kMaxLmem;
+    }
+    e = -e;
+    if (x < kMaxLmem / 0x1F) return (x * m) >> e;  // 先乘精度更高
+    if ((x >> e) < kMaxLmem / 0x1F) return (x >> e) * m;
+    return kMaxLmem;
+  }
+
+ public:
+  /// collectgarbage("param", n[, v])：返回**旧值**；v < 0（含缺席时
+  /// luaL_optinteger 给的 -1）只读不写——这条不是我们宽厚，是 lapi.c:1240 的
+  /// `if (value >= 0)`。
+  std::int64_t set_gc_param(int which, std::int64_t value) {
+    const std::int64_t old = apply_param(gcparams_[which], 100);
+    if (value >= 0)
+      gcparams_[which] = code_param(static_cast<unsigned>(value));
+    return old;
+  }
+
+ private:
   /// 不变式自检模式：为真时 mark_object/mark_value/mark_key 从"标黑"变成
   /// "断言非白"。这样标记与自检共用同一条子对象枚举（缺口 ⑤ 的设计要点）。
   /// 用 mutable 之外的写法是因为 check_invariant 需要调 ext_.traverse，而那个

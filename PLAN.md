@@ -604,6 +604,36 @@ lua.cli    解释器主程序
 >    因为加载期没有 GC 安全点**，这正是缺口 ②，不在这里糊过去。
 >
 > negctl 现在 6 条变异：metatable / array / hash-value / hash-key 四条屏障 +
+
+> **② 的设计（加载期 GC 安全点 + 锚点）——必须一次做完，不许拆增量。**
+> 参考的机制（5.5.1 实测读码）：
+>  * 锚点原语 `luaD_anchorobj(L, anchor, obj)`（ldo.c:1164）：把 obj 临时压栈 →
+>    `luaH_set(anchor, obj, obj)` → 弹。**锚点表就是"对象映到自己"**，表本身有根
+>    （`ls->h`，由 `luaD_protectedparser` 的 SParser 带进来），所以里面的东西
+>    死不了。解锚没有专门函数，就是把那个键置 nil（lparser.c:847-848 对
+>    `fs->kcache` 就这么干）。注释还点明：**新键插入时 `luaH_set` 已经上了屏障，
+>    这里不用再上一次**——我们走 `t_set` 同样自带 `barrier_back`。
+>  * 被锚的东西：正在构造的 LClosure（lparser.c:2178 / lundump.c:412）、每个
+>    `fs->kcache`（lparser.c:824）、`source` 串；intern 过程中的串是**压栈**锚的
+>    （llex.c:143 `s2v(L->top.p++)`）。
+>  * 安全点只有两处：`llex.c:146`（intern 出新短串之后）与 `lparser.c:850`
+>    （`closefunc` 末尾 shrink 完 vector 之后）。
+>
+> 本侧要做四件事，**顺序不能换**：
+>  1. `Collector` 加一张常驻锚点表（与 registry 同级有根）+ `anchor_obj` /
+>     `unanchor_obj`，写入走 `t_set` 以便屏障自动生效。
+>  2. 把加载期所有"只活在 C++ 局部变量里"的对象锚上：正在构造的 RProto
+>     （它的 `k`/`p` 两个 vector 是**对象字段**，proto 本身没锚就整块白写）、
+>     主闭包、词法器的当前串。
+>  3. 再加那两处安全点。
+>  4. 负对照：加 `--load-gc-stress`，在每个加载期安全点强制 step；同一个程序
+>     开/关必须同结果，而**故意摘掉任一处 anchor 必须炸**。没有第 4 步，前三步
+>     等于没做。
+>
+> **为什么不能拆增量做**：安全点一开，加载期凡是"只被 C++ 局部持有"的对象立刻
+> 变成可回收。先开安全点再补锚 = 中间每个提交都带 UAF；先补锚再开安全点是唯一
+> 安全顺序，而第 2 步的完整性只能靠第 4 步的负对照证明。这件事要在上下文充裕时
+> 一口气做完。
 > `upval-unlink` + `stress-topraise`，全部有网响应。新增的 bar4/bar5 探针脚本
 > 由 negctl 自己生成。
 
