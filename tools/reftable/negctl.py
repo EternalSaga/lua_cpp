@@ -89,6 +89,11 @@ def probes(tmp):
         ("match-gen", None, "fail"),
         # 常规档：方言站点（#718 位置捕获、#814 find 起点）改错了要在这里响。
         ("match-plain", None, "fail"),
+        # ---- M6 第六批：math 库（第十一张网 mathdiff）----
+        # 只挂常规档：分代/压力档（VMFLAGS=--gc-gen --gc-stress）留给**每批验收
+        # 门槛**跑，不进 negctl——目前没有哪条机制是"只有 mathdiff 压力档才抓得到"
+        # 的，挂上去就是空挂（第六批实测：load-k-barrier 它就漏了）。
+        ("math-plain", None, "fail"),
     ]
 
 
@@ -220,6 +225,83 @@ def run_caps(drv, path, caps):
 # 每条：name / 文件 / 原文 / 替换 / claim（这个机制凭什么不可省）
 MUTATIONS = [
     dict(
+        name="cmp-int-int-double",
+        file="src/vm/lua.vm.cppm",
+        old="    return is_integer(r) ? li < r->payload.i : lt_intfloat(li, r->payload.n);",
+        new="    return static_cast<double>(li) <\n"
+            "           (is_integer(r) ? static_cast<double>(r->payload.i)\n"
+            "                            : r->payload.n);  // NEGCTL: 退回 double 比",
+        claim="数字序比较把整数转成 double 再比（本侧 M5 起就有的写法，mathdiff 抓到）："
+              "-9223372036854775808 与 ...807 转成 double 是同一个数 ⇒ "
+              "math.max(minint, minint+1) 返回较小那个。参考 LTnum 两整数走整数比较",
+        probes=["vm_tests", "math-plain"],
+    ),
+    dict(
+        name="cmp-int-fitsf",
+        file="src/vm/lua.vm.cppm",
+        old="  constexpr std::int64_t b = std::int64_t{1} << 53;\n  return -b <= i && i <= b;",
+        new="  return true;  // NEGCTL: 假装任何整数都装得进 double",
+        claim="l_intfitsf（整数能否精确表示为 double，|i|<=2^53）：装不下时参考把"
+              "浮点取整成整数再比。一律当装得下 ⇒ maxint<2^63 从 true 变 false、"
+              "maxint>=2^63 从 false 变 true（两侧实测相反）",
+        probes=["vm_tests"],
+    ),
+    dict(
+        name="fmod-check-order",
+        file="src/lib/lua.libs.cppm",
+        old="""  const double y = check_num(vm, base, narg, 2, f);  // 先 2 后 1，见上面注释
+  const double x = check_num(vm, base, narg, 1, f);""",
+        new="""  const double x = check_num(vm, base, narg, 1, f);
+  const double y = check_num(vm, base, narg, 2, f);  // NEGCTL: 改回左到右""",
+        claim="math.fmod 的两个 checknumber **先查第 2 参**：参考把它们写在同一个"
+              "表达式里（lmathlib.c:141），求值顺序由构建决定，实测那个二进制从右"
+              "往左（fmod() 报 #2）。改回左到右就是与参考的行为偏差（参数号错一位）",
+        probes=["math-plain"],
+    ),
+    dict(
+        name="interror-isnumber",
+        file="src/lib/lua.libs.cppm",
+        old="""  double ignored = 0;
+  if (lua::vm::to_number_coerce(&v, &ignored))
+    argerr(vm, f, arg, "number has no integer representation");""",
+        new="""  if (is_number(&v))  // NEGCTL: 判存储类型而不是"能不能当数"
+    argerr(vm, f, arg, "number has no integer representation");""",
+        claim="checkinteger 的文案分界：参考 interror 判 **lua_isnumber（含数字串）**，"
+              "所以 \"3.5\" 报 no integer representation、\"x\" 才报 number expected。"
+              "判存储类型会让数字串落到后者（跨库：string.rep/sub 与 math 全中）",
+        probes=["math-plain"],
+    ),
+    dict(
+        name="log-base-special",
+        file="src/lib/lua.libs.cppm",
+        old="""    res = b == 2.0     ? std::log2(x)
+          : b == 10.0  ? std::log10(x)
+                       : std::log(x) / std::log(b);""",
+        new="    res = std::log(x) / std::log(b);  // NEGCTL: 去掉 log2/log10 特例",
+        claim="math.log 的底数特例（lmathlib.c:158）不是优化是规格：log(1000,10) 走"
+              " log10 得 3.0，换底是 2.9999999999999996（逐位不同，实测）",
+        probes=["math-plain"],
+    ),
+    dict(
+        name="project-mersenne",
+        file="src/lib/lua.libs.cppm",
+        old="  for (int sh = 1; (lim & (lim + 1)) != 0; sh *= 2) lim |= (lim >> sh);",
+        new="  // NEGCTL: 不摊开 1 位，直接拿 n 当掩码（区间端点会取不到）",
+        claim="math.random 的区间投影（lmathlib.c:570）先把 n 摊成不小于它的梅森数"
+              "再掩码拒绝。少了摊开：n 不是 2^k-1 时高位被抹掉，**某些值永远取不到**"
+              "（驱动尾部那条 INTERVALS 性质会翻成 false）",
+        probes=["math-plain"],
+    ),
+    dict(
+        name="extreme-first-wins",
+        file="src/lib/lua.libs.cppm",
+        old="    if (vm::lessthan(vm, a, b)) best = i;",
+        new="    if (!vm::lessthan(vm, b, a)) best = i;  // NEGCTL: 相等时换成后者",
+        claim="math.max/math.min 相等时返回**先出现**的那个（参考只在严格小于时移动"
+              "下标）。改成「不小于就换」 ⇒ max(3, 3.0) 从整数 3 变成浮点 3.0",
+        probes=["math-plain"],
+    ),
+    dict(
         name="load-k-barrier",
         file="src/load/lua.load.cppm",
         old="""    if (v.is_collectable())
@@ -229,6 +311,9 @@ MUTATIONS = [
         claim="加载期把常量写进 proto 常量表的前向屏障（参考 lundump.c:160-176 / "
               "lparser.c:780 每个常量一道 objbarrier）。缺了它：分代 minor 落在"
               "「父 proto 已老、常量未生」的窗口里，串被收掉，运行期读已释放内存",
+        # 曾经也挂过 math-gen，**实测抓不到**（mathdiff 的语料规模不够大，加载期
+        # 分配跨不过分代 minor 的阈值；matchdiff 的大常量表才够）。留一个抓不到
+        # 东西的探针等于给自己造假信心，删。
         probes=["match-gen"],
     ),
     dict(
@@ -516,12 +601,50 @@ def main():
         sys.exit(f"参考侧跑不起来（{reflua} 退出 {rc}）：{out.strip()[:200]}\n"
                  f"重建：bash tools/build_ref.sh && bash tools/fetch_tests.sh")
 
+    # **开工前给所有会被改写的文件拍一张权威快照，并检查有没有上一轮的残留。**
+    # 第六批现场：某条变异没还原，下一条把"带着上一条变异"的内容当成原始文件存
+    # 下来，还原链一路传染，最后工具绿着退出、树里却留着一条被摘掉的机制
+    # （V121 挂、mathdiff 4 处差异，差点就这么提交了）。所以：还原只认这张快照。
+    snapshot = {}
+    for m in muts:
+        for rel, _, _ in patches_of(m):
+            if rel not in snapshot:
+                snapshot[rel] = open(os.path.join(ROOT, rel),
+                                     encoding="utf-8").read()
+    residue = [rel for rel, text in snapshot.items() if "NEGCTL" in text]
+    if residue:
+        sys.exit(f"开工前这些文件里就有 NEGCTL 标记（上一轮没还原干净）：{residue}\n"
+                 f"先手工复原再跑，否则这一轮的结论建立在变异的源码上")
+
     tmp = tempfile.mkdtemp(prefix="negctl.")
     for name, src in (("bar3.lua", BAR3), ("bar4.lua", BAR4),
                       ("bar5.lua", BAR5), ("load1.lua", LOAD1),
                       ("clo1.lua", CLO1), ("wrap1.lua", WRAP1),
                       ("sib.lua", sib_proto_src())):
         open(os.path.join(tmp, name), "w").write(src)
+
+    # **变异里写的探针名必须真的存在。** 写错一个字母 ⇒ `wanted` 匹配不到任何
+    # 探针 ⇒ 零条探针跑完，汇总照样打"全部探针响应 ✓"。这是三天里第三类"零工作
+    # 量也算通过"的假绿（前两类：`--only` 筛出空集、参考资产被 /tmp 清掉后探针
+    # 起不来）。本工具的全部价值在于"没有检查会白过"，所以它自己要先被检查。
+    all_probes = {name for name, _, _ in probes(tmp)}
+    bad = 0
+    for m in MUTATIONS:
+        for key in ("probes", "blind"):
+            missing = set(m.get(key, [])) - all_probes
+            if missing:
+                print(f"变异 {m['name']} 的 {key} 里有不存在的探针：{sorted(missing)}"
+                      f"（可用：{sorted(all_probes)}）")
+                bad += 1
+    if bad:
+        print("探针名写错 = 那条变异从来没被任何网验过，先修名字")
+        return 2
+    # 反向提示（不判失败）：没人挂的探针只在预检里响过，抓不到任何东西
+    used = {p for m in MUTATIONS
+            for p in list(m.get("probes", [])) + list(m.get("blind", []))}
+    if all_probes - used:
+        print(f"提示：这些探针没有任何变异挂它（新增机制时记得补变异）："
+              f"{sorted(all_probes - used)}")
 
     # **预检：干净构建上每个窄探针都必须安静。** 少了这一步，一条"无论如何都
     # 失败"的探针会让挂在它上面的每个变异都看起来被抓到——那正是本工具立身的
@@ -550,8 +673,7 @@ def main():
     try:
         for m in muts:
             plist = patches_of(m)
-            orig = {rel: open(os.path.join(ROOT, rel)).read()
-                    for rel, _, _ in plist}
+            rels = [rel for rel, _, _ in plist]
             print(f"\n=== 变异 {m['name']}：{m['claim']}")
             try:
                 apply_mut(m, ROOT)
@@ -562,7 +684,7 @@ def main():
                         l for l in r.stdout.split("\n") if "error:" in l)[:800])
                     results[m["name"]] = {"build": "FAIL"}
                     continue
-                touched[m["name"]] = dict(orig)
+                touched[m["name"]] = rels
                 caught = {}
                 wanted = set(m.get("probes", [])) | set(m.get("blind", []))
                 for name, cmd, _ in probes(tmp):
@@ -581,6 +703,8 @@ def main():
                             net, seeds, per = "matchdiff.py", "1-2", "300"
                         elif name == "match-plain":
                             net, seeds, per = "matchdiff.py", "1-2", "300"
+                        elif name == "math-plain":
+                            net, seeds, per = "mathdiff.py", "1-2", "300"
                         cmd = [sys.executable, os.path.join(HERE, net),
                                f"--seeds={seeds}", f"--per={per}"]
                         rc, out = run(cmd, env=env)
@@ -600,16 +724,28 @@ def main():
                         print("     输出尾部: " + out.strip()[-160:].replace("\n", " / "))
                 results[m["name"]] = caught
             finally:
-                for rel, text in orig.items():
-                    open(os.path.join(ROOT, rel), "w").write(text)
+                for rel in rels:      # 认权威快照，不认"我以为的原始内容"
+                    open(os.path.join(ROOT, rel), "w",
+                         encoding="utf-8").write(snapshot[rel])
                 subprocess.run(["ninja", "-C", ASAN, "-j8"],
                                capture_output=True, timeout=3600)
     except KeyboardInterrupt:
         print("\n中断——正在恢复源码…")
-        for name, files in touched.items():
-            for rel, text in files.items():
-                open(os.path.join(ROOT, rel), "w").write(text)
+        for rel, text in snapshot.items():
+            open(os.path.join(ROOT, rel), "w", encoding="utf-8").write(text)
         raise
+
+    # **收尾自查**：跑完必须一个字节都不差。本工具的全部价值是"没有检查会白过"，
+    # 所以它自己改过的东西没还原干净时，绝不能报"全部有网响应"。
+    dirty = [rel for rel, text in snapshot.items()
+             if open(os.path.join(ROOT, rel), encoding="utf-8").read() != text]
+    if dirty:
+        for rel in dirty:
+            open(os.path.join(ROOT, rel), "w",
+                 encoding="utf-8").write(snapshot[rel])
+        print(f"!! 收尾发现这些文件没还原干净（已强制复原）：{dirty}\n"
+              f"   本轮结论不可信：请重跑，并查为什么 finally 没写回去")
+        return 3
 
     print("\n================ 负对照汇总 ================")
     blind = 0

@@ -251,24 +251,69 @@ inline bool rawequalobj(const Value* t1, const Value* t2) {
       return gc_value(t1) == gc_value(t2);
   }
 }
-inline bool lessthan(VM& vm, const Value* l, const Value* r) {
-  if (is_number(l) && is_number(r)) {
-    double n1, n2;
-    to_number_coerce(l, &n1);
-    to_number_coerce(r, &n2);
-    return n1 < n2;
+// ---------- 数字比较（参考 LTnum/LEnum，lvm.c:499/519） ----------
+// **整数不许转成 double 再比**：`-9223372036854775808` 与 `-9223372036854775807`
+// 转成 double 是同一个数，`math.max(minint, minint+1)` 就会挑错那个（实测，
+// mathdiff 抓到）。混合比较更绕：整数装不进 double 时，参考把**浮点**取整成
+// 整数来比（LTintfloat 用 ceil、LEintfloat 用 floor，方向不同），取整失败
+// （浮点超出所有整数）时才按符号给答案。
+/// 参考 `l_intfitsf`（llimits.h）：整数能否**精确**表示为 double（|i| <= 2^53）
+inline bool int_fits_double(std::int64_t i) {
+  constexpr std::int64_t b = std::int64_t{1} << 53;
+  return -b <= i && i <= b;
+}
+inline bool lt_intfloat(std::int64_t i, double f) {  // LTintfloat（lvm.c:432）
+  if (int_fits_double(i)) return static_cast<double>(i) < f;
+  std::int64_t fi = 0;  // i < f  <=>  i < ceil(f)
+  if (flt_to_integer(f, &fi, kF2Iceil)) return i < fi;
+  return f > 0;  // f 超出所有整数：只有它是正无穷这类时 i < f 才成立
+}
+inline bool le_intfloat(std::int64_t i, double f) {  // LEintfloat（lvm.c:449）
+  if (int_fits_double(i)) return static_cast<double>(i) <= f;
+  std::int64_t fi = 0;  // i <= f  <=>  i <= floor(f)
+  if (flt_to_integer(f, &fi, kF2Ifloor)) return i <= fi;
+  return f > 0;
+}
+inline bool lt_floatint(double f, std::int64_t i) {  // LTfloatint（lvm.c:465）
+  if (int_fits_double(i)) return f < static_cast<double>(i);
+  std::int64_t fi = 0;  // f < i  <=>  floor(f) < i
+  if (flt_to_integer(f, &fi, kF2Ifloor)) return fi < i;
+  return f < 0;
+}
+inline bool le_floatint(double f, std::int64_t i) {  // LEfloatint（lvm.c:482）
+  if (int_fits_double(i)) return f <= static_cast<double>(i);
+  std::int64_t fi = 0;  // f <= i  <=>  ceil(f) <= i
+  if (flt_to_integer(f, &fi, kF2Iceil)) return fi <= i;
+  return f < 0;
+}
+/// LTnum：两条都是数字时的 `<`（NaN 的任何比较都是 false，与 `luai_numlt` 同）
+inline bool num_lt(const Value* l, const Value* r) {
+  if (is_integer(l)) {
+    const std::int64_t li = l->payload.i;
+    return is_integer(r) ? li < r->payload.i : lt_intfloat(li, r->payload.n);
   }
+  const double lf = l->payload.n;
+  return is_integer(r) ? lt_floatint(lf, r->payload.i) : lf < r->payload.n;
+}
+/// LEnum：两条都是数字时的 `<=`
+inline bool num_le(const Value* l, const Value* r) {
+  if (is_integer(l)) {
+    const std::int64_t li = l->payload.i;
+    return is_integer(r) ? li <= r->payload.i : le_intfloat(li, r->payload.n);
+  }
+  const double lf = l->payload.n;
+  return is_integer(r) ? le_floatint(lf, r->payload.i) : lf <= r->payload.n;
+}
+inline bool lessthan(VM& vm, const Value* l, const Value* r) {
+  // **数字与串比较是错误**（参考 lessthanothers 直接 ordererror），不是"转成
+  // 数字再比"：实测 max(1,"2") 报 attempt to compare number with string
+  if (is_number(l) && is_number(r)) return num_lt(l, r);
   if (is_string(l) && is_string(r))
     return ts_strcmp(obj::gco2ts(gc_value(l)), obj::gco2ts(gc_value(r))) < 0;
   return M::callorder_tm(vm, l, r, M::TmLt);
 }
 inline bool lessequal(VM& vm, const Value* l, const Value* r) {
-  if (is_number(l) && is_number(r)) {
-    double n1, n2;
-    to_number_coerce(l, &n1);
-    to_number_coerce(r, &n2);
-    return n1 <= n2;
-  }
+  if (is_number(l) && is_number(r)) return num_le(l, r);
   if (is_string(l) && is_string(r))
     return ts_strcmp(obj::gco2ts(gc_value(l)), obj::gco2ts(gc_value(r))) <= 0;
   return M::callorder_tm(vm, l, r, M::TmLe);

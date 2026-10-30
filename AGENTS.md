@@ -52,7 +52,8 @@
 差分网（`tools/reftable/`，逐层对参考）：`difftest` `floatdiff` `strdiff`
 `lexdiff` `parsediff` `dumpdiff` `codediff` **`vmdiff`**（VM 运行时，主力）
 **`orderdiff`**（hash 可观测面）**`matchdiff`**（模式匹配器，语料是**一个大程序**
-——加载期的分代周期只有大程序才踩得进去，别拿小程序替代）。
+——加载期的分代周期只有大程序才踩得进去，别拿小程序替代）**`mathdiff`**（math 库；
+**随机数不比值**，只比性质，见 §7 的引擎偏差）。
 
 ```bash
 python3 tools/reftable/vmdiff.py --seeds=1-20 --per=200      # 参数必须用 =，空格形式被忽略
@@ -177,6 +178,14 @@ src/core obj gc state vm ltm load lex parse ast proto code num str err lib
 
 ## 七、已知偏差（不修，但要知道）
 
+- **`math.random` 用本侧自己的发生器，不与参考逐位同形**（M6 第六批的决策）。
+  参考那台是 4×64 位状态、输出函数 `rotl(s1*5,7)*9`；本侧换确定性引擎（状态
+  2×64 位，`randomseed()` 仍返回两个整数、重播仍复现本侧序列）。后果钉死到行：
+  官方 `math.lua` **第 853-877 行**那段自称 low-level 的断言（写死"seed 1007 后
+  第一次调用 == `0x7a7040a5a323c9d6`"，并从其位布局推出 `random()` 的每一位）
+  **永远过不去**，M8 转换官方测试时那段整体删除。同文件的"重播种子复现序列"
+  与逐位统计检验与引擎无关，照过。`all.lua`/`nextvar.lua` 只取种子不求值，不受影响。
+  差分网这边：驱动的随机数**不进比对输出**（只比范围/类型/自洽/统计桶）。
 - 参数类型错误里的函数名：参考走 debug 库 `pushglobalfuncname` 做全局面搜索，
   本侧用调用点字面名。coroutine 库已局部止血（写死 `'coroutine.status'` 这类限定名），
   通用机制等 debug 库。

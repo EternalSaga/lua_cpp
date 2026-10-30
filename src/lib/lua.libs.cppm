@@ -10,10 +10,11 @@
 // event，走 luaL_getmetafield）。tostring/print 本批先给**无元方法**版本，
 // 差一条 __tostring 记在下面 open() 的注释里，不留隐蔽缺口。
 module;
-#include <cstdint>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <optional>
@@ -69,7 +70,13 @@ inline std::int64_t check_int(VM& vm, const Value& v, std::string_view f,
                               int arg) {
   std::int64_t r = 0;
   if (lua::vm::to_integer_coerce(vm, &v, &r, lua::vm::kF2Ieq)) return r;
-  if (is_number(&v))  // 是数，但没有整数表示（2.5 / NaN / ±inf）
+  // 参考 `interror`（lauxlib.c）判的是 **`lua_isnumber`**，而它对数字串也真：
+  // 所以 "3.5" 走的是 "number has no integer representation"，只有压根不是数
+  // （"x" / nil / 表）才是 "number expected, got <类型>"。本侧此前拿
+  // `is_number(&v)`（看的是**存储类型**）判，数字串就分错到了后者——实测
+  // `string.rep("x","3.5")` 参考报前者、本侧曾报后者（mathdiff 抓到）。
+  double ignored = 0;
+  if (lua::vm::to_number_coerce(&v, &ignored))
     argerr(vm, f, arg, "number has no integer representation");
   argerr(vm, f, arg, "number expected, got " + std::string(VM::typename_of(v.tt)));
 }
@@ -1099,6 +1106,463 @@ inline void open_string(VM& vm) {
   vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(lib));
 }
 
+// ============================================================
+// ---- math 库（M6 第六批：lmathlib.c 照抄）----
+//
+// 定位同前：薄壳。但**结果类型是规格**——`math.fmod(7,3)` 是整数 1、
+// `math.max(3,3.0)` 返回**第一个**最大值（整数 3）、`math.min({})` 单参数时
+// **不比较也不报错**（实测，见 tools/reftable/mathgen.py 的锚点）。这几条
+// 都不是"顺手写对"能靠住的，逐函数照抄 + 差分网钉。
+//
+// 唯一刻意偏离参考的地方是**随机数引擎**（AGENTS §7 已把后果钉到官方
+// math.lua 的 853-877 行）：`nextrand`/`setseed` 换成本侧的，而 `I2d`（高位
+// 取小数）与 `project`（梅森数掩码 + 拒绝）**逐字照抄参考**——它们决定分布
+// 性质，官方那组逐位统计检验吃的就是这两支。
+// ============================================================
+namespace mathlib {
+
+// 写结果进槽位并抬 top 的那对工具在 strlib（根纪律，见本文件头的注释），
+// math 库同样需要：每个 emit_* 都是一次"新对象挂上根之前"的窗口。
+using strlib::emit_int;
+using strlib::emit_str;
+
+/// luaL_checknumber（**含串强转**）。缺席实参报 "got no value"：参考
+/// luaL_typeerror 走 lua_type 的 LUA_TNONE 分支（实测 `math.fmod(1)` →
+/// "bad argument #2 to 'math.fmod' (number expected, got no value)"）。
+inline double check_num(VM& vm, int base, int narg, int k, std::string_view f) {
+  if (k > narg) argerr(vm, f, k, "number expected, got no value");
+  const Value* v = &vm.s(base + k - 1);
+  double d = 0;
+  if (vm::to_number_coerce(v, &d)) return d;
+  argerr(vm, f, k, "number expected, got " + std::string(VM::typename_of(v->tt)));
+}
+/// luaL_checkinteger 的"按槽位 + 缺席即 no value"版（check_int 只管值）
+inline std::int64_t check_int_at(VM& vm, int base, int narg, int k,
+                                 std::string_view f) {
+  if (k > narg) argerr(vm, f, k, "number expected, got no value");
+  return check_int(vm, vm.s(base + k - 1), f, k);
+}
+/// pushnumint（lmathlib.c:663）：浮点结果能整进整数就压整数，否则压浮点
+inline void push_numint(VM& vm, int slot, double d) {
+  std::int64_t i = 0;
+  if (vm::flt_to_integer(d, &i, vm::kF2Ieq))
+    emit_int(vm, slot, i);
+  else {
+    vm.ensure(slot + 1);
+    set_flt(&vm.s(slot), d);
+    if (vm.top() < slot + 1) vm.top() = slot + 1;
+  }
+}
+
+// ---------- 随机数（引擎见 lua.state 的 rng_s0/rng_s1 注释） ----------
+
+/// 本侧的 nextrand：splitmix64 一条 lane + xorshift64 一条 lane 相加。
+/// **刻意不用 std::mt19937_64 + std::uniform_int_distribution**：后者是
+/// quality-of-implementation，libstdc++ 与 libc++ 会给不同数——跨编译器不
+/// 可复现的测试等于没有测试。这里全是无符号整数运算（C++ 规定回绕），逐位
+/// 由本文件决定。
+inline std::uint64_t rng_next(VM& vm) {
+  vm.rng_s0 += 0x9E3779B97F4A7C15ull;
+  std::uint64_t z = vm.rng_s0;
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+  z ^= z >> 31;
+  vm.rng_s1 ^= vm.rng_s1 << 13;
+  vm.rng_s1 ^= vm.rng_s1 >> 7;
+  vm.rng_s1 ^= vm.rng_s1 << 17;
+  return z + vm.rng_s1;
+}
+/// I2d（lmathlib.c:378，double 路径）：取高 53 位缩放到 [0,1)。参考要绕
+/// "无符号转浮点"的老编译器坑，本侧直接转（hi < 2^53，double 精确表示）。
+inline double rng_unit(std::uint64_t x) {
+  return static_cast<double>(x >> 11) * (0.5 / 4503599627370496.0);  // 2^-53
+}
+/// project（lmathlib.c:570）**逐字照抄**：把 64 位随机数投到 [0,n]——先摊开
+/// 1 位得到不小于 n 的最小梅森数，掩码后落在 (n, lim] 就拒绝重取。无偏。
+inline std::uint64_t rng_project(VM& vm, std::uint64_t ran, std::uint64_t n) {
+  std::uint64_t lim = n;
+  for (int sh = 1; (lim & (lim + 1)) != 0; sh *= 2) lim |= (lim >> sh);
+  while ((ran &= lim) > n) ran = rng_next(vm);
+  return ran;
+}
+inline void rng_set_seed(VM& vm, std::uint64_t s1, std::uint64_t s2) {
+  vm.rng_s0 = s1;
+  // 第二条 lane 全 0 会让 xorshift 从此停在 0（只剩 splitmix 那条动），
+  // 掺一个非零常数：`randomseed(n)` 只给一个种子时参考也是把 0 当第二种子，
+  // 但参考那台是 4 个字的状态，没这个退化问题。
+  vm.rng_s1 = s2 == 0 ? 0x9E3779B97F4A7C15ull : s2;
+  for (int i = 0; i < 4; i++) rng_next(vm);  // 预热：避免相邻种子强相关
+}
+
+/// math.random([m [, n]])（lmathlib.c:582）。**先取随机数再检查参数**是参考
+/// 的顺序（nextrand 在 switch 之前），照抄——错误路径也会消耗一个随机数。
+inline int c_random(VM& vm, int base, int narg) {
+  constexpr std::string_view f = "math.random";
+  const std::uint64_t rv = rng_next(vm);
+  if (narg > 2) {  // default 支：luaL_error "wrong number of arguments"
+    vm.error("wrong number of arguments", /*skip=*/1);
+    return 0;
+  }
+  if (narg == 0) {
+    vm.ensure(base + 1);
+    set_flt(&vm.s(base), rng_unit(rv));
+    if (vm.top() < base + 1) vm.top() = base + 1;
+    return 1;
+  }
+  std::int64_t low = 1;
+  std::int64_t up = check_int_at(vm, base, narg, 1, f);
+  if (narg == 1) {
+    if (up == 0) {  // 单个 0 ⇒ 整个值域的随机整数
+      emit_int(vm, base, static_cast<std::int64_t>(rv));
+      return 1;
+    }
+  } else {
+    low = up;
+    up = check_int_at(vm, base, narg, 2, f);
+  }
+  if (low > up) argerr(vm, f, 1, "interval is empty");
+  const std::uint64_t p = rng_project(
+      vm, rv, static_cast<std::uint64_t>(up) - static_cast<std::uint64_t>(low));
+  emit_int(vm, base, static_cast<std::int64_t>(p + static_cast<std::uint64_t>(low)));
+  return 1;
+}
+
+/// math.randomseed([u, v])（lmathlib.c:634）：**返回本次用到的两个种子**
+/// （不是旧状态），所以官方"取回再重播"那段能过。无参时参考掺
+/// luaL_makeseed（时间与地址）；本侧推进一步状态当熵——初值本身掺了 ASLR。
+inline int c_randomseed(VM& vm, int base, int narg) {
+  constexpr std::string_view f = "math.randomseed";
+  std::uint64_t n1 = 0, n2 = 0;
+  if (narg < 1) {
+    n1 = rng_next(vm);
+    n2 = rng_next(vm);
+  } else {
+    n1 = static_cast<std::uint64_t>(check_int_at(vm, base, narg, 1, f));
+    n2 = static_cast<std::uint64_t>(
+        opt_int(vm, &vm.s(base + 1), narg >= 2, f, 2, 0));
+  }
+  rng_set_seed(vm, n1, n2);
+  emit_int(vm, base, static_cast<std::int64_t>(n1));
+  emit_int(vm, base + 1, static_cast<std::int64_t>(n2));
+  return 2;
+}
+
+// ---------- 一元 libm 包装（sin/cos/tan/asin/acos/exp/sqrt 全同形） ----------
+// 形状：模板体收"函数指针 + 名字"，**注册处再各写一行薄包装**（c_sin 等）。
+// 不用 `template <..., const char* Name>` 把名字塞进模板实参——字符串字面量的
+// 地址没有外部链接，不是合法的 NTTP（clang 的报错还特别误导人：它说
+// "no overload of 'c_mathop1' matching 'CFn'"，看不出根因在模板实参上）。
+// 也不直接拿 std::sin 当实参：libstdc++ 的它是"函数模板 + float/long double
+// 重载"的一整组，包一层 d_sin 顺便把"只用 double 路径"写进类型。
+inline double d_sin(double x) { return std::sin(x); }
+inline double d_cos(double x) { return std::cos(x); }
+inline double d_tan(double x) { return std::tan(x); }
+inline double d_asin(double x) { return std::asin(x); }
+inline double d_acos(double x) { return std::acos(x); }
+inline double d_exp(double x) { return std::exp(x); }
+inline double d_sqrt(double x) { return std::sqrt(x); }
+inline double d_ceil(double x) { return std::ceil(x); }
+inline double d_floor(double x) { return std::floor(x); }
+
+template <double (*Fn)(double)>
+inline int mathop1(VM& vm, int base, int narg, std::string_view name) {
+  const double x = check_num(vm, base, narg, 1, name);
+  vm.ensure(base + 1);
+  set_flt(&vm.s(base), Fn(x));
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  return 1;
+}
+
+/// math.abs（lmathlib.c:27）：整数走**无符号取负**（所以 abs(mininteger)
+/// 还是 mininteger，不是错误也不是 inf）；其余 checknumber → fabs（**串会
+/// 被强转成浮点**，所以 abs("3") 是 3.0 不是 3）。
+inline int c_abs(VM& vm, int base, int narg) {
+  constexpr std::string_view f = "math.abs";
+  // 参考这里**没有 checkany**：缺席直接落到 luaL_checknumber，报
+  // "number expected, got no value"（不是 "value expected"，实测）。
+  const Value& v = vm.s(base);
+  if (narg >= 1 && is_integer(&v)) {
+    const std::uint64_t u = static_cast<std::uint64_t>(v.payload.i);
+    // 参考：`if (n < 0) n = (lua_Integer)(0u - (lua_Unsigned)n);` —— 无符号
+    // 取负，所以 abs(mininteger) 还是 mininteger（不是错误、不是 inf）
+    emit_int(vm, base, static_cast<std::int64_t>(
+               v.payload.i < 0 ? 0ull - u : u));
+    return 1;
+  }
+  vm.ensure(base + 1);
+  set_flt(&vm.s(base), std::fabs(check_num(vm, base, narg, 1, f)));
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  return 1;
+}
+/// math.ceil / math.floor：整数是自身（参考 lua_settop 直接返回原值），
+/// 浮点取整后**能整进整数就变整数**（pushnumint）。
+template <double (*Fn)(double)>
+inline int round1(VM& vm, int base, int narg, std::string_view name) {
+  // 同 abs：无 checkany，缺席由 checknumber 报 "got no value"
+  const Value& v = vm.s(base);
+  if (narg >= 1 && is_integer(&v)) return 1;  // 原值就在 base，什么都不做
+  const double x = check_num(vm, base, narg, 1, name);
+  push_numint(vm, base, Fn(x));
+  return 1;
+}
+/// math.fmod（lmathlib.c:130）：两整数走整数 %，其中 **d 为 0 报错 "zero"、
+/// d 为 -1 直接给 0**（避开 mininteger % -1 的溢出）；否则 fmod(浮点,浮点)。
+///
+/// **浮点路径先查第 2 参再查第 1 参**——这不是风格，是参考的未定义行为被编成
+/// 了二进制事实：源文件里那一行是
+/// `lua_pushnumber(L, fmod(luaL_checknumber(L,1), luaL_checknumber(L,2)))`，
+/// 两个 checknumber 在**同一个表达式**里，C++ 不规定求值顺序，而参考那个构建
+/// 从右往左。实测（`math.fmod()` / `fmod({})` / `fmod("x","y")` 全报 **#2**，
+/// 而 `fmod({},2)` 报 #1）。同族的 ult/ldexp/atan/log 是分开两条语句，左到右，
+/// 本侧照它们写就行——**只有 fmod 要反着来**。
+inline int c_fmod(VM& vm, int base, int narg) {
+  constexpr std::string_view f = "math.fmod";
+  if (narg >= 2 && is_integer(&vm.s(base)) && is_integer(&vm.s(base + 1))) {
+    const std::int64_t a = vm.s(base).payload.i;
+    const std::int64_t d = vm.s(base + 1).payload.i;
+    if (static_cast<std::uint64_t>(d) + 1 <= 1) {  // d == 0 或 d == -1
+      if (d == 0) argerr(vm, f, 2, "zero");
+      emit_int(vm, base, 0);
+      return 1;
+    }
+    emit_int(vm, base, a % d);
+    return 1;
+  }
+  const double y = check_num(vm, base, narg, 2, f);  // 先 2 后 1，见上面注释
+  const double x = check_num(vm, base, narg, 1, f);
+  vm.ensure(base + 1);
+  set_flt(&vm.s(base), std::fmod(x, y));
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  return 1;
+}
+/// math.modf（lmathlib.c:245）：整数 → (自身, 0.0)；浮点 → 向零取整的整数部分
+/// + 小数部分（**inf 的那一格要特判**，否则 inf-inf 出 NaN）。
+inline int c_modf(VM& vm, int base, int narg) {
+  constexpr std::string_view f = "math.modf";
+  // 同 abs：无 checkany，缺席由 checknumber 报 "got no value"
+  const Value v = narg >= 1 ? vm.s(base) : Value{};
+  if (narg >= 1 && is_integer(&v)) {
+    // 参考：lua_settop(L,1) 让整数部分就是原值（已在 base），再 push **浮点** 0
+    vm.ensure(base + 2);
+    set_flt(&vm.s(base + 1), 0.0);
+    if (vm.top() < base + 2) vm.top() = base + 2;
+    return 2;
+  }
+  const double n = check_num(vm, base, narg, 1, f);
+  const double ip = n < 0 ? std::ceil(n) : std::floor(n);
+  push_numint(vm, base, ip);
+  const double frac = (n == ip) ? 0.0 : n - ip;
+  vm.ensure(base + 2);
+  set_flt(&vm.s(base + 1), frac);
+  if (vm.top() < base + 2) vm.top() = base + 2;
+  return 2;
+}
+/// math.frexp（lmathlib.c:237）：两个返回值（浮点尾数 + 整数指数）
+inline int c_frexp(VM& vm, int base, int narg) {
+  constexpr std::string_view f = "math.frexp";
+  const double x = check_num(vm, base, narg, 1, f);
+  int e = 0;
+  const double m = std::frexp(x, &e);
+  vm.ensure(base + 2);
+  set_flt(&vm.s(base), m);
+  emit_int(vm, base + 1, e);
+  if (vm.top() < base + 2) vm.top() = base + 2;
+  return 2;
+}
+/// math.ldexp（lmathlib.c:262）：指数是 `(int)luaL_checkinteger`——**截断到
+/// int**，所以 ldexp(1, 2^32) 的指数变成 0（实测形状，别自作聪明改成 64 位）
+inline int c_ldexp(VM& vm, int base, int narg) {
+  constexpr std::string_view f = "math.ldexp";
+  const double x = check_num(vm, base, narg, 1, f);
+  const int e = static_cast<int>(check_int_at(vm, base, narg, 2, f));
+  vm.ensure(base + 1);
+  set_flt(&vm.s(base), std::ldexp(x, e));
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  return 1;
+}
+/// math.max / math.min（lmathlib.c:196/210）：**返回的是实参本身**（不转浮点、
+/// 不检查类型），所以 max(3,3.0) 给整数 3、min({}) 原样返回那个表；单参数时
+/// 循环不跑，连比较都不做。零参数报 "value expected"（argcheck n>=1）。
+/// 比较走 lua_compare ⇒ **会跑 __lt，也会为"数字 vs 串"报错**（实测
+/// max(1,"2") → attempt to compare number with string）。
+template <bool IsMax>
+inline int extreme(VM& vm, int base, int narg, std::string_view name) {
+  if (narg < 1) err_expected(vm, name, 1);
+  int best = 1;
+  for (int i = 2; i <= narg; i++) {
+    const Value* a = &vm.s(base + (IsMax ? best - 1 : i - 1));
+    const Value* b = &vm.s(base + (IsMax ? i - 1 : best - 1));
+    if (vm::lessthan(vm, a, b)) best = i;
+  }
+  const Value v = vm.s(base + best - 1);  // 先读后写：base 同时是实参槽
+  vm.s(base) = v;
+  return 1;
+}
+/// math.ult（lmathlib.c:276）：两个整数按无符号比
+inline int c_ult(VM& vm, int base, int narg) {
+  constexpr std::string_view f = "math.ult";
+  const std::int64_t a = check_int_at(vm, base, narg, 1, f);
+  const std::int64_t b = check_int_at(vm, base, narg, 2, f);
+  vm.ensure(base + 1);
+  set_bool(&vm.s(base), static_cast<std::uint64_t>(a) < static_cast<std::uint64_t>(b));
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  return 1;
+}
+/// math.log（lmathlib.c:158）：单参 log；两参时底数 2 走 log2、10 走 log10
+/// （**这两个分支的结果与 log(x)/log(base) 逐位不同**，不是优化，是规格），
+/// 其余换底。
+inline int c_log(VM& vm, int base, int narg) {
+  constexpr std::string_view f = "math.log";
+  const double x = check_num(vm, base, narg, 1, f);
+  double res;
+  if (narg < 2 || is_nil(&vm.s(base + 1))) {
+    res = std::log(x);
+  } else {
+    const double b = check_num(vm, base, narg, 2, f);
+    res = b == 2.0     ? std::log2(x)
+          : b == 10.0  ? std::log10(x)
+                       : std::log(x) / std::log(b);
+  }
+  vm.ensure(base + 1);
+  set_flt(&vm.s(base), res);
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  return 1;
+}
+/// math.atan（lmathlib.c:88）：两参是 atan2(y, x)
+inline int c_atan(VM& vm, int base, int narg) {
+  constexpr std::string_view f = "math.atan";
+  const double y = check_num(vm, base, narg, 1, f);
+  const double r =
+      (narg >= 2 && !is_nil(&vm.s(base + 1)))
+          ? std::atan2(y, check_num(vm, base, narg, 2, f))
+          : std::atan(y);
+  vm.ensure(base + 1);
+  set_flt(&vm.s(base), r);
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  return 1;
+}
+/// math.deg / math.rad：乘 180/PI 与 PI/180（PI 是那个 39 位十进制字面量的
+/// double 值，**不是** M_PI——两者在本平台同值，但字面量是参考写的）
+template <bool ToDeg>
+inline int convert(VM& vm, int base, int narg, std::string_view name) {
+  const double x = check_num(vm, base, narg, 1, name);
+  constexpr double kPi = 3.141592653589793238462643383279502884;
+  vm.ensure(base + 1);
+  set_flt(&vm.s(base),
+          ToDeg ? x * (180.0 / kPi) : x * (kPi / 180.0));
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  return 1;
+}
+/// math.type（lmathlib.c:283）：数字 → "integer"/"float"；**非数字要过
+/// luaL_checkany**（缺席报 value expected，nil 报 nil）然后压 fail。
+inline int c_math_type(VM& vm, int base, int narg) {
+  constexpr std::string_view f = "math.type";
+  if (narg < 1) err_expected(vm, f, 1);
+  const Value& v = vm.s(base);
+  if (is_number(&v)) {
+    emit_str(vm, base, is_integer(&v) ? "integer" : "float");
+    return 1;
+  }
+  set_nil(&vm.s(base));
+  return 1;
+}
+/// math.tointeger（lmathlib.c:294）：lua_tointegerx ⇒ **含串强转**（实测
+/// tointeger("3") == 3），转不了时先 checkany 再压 fail。
+inline int c_tointeger(VM& vm, int base, int narg) {
+  constexpr std::string_view f = "math.tointeger";
+  if (narg < 1) err_expected(vm, f, 1);
+  std::int64_t i = 0;
+  if (vm::to_integer_coerce(vm, &vm.s(base), &i, vm::kF2Ieq)) {
+    emit_int(vm, base, i);
+    return 1;
+  }
+  set_nil(&vm.s(base));
+  return 1;
+}
+
+// 注册用的薄包装：每个一行，代价是 13 行样板，换来的是"报错文案里的限定名
+// 就写在注册处旁边"——上一批 string.char 的文案凭记忆写错被差分抓住（PLAN M6
+// 第四批），名字集中在这里正好让 eyeball 一遍。
+inline int c_sin(VM& v, int b, int n) { return mathop1<d_sin>(v, b, n, "math.sin"); }
+inline int c_cos(VM& v, int b, int n) { return mathop1<d_cos>(v, b, n, "math.cos"); }
+inline int c_tan(VM& v, int b, int n) { return mathop1<d_tan>(v, b, n, "math.tan"); }
+inline int c_asin(VM& v, int b, int n) { return mathop1<d_asin>(v, b, n, "math.asin"); }
+inline int c_acos(VM& v, int b, int n) { return mathop1<d_acos>(v, b, n, "math.acos"); }
+inline int c_exp(VM& v, int b, int n) { return mathop1<d_exp>(v, b, n, "math.exp"); }
+inline int c_sqrt(VM& v, int b, int n) { return mathop1<d_sqrt>(v, b, n, "math.sqrt"); }
+inline int c_ceil(VM& v, int b, int n) { return round1<d_ceil>(v, b, n, "math.ceil"); }
+inline int c_floor(VM& v, int b, int n) { return round1<d_floor>(v, b, n, "math.floor"); }
+inline int c_deg(VM& v, int b, int n) { return convert<true>(v, b, n, "math.deg"); }
+inline int c_rad(VM& v, int b, int n) { return convert<false>(v, b, n, "math.rad"); }
+inline int c_max(VM& v, int b, int n) { return extreme<true>(v, b, n, "math.max"); }
+inline int c_min(VM& v, int b, int n) { return extreme<false>(v, b, n, "math.min"); }
+
+inline void set_field(VM& vm, obj::Table* lib, std::string_view k, CFn f) {
+  Value key, v;
+  set_str(vm, &key, k);
+  state::set_cfunction(&v, f);
+  vm.gc_.t_set(lib, key, v);
+  vm.gc_.stress_only_point();  // 证明 lib 那条锚承重
+}
+inline void set_const(VM& vm, obj::Table* lib, std::string_view k,
+                      const Value& v) {
+  Value key;
+  set_str(vm, &key, k);
+  vm.gc_.t_set(lib, key, v);
+  vm.gc_.stress_only_point();
+}
+
+}  // namespace mathlib
+
+/// luaopen_math（lmathlib.c:660 末尾）：注册表 + 四个常量。
+/// 常量是**值不是函数**：pi 是浮点、huge 是 HUGE_VAL、max/mininteger 是整数。
+inline void open_math(VM& vm) {
+  using namespace mathlib;
+  obj::Table* lib = vm.gc_.new_table(0, 30);
+  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(lib));
+  set_field(vm, lib, "sin", &c_sin);
+  set_field(vm, lib, "cos", &c_cos);
+  set_field(vm, lib, "tan", &c_tan);
+  set_field(vm, lib, "asin", &c_asin);
+  set_field(vm, lib, "acos", &c_acos);
+  set_field(vm, lib, "exp", &c_exp);
+  set_field(vm, lib, "sqrt", &c_sqrt);
+  set_field(vm, lib, "ceil", &c_ceil);
+  set_field(vm, lib, "floor", &c_floor);
+  set_field(vm, lib, "deg", &c_deg);
+  set_field(vm, lib, "rad", &c_rad);
+  set_field(vm, lib, "log", &c_log);
+  set_field(vm, lib, "atan", &c_atan);
+  set_field(vm, lib, "abs", &c_abs);
+  set_field(vm, lib, "fmod", &c_fmod);
+  set_field(vm, lib, "modf", &c_modf);
+  set_field(vm, lib, "frexp", &c_frexp);
+  set_field(vm, lib, "ldexp", &c_ldexp);
+  set_field(vm, lib, "max", &c_max);
+  set_field(vm, lib, "min", &c_min);
+  set_field(vm, lib, "ult", &c_ult);
+  set_field(vm, lib, "type", &c_math_type);
+  set_field(vm, lib, "tointeger", &c_tointeger);
+  set_field(vm, lib, "random", &c_random);
+  set_field(vm, lib, "randomseed", &c_randomseed);
+  {
+    Value v;
+    set_flt(&v, 3.141592653589793238462643383279502884);
+    set_const(vm, lib, "pi", v);
+    set_flt(&v, std::numeric_limits<double>::infinity());
+    set_const(vm, lib, "huge", v);
+    set_int(&v, std::numeric_limits<std::int64_t>::max());
+    set_const(vm, lib, "maxinteger", v);
+    set_int(&v, std::numeric_limits<std::int64_t>::min());
+    set_const(vm, lib, "mininteger", v);
+  }
+  Value gk, gv;
+  vm.set_str(&gk, "math");
+  set_gc(&gv, reinterpret_cast<GCObject*>(lib));
+  vm.gc_.t_set(vm.globals, gk, gv);
+  vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(lib));
+}
+
 /// 注册本批 base 函数到 globals。
 /// TODO(M6 后段)：① yield 穿过 __pairs / xpcall 的 msgh——要往 CallInfo 上挂
 /// 续延（参考是 lua_callk/lua_pcallk + 续延），本侧 C 函数目前会让 yield 直接
@@ -1128,6 +1592,7 @@ inline void open(VM& vm) {
   reg("print", &c_print);
   reg("xpcall", &c_xpcall);
   open_string(vm);  // M6 第四批：string 库（不依赖匹配器的那八个）
+  open_math(vm);    // M6 第六批：math 库（+ 本侧自己的随机数引擎，见 AGENTS §7）
   // luaopen_base 末尾的两个占位：_G 指向全局表本身，_VERSION 是版本串。
   // 官方套件里 _G 用得不少（coroutine.lua 第 31 行就撞它）。
   {

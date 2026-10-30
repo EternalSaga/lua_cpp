@@ -104,8 +104,8 @@ lua.cli    解释器主程序
 | **M3** | 词法 + 语法 → AST（RAII 展示区，`std::expected` 报错）——**M3a 词法 ✅ + M3b 解析器 ✅**（lexdiff 16024 例 + parsediff 16882 例零白名单；lex_tests 27/27、parse_tests 45/45；ADR-0010 定案） | 官方全部语法用例 parse 通过（`luac -p` 差分）✅ **达成**（34 官方文件 + 全部错误用例逐字节一致） | 2 周 ✅ |
 | **M4** | codegen + 字节码格式 + loader/dumper——**M4a 字节码格式层 ✅**（ADR-0007；dump_tests 31/31 + dumpdiff 36/36 互斥）+ **M4b codegen 织入解析器 ✅**（lua.code 移植 lcode.c + codediff 1174 例零差异 + luacpp CLI 默认严格） | `luacpp -l` 输出可读 ✅；自举编译 M6 所需脚本（M4c loader 端到端待做） | 2 周 |
 | **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike）——**M5a VM 底座 ✅**（lua.state/ltm/vm/load 四模块：execute 单循环 + Lua→Lua 压 CI 续循环 + C 函数 run_c 再入 + 可恢复展开状态机 + ltm 元方法/字符串元表 + varinfo 命名回溯 + 端到端 vm_tests 93/93）；**M5b-1 同步 `__close`/TBC ✅**（tbclist + 展开边界关变量，vm_tests 99/99）；**M5c-1 协程壳 ✅**（Thread/Coroutine，resume/yield 切 `cur` 指针；create/resume/yield/status/wrap/running/isyieldable，vm_tests 115/115）；**M5c-2 Stage 1-2 ✅**（yield 可穿 pcall：续延挂 CallInfo + 错误展开 findpcall；`coroutine.close` 全语义含"关自己不返回"/"关错死协程返原错误"，vm_tests 136/136）；**M5c-2 Stage 3 ✅**（可恢复 `__close`：关闭循环改为**数据驱动**——tbclist 本身即待关清单，`CallInfo` 记 `close_level` + 被推迟的 return，重入本帧续关后补做 poscall，等价参考的 CIST_CLSRET + u2.nres；vm_tests 145/145）**M5b-2a GC 接线 ✅**（Closure/UpVal/Coroutine/RProto 纳入 allgc + 根钩子 + 遍历钩子 + `collectgarbage` + vmdriver `--gc-stress`；4000 例语料压力下零差异；vm_tests 162/162）；**M5b-2b 写屏障与安全点收口 ✅**（① 屏障静态审计 + ② 加载期锚点与安全点 + ③ `collectgarbage("param")` 量化编码 + ④ `--max-mem`/memcap + ⑤ 三色自检扩到闭包/上值/线程/proto + ⑥ negctl 固化；当场修掉 8 个真 bug，含 `StepResult` 哨兵从 M1a 起就与工作量计数撞号）；**M5b-3 `__gc` 终结器 ✅**（GCTM 真调 Lua 闭包：0 结果 / 不许 yield / 报错只警告 / 可复活；顺手修掉分代模式从 M5b-2a 起"线程被涂黑 → 主栈不是根"的真 bug，并补 `--gc-gen` 差分档；vm_tests 173/173） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧 ✅（尾调用 O(1) 10 万层；协程嵌套/`<close>` 跨 yield/yield 穿 pcall/coroutine.close/`__close` 中 yield ✅）；**M5 收官** | 4 周 ✅ |
-| **M6** | 标准库：base/string/utf8/table/math → io/os → debug/coroutine。**顺序由 triage.py 的缺口排名定**：print/assert/string/math → 加载与模块系统（load/require/package/loadfile/dofile，是一整块）→ table/pairs/next/coroutine → setmetatable/getmetatable/collectgarbage → io/os/debug。**定位（已定）**：标准库是**面向差分测试的薄壳**，生产路径走 FFI，所以"够用即可"是默认档，不追求性能与完备性——但**语义规格不许将就**（见下方两条红线） | 各库单测 + triage 覆盖率上升 | 3 周 |
-| **M7** | 新 FFI + CLI（REPL、参数处理）+ **零拷贝验收基准进 CI**（ADR-0008：FFI 调用 ≤5ns+callee、Vec3 往返零分配、string_view 零拷贝）。**开工前先定 ADR-0008 的"开放提案"：可存储原生对象引用的三档生命周期（`borrowed`/`value`/`close`）**——含 `borrowed` 是否用世代句柄、`value` 门槛是否改 `trivially_copyable && trivially_destructible`、`close` 可否包引用计数（决定 `shared` 是否需第四档） | 嵌入示例：宿主注册 typed extern 并被脚本调用；microbench 达标 | 2 周 |
+| **M6** | 标准库：base/string/utf8/table/math → io/os → debug/coroutine。**顺序由 triage.py 的缺口排名定**：print/assert/string/math → 加载与模块系统（load/require/package/loadfile/dofile，是一整块）→ table/pairs/next/coroutine → setmetatable/getmetatable/collectgarbage → io/os/debug。**定位（已定）**：标准库是**面向差分测试的薄壳**，生产路径走 FFI，所以"够用即可"是默认档，不追求性能与完备性——但**语义规格不许将就**（见下方两条红线）。**M6 追加（2026-10-30，RGL 用户层改判，见 ADR-0008 档位节）**：① `open()` 必须**逐库可裁剪**（外部脚本档不给 io/os/debug/package；别只留一个 `openall`——档位差异只能体现在"开了哪些库"，不能是两台 VM）；② debug 库的**计数钩子**要做，它是每帧指令预算的底座，但**超限策略不在 M6**（在 M7） | 各库单测 + triage 覆盖率上升 + **只开白名单库能跑通一份外部样例脚本** | 3 周 |
+| **M7** | 新 FFI + CLI（REPL、参数处理）+ **零拷贝验收基准进 CI**（ADR-0008：FFI 调用 ≤5ns+callee、Vec3 往返零分配、string_view 零拷贝）。**开工前先定 ADR-0008 的"开放提案"：可存储原生对象引用的三档生命周期（`borrowed`/`value`/`close`）**——含 `borrowed` 是否用世代句柄、`value` 门槛是否改 `trivially_copyable && trivially_destructible`、`close` 可否包引用计数（决定 `shared` 是否需第四档）。**M7 追加（2026-10-30 用户层改判，ADR-0008 档位节）**：① 宿主注册表 dump 出**机器可读清单**（注册表是契约唯一真相源，清单喂文档与校验器）；② **离线校验器最小版**——扫脚本调用点验名字存在 / 实参个数 / 参数形状。**为什么这条不能省**："契约破了编不过"是 C++ 脚本才有的性质，VM 动态派发下少传一个参数只有跑到才知道，没有这道离线检查那条优势在 Lua 层就是静默丢失；③ **每帧指令预算的策略层**（计数钩子的底座在 M6）：超限 Raise 落在哪、`<close>` 变量谁关、预算按帧如何 replenish | 嵌入示例：宿主注册 typed extern 并被脚本调用；microbench 达标；**外部样例脚本在四件隔离（白名单库 / 严格全局 / 内存上限 / 指令预算）下跑通且调用点被校验器验过** | 3 周（原 2 周，追加 ①②③） |
 | **M8** | 测试套件转换（`tools/dialect_trans.py`，用官方 lua 跑转换脚本）+ 全量绿。**风险已前置**：`triage.py` 实测参考侧 29/34 文件加 3 行前缀即可独立跑（可逐文件差分，不必先建 all.lua harness）；官方套件本身跑在 5.5 `global` 严格模式，与本方言 ADR-0011 同向 | 官方套件（转换后）100% 通过；`api/` 部分按新 FFI 重写 | 3 周 |
 | **M9** | （独立项目）baseline copy-and-patch JIT，x86-64 先行 | deopt 一致性 fuzz：随机在 safepoint 强降，结果不变 | 另立项 |
 
@@ -764,6 +764,13 @@ lua.cli    解释器主程序
 > 流程教训一条：**每批做完立刻提交**。第五批 14 个文件挂在工作区跨了两轮上下文
 > 压缩，每次都得重新捡"改到哪了、哪些网跑过"，纯亏。
 >
+> **并发纪律（两条，都是这一轮现场踩的）**：① **不许同时跑两个 negctl**——它们
+> 改同一批源文件做变异，A 的预检会看到 B 正在生效的变异，A 结束时还会把 B 的
+> 变异当成"原始文件"存下来，最后可能把被摘掉的机制永久留在树里。② **网在跑的
+> 时候不许改它依赖的文件**（`tools/reftable/*.py`、`src/`）：第六批边跑 mathdiff
+> 边改 `mathgen.py`，改到一半的签名让后面四次跑直接崩掉——崩掉还是好的，
+> 要是崩在"生成器少产了一半用例"那种地方就是静默变瞎。
+>
 > **网的两条语料纪律（第五批后补，下一批起生效）**：
 > ① **官方套件当语料种子**。`pm.lua`/`strings.lua`/`math.lua` 里的真实调用机械
 > 抽出来喂进对拍驱动（位置按映射表两侧各自换算），替掉手写那张"经典模式"表。
@@ -962,7 +969,145 @@ lua.cli    解释器主程序
 > 共 9000+ 例零差异；其余八张网（strdiff/orderdiff/difftest/codediff/lexdiff/
 > parsediff/dumpdiff/floatdiff）全绿。
 
+> **M6 第六批（2026-10-30）：math 库 + 第十一张网 mathdiff（+ 换掉随机数引擎，
+> 这是本项目的**第一条主动行为偏差**）。**
+>
+> **做了什么**：`lua.libs` 的 `mathlib` 照抄 lmathlib.c——25 个可调用项 + 4 个
+> 常量（`pow`/`log10`/`atan2` 那几个在 5.5 是 `LUA_COMPAT_MATHLIB` 才有的，
+> 实测 `math.pow` 报 "attempt to call a nil value"，**不做**）。新建**第十一张网
+> `mathdiff`**（从 matchdiff 骨架派生，去掉位置映射）。随机数按用户决策换成本侧
+> 引擎（AGENTS §7 记后果：官方 `math.lua` 853-877 行永远过不去，M8 转换时整段删）。
+>
+> **四条实测才钉得住的规格**（每条都有锚点，别再靠记忆）：
+> 1. **`math.fmod` 先查第 2 参再查第 1 参**。参考源文件把两个 `luaL_checknumber`
+>    写在**同一个表达式**里（lmathlib.c:141），C++ 不规定求值顺序，而参考那个
+>    构建从右往左——于是 `math.fmod()` 报的是 **#2**（实测 `fmod()`/`fmod({})`/
+>    `fmod("x","y")` 全报 #2，而 `fmod({},2)` 报 #1）。**参考的未定义行为被编成
+>    了二进制事实**，我们比的是二进制不是标准文本。同族 `ult`/`ldexp`/`atan`/`log`
+>    是分开两条语句，左到右，**别把这个特例推广**。
+> 2. **`checkinteger` 的文案分界判 `lua_isnumber`（含数字串）**，不是存储类型：
+>    参考 `interror`（lauxlib.c）先 `if (lua_isnumber(L,arg))`。所以 `"3.5"` 报
+>    "number has no integer representation"、`"x"` 才报 "number expected, got
+>    string"。**第五批那条 check_int 只修了一半**（数字串一律落到后者），
+>    `string.rep`/`string.sub` 一起中招——是 mathdiff 抓回来的，不是 math 自己的问题。
+> 3. **`math.log` 的底数特例是可观察的，但要挑对输入**：`log(8,2)` 走 log2 与
+>    换底**都给 3.0**（我第一版拿它当锚点，白钉）；`log(1000,10)`=3.0 而换底是
+>    2.9999999999999996，`log(100,2)`=6.6438561897747244 而换底是 ...7253。
+> 4. **结果类型是规格**：`fmod(7,3)` 是整数、`abs("-3")` 是浮点、`max(3,3.0)`
+>    返回**先出现**的整数 3、`min({})` 单参不比较也不报错、`modf(3)` 的第二值是
+>    **浮点** 0.0、`abs(mininteger)` 还是 mininteger（无符号取负）。
+>
+> **顺手挖出来的第二条旧账（M5 起就潜伏，属 VM 不属 math）：数字序比较把整数转成
+> double 再比。** 本侧 `lessthan`/`lessequal` 原来是 `to_number_coerce` 两边转
+> double 再比。后果分两级：
+>   * **整数 vs 整数**：`-9223372036854775808` 与 `-9223372036854775807` 转成
+>     double 是同一个数 ⇒ `math.max(minint, minint + 1)` 返回**较小**那个。
+>     为什么八张网加 vmdiff 六千例都没响：`OP_LT` 有自己的"两整数走整数比较"快路，
+>     所以**源码里写 `<` 是对的**，只有直接调 `lessthan()` 的人（本批的
+>     `math.max`，以及下一批要做的 `table.sort`）才踩到。
+>   * **整数 vs 浮点**：这条**连 `OP_LT` 都错**（快路只覆盖两整数，其余落到
+>     `lessthan`）。实测 `maxint < 2^63` 该 true 本侧 false、`maxint >= 2^63`
+>     该 false 本侧 true、`maxint < maxint + 0.0` 该 true 本侧 false。
+> 参考 `LTnum`/`LEnum`（lvm.c:499/519）是四条分路：两整数按整数比；整数装不进
+> double（`l_intfitsf`，|i| ≤ 2^53）时把**浮点**取整成整数比（`<` 用 ceil、
+> `<=` 用 floor，方向不同），取整失败（浮点超出所有整数）才按符号给答案。
+> 本侧照抄这四条（V124 钉住 40 条边界，两侧逐字节同）。
+> **等值不受影响**（实测两侧 18 条等值全同）——`luaV_equalobj` 走的是另一条
+> 精确判等的路。**`op_orderI`（浮点寄存器 vs 整数立即数）两侧都是转 double 比，
+> 但 sB 只装得下 ±127，转 double 是精确的，所以那里不是 bug，别顺手"修"。**
+> 教训一条：**快路会掩盖慢路的错**——`OP_LT` 的整数快路让同一个错误在六千例
+> VM 语料里一次都不响，直到来了第一个直接调用者。
+>
+> **网自己的三个坑（都是假绿来源）**：
+> ① 驱动里 `{f="math.sqrt"}` 存的是**字符串**，`pcall(c.f)` 就变成"调用一个串"——
+> 531 行里 466 行是 `attempt to call a string value`，而"全过"照样全绿。**看结果
+> 分布，别只看退出码**（matchdiff 那次 `\ddd` 进制错也是同一个症状）。改成存函数值
+> 后分布变成 315 R / 182 X / 31 Q，错误消息铺开在十几条上。
+> ② 探针用 `return` 交结果只有本侧 vmdriver 会打印，**独立 lua 解释器不打印顶层
+> 返回值**——害我以为参考侧"没输出"。跨侧探针一律显式 `print`。
+> ③ 0-based 方言里表构造器把值放在 0、1 两格：`iv[1]/iv[2]` 与 `sub(1,4)` 两侧
+> 读到的不是同一格。跨侧共用的探针要么用命名字段，要么按侧别生成。
+>
+> **流程**（与用户定，见本节开头那条"M6 节奏"）：一批一库一张网、门槛不降、
+> 网要可复用；本批落地"官方套件当语料种子"——`mathgen.py` 从 `math.lua` 机械抽
+> `math.<fn>(<字面量>)` 表达式重放（只抽实参全字面量的，带变量的两侧含义都可能不对）。
+> **官方语料的实际产量与两处必须设的闸**：`math.lua` 里 128 处 `math.*` 调用，
+> 直接筛只剩 58 条——被拒的几乎都引用 `maxint`/`minint`/`floatbits` 这类**文件顶部
+> 用字面量定义的局部量**，于是生成器把它们搬进驱动当前置声明（要认
+> `local<const> minint, maxint = math.mininteger, math.maxinteger` 这种"`local` 与
+> `<const>` 之间没空格 + 多变量赋值"的形状），产量升到 **89 条**，且解锁的正是
+> `math.modf(minint)`/`math.ult(maxint, minint)` 这类边界用例。两个闸：① **被重新
+> 赋值过的名字不许搬**（官方有 `a,b = math.modf(minint)` 会改写早先的 `local a, b`，
+> 静态搬初值 = 拿错输入重放，两侧错得一样所以不会假差异，但那一条测的已经不是
+> 它测过的东西）；② 值是**函数引用**的（`local random = math.random`）不搬。
+> 每个搬来的定义还顺手当用例跑一遍——否则定义本身两侧不一致会让驱动在构造期
+> 双双死掉，网从"有差异"退化成"没输出"。
+>
+> **negctl 给自己加了两道闸（第六批），并当场抓到一件事**：① 变异里 `probes`/
+> `blind` 写了不存在的探针名 ⇒ `wanted` 匹配不到任何探针 ⇒ **零条探针跑完还报
+> "全部探针响应 ✓"**（这是三天里第三类"零工作量也算通过"，前两类是 `--only`
+> 筛空、参考资产被清）；② 反向提示"**没有任何变异挂的探针**"——一跑就抓到
+> `math-gen` 是空挂的（我给 mathdiff 注册了分代压力档，7 条新变异却全挂在常规档
+> 上，那档从没被证明能抓任何东西）。**结论绕了一圈才转正，过程值得记**：第一次
+> 把它挂到 `load-k-barrier` 上跑，报"抓到了"，我据此写下"探针留下"——**那是假的**。
+> 当时 negctl 的还原链已经断掉（见下面那条），树里还残留着 `log-base-special`，
+> 而那条变异单独就能让 mathdiff 报错，于是 `math-gen` 响的是**别人的错**。用修好
+> 之后的工具重跑：**`math-gen` 抓不到 `load-k-barrier`**（mathdiff 的语料规模不够
+> 大，加载期分配跨不过分代 minor 的阈值），探针删除。分代/压力档仍然跑，但跑在
+> **每批验收门槛**里（那是覆盖率，不是"机制缺席必挂"的验证）。
+> 空挂的探针比没有探针更贵；而**被污染的验证比没有验证更危险**——它会让你带着
+> 一个假结论继续走。
+>
+> **第四类"零工作量也算通过"（本轮最险，差点带着它提交）**：negctl 某条变异跑完
+> **没还原**，下一条把"带着上一条变异"的内容当成**原始文件**拍快照，还原链一路
+> 传染；最后工具打"每个被摘掉的机制都有网响应"、退出码 0，而树里留着一条被摘掉
+> 的机制（`log-base-special`）。我是拿它去重建 asan 想复跑时才发现的（V121 当场
+> 挂、mathdiff 4 处差异）。三个修法，缺一不可：
+>   1. **还原只认开工前拍的权威快照**——逐条变异自己记的"原始内容"正是污染源；
+>   2. **开工前先查文件里有没有 `NEGCTL` 残留**（上一轮的脏），有就拒绝开跑；
+>   3. **收尾逐字节比对**，不干净就强制复原并 `return 3`——工具自己失守不能算通过。
+> 顺带一条通用判据：**任何"跑完要还原什么"的工具，都必须能验证自己还原干净了**；
+> 只写 `finally` 不够，`finally` 里写的可能是脏快照。
+>
+> **官方进度实测（本批前后，triage 口径）**：`math` 从缺口排名里**整个消失**
+> （原先挡 26 个文件）。排名变成 require 25 / load 23 / table 22 / debug 19 /
+> io 11 / os 11 / tonumber 11 / loadfile 4 / package 4 / dofile 3 / warn 2 /
+> utf8 2 / bit32 1；参考侧单文件独立可跑 30/34，**真失败 0**。
+> 两个值得记住的具体位置：
+>   * `strings.lua` 从"第 9 行缺 math"推进到**第 39 行**，而 39 行是
+>     `assert(string.sub("123456789",2,4) == "234")` —— 这是**方言位置断言**，
+>     不是缺口；`pm.lua` 同理停在第 22 行的 `find('','') == 1`。
+>     ⇒ triage 的"过/不过"分不清这两类，**该盯"跑到第几行"而不是"是否通过"**
+>     （也正是最该上棘轮基线的量）。
+>   * `math.lua` 第 5 行是 `local math = require "math"` —— 刚做完的 math 库，
+>     **它自己的官方测试文件一行都跑不到**，卡在 `require` 上。
+
 ## 5. 测试策略
+
+> **记账（2026-10-30 定，未做）**：**RGL 那套源码风格检查（`RGL/tools/checks`，
+> 43 文件：libclang 单遍 parse + 样式指标 + Doxygen 声明表 + 分层/ECS/RPC 规则 +
+> `*_baseline.json` 棘轮）暂不引入，等要开 FFI / JIT 时再引入。**
+> 理由三条，都是实测或现场：
+> 1. **方法论冲突**：本项目的核心手段是照抄参考 C，而参考的 C 就是宏控流、计算
+>    goto、`l_castS2U`、甚至"两个 `luaL_checknumber` 写在同一表达式里"（第六批
+>    实测的 `math.fmod` 参数号就来自这个未定义行为）。样式规则压到照抄区，要么逼
+>    我改形 ⇒ 差分保证没了，要么到处写豁免 ⇒ 检查退化成噪声。
+> 2. **收益不对口**：这两轮真出的事是"网静默通过"（570 行里 466 行在报调用字符串）、
+>    "语料生成器把转义按八进制写"、"负对照没还原干净就绿着退出"、比较精度、
+>    缺写屏障——**样式指标与 Doxygen 覆盖率一条都抓不到**。
+> 3. **返工量已量化**：全仓 14.6k 行、约 1000 个函数/声明，**只有 21% 头上带
+>    `///`**（`lua.code` 0/141、`lua.parse` 2/119、`lua.proto` 0/36），超 60 行的
+>    函数 23 个。按 RGL 严格度，Doxygen 存量欠账约 **790 条**——一次性还清才是
+>    "进度爆炸"，用棘轮钉成基线则是零返工。
+> **真要引入时的切法**（已经想清楚，别重新讨论）：按**区域**不按仓库——照抄区
+> （`lua.str`/`lua.libs`/`lua.lex`/`parse`/`code`/`dump`/`num`）不套注释覆盖率与
+> 函数长度，改套**引用有效性**（引用的 `lxxx.c:NNN` 必须存在、行号可解析、范围
+> 长度与代码块相称；这条治的是"散文注释漂移"，本批就错过两次：`%f` 的消息注释、
+> `stlen` 的理由注释）；设计区（`lua.gc`/`state`/`vm`/`err`/`core`）才套指标与
+> 覆盖率，**带棘轮基线 + 每批至少降一次**（防基线化石）。明确不搬：ECS/反射/RPC
+> 规则、libclang 重管线（解析 C++20 modules 的 BMI 竞态坑要连 bug 一起继承）。
+> **为什么是 FFI/JIT 这个触发点**：那两处是本侧**自己设计**的大块代码（不再是
+> 照抄），且要接宿主、要热更、要跨边界传结构体——正是 RGL 那套规则的设计对象。
 
 - **差分测试**：同一逻辑脚本，1-based 原版（官方 lua 跑）与 0-based 转换版
   （lua_cpp 跑）输出必须逐字节一致。这是对抗 0-based off-by-one 的唯一可靠武器，
@@ -974,6 +1119,14 @@ lua.cli    解释器主程序
   程序（禁位置列表/#t/串位置/pairs/stdlib 全局），逐字节比返回值/错误；错误位置
   参考 1-based → 映射 -1 对齐本侧 0-based；元方法经 setmt/rawset 桥对拍。战役
   规模 6000+ 例零差异（regular + asan）。
+- **第十一张网 mathdiff（math 库，M6 第六批）**：从 matchdiff 的骨架派生——
+  生成器 + 自带驱动的模板，**去掉位置映射**（math 一个位置参数都没有，两侧程序
+  只差 `SEL0`），加上两条新形状：① **官方 `math.lua` 的表达式原样重放**（正因为它
+  们的实参全是字面量、且 math 无位置，抽出来就能在两侧跑同一件事）；② 随机数走
+  **性质档**——不比值，只比返回个数/类型/区间端点可达/同种子重播/逐位均衡，
+  错误消息照比（"interval is empty" 这些是规格，跟引擎无关）。
+  驱动尾部那三条固定输出（`REPLAY`/`INTERVALS`/`BITRATE`）就是负对照的靶子：
+  把区间投影的梅森数摊开摘掉，`INTERVALS` 会翻成 false。
 - **第十张网 matchdiff（模式匹配器，M6 第五批）**：一张自带 Lua 驱动的 DSL
   对拍——`matchgen.py` 生成**同一批用例的两份程序**（参考侧发原始位置、本侧发
   平移后的位置，两侧必须指到同一个字符），参考跑真 `string.find/match/gmatch/
@@ -1027,6 +1180,10 @@ FFI 调用 = 栈槽 load 参数 + 一次间接 call，预算 ≤5ns + callee 本
 5. **表永不跨界**：无隐式 table↔struct 转换；显式 `to_table()` 是标注的
    慢路径逃生门。绑定由 API 生成器从宿主头文件生成。
 6. **热重载**：句柄身份独立于 Proto，脚本重载后引擎对象引用存活。
+7. **两档（2026-10-30 用户层改判，细则见 ADR-0008 档位节）**：引擎内脚本 / 外部用户脚本，差异只在
+   "开了哪些库 + 四件隔离"，同一台 VM。宿主注册表是契约的唯一真相源，dump 成机器可读清单喂离线
+   校验器与文档。**cdef 与裸指针永不进核心**——需要全功率的逻辑走 C++ 脚本 so（import 引擎 API
+   模块、编译期 BMI），见 RGL `docs/脚本长期规划.md` §1.5。
 
 ```cpp
 // 宿主侧注册：类型化、属性化、无栈可翻、无拷贝
@@ -1063,6 +1220,9 @@ lua::Extern("load_asset", &load_asset)
 | 32B `Value` 使 VM 栈流量翻倍，纯计算吞吐回退 | 中 | M5 基准对比 16B 原型；回滚条款：16B + slot-pair（ADR-0008） |
 | 官方 `api/` 测试与新 FFI 冲突面太大 | 中 | 已授权破坏语义；该目录按新 FFI 重写，不追求转换率 |
 | Raise 逃逸到非保护边界（析构器/FFI/宿主回调） | 中 | FFI 边界 catch-all 转错误值；clang-tidy 检查禁止边界外 `catch(Raise)`；析构器 noexcept 约定 |
+| **指令预算超限的 Raise 撞上 `__close`/`__gc` 执行中途**（半关闭的变量、不可重入的终结器） | 中 | 预算只在 VM 回边（安全点）触发；终结器与 `__close` 执行期**关钩子**（参考的 hook mask 同此选择）；配一条负对照——探针形如"`<close>` 里一个死循环"，看是否响 |
+| **配置层迁到本方言时 0-based 改号改错数据**（配置里的 `1` 有一部分是语义编号：枚举值、descriptor 槽号、美术手写的"第 3 帧"，机器分不出下标与编号） | 中 | 迁移前先普查 RGL 全部配置 `.lua` 并人工分类；转换脚本只动有标注的下标；**逐值比对**迁移前后配置读数（不是"跑起来不崩"）。排期见 RGL `docs/脚本长期规划.md` P4 |
+| 用户层四件隔离还没齐就宣称"能给外部用户用" | 中 | 缺的那件是指令预算（M7 追加项）；齐之前本文与 ADR-0008 档位节只写"引擎内脚本档可用" |
 | std::generator/expected 与协程 promise 组合的边角 bug | 低 | M0 冒烟已覆盖基本组合；M5 spike 覆盖深水区 |
 
 ## 9. 工具链

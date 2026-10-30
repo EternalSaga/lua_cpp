@@ -2160,6 +2160,233 @@ int main() {
           r117c && is_s(r117c, 0, "xxx") && is_s(r117c, 1, "xxx") &&
               is_s(r117c, 2, "xxx") && is_i(r117c, 3, 3));
   }
+  {
+    // V118: **math.fmod 先查第 2 参再查第 1 参**。参考源文件把两个
+    // luaL_checknumber 写在同一个表达式里（lmathlib.c:141），C++ 不规定求值
+    // 顺序，而参考那个构建从右往左 —— 于是 `math.fmod()` 报的是 **#2**。
+    // 这是"参考的未定义行为被编成二进制事实"：不钉住，下一个人照左到右改回去
+    // 就是一次与参考的行为偏差（同族的 ult/ldexp/atan/log 是两条语句，左到右）。
+    CHECK("V118a fmod 零实参报 #2（不是 #1）",
+          has_err(run(f, R"lua(
+            return math.fmod()
+          )lua"), "bad argument #2 to 'math.fmod' (number expected, got no value)"));
+    CHECK("V118b fmod 第 1 参是表 ⇒ 报 #1（第 2 参合法时）",
+          has_err(run(f, R"lua(
+            return math.fmod({}, 2)
+          )lua"), "bad argument #1 to 'math.fmod' (number expected, got table)"));
+    CHECK("V118c fmod 两参都坏 ⇒ 报 #2",
+          has_err(run(f, R"lua(
+            return math.fmod("x", "y")
+          )lua"), "bad argument #2 to 'math.fmod' (number expected, got string)"));
+    // 对照：ldexp 是左到右（两条语句），第 1 参坏就报 #1
+    CHECK("V118d 对照 ldexp 仍是左到右（别把 fmod 的特例推广开）",
+          has_err(run(f, R"lua(
+            return math.ldexp({}, 1)
+          )lua"), "bad argument #1 to 'math.ldexp' (number expected, got table)"));
+  }
+  {
+    // V119: `check_int` 的文案分界判的是 **`lua_isnumber`（含数字串）**，不是
+    // 存储类型。参考 `interror`（lauxlib.c）：`if (lua_isnumber(L,arg))` 报
+    // "number has no integer representation"，否则 "number expected, got X"。
+    // 所以 "3.5" 是前者、"x" 是后者。第五批只修了一半（数字串一律落到后者），
+    // 这条跨库规格由 mathdiff 抓到，string.rep/sub 一起中招。
+    CHECK("V119a 数字串但没有整数表示 ⇒ no integer representation",
+          has_err(run(f, R"lua(
+            return string.rep("x", "3.5")
+          )lua"), "number has no integer representation") &&
+              has_err(run(f, R"lua(
+            return string.sub("hello", "2.5")
+          )lua"), "number has no integer representation") &&
+              has_err(run(f, R"lua(
+            return math.ult("3.5", 1)
+          )lua"), "number has no integer representation"));
+    CHECK("V119b 压根不是数 ⇒ number expected, got <类型>",
+          has_err(run(f, R"lua(
+            return math.ult("x", 1)
+          )lua"), "number expected, got string") &&
+              has_err(run(f, R"lua(
+            return math.ult(nil, 1)
+          )lua"), "number expected, got nil"));
+  }
+  {
+    // V120: math 的**结果类型**是规格（不是实现细节）：tostring 分得开 3 与 3.0，
+    // 而差分网比的就是这些字节。逐条来自实测。
+    auto r120 = run(f, R"lua(
+      return tostring(math.abs(math.mininteger)),       -- 无符号取负：还是它自己
+             tostring(math.abs("-3")),                  -- 串强转 ⇒ 浮点
+             tostring(math.fmod(7, 3)),                 -- 两整数 ⇒ 整数
+             tostring(math.fmod(7.5, 2)),               -- 有浮点 ⇒ 浮点
+             tostring(math.fmod(math.mininteger, -1)),  -- 特判 0（避开溢出）
+             tostring(math.ceil(-0.5)),                 -- -0.0 整进整数 ⇒ 0
+             tostring(math.floor(math.huge)),           -- 整不进去 ⇒ 保持浮点
+             tostring(math.max(3, 3.0)),                -- 返回**第一个**最大值
+             tostring(math.modf(3)),                    -- 整数路径
+             math.min({})                               -- 单参不比较也不报错
+    )lua");
+    CHECK("V120 结果类型与返回原值规则逐条对上参考",
+          r120 && is_s(r120, 0, "-9223372036854775808") &&
+              is_s(r120, 1, "3.0") && is_s(r120, 2, "1") &&
+              is_s(r120, 3, "1.5") && is_s(r120, 4, "0") &&
+              is_s(r120, 5, "0") && is_s(r120, 6, "inf") &&
+              is_s(r120, 7, "3") && is_s(r120, 8, "3") &&
+              is_t(r120, 9));
+    // modf 的第二值是**浮点 0**（整数路径下参考 push 的是 number 0）
+    auto r120b = run(f, R"lua(
+      local i, f = math.modf(3)
+      return math.type(i), math.type(f), tostring(f)
+    )lua");
+    CHECK("V120b modf(3) 的第二值是浮点 0.0",
+          r120b && is_s(r120b, 0, "integer") && is_s(r120b, 1, "float") &&
+              is_s(r120b, 2, "0.0"));
+    // 缺席实参：abs/ceil/floor/modf **没有 checkany**，由 checknumber 报
+    // "got no value"；max/min/type/tointeger 才有 checkany（"value expected"）
+    CHECK("V120c 缺席实参的两类文案（有/无 checkany 的函数不同）",
+          has_err(run(f, R"lua(
+            return math.abs()
+          )lua"), "bad argument #1 to 'math.abs' (number expected, got no value)") &&
+              has_err(run(f, R"lua(
+            return math.modf()
+          )lua"), "bad argument #1 to 'math.modf' (number expected, got no value)") &&
+              has_err(run(f, R"lua(
+            return math.max()
+          )lua"), "bad argument #1 to 'math.max' (value expected)") &&
+              has_err(run(f, R"lua(
+            return math.type()
+          )lua"), "bad argument #1 to 'math.type' (value expected)"));
+  }
+  {
+    // V121: 浮点位级细节。**log 的底数特例不是优化是规格**：log(8,2) 走
+    // log2(8) 得精确的 3.0，而 log(8)/log(2) 是 3.0000000000000004；
+    // 另外 -nan 的符号位要保住（M2c 那个格式化器的判据）。
+    auto r121 = run(f, R"lua(
+      return tostring(math.log(8, 2)), tostring(math.log(1000, 10)),
+             tostring(math.log(1000) / math.log(10)),
+             tostring(math.log(100, 2)),
+             tostring(math.log(100) / math.log(2)),
+             tostring(math.sqrt(-1)), tostring(math.log(-1)),
+             tostring(math.pi), tostring(math.huge),
+             tostring(math.maxinteger), tostring(math.mininteger),
+             math.type(math.pi) .. "/" .. math.type(math.maxinteger)
+    )lua");
+    // **log 的底数特例是可观察的**（lmathlib.c:158 走 log2/log10），但要挑对
+    // 输入才钉得住：log(8,2) 两条路都给 3.0（我第一版拿它当锚点，白钉）。
+    // 实测 log(1000,10) = 3.0 而换底是 2.9999999999999996；
+    // log(100,2) = 6.6438561897747244 而换底是 ...7253。
+    CHECK("V121 log 特例 / -nan / 四个常量的值与类型",
+          r121 && is_s(r121, 0, "3.0") && is_s(r121, 1, "3.0") &&
+              is_s(r121, 2, "2.9999999999999996") &&
+              is_s(r121, 3, "6.6438561897747244") &&
+              is_s(r121, 4, "6.6438561897747253") &&
+              is_s(r121, 5, "-nan") && is_s(r121, 6, "-nan") &&
+              is_s(r121, 7, "3.1415926535897931") && is_s(r121, 8, "inf") &&
+              is_s(r121, 9, "9223372036854775807") &&
+              is_s(r121, 10, "-9223372036854775808") &&
+              is_s(r121, 11, "float/integer"));
+  }
+  {
+    // V122: 随机数**不比值**（本侧引擎与参考不同形，AGENTS §7），所以这里钉的
+    // 全是与引擎无关的性质：返回类型、区间与端点、重播复现、错误文案。
+    auto r122 = run(f, R"lua(
+      math.randomseed(7)
+      local a1, a2, a3 = math.random(0), math.random(), math.random(1, 100)
+      local x, y = math.randomseed(7)
+      local ok = (a1 == math.random(0) and a2 == math.random() and
+                  a3 == math.random(1, 100))
+      local t1, t2, t3 = math.type(math.random(0)), math.type(math.random()),
+                         math.type(math.random(1, 6))
+      local f = math.random()
+      local lo, hi = 9, -9
+      for i = 1, 4000 do
+        local r = math.random(-3, -1)
+        if r < lo then lo = r end
+        if r > hi then hi = r end
+      end
+      local seen = {}
+      for i = 1, 4000 do seen[math.random(1, 3)] = true end
+      local all = seen[1] and seen[2] and seen[3]
+      return tostring(ok), tostring(x), tostring(y), math.type(x), math.type(y),
+             t1 .. "/" .. t2 .. "/" .. t3, tostring(f >= 0 and f < 1),
+             tostring(lo) .. "," .. tostring(hi), tostring(all)
+    )lua");
+    CHECK("V122 随机数：重播复现 / 类型 / 区间与端点 / 种子是两个整数",
+          r122 && is_s(r122, 0, "true") && is_s(r122, 3, "integer") &&
+              is_s(r122, 4, "integer") &&
+              is_s(r122, 5, "integer/float/integer") && is_s(r122, 6, "true") &&
+              is_s(r122, 7, "-3,-1") && is_s(r122, 8, "true"));
+    CHECK("V122b 随机数的三条错误文案（与引擎无关，照比）",
+          has_err(run(f, R"lua(
+            return math.random(5, 1)
+          )lua"), "bad argument #1 to 'math.random' (interval is empty)") &&
+              has_err(run(f, R"lua(
+            return math.random(1, 2, 3)
+          )lua"), "wrong number of arguments") &&
+              has_err(run(f, R"lua(
+            return math.random("x")
+          )lua"), "number expected, got string"));
+  }
+  {
+    // V123: max/min 走的是**完整比较**（会跑 __lt，也会为"数字 vs 串"报错），
+    // 且 NaN 的比较恒 false ⇒ 返回**先出现**的那个。参考用 lua_compare，本侧
+    // 必须用同一条 VM 比较入口（不是裸 <）。两侧实测同值：
+    //   max(mt,1) → 1（问的是 mt<1，__lt 恒真 ⇒ 换成第 2 个）
+    //   min(mt,1) → 1（问的是 1<mt，__lt 恒真 ⇒ 也换成第 2 个）
+    //   max(NaN,1) → -nan（NaN<1 假 ⇒ 留第 1 个）；max(1,NaN) → 1
+    auto r123 = run(f, R"lua(
+      local mt = setmetatable({}, {__lt = function() return true end})
+      local a, b = math.max(mt, 1), math.min(mt, 1)
+      local c, d, e = math.max(0 / 0, 1), math.max(1, 0 / 0), math.min(0 / 0, 1)
+      return tostring(a), tostring(b), type(c), tostring(d), tostring(e),
+             tostring(math.max(3, 3.0, 3))
+    )lua");
+    CHECK("V123 max/min 跑元表比较，NaN 时返回先出现的",
+          r123 && is_s(r123, 0, "1") && is_s(r123, 1, "1") &&
+              is_s(r123, 2, "number") && is_s(r123, 3, "1") &&
+              is_s(r123, 4, "-nan") && is_s(r123, 5, "3"));
+    CHECK("V123b max 混数字与串 ⇒ 运行期比较错（不是参数检查）",
+          has_err(run(f, R"lua(
+            return math.max(1, "2")
+          )lua"), "attempt to compare number with string"));
+  }
+  {
+    // V124: **数字序比较不许把整数转成 double 再比**（参考 LTnum/LEnum，
+    // lvm.c:499/519）。本侧原来写的是 `to_number_coerce` 两边转 double：
+    //   * 整数-整数：-9223372036854775808 与 ...807 转成 double 是同一个数，
+    //     于是 `math.max(minint, minint+1)` 返回较小那个（mathdiff 抓到）；
+    //   * 整数-浮点：整数装不进 double 时，参考把**浮点**取整成整数来比
+    //     （`<` 用 ceil、`<=` 用 floor，方向不同），取整失败才按符号定 ——
+    //     实测 `maxint < 2^63` 该 true、`maxint >= 2^63` 该 false、
+    //     `maxint < maxint+0.0` 该 true。
+    // 等值不受影响（本侧那条路本来就是精确判等，实测两侧 18 条等值全同）。
+    auto r124 = run(f, R"lua(
+      local MI, MA = math.mininteger, math.maxinteger
+      local f2_63, m2_63 = 2.0^63, -2.0^63
+      return tostring(MA < f2_63) .. "," .. tostring(MA <= f2_63) .. "," ..
+             tostring(MA > f2_63) .. "," .. tostring(MA >= f2_63) .. "," ..
+             tostring(MI < m2_63) .. "," .. tostring(MI <= m2_63) .. "," ..
+             tostring(MI > m2_63) .. "," .. tostring(MI >= m2_63)
+    )lua");
+    CHECK("V124a 整数 vs 2^63 的四向比较逐条对上参考",
+          r124 && is_s(r124, 0, "true,true,false,false,false,true,false,true"));
+    auto r124b = run(f, R"lua(
+      local MI, MA = math.mininteger, math.maxinteger
+      return tostring(MI < MI + 1) .. "," .. tostring(MA - 1 < MA) .. "," ..
+             tostring(MA > MA - 1) .. "," .. tostring(MA < MA + 0.0) .. "," ..
+             tostring(MA <= MA + 0.0) .. "," .. tostring(MI > MI - 0.0) .. "," ..
+             tostring((2.0^63 - 0.5) > MA) .. "," .. tostring(2.0^63 > MA)
+    )lua");
+    CHECK("V124b 相邻大整数与「取整方向」逐条对上参考",
+          r124b && is_s(r124b, 0, "true,true,true,true,true,false,true,true"));
+    // 反面对照：小整数与 2^53 以内必须照旧正确（别把修复写成"一律按整数比"）
+    auto r124c = run(f, R"lua(
+      return tostring(1 < 2) .. "," .. tostring(2.5 <= 2.5) .. "," ..
+             tostring(2.0^53 == 9007199254740992) .. "," ..
+             tostring(9007199254740994 > 2.0^53) .. "," ..
+             tostring((0/0) < 1) .. "," .. tostring(1 < (0/0)) .. "," ..
+             tostring(math.huge > math.maxinteger)
+    )lua");
+    CHECK("V124c 小整数/浮点/NaN 的比较不受修复影响",
+          r124c && is_s(r124c, 0, "true,true,true,true,false,false,true"));
+  }
 
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);
   return g_passed == g_total ? 0 : 1;

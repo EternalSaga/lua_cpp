@@ -330,6 +330,17 @@ struct VM {
   // 收集器既扫不到也放不掉）。现在这些对象一律由 Collector 分配、挂在
   // allgc 上，见 gc_new 与下面的工厂。
   std::vector<std::unique_ptr<Proto>> protos;  // loader 产物所有权（非 GC 对象）
+  // ---- math.random 的发生器状态（M6 第六批）----
+  // 参考把它放在一个 UData 里（lmathlib.c 的 RanState，作为 random/randomseed
+  // 两个 C 闭包的上值）；本侧 UData 还没做，直接放 VM。**表示不同但不可观察**
+  // （那个 UData 从 Lua 侧看不见，math.random 不是它）。
+  // **引擎与参考不同形**是明确决策，后果（官方 math.lua 853-877 行永远过不去）
+  // 见 AGENTS §7。初值掺一个 ASLR 派生的量，让"不播种直接 random()"两侧都
+  // 不可预测（参考掺的是时间与地址，luaL_makeseed）。
+  std::uint64_t rng_s0 =
+      reinterpret_cast<std::uintptr_t>(this) + 0x9E3779B97F4A7C15ull;
+  std::uint64_t rng_s1 =
+      reinterpret_cast<std::uintptr_t>(this) ^ 0xBF58476D1CE4E5B9ull;
   int c_calls = 0;                 // LUAI_MAXCCALLS 计数
   // ---- 装配钩子（模块环断点） ----
   int (*call_fn)(VM& vm, int func, int narg, int nresults) = nullptr;  // lua.vm
