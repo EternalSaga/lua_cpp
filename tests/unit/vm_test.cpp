@@ -41,34 +41,11 @@ struct Fixture {
   ast::Arena arena;
   Fixture() {
     load::open(vm);
-    load::set_cfn(vm, "pcall", c_pcall);
-    load::set_cfn(vm, "error", c_error);
     load::set_cfn(vm, "type", c_type);
     load::set_cfn(vm, "setmt", c_setmt);
   }
 
   // ---- C 函数（CFn 契约：参数在 base..base+narg-1，结果写 base..） ----
-  static int c_pcall(VM& vm, int base, int narg) {
-    auto r = vm.try_call(base, narg - 1, kMultRet);  // 结果落 base..
-    if (!r) {
-      const Value e = vm.s(static_cast<int>(r.error().value.raw()));
-      set_bool(&vm.s(base), false);
-      vm.s(base + 1) = e;
-      return 2;
-    }
-    const int n = vm.top() - base;
-    vm.ensure(base + n + 1);
-    for (int i = n; i > 0; i--) vm.s(base + i) = vm.s(base + i - 1);
-    set_bool(&vm.s(base), true);
-    return 1 + n;
-  }
-  static int c_error(VM& vm, int base, int narg) {
-    const Value v = vm.s(base);
-    if (narg >= 1 && is_string(&v))
-      vm.error(std::string(vm.string_view_of(v)), /*skip=*/1);
-    vm.push(v);  // 非串值原样抛出
-    throw Raise{SlotIndex{vm.top() - 1}, DeoptReason::Error};
-  }
   static int c_type(VM& vm, int base, int) {
     vm.set_str(&vm.s(base), vm.typename_of(vm.s(base).tt));
     return 1;

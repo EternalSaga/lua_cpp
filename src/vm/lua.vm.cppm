@@ -1260,6 +1260,46 @@ inline void execute(VM& vm, std::size_t entry) {
   }
 }
 
+// ---------- base 桩库（M6 正式 base 库落地后迁入 lua.lib） ----------
+// pcall/error 必须在 VM 侧而非各驱动各自注册：M5c-2 的"可 yield 穿过的保护
+// 调用"要把续延挂在 CallInfo 上，驱动里的副本碰不到 VM 内部状态。
+namespace base {
+
+/// pcall(f, ...) → ok, ...（参考 luaB_pcall + finishpcall）
+inline int c_pcall(VM& vm, int base, int narg) {
+  auto r = vm.try_call(base, narg - 1, kMultRet);
+  if (!r) {
+    const Value e = vm.s(static_cast<int>(r.error().value.raw()));
+    vm.ensure(base + 2);
+    set_bool(&vm.s(base), false);
+    vm.s(base + 1) = e;
+    return 2;
+  }
+  const int n = vm.top() - base;
+  vm.ensure(base + n + 1);
+  for (int i = n; i > 0; i--) vm.s(base + i) = vm.s(base + i - 1);
+  set_bool(&vm.s(base), true);
+  return 1 + n;
+}
+
+/// error(msg [, level])：字符串且 level>0 才加位置前缀；非串值原样抛出
+/// （参考 luaB_error：luaL_where(level) .. msg → lua_error）
+inline int c_error(VM& vm, int base, int narg) {
+  const Value v = vm.s(base);
+  std::int64_t level = 1;
+  if (narg >= 2) {
+    const Value& lv = vm.s(base + 1);
+    if (is_integer(&lv))
+      level = lv.payload.i;
+    else if (is_float(&lv))
+      level = static_cast<std::int64_t>(lv.payload.n);
+  }
+  if (is_string(&v) && level > 0) vm.error(std::string(vm.string_view_of(v)), 1);
+  vm.raise_value(v);
+}
+
+}  // namespace base
+
 // ---------- 协程（M5c-1：swap-free，切 cur 指针；yield 不跨 C 边界） ----------
 namespace co {
 
@@ -1439,6 +1479,18 @@ inline int c_wrap(VM& vm, int base, int narg) {
 
 }  // namespace co
 
+/// 注册 base 桩（pcall/error）到 globals（M6 迁入正式 base 库）
+inline void register_base_stub(VM& vm) {
+  auto reg = [&](std::string_view n, CFn f) {
+    Value k, v;
+    vm.set_str(&k, n);
+    state::set_cfunction(&v, f);
+    vm.gc_.t_set(vm.globals, k, v);
+  };
+  reg("pcall", base::c_pcall);
+  reg("error", base::c_error);
+}
+
 /// 注册协程库到 globals（M6 正式 base 库落地后迁移）
 inline void register_coroutine_lib(VM& vm) {
   auto reg = [&](std::string_view n, CFn f) {
@@ -1473,6 +1525,7 @@ inline void setup(VM& vm) {
   });
   M::init(vm);
   if (vm.globals == nullptr) vm.globals = vm.gc_.new_table();
+  register_base_stub(vm);
   register_coroutine_lib(vm);
   // main 也是协程对象：状态恒 Running（status(main) 非当前时 → "normal"，
   // 参考 auxstatus 里 lua_status(main)==LUA_OK 且有帧 → COS_NORM）
