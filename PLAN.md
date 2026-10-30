@@ -1459,6 +1459,82 @@ lua.cli    解释器主程序
 > 六张既有网 + vmdiff 两档无回归；vm_tests 274 → **279**（V128a-e）。
 > 注册面：base 库补上 `tonumber`/`warn`。
 
+> **M6 波 1-B（2026-10-30）：`require` + `package`（loadlib.c 照抄）+ 口子台账诞生**
+>
+> triage 的头号缺口：16 个官方文件第一行有效代码就是 `require"debug"`。本批把
+> `require`/`package` 接通（注册面 85 → 88/148，package 9/9），并顺手把
+> `load`/`loadfile` 要用的**文件加载器**先做出来（`load::load_file_chunk`，
+> 经 `VM::load_file_fn` 钩子注入——解析与代码生成在 lua.parse/lua.code，
+> lua.load 之下没有它们，与 `Collector::Ext` 同一个断环办法）。
+>
+> **dlopen 不进本仓**（用户明确"require/package 不许夹带 dlopen"）：
+> `package.loadlib` 与 searcher_C/Croot 只做到"找到文件"为止。**没找到文件时的
+> `no file …` 清单与参考逐字节同形**——那才是 require 报错文案的判据面
+> （官方 attrib.lua:53-67 钉的就是整段 `module 'XXX' not found:` 全文）。
+> 空壳也守形状：`loadlib` 失败仍返回 `(nil, 消息, "open")` 三个值。
+>
+> **九条实测才拿得到的规格**（每条都是"照直觉写就错"）：
+> ① `lua_isstring` 是 `ttisstring(o) || cvt2str(o)`（lapi.c:314）⇒ searcher 返回
+>    **数字**也算错误消息，会被拼进 not found 的文案；返回表则两个返回值都不算。
+> ② `ll_require` 交回的是 **`lua_getfield` 读回来的那个值**，不是 loader 的返回值
+>    ——loader 自己写 `loaded[name]` 再返回 nil 的形状，交回的是写进去的值（实测 "setinit"）。
+> ③ findloader 的前缀簿记是**两处配对**：进循环前加一条 `\n\t`、每条消息后再加一条、
+>    循环末 `luaL_buffsub(&msg, 2)` 撤掉最后一条。只改一处会 abort（`msg.erase(0-2)`
+>    下溢抛 `out_of_range`）——那也算"探针红了"，但把 C++ 异常当判据是在骗自己。
+> ④ `searchpath` 的**切分与消息是两套规则**：搜索时结尾 `;` 不产生条目
+>    （getnextfilename），而消息是对**整条替换后的路径**做 addgsub ⇒ 空条目照样出现
+>    （`'a.;'` 搜一个条目、消息两条）。我自己先写成了"逐条目拼消息"。
+> ⑤ loadlib 通篇是 **C 串语义**（luaS_new/strchr/fopen/`%s` 都在第一个 NUL 停）⇒
+>    `require("a\0b")` 查 `loaded["a"]`、`package.path = "??\0?"` 在参考里是 "??"
+>    （官方 attrib.lua:230 就写了带 NUL 的 path）。
+> ⑥ `package.loaded` **就是** registry 里的 LOADED 表（同一个对象），另建一张会让
+>    `package.loaded.x = v` 喂不进 require 的缓存。
+> ⑦ `package.searchers` 的 `lua_rawgeti` 循环是**方言站点**（参考从 1 起、本侧从 0）。
+> ⑧ `searchpath` 的**实参检查顺序是 4 → 3 → 2 → 1**：参考把四个取值写在一次调用里，
+>    C++ 不规定求值顺序，参考那套构建实测从右往左（`package.searchpath()` 报 #2 而不是
+>    #1）。这是"抄观测而不是抄合理"的标本——已把"它是编译器产物"写进代码注释。
+> ⑨ `readable()` 对**目录**返回真（glibc 的 fopen 对目录成功），于是目录会一路走到
+>    加载那一步，撞出 ⑩。
+>
+> **⑩ 一条把本侧进程打崩的实测**：`load_file_chunk` 第一版用 `std::ifstream` 读文件，
+> 读到目录时 `underflow` 抛 `std::__ios_failure` → 无人接 → **terminate（core dump）**，
+> 而参考只是干净地报 `cannot read <p>`。改用 `fopen`/`fread` 之后还捡到一条规格：
+> 参考那条消息**永远不带 strerror**，因为 lauxlib.c:855 在查 `ferror` 之前把 errno
+> 清成了 0（原注释 "no useful error number until here"）。
+> **教训**：库函数里"读一个用户给的路径"这种代码，异常路径就是行为差异——
+> 参考是 C，它压根没有异常。
+>
+> **CFn 没有上值**：参考把 `package` 表塞进每个 searcher 的上值，本侧改挂
+> `VM::package`/`VM::preload`，并在 roots 里**显式 mark**——否则
+> `package = nil` 之后一次 GC 就让 `vm.package` 悬垂（参考靠上值被标记活着）。
+>
+> **第十五张网 basediff 扩到 247 格 + 一档环境档**。require/package 的语料有两个
+> 新要求（都写进 basegen 的 docstring）：模块文件由**生成器**写在语料旁边
+> （不许用 io 造文件，那会把"两侧同一份程序"变成"两侧各自造一遍"）；消息里
+> 引用的**模块源码行号**是位置参数，映射写在网里（`norm_our` 把
+> `<路径>.lua:<行>: ` 加回参考系），不写在语料里。
+> 判据自己也翻过一次车：剥位置前缀的正写成 `[^:]*?cases\.lua:\d+: `
+> 会把语料的 `ERR|` 标记一起吞掉，于是"本侧多一个 ERR|"被报成差异——
+> **判据造出的假差异**，改成要求以 `/` 开头且不含 `|`。
+>
+> **口子台账落地**（`gaps.json` + `gapcheck.py`，长程计划 §1 要求的机器判据）：
+> 四类 `PLANNED/HOST/ASSET/DIALECT` × 三种判据 `absent/stub/none`，
+> **两个方向都做过负对照**——故意登记一个已实现的符号 ⇒ 报"过期登记"；
+> 故意删掉 io 那一行 ⇒ 报 17 条"未登记缺口"。`check: none` 必须写
+> `why-not-checkable`，且脚本会把这类**数出来**（"没判据"允许，"悄悄没判据"不允许）。
+> 顺手修了记分板本身：`libsurface.py` 只认 `set_field`/`set_const` 时 package 显示
+> 6/9，把已实现的 path/cpath/require 算成缺的——**记分板少算和不算一样是撒谎**。
+>
+> **工具的两处自身缺陷**（都是这一批暴露的）：① `negctl.run()` 用 `text=True`
+> 解码，一条让消息里出现残缺 UTF-8 序列的变异把**整个 negctl 运行**掀了
+> （跑到第 3 条崩）⇒ 改 binary + latin-1，与差分网同一条纪律；② 一条变异第一版
+> 只改初值，进程 abort 而"看起来抓到了"⇒ 换成两处一起改的真实反命题。
+>
+> 验收：basediff 常规 / 压力 / 分代 / asan+压力 / **环境档** 五档全绿；
+> vm_tests 279 → **291**（V129a-l，期望值全部取自参考实测的
+> `/tmp/opencode/v129probe.lua` 输出，不靠推理）；负对照新增 15 条变异。
+> 注册面：`package` 9/9、`require` 落地；合计 88/148。
+
 ## 5. 测试策略
 
 > **记账（2026-10-30 定，未做）**：**RGL 那套源码风格检查（`RGL/tools/checks`，

@@ -22,20 +22,45 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import libdiff  # noqa: E402
 
 LOC = re.compile(r"^[^\x01:]*?:\d+: ")
+# 语料**自己**的位置前缀：参考侧是 `<临时目录>/cases.lua:NN: `，本侧是 `vm:NN: `
+# （vmdriver 用 "@vm" 当 chunkname）。两侧各自剥自己的，且要剥**任意位置**——
+# require 的用例把消息拼进 `ERR|<消息>`，前缀就不在行首了。
+# 参考侧的模式**要求以 `/` 开头且不含 `|`**：写成 `[^\x01:]*?cases\.lua:\d+: `
+# 会把 `ERR|` 一起吞掉（`ERR|` 同样满足"非冒号非分隔符"），于是"本侧多一个
+# ERR|"被报成差异——判据自己造出来的假差异（波 1-B 实测）。
+CORPUS_REF = re.compile(r"/[^\x01:|]*cases\.lua:\d+: ")
+CORPUS_OUR = re.compile(r"\bvm:\d+: ")
+# 消息**内部**引用的另一个源的位置（require 加载的模块报语法错时，checkload 会把
+# 它拼进自己的消息）。那是位置参数：参考 1-based、方言 0-based ⇒ 本侧 +1 回参考系。
+# 只认 `<路径>.lua:<行>: ` 这个形状，免得误伤普通数字。
+MODLINE = re.compile(r"(\.lua):(\d+): ")
 
 
-def norm(line: str) -> str:
-    """剥 ERR 字段里的位置前缀（两侧 chunkname 不同源）。"""
-    parts = line.split(libdiff.SEP)
-    for i, p in enumerate(parts):
-        if p == "ERR" and i + 1 < len(parts):
-            parts[i + 1] = LOC.sub("", parts[i + 1], count=1)
-    return libdiff.SEP.join(parts)
+def _bump(m: re.Match) -> str:
+    return f"{m.group(1)}:{int(m.group(2)) + 1}: "
+
+
+def norm_ref(line: str) -> str:
+    """参考侧：剥掉语料自己的位置前缀（任意位置）+ 兜一道行首前缀。"""
+    return LOC.sub("", CORPUS_REF.sub("", line), count=1)
+
+
+def norm_our(line: str) -> str:
+    """本侧：剥自己的前缀，再把消息**内部**引用的模块行号 +1 回参考系。
+
+    为什么两处都要处理：require 的用例把错误消息拼进 `ERR|<消息>`，位置前缀不在
+    行首；而 checkload 的包壳会把模块的语法错消息整条嵌进来（那是**另一个源**的
+    位置，是位置参数 ⇒ 要映射而不是剥掉）。
+    行首那一处仍然剥掉：模块加载错误的行号由 vm_tests 的 V129 用字面量钉死，
+    这里剥掉不会漏掉"行号算错"的偏差，只是不在网上重复表达。
+    """
+    line = LOC.sub("", CORPUS_OUR.sub("", line), count=1)
+    return MODLINE.sub(_bump, line)
 
 
 if __name__ == "__main__":
     sys.exit(libdiff.run_net(
         name="basediff", gen="basegen.py", sides=1,
         seeds_default="1-1", per_default=0,
-        norm_ref=norm, norm_our=norm,
+        norm_ref=norm_ref, norm_our=norm_our,
         budget_s=60))

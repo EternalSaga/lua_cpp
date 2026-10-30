@@ -1,0 +1,186 @@
+{
+  "_说明": [
+    "口子台账（长程计划 §1）。三类口子 + 一类'还没轮到的活'：",
+    "  PLANNED = 波次排期内要做的工作，**不是口子**。登记它只为让 gapcheck 反向核对：",
+    "          实现了却还挂在台账上 = 过期登记（记分板不许撒谎，两个方向都要响）。",
+    "  HOST    = 能力来自宿主 FFI，本仓只写薄壳或不写（用户 2026-10-30：require/package",
+    "          不许夹带 dlopen）。",
+    "  ASSET   = 参考侧资产缺失，**任何实现都跑不了**（官方 release tarball 不含的 C 测试件）。",
+    "  DIALECT = 方言主动放弃的一致性，**压根没有对应程序**。",
+    "check 字段是机器判据的种类：",
+    "  absent  = 该符号在本侧仍不存在（对 libsurface.py --json 的缺表核对）",
+    "  stub    = 该符号存在但是个空壳：跑 probe 这段 Lua，输出必须匹配 expect",
+    "  none    = 眼下没有机器判据（要等 M8 转换器把官方文件跑起来才能核对）。",
+    "          **不许留空**：写 none 就必须写 why-not-checkable，且 gapcheck 会数出来。"
+  ],
+  "gaps": [
+    {
+      "id": "base-load-family",
+      "kind": "PLANNED",
+      "wave": "波 3",
+      "lib": "base",
+      "symbols": [
+        "load",
+        "loadfile",
+        "dofile"
+      ],
+      "check": "absent",
+      "reason": "load/loadfile/dofile 与 string.dump 同一批（chunkname 规则、mode 't'/'b'、env 实参）",
+      "evidence": "triage：25 个官方文件的首卡点是 load/loadfile/dofile"
+    },
+    {
+      "id": "string-format",
+      "kind": "PLANNED",
+      "wave": "波 4",
+      "lib": "string",
+      "symbols": [
+        "format"
+      ],
+      "check": "absent",
+      "reason": "纯函数、差分网最便宜的一类，但必须与参考同一条数字出码路径（LUAI_NUMTOSTR）",
+      "evidence": "triage：25 个文件用 string.format 拼错误消息与测试数据"
+    },
+    {
+      "id": "string-dump",
+      "kind": "PLANNED",
+      "wave": "波 3",
+      "lib": "string",
+      "symbols": [
+        "dump"
+      ],
+      "check": "absent",
+      "reason": "dumper 已绿（dumpdiff/codediff 两张网），缺的是 Lua 侧入口与 strip 选项",
+      "evidence": "triage：9 个文件用 string.dump"
+    },
+    {
+      "id": "string-pack-family",
+      "kind": "PLANNED",
+      "wave": "波 5",
+      "lib": "string",
+      "symbols": [
+        "pack",
+        "packsize",
+        "unpack"
+      ],
+      "check": "absent",
+      "reason": "与 utf8 同批（tpack.lua 9 个文件）",
+      "evidence": "triage：9 个文件用 string.pack/packsize/unpack"
+    },
+    {
+      "id": "utf8-lib",
+      "kind": "PLANNED",
+      "wave": "波 5",
+      "lib": "utf8",
+      "all_missing_for_lib": true,
+      "check": "absent",
+      "reason": "先标量版过测试，SIMD（simdutf）是性能项不是正确性项（长程计划 §7 债-5）",
+      "evidence": "triage：3 个文件用 utf8."
+    },
+    {
+      "id": "debug-lib",
+      "kind": "PLANNED",
+      "wave": "波 2",
+      "lib": "debug",
+      "all_missing_for_lib": true,
+      "check": "absent",
+      "reason": "18 个文件 require\"debug\"；getinfo/hook 要往 VM 里加 hook 机制（AGENTS §7 欠的那两格）",
+      "evidence": "triage：16 个文件首卡在 require，其中 debug 是绝大多数"
+    },
+    {
+      "id": "io-lib",
+      "kind": "PLANNED",
+      "wave": "波 6",
+      "lib": "io",
+      "all_missing_for_lib": true,
+      "check": "absent",
+      "reason": "文件句柄元表 + 非确定性面（时间戳/pid/popen 输出）按 C 档只比性质",
+      "evidence": "triage：15 个文件用 io."
+    },
+    {
+      "id": "os-lib",
+      "kind": "PLANNED",
+      "wave": "波 6",
+      "lib": "os",
+      "all_missing_for_lib": true,
+      "check": "absent",
+      "reason": "同 io：官方 files.lua/attrib.lua 是现成语料（B 档）",
+      "evidence": "triage：12 个文件用 os."
+    },
+    {
+      "id": "package-loadlib",
+      "kind": "HOST",
+      "lib": "package",
+      "symbols": [
+        "loadlib"
+      ],
+      "check": "stub",
+      "probe": "local f, m, mode = package.loadlib('nope.so', 'x') print(tostring(f) .. '|' .. tostring(mode) .. '|' .. tostring(m))",
+      "expect": "^nil\\|open\\|dynamic libraries",
+      "reason": "dlopen 不进本仓（用户 2026-10-30 明确 require/package 不许夹带 dlopen）",
+      "evidence": "loadlib.c:575 ll_loadlib → lsys_load/dlopen；本侧 load_error/kHostMsg",
+      "note": "守形状：参考失败返回 (fail, 消息, \"open\") 三个值，本侧同形状，只有消息是自家的。变异 loadlib-returns-one-value 盯的就是形状。"
+    },
+    {
+      "id": "searcher-c-croot",
+      "kind": "HOST",
+      "lib": "package",
+      "symbols": [],
+      "check": "stub",
+      "probe": "local old = package.cpath package.cpath = '/dev/null' local n, c = 0, nil for _, s in ipairs(package.searchers) do n = n + 1 if n == 3 then c = s end end local ok, m = pcall(c, 'x') package.cpath = old print(tostring(ok) .. '|' .. tostring(string.find(m, 'dynamic libraries') ~= nil))",
+      "expect": "^false\\|true",
+      "reason": "searcher_C / searcher_Croot 做到'找到文件'为止；找到 .so 之后的 dlopen 不做",
+      "evidence": "loadlib.c:574/582；**没找到文件时的 'no file …' 消息与参考逐字节同形**（basediff 的 req-missing/req-dotted 钉的就是那段）",
+      "note": "探针把 cpath 指到一个**真实可读的文件**（/dev/null）才会走到口子——cpath 找不到文件时走的是与参考逐字节同形的 'no file …' 分支，那才是要守住的判据面（basediff 的 req-missing/req-dotted 钉它）。"
+    },
+    {
+      "id": "ltests-T",
+      "kind": "ASSET",
+      "lib": null,
+      "symbols": [],
+      "check": "none",
+      "reason": "T/_soft/_port 是 ltests.c（测试版解释器）装的宿主全局，官方 release 的 lua 二进制里没有",
+      "evidence": "tests/ltests/ltests.c 在测试套件里（59KB），但**参考侧的 refrun 也没装它** ⇒ 两侧同样没有，测试里 `if T then` 的段落两侧一起跳过",
+      "why-not-checkable": "两侧一致地没有 = 差分判据上不可观察。要跑那些段落得给两侧各装一份 ltests（波 7 之前决定，长程计划 §7 债-7）"
+    },
+    {
+      "id": "c-test-modules",
+      "kind": "ASSET",
+      "lib": null,
+      "symbols": [],
+      "check": "none",
+      "reason": "tracegc / bwcoercion / cstack / P1 / lib1 / lib2 是官方 tests 里的 **C 模块**（要编译 .so）",
+      "evidence": "tests/libs/*.c + tests/ltests/；`require\"tracegc\"` 这类在参考侧同样失败（refrun 不装 dlopen 路径下的这些模块）",
+      "why-not-checkable": "同上：两侧同样加载不了。真要跑，得编译 libs/*.so 并让 searcher_C 能用——那正是本台账的 HOST 口子"
+    },
+    {
+      "id": "math-random-engine",
+      "kind": "DIALECT",
+      "lib": "math",
+      "symbols": [],
+      "check": "none",
+      "reason": "本侧换确定性引擎（状态 2×64 位），不与参考逐位同形",
+      "evidence": "AGENTS §7：官方 math.lua **第 853-877 行**写死'seed 1007 后第一次调用 == 0x7a7040a5a323c9d6'，那段永远过不去，M8 转换时整体删除",
+      "why-not-checkable": "要等 M8 转换器把'删掉那 25 行'这条人工分支落进台账才能核对（波 7）"
+    },
+    {
+      "id": "minI-key",
+      "kind": "DIALECT",
+      "lib": null,
+      "symbols": [],
+      "check": "none",
+      "reason": "参考键 minI 没有方言像（minI - 1 下溢，ADR-0012 §1 推论 2）：键平移不是满射",
+      "evidence": "官方 sort.lua 有 `[minI] = 1` 这类键；tablediff 刻意不生成 minI 键",
+      "why-not-checkable": "**这不是两侧一致所以不测，是方言压根没有对应程序**。核对要 M8 转换器的人工分支登记（波 7）"
+    },
+    {
+      "id": "arg-global",
+      "kind": "DIALECT",
+      "lib": null,
+      "symbols": [],
+      "check": "none",
+      "reason": "arg 是 CLI（lua.c）装的全局，不是库；参考侧驱动 refrun 也不装 ⇒ 两侧都读到 nil",
+      "evidence": "实测 `global <const> * print(arg)` 两侧都是 nil；all.lua 第 18 行 `_G.ARG = arg` 因此两侧同样得 nil",
+      "why-not-checkable": "两侧一致地是 nil ⇒ 差分上不可观察。M8 若要让 CLI 提供 arg（lua.c:230 那套），要连 `arg[-1]`/`arg[0]` 的方言像一起定（长程计划 §5）"
+    }
+  ]
+}

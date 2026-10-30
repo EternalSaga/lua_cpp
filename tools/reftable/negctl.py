@@ -130,6 +130,14 @@ def probes(tmp):
         ("math-plain", None, "fail"),
         # ---- M6 波 1-A：tonumber / warn（第十五张网 basediff）----
         ("base-plain", None, "fail"),
+        # ---- M6 波 1-B：require / package 的两档附加探针 ----
+        # 压力档：require 在 C 帧里调 Lua（searcher、loader），而 --gc-stress 改变
+        # "刚 intern 的文件名串什么时候可能被收"的时机——searcher_Lua 那条"先把闭包
+        # 挂根、再 intern 文件名"的顺序靠这一档盯。
+        ("base-stress", None, "fail"),
+        # 环境档：setpath 的 ";;" 展开只在环境里有 LUA_PATH/LUA_CPATH 时才走得到
+        # （常规档上那条变异是等价的）
+        ("base-env", None, "fail"),
         # ---- M6 波 1.5：弱表（第十四张网 weakdiff）----
         # 三档都要：弱表的语义**依赖 GC 发生的时机**，所以压力档不是"更严"而是
         # "另一种时机"（语料已按 weakgen docstring 第 5 条对它免疫）；分代是另一套
@@ -270,10 +278,20 @@ TABLE_CAPS = [40000, 34000, 28000, 22000]
 
 
 def run(cmd, env=None, timeout=1800):
+    """跑一条命令，返回 (退出码, stdout+stderr)。
+
+    **binary + latin-1，不用 text=True**：语料打印的字段里可能有任意字节
+    （`string.char(0)`、非 UTF-8 串、被变异改坏的字符串），utf-8 解码会抛
+    UnicodeDecodeError 把**整个 negctl 运行**掀掉（波 1-B 实测：一条变异让
+    消息里出现残缺的 UTF-8 序列，跑到第 3 条就崩了）。latin-1 是
+    1 字节 ↔ 1 字符的双射，判据只看"退没退出"，不受影响。
+    """
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, env=env,
-                           timeout=timeout)
-        return r.returncode, r.stdout + r.stderr
+        r = subprocess.run(cmd, capture_output=True, env=env, timeout=timeout)
+        # utf-8 + errors="replace"：**不许用 text=True**（残缺序列会抛，把整个
+        # 运行掀掉），也不许用 latin-1（中文日志全成乱码，读不懂的日志等于没有）。
+        dec = lambda b: b.decode("utf-8", errors="replace")  # noqa: E731
+        return r.returncode, dec(r.stdout) + dec(r.stderr)
     except subprocess.TimeoutExpired:
         return 124, "TIMEOUT"
 
@@ -369,6 +387,255 @@ MUTATIONS = [
         claim="math.max/math.min 相等时返回**先出现**的那个（参考只在严格小于时移动"
               "下标）。改成「不小于就换」 ⇒ max(3, 3.0) 从整数 3 变成浮点 3.0",
         probes=["math-plain"],
+    ),
+    # ============ M6 波 1-B：require / package（loadlib.c 逐字照抄）============
+    # 这一族的特色：**消息文本本身就是判据**（not found 的整段路径清单），所以
+    # "前缀簿记""切分规则""C 串截断"这类看起来无害的细节全都有格子盯着。
+    dict(
+        name="require-cache-ignores-false",
+        file="src/lib/lua.libs.cppm",
+        old="      p != nullptr && !is_nil(p) && !is_false(p)) {  // lua_toboolean",
+        new="      p != nullptr && !is_nil(p)) {  // NEGCTL: false 也算缓存命中",
+        claim="参考用 lua_toboolean(L, -1) 判缓存 ⇒ loaded[x] = false 等于没加载"
+              "（实测 require 会重新找一遍）。用 `~= nil` 判是把 false 当成了值",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="findloader-no-buffsub",
+        file="src/lib/lua.libs.cppm",
+        old="      msg.erase(msg.size() - 2);  // luaL_buffsub(&msg, 2)",
+        new="      // NEGCTL: 不撤最后一条前缀",
+        claim="findloader 每条消息前都加了换行前缀，循环结束时要把**最后**那条撤掉"
+              "（loadlib.c:632）。不撤 ⇒ 空 searchers 时消息尾部多一个空行，"
+              "官方 attrib.lua 的 expected 全文比对当场翻脸",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="findloader-no-first-prefix",
+        # **第一版只改初值，进程直接 abort**：msg 空了之后
+        # `msg.erase(msg.size() - 2)` 下溢成巨大 pos → std::out_of_range。
+        # 那也算"抓到了"（探针确实红），但把 C++ 异常当成判据是在骗自己：
+        # 换一个"两处一起改"的写法才是这条机制真正的反命题。
+        file="src/lib/lua.libs.cppm",
+        patches=[
+            ("src/lib/lua.libs.cppm",
+             '  std::string msg = "\\n\\t";  // 参考：进循环前先加一条前缀',
+             '  std::string msg;  // NEGCTL: 前缀改成只在每条消息后面加'),
+            ("src/lib/lua.libs.cppm",
+             "      msg.erase(msg.size() - 2);  // luaL_buffsub(&msg, 2)",
+             "      // NEGCTL: 配套改动（否则 erase 下溢抛异常）"),
+        ],
+        claim="另一头也要动：第一条前缀是**进循环前**加的。少它 ⇒ 首条消息直接贴在"
+              "not found 后面（没有换行），而 buffsub 又会把唯一一条真消息的前缀撤掉"
+              "——两处簿记必须配对，改一处就错一处",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="findloader-isstring-exact",
+        file="src/lib/lua.libs.cppm",
+        old="    if (is_string(&r1) || is_number(&r1))  // lua_isstring 含数字（见上）",
+        new="    if (is_string(&r1))  // NEGCTL: 按宏名理解 isstring",
+        claim="lua_isstring 是 ttisstring(o) || cvt2str(o)（lapi.c:314）⇒ searcher "
+              "返回**数字**也算错误消息，会被拼进 not found 的文案。按名字理解成"
+              "只认串就漏（实测返回 42 ⇒ 消息里多出一行 42）",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="searchpath-trailing-empty-entry",
+        # **等价变异（本批查清）**：多切出来的尾部空条目只会被 `readable("")`
+        # 拒掉（fopen("") 恒 ENOENT），而**消息是对整条路径做 addgsub**，
+        # 与切分循环无关 ⇒ 摘掉这条规则两侧输出一个字节都不差。
+        # 我原先的 claim 写"只有消息与搜索开始不一致"是**推的**，不是测的——
+        # 跑出来才发现。真正被网钉住的是消息那一半（searchpath-msg-from-entries
+        # + sp-trailing-sep 那格），切分那一半不可观察 ⇒ 不假装测过。
+        uncatchable="等价变异：readable(\"\") 恒假，且消息由整条路径 addgsub 得出"
+                    "⇒ 尾部空条目这一侧不可观察（消息那一侧另有变异钉住）",
+        file="src/lib/lua.libs.cppm",
+        old="    if (j == std::string::npos) break;\n    i = j + 1;",
+        new="    i = j + 1;\n    if (j == std::string::npos) break;  // NEGCTL: 多切一次",
+        claim="getnextfilename 的切分：**结尾的 ; 不产生空条目**（'a;' 只有一个条目 a），"
+              "中间的 ; 才产生（'a;;b' → a、空、b）。先推进再判尾 ⇒ 多试一个空条目。"
+              "readable(空串) 恰好也失败，所以**搜索行为看不出差别**，只有消息与搜索"
+              "开始不一致。**这句是推的，实测不成立**：消息不经过切分循环，"
+              "所以两侧逐字节同 ⇒ 已改登记为 uncatchable",
+        probes=[],
+    ),
+    dict(
+        name="searchpath-msg-from-entries",
+        # **第一版是等价变异**：只把 err 那一行换成逐条目拼，而它自己再切一遍循环
+        # 时照样会切出结尾的空条目 ⇒ 与 addgsub 逐字节同。要造出差别，必须让它
+        # **复用搜索循环收集到的条目表**（那才是"逐条目拼消息"的真实写法）。
+        file="src/lib/lua.libs.cppm",
+        old="""  std::size_t i = 0;
+  for (;;) {
+    if (i >= sub.size()) break;
+    const std::size_t j = sub.find(';', i);
+    const std::string entry = j == std::string::npos ? sub.substr(i)
+                                                     : sub.substr(i, j - i);
+    if (readable(entry)) {
+      filename = entry;
+      return true;
+    }
+    if (j == std::string::npos) break;
+    i = j + 1;
+  }
+  err = "no file '" + gsub(sub, ";", "'\\n\\tno file '") + "'";""",
+        new="""  std::size_t i = 0;
+  std::vector<std::string> seen;  // NEGCTL: 逐条目拼消息（复用搜索循环）
+  for (;;) {
+    if (i >= sub.size()) break;
+    const std::size_t j = sub.find(';', i);
+    const std::string entry = j == std::string::npos ? sub.substr(i)
+                                                     : sub.substr(i, j - i);
+    seen.push_back(entry);
+    if (readable(entry)) {
+      filename = entry;
+      return true;
+    }
+    if (j == std::string::npos) break;
+    i = j + 1;
+  }
+  err = "no file '";
+  for (std::size_t k = 0; k < seen.size(); k++) {
+    if (k) err += "\\n\\tno file '";
+    err += seen[k];
+  }
+  err += "'";""",
+        claim="参考的 pusherrornotfound 是对**整条替换后的路径**做 addgsub，不是逐条目"
+              "拼。差别只在**结尾分号**：'a.;' 搜索时只有一个条目（getnextfilename 不"
+              "产生尾部空条目），消息里却有两条（no file 'a.' 加 no file 空串）。"
+              "**波 1-B 我自己先写成了逐条目拼**，V129g 的 g1 那格把它钉死",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="package-fullstring-names",
+        # 两处一起改：① findfile 读的 path；② require/searcher 的模块名。
+        # 只改 ① 只有 sp-nul-path 那格会响（require 的名字仍走 cstr）。
+        patches=[
+            ("src/lib/lua.libs.cppm",
+             "  if (is_string(&v)) { out = cstr(vm.string_view_of(v)); return true; }",
+             "  if (is_string(&v)) {  // NEGCTL: 保留全长（含内嵌 NUL）\n"
+             "    out = std::string(vm.string_view_of(v));\n    return true;  }"),
+            ("src/lib/lua.libs.cppm",
+             "  return cstr(arg_str_at(vm, base, narg, 1));",
+             "  return arg_str_at(vm, base, narg, 1);  // NEGCTL: 名字不截断"),
+        ],
+        claim="loadlib 通篇是 **C 串语义**（luaS_new/strchr/fopen/%s 都在第一个 NUL 停）"
+              "⇒ require(a NUL b) 查的是 loaded[a]、报错文案里的名字也截断，"
+              "package.path 带 NUL 时在参考里也在 NUL 处截。用 Lua 串全长是更正确的"
+              "做法，也正是因此它是偏差（官方 attrib.lua:230 就写了带 NUL 的 path）",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="croot-nodot-returns-msg",
+        file="src/lib/lua.libs.cppm",
+        old="  if (dot == std::string::npos) return 0;",
+        new='  if (dot == std::string::npos) { emit_str(vm, base, "root"); return 1; }  // NEGCTL',
+        claim="searcher_Croot 在名字没有点号时**返回 0 个值**（loadlib.c:587 的 is root）。"
+              "返回一条消息会让每个 require 单段名都多一行假文案；返回 nil 则被 "
+              "findloader 当成没找到且没消息，从 require 看不出差别——**所以判据只能"
+              "从 Lua 侧直接调 searcher 数返回值**（V129d）",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="require-drops-loaded-value",
+        file="src/lib/lua.libs.cppm",
+        old="      result = *q;",
+        new="      // NEGCTL: 交回 loader 的返回值（nil）而不是 loaded 里读回来的值",
+        claim="参考是 `if (lua_getfield(L, 2, name) == LUA_TNIL)`——**读回来的那个值**"
+              "才是结果。loader 自己写 loaded 再返回 nil 的形状，交回 nil 就错了"
+              "（实测交回 setinit）",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="require-nil-not-stored",
+        file="src/lib/lua.libs.cppm",
+        old="""    if (q == nullptr || is_nil(q)) {  // loader 没留下值 ⇒ 用 true 当结果
+      set_bool(&result, true);
+      vm.gc_.t_set(vm.loaded, key, result);
+    } else {""",
+        new="""    if (q == nullptr || is_nil(q)) {  // NEGCTL: 不存 true，直接交回 nil
+      set_nil(&result);
+    } else {""",
+        claim="参考把 true 当占位值存进 LOADED[name]（loadlib.c:677），于是加载成功但"
+              "没有返回值与没加载过在第二次 require 时表现不同（前者命中缓存返回 true，"
+              "后者重新加载）。不存 ⇒ 每次 require 都重跑 loader",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="searchpath-args-left-to-right",
+        file="src/lib/lua.libs.cppm",
+        old="""  const std::string rep = opt_str_at(vm, base, narg, 4, kDirSep);
+  const std::string sep = opt_str_at(vm, base, narg, 3, ".");
+  const std::string path = cstr(arg_str_at(vm, base, narg, 2));
+  const std::string name = cstr(arg_str_at(vm, base, narg, 1));""",
+        new="""  const std::string name = cstr(arg_str_at(vm, base, narg, 1));
+  const std::string path = cstr(arg_str_at(vm, base, narg, 2));
+  const std::string sep = opt_str_at(vm, base, narg, 3, ".");
+  const std::string rep = opt_str_at(vm, base, narg, 4, kDirSep);""",
+        claim="参考把四个取值写在一次调用里，C++ **不规定**求值顺序，参考那套构建实测"
+              "从右往左（package.searchpath() 报 #2 而不是 #1）。这条是抄观测而不是"
+              "抄合理的标本：改成从左往右更合直觉，但就与参考不同",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="setpath-no-double-semi",
+        file="src/lib/lua.libs.cppm",
+        old="    if (mark == std::string::npos) {\n      val = path;",
+        new="    if (true) {\n      val = path;  // NEGCTL: 不做 ;; 展开",
+        claim="LUA_PATH 里的 ;; 要换成默认路径（setpath，loadlib.c:283）。环境里有没有"
+              " LUA_PATH 是可观察面（两侧驱动同进程同环境 ⇒ 可对拍），语料用 package.path"
+              " 的**全文**钉它",
+        # **这台机器默认没设 LUA_PATH ⇒ 在常规档上是等价变异**（`;;` 分支压根走
+        # 不到）。所以给它单独一档探针：base-env 在环境里注入带 ";;" 的
+        # LUA_PATH/LUA_CPATH，两侧驱动同进程同环境 ⇒ 展开结果必须逐字节同。
+        probes=["base-env"],
+    ),
+    dict(
+        name="searchers-index-one-based",
+        file="src/lib/lua.libs.cppm",
+        old="      set_int(&idx, i);  // Dialect: lua_rawgeti 的下标（参考从 1 起，本侧从 0）",
+        new="      set_int(&idx, i + 1);  // NEGCTL: 照抄参考的 1 起",
+        claim="**方言站点**：findloader 的 rawgeti 循环在参考从 1 起、本侧从 0 起。"
+              "改回 1 起会跳过第一个 searcher（preload 整个失效），而 "
+              "package.searchers = {f} 这种表构造器写出来的表在方言侧首元素就在 0",
+        probes=["base-plain", "base-stress", "vm_tests"],
+    ),
+    dict(
+        name="package-loaded-not-shared",
+        file="src/lib/lua.libs.cppm",
+        old="""  {
+    Value v;
+    set_gc(&v, reinterpret_cast<GCObject*>(vm.loaded));
+    set_const(vm, pkg, "loaded", v);
+  }""",
+        new="""  {
+    Value v;
+    obj::Table* separate = vm.gc_.new_table();  // NEGCTL: 另建一张
+    vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(separate));
+    set_gc(&v, reinterpret_cast<GCObject*>(separate));
+    set_const(vm, pkg, "loaded", v);
+  }""",
+        claim="参考的 package.loaded **就是** registry 里的 LOADED 表（同一个对象），"
+              "所以 package.loaded.x = v 直接喂 require 的缓存。另建一张 ⇒ 两边各走"
+              "各的（实测 package.loaded.man = 42 之后 require man 该给 42）",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="loadlib-returns-one-value",
+        file="src/lib/lua.libs.cppm",
+        # **第一版是空操作**：CFn 交回几个值由 `return N` 决定，函数体里改
+        # `vm.top()` 会被 poscall/moveresults 覆写 ⇒ 摘了等于没摘。
+        old="""  emit_str(vm, base + 2, "open");
+  return 3;
+}""",
+        new="""  emit_str(vm, base + 2, "open");
+  return 2;  // NEGCTL: 少交回第三个值（"open"）
+}""",
+        claim="HOST 口子也要守形状：参考失败时返回 (fail, 消息, open) 三个值"
+              "（ll_loadlib 的 return 3）。调用方按 `local f, e, mode = ...` 写，少一个"
+              "值就分不清这是口子与真的加载失败。**登记口子不等于可以随便返回**",
+        probes=["base-plain", "vm_tests"],
     ),
     # ============ M6 波 1-A：tonumber / warn（lbaselib.c 逐字照抄）============
     # 这一族的共同点：**"合理实现"恰恰是错的**。回绕、失败返回一个 nil、
@@ -1338,8 +1605,13 @@ def main():
                             net, seeds, per = "mathdiff.py", "1-2", "300"
                         elif name == "name-plain":
                             net, seeds, per = "namediff.py", "1-2", "200"
-                        elif name == "base-plain":
+                        elif name in ("base-plain", "base-stress", "base-env"):
                             net, seeds, per = "basediff.py", "1-1", "0"
+                            if name == "base-stress":
+                                env["VMFLAGS"] = "--gc-stress --inv-check=8"
+                            elif name == "base-env":
+                                env["LUA_PATH"] = "/lp/;;/rp/?.lua"
+                                env["LUA_CPATH"] = ";;/rcp/?.so"
                         elif name in ("weak-plain", "weak-stress", "weak-gen"):
                             net, seeds, per = "weakdiff.py", "1-1", "0"
                             if name == "weak-stress":
@@ -1415,12 +1687,17 @@ def main():
                       f"如预期变瞎 ✓（说明那张网确实依赖这个顺序）")
             continue
         if not r:
-            print(f"  {m['name']:22s} 未跑成（构建失败？）")
+            # 两种"没有结果"：整条变异登记为压不到（probes 为空，压根不跑），
+            # 与构建失败/中断（真出事）。**两者必须分开报**——后者混进前者
+            # 就等于把"没跑"伪装成"跑过且认了"。
+            if m.get("uncatchable"):
+                print(f"  {m['name']:22s} 整条已登记压不到（不跑）："
+                      f"{m['uncatchable']}")
+            else:
+                print(f"  {m['name']:22s} 未跑成（构建失败/中断？）")
+                blind += 1
             continue
         missed = [k for k, v in r.items() if not v]
-        if not r and m.get("blind"):
-            print(f"  {m['name']:22s} 反向断言：{' '.join(m['blind'])} 已变瞎 ✓")
-            continue
         if missed:
             blind += len(missed)
             print(f"  {m['name']:22s} 盲区：{' '.join(missed)} 没抓到")

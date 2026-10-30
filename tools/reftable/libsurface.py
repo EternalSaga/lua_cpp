@@ -91,7 +91,14 @@ def our_names(path: str, func: str) -> set:
     # 常量与元表钩子在本侧是 `set_str(vm, &k, "_VERSION")` + t_set 的形状
     for g in re.findall(r'set_str\(\s*vm\s*,\s*&\w+\s*,\s*"([^"]+)"', body):
         out.add(g)
-    for g in re.findall(r'set_(?:field|const)\(\s*vm\s*,\s*\w+\s*,\s*"([^"]+)"', body):
+    # 注册体的形状不止 set_field/set_const：package 的 path/cpath 走 set_path
+    # （环境变量 + 默认值那套），所以这里匹配**任何** `set_xxx(vm, 表, "名字"`。
+    # 波 1-B 实测：只认 set_field/set_const 时 package 显示 6/9，把已经实现的
+    # path/cpath/require 算成缺的——记分板少算和不算一样是撒谎。
+    for g in re.findall(r'\bset_\w+\(\s*vm\s*,\s*\w+\s*,\s*"([^"]+)"', body):
+        out.add(g)
+    # 成员形式的 vm.set_str(&k, "name")（open_package 注册 require 用它）
+    for g in re.findall(r'vm\.set_str\(\s*&\w+\s*,\s*"([^"]+)"', body):
         out.add(g)
     # alias_flat(vm, "coroutine", {"create", "status", ...})：一串名字打包注册
     for g in re.findall(r'alias_flat\(\s*vm\s*,\s*"[^"]+"\s*,\s*\{([^}]*)\}',
@@ -103,6 +110,8 @@ def our_names(path: str, func: str) -> set:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ref", default="")
+    ap.add_argument("--json", action="store_true",
+                    help="给 gapcheck.py 用：{库: [缺的名字]} 的 JSON，不打印表")
     a = ap.parse_args()
     refdir = a.ref or open(os.path.join(ROOT, "tools", ".refdir")).read().strip()
     srcdir = os.path.join(refdir, "src")
@@ -110,8 +119,10 @@ def main() -> int:
         print(f"找不到参考源码 {srcdir}（先 bash tools/build_ref.sh）")
         return 2
     td = tm = 0
-    print(f"{'库':10s} {'库表':>10s}  {'元表方法':>8s}   缺的")
-    print("-" * 78)
+    result = {}
+    if not a.json:
+        print(f"{'库':10s} {'库表':>10s}  {'元表方法':>8s}   缺的")
+        print("-" * 78)
     for lib, file_, _arrays, _metas in REF_LIBS:
         src = open(os.path.join(srcdir, file_), encoding="utf-8",
                    errors="replace").read()
@@ -145,10 +156,17 @@ def main() -> int:
         meta_done = sum(1 for n in meta_names if n in ours)
         td += len(done); tm += len(lib_names)
         mark = "".join("✓" if n in ours else "·" for n in lib_names)
+        if a.json:
+            result[lib] = {"missing": miss, "total": len(lib_names)}
         metatxt = (f"   元表 {meta_done}/{len(meta_names)}" if meta_names else "")
-        print(f"{lib:10s} {len(done):3d}/{len(lib_names):<3d} {mark}{metatxt}  "
-              f"{'—' if not miss else ', '.join(miss[:9])}"
-              f"{' …' if len(miss) > 9 else ''}")
+        if not a.json:  # --json 时连表行都不打，保证 stdout 是纯 JSON
+            print(f"{lib:10s} {len(done):3d}/{len(lib_names):<3d} {mark}{metatxt}  "
+                  f"{'—' if not miss else ', '.join(miss[:9])}"
+                  f"{' …' if len(miss) > 9 else ''}")
+    if a.json:
+        import json
+        json.dump(result, sys.stdout, ensure_ascii=False)
+        return 0
     print("-" * 78)
     print(f"合计 {td}/{tm}（不含 io 文件句柄方法与 debug 的 getmetatable 之类别名）")
     return 0

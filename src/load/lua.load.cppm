@@ -26,8 +26,14 @@
 //   常量串 ─────┘（父有锚时随 RProto::k 可达）
 // 每个对象"从出生到挂上根"那一段由自己的锚覆盖，挂上后马上解。
 module;
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <memory>
+#include <string>
 #include <string_view>
+#include <vector>
 
 export module lua.load;
 
@@ -37,6 +43,9 @@ import lua.state;
 import lua.gc;
 import lua.proto;
 import lua.vm;
+import lua.ast;
+import lua.dump;
+import lua.parse;
 
 export namespace lua::load {
 
@@ -143,6 +152,75 @@ inline void set_cfn(VM& vm, std::string_view name, state::CFn f) {
 }
 
 /// 装配一个可运行 VM（collector 由宿主持有）
-inline void open(VM& vm) { vm::setup(vm); }
+/// luaL_loadfilex(L, path, "bt") 的对应物（波 1-B 起给 require 的 Lua searcher
+/// 用；波 3 的 load/loadfile/dofile 会共用这一条）。
+///
+/// 与 vmdriver 走**同一条**加载链（shebang/BOM → 解析 → load_main），差别只在
+/// chunkname 是 "@path"（参考的 lua_load 同判据），以及失败要把消息交回调用方
+/// 而不是打印。**mode 参数暂不实现**（"t"/"b" 的拒收文案在波 3 补，require 用的
+/// 是 "bt" 恒放行）。
+inline int load_file_chunk(VM& vm, const std::string& path, std::string& err) {
+  // **用 stdio 而不是 ifstream**，两处都是实测逼出来的：
+  //   1. 参考的 errfile 文案是 "cannot open <p>: <strerror>" / "cannot read <p>"
+  //      ——后者**永远不带 strerror**，因为 lauxlib.c:855 在查 ferror 之前把
+  //      errno 清成 0 了（原注释 "no useful error number until here"）。
+  //   2. `readable()` 对**目录**返回真（glibc 的 fopen 对目录成功），于是这里
+  //      真会读到目录：ifstream 抛 std::__ios_failure → 无人接 → terminate
+  //      （本侧实测 core dump），而 fread 只是返回短读 + ferror。
+  //   3. 参考的 getF 也是 fread，连"短读但没出错"的判据都一样。
+  std::FILE* f = std::fopen(path.c_str(), "r");
+  if (f == nullptr) {
+    const int en = errno;  // 参考：calls to the Lua API may change errno
+    err = "cannot open " + path;
+    if (en != 0) err += std::string(": ") + std::strerror(en);
+    return -1;
+  }
+  std::string src;
+  char buf[8192];
+  for (;;) {
+    const std::size_t got = std::fread(buf, 1, sizeof(buf), f);
+    src.append(buf, got);
+    if (got < sizeof(buf)) {
+      if (std::ferror(f)) {
+        std::fclose(f);
+        err = "cannot read " + path;  // 不带 strerror，见上面第 1 条
+        return -1;
+      }
+      break;
+    }
+  }
+  std::fclose(f);
+  parse::loadfile_semantics(src);  // BOM + shebang（luaL_loadfilex 语义）
+  const std::string chunkname = "@" + path;
+  std::unique_ptr<proto::Proto> p;
+  if (src.starts_with(std::string_view("\x1bLua"))) {  // 二进制 chunk
+    std::vector<std::uint8_t> bytes(src.begin(), src.end());
+    auto r = dump::read(std::move(bytes), chunkname);
+    if (!r) {
+      err = r.error();
+      return -1;
+    }
+    p = std::move(*r);
+  } else {
+    ast::Arena arena;  // 只在解析期间需要；Proto 交出去时自带所有权
+    parse::Parser::Options o;
+    parse::Parser ps(src, chunkname, arena, o);
+    auto chunk = ps.parse_chunk();
+    if (!chunk) {
+      // message 是"chunkid:line: body"的完整渲染（0-based 行号，方言）
+      err = chunk.error().message;
+      return -1;
+    }
+    p = ps.take_proto();
+  }
+  return load_main(vm, std::move(p));
+}
+
+inline void open(VM& vm) {
+  vm::setup(vm);
+  // 钩子在装配期装：require 的 Lua searcher 用它加载文件，而 lua.libs 在
+  // lua.load 之下（模块依赖方向），拿不到 load_file_chunk 本体。
+  vm.load_file_fn = &load_file_chunk;
+}
 
 }  // namespace lua::load

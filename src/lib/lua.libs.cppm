@@ -12,6 +12,7 @@
 module;
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <initializer_list>
 #include <limits>
@@ -2080,6 +2081,462 @@ inline int c_sort(VM& vm, int base, int narg) {
 
 }  // namespace tablilib
 
+// ============================================================
+// package 库与 require（loadlib.c 逐字照抄；**dlopen 的两处登记成 HOST 口子**）
+// ============================================================
+//
+// 用户 2026-10-30 明确"require/package 不许夹带 dlopen"，所以 searcher_C、
+// searcher_Croot、package.loadlib 三处只做到"找文件"为止：
+// **没找到时的错误消息与参考逐字节同形**（那才是 require 报错文案的判据面，
+// 官方 attrib.lua 第 53-67 行钉的就是它），找到文件则报一条可 grep 的口子消息。
+// 台账见 tools/reftable/gaps.json。
+//
+// 三条容易抄丢的东西，都在 loadlib.c 里：
+//   1. **通篇是 C 串语义**。luaL_checkstring 拿到的指针后面还有没有字节都不管，
+//      strchr/strstr/fopen/lua_pushfstring("%s")/luaS_new 全在第一个 NUL 处停。
+//      所以 `package.path = "??\0?"`（官方 attrib.lua:230 就这么写）在参考里是
+//      "??"，而 `require("a\0b")` 查的是 loaded["a"]。
+//   2. **findloader 的前缀簿记**：进循环前先加一条 "\n\t"，每条错误消息后面再
+//      加一条，循环结束时 `luaL_buffsub(&msg, 2)` 把**最后**那条撤掉。少这一步
+//      消息尾部就多一个空行；多退一步就少一个换行。
+//   3. `lua_isstring` 是 `ttisstring(o) || cvt2str(o)`（lapi.c:314）⇒ searcher
+//      返回**数字**也算"错误消息"，会被拼进 not found 的文案里。
+namespace packagelib {
+
+// 与 tablilib/base 那两段同一对 using（helpers 住在 strlib，见那里的注释）。
+using strlib::arg_str_at;
+using strlib::check_str;
+using strlib::emit_str;
+using strlib::num_as_text;
+using strlib::opt_str_at;
+
+/// 参考的常量（luaconf.h / loadlib.c，POSIX 档）：LUA_DIRSEP="/"，
+/// LUA_LSUBSEP = LUA_CSUBSEP = LUA_DIRSEP，LUA_IGMARK="-"。
+inline constexpr std::string_view kDirSep = "/";
+inline constexpr std::string_view kConfig = "/\n;\n?\n!\n-\n";
+inline constexpr std::string_view kPathDefault =
+    "/usr/local/share/lua/5.5/?.lua;/usr/local/share/lua/5.5/?/init.lua;"
+    "/usr/local/lib/lua/5.5/?.lua;/usr/local/lib/lua/5.5/?/init.lua;"
+    "./?.lua;./?/init.lua";
+inline constexpr std::string_view kCPathDefault =
+    "/usr/local/lib/lua/5.5/?.so;/usr/local/lib/lua/5.5/loadall.so;./?.so";
+/// HOST 口子的消息：可 grep，且**形状**照参考的 checkload 文案
+/// （"error loading module '%s' from file '%s':\n\t%s"），只有最后一截是自家的。
+inline constexpr std::string_view kHostMsg =
+    "dynamic libraries are not supported by this build (HOST gap)";
+
+/// C 串截断（见上面第 1 条）。
+inline std::string cstr(std::string_view s) {
+  const std::size_t n = s.find('\0');
+  return n == std::string_view::npos ? std::string(s)
+                                     : std::string(s.substr(0, n));
+}
+/// lua_tostring 的判据：串与数可以（数字**强转**），其余 false。
+inline bool to_str(VM& vm, const Value& v, std::string& out) {
+  if (is_string(&v)) { out = cstr(vm.string_view_of(v)); return true; }
+  if (is_number(&v)) { out = num_as_text(v); return true; }
+  return false;
+}
+
+/// luaL_gsub / luaL_addgsub：from 的每处出现换成 to（from 为空则原样返回）。
+inline std::string gsub(std::string_view s, std::string_view from,
+                        std::string_view to) {
+  std::string out;
+  if (from.empty()) return std::string(s);
+  std::size_t i = 0;
+  while (i < s.size()) {
+    if (i + from.size() <= s.size() && s.compare(i, from.size(), from) == 0) {
+      out.append(to);
+      i += from.size();
+    } else {
+      out.push_back(s[i++]);
+    }
+  }
+  return out;
+}
+
+/// readable（loadlib.c:437）：fopen("r") 成功就算可读。**目录也算**（glibc 对
+/// 目录的 fopen 会成功），参考同形——它随后交给 loadfilex 才失败。
+inline bool readable(const std::string& fn) {
+  std::FILE* f = std::fopen(fn.c_str(), "r");
+  if (f == nullptr) return false;
+  std::fclose(f);
+  return true;
+}
+
+/// searchpath（loadlib.c:475）。返回找到的文件名；没找到时把整段
+/// "no file '…'\n\tno file '…'" 写进 err。
+///
+/// 切分照 getnextfilename 的语义：**结尾的 ';' 不产生空条目**（"a;" 只有一个
+/// 条目 "a"），中间的 ';' 才产生空条目（"a;;b" → "a"、""、"b"）。
+/// 而错误消息是对**整条替换后的路径**做 addgsub(";", "'\n\tno file '")，
+/// 不是逐条目拼——两者对空条目的渲染因此天然一致。
+inline bool search_path(const std::string& name, const std::string& path,
+                        std::string_view sep, std::string_view dirsep,
+                        std::string& filename, std::string& err) {
+  std::string n = name;
+  if (!sep.empty() && n.find(sep[0]) != std::string::npos)
+    n = gsub(n, sep, dirsep);  // "a.b" → "a/b"
+  const std::string sub = gsub(path, "?", n);
+  std::size_t i = 0;
+  for (;;) {
+    if (i >= sub.size()) break;
+    const std::size_t j = sub.find(';', i);
+    const std::string entry = j == std::string::npos ? sub.substr(i)
+                                                     : sub.substr(i, j - i);
+    if (readable(entry)) {
+      filename = entry;
+      return true;
+    }
+    if (j == std::string::npos) break;
+    i = j + 1;
+  }
+  err = "no file '" + gsub(sub, ";", "'\n\tno file '") + "'";
+  return false;
+}
+
+/// findfile（loadlib.c:518）：读 package[pname]（**必须可转串**，数字算），
+/// 否则报 "'package.path' must be a string"（官方 attrib.lua:44 钉这条）。
+inline bool find_file(VM& vm, const std::string& name, std::string_view pname,
+                      std::string_view dirsep, std::string& filename,
+                      std::string& err) {
+  std::string path;
+  bool ok = false;
+  if (vm.package != nullptr) {
+    Value key;
+    set_str(vm, &key, pname);
+    if (const Value* pv = vm.gc_.t_get(vm.package, key); pv != nullptr)
+      ok = to_str(vm, *pv, path);
+  }
+  if (!ok)
+    vm.error("'package." + std::string(pname) + "' must be a string",
+             /*skip=*/1);
+  return search_path(name, path, ".", dirsep, filename, err);
+}
+
+/// 模块名：luaL_checkstring + C 串截断（**查表用的键也是截断后的**，
+/// 因为参考走 lua_getfield → luaS_new(k) → strlen）。
+inline std::string mod_name(VM& vm, int base, int narg) {
+  return cstr(arg_str_at(vm, base, narg, 1));
+}
+
+/// searcher_preload（loadlib.c:603）。
+inline int c_searcher_preload(VM& vm, int base, int narg) {
+  const std::string name = mod_name(vm, base, narg);
+  Value key;
+  set_str(vm, &key, name);
+  const Value* p = vm.preload == nullptr ? nullptr
+                                         : vm.gc_.t_get(vm.preload, key);
+  if (p == nullptr || is_nil(p)) {
+    emit_str(vm, base, "no field package.preload['" + name + "']");
+    return 1;
+  }
+  const Value loader = *p;  // 先拷：下面 intern ":preload:" 是一次可失败分配
+  emit_str(vm, base + 1, ":preload:");
+  vm.s(base) = loader;
+  return 2;
+}
+
+/// checkload 失败那半条（loadlib.c:557）。
+[[noreturn]] inline void load_error(VM& vm, const std::string& name,
+                                    const std::string& file,
+                                    const std::string& why) {
+  vm.error("error loading module '" + name + "' from file '" + file +
+               "':\n\t" + why,
+           /*skip=*/1);
+}
+
+/// searcher_Lua（loadlib.c:539）：findfile(path) 命中就 luaL_loadfilex(..., "bt")。
+inline int c_searcher_lua(VM& vm, int base, int narg) {
+  const std::string name = mod_name(vm, base, narg);
+  std::string file, err;
+  if (!find_file(vm, name, "path", kDirSep, file, err)) {
+    emit_str(vm, base, err);
+    return 1;
+  }
+  if (vm.load_file_fn == nullptr) load_error(vm, name, file, "no loader (HOST)");
+  std::string load_err;
+  const int slot = vm.load_file_fn(vm, file, load_err);
+  if (slot < 0) load_error(vm, name, file, load_err);
+  // 顺序是承重的：**先把闭包写进 base（在 [0,top) 里挂上根），再 intern 文件名**。
+  // 反过来做的话，intern 那次分配触发 GC 时闭包只活在 C++ 局部里（AGENTS §4.3）。
+  const Value cl = vm.s(slot);
+  vm.top() = slot;
+  vm.ensure(base + 1);
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  vm.s(base) = cl;
+  emit_str(vm, base + 1, file);
+  return 2;
+}
+
+/// searcher_C（loadlib.c:574）：找文件是真的，dlopen 不做（HOST 口子）。
+inline int c_searcher_c(VM& vm, int base, int narg) {
+  const std::string name = mod_name(vm, base, narg);
+  std::string file, err;
+  if (!find_file(vm, name, "cpath", kDirSep, file, err)) {
+    emit_str(vm, base, err);
+    return 1;
+  }
+  load_error(vm, name, file, std::string(kHostMsg));
+}
+
+/// searcher_Croot（loadlib.c:582）。**名字里没有 '.' 时返回 0 个值**（"is root"），
+/// findloader 因此把这一格当"没找到、也没有错误消息"跳过。
+inline int c_searcher_croot(VM& vm, int base, int narg) {
+  const std::string name = mod_name(vm, base, narg);
+  const std::size_t dot = name.find('.');
+  if (dot == std::string::npos) return 0;
+  std::string file, err;
+  if (!find_file(vm, name.substr(0, dot), "cpath", kDirSep, file, err)) {
+    emit_str(vm, base, err);
+    return 1;
+  }
+  load_error(vm, name, file, std::string(kHostMsg));
+}
+
+/// findloader（loadlib.c:618）。成功时把 [loader, data] 放在 base/base+1。
+inline void find_loader(VM& vm, int base, const std::string& name) {
+  Value sk;
+  set_str(vm, &sk, "searchers");
+  const Value* sv =
+      vm.package == nullptr ? nullptr : vm.gc_.t_get(vm.package, sk);
+  if (sv == nullptr || tt::novariant(sv->tt) != tt::TTABLE)
+    vm.error("'package.searchers' must be a table", /*skip=*/1);
+  obj::Table* searchers = obj::gco2t(gc_value(sv));
+  Value name_key;
+  set_str(vm, &name_key, name);
+  std::string msg = "\n\t";  // 参考：进循环前先加一条前缀
+  for (std::int64_t i = 0;; i++) {
+    Value s;
+    set_nil(&s);
+    {
+      Value idx;
+      set_int(&idx, i);  // Dialect: lua_rawgeti 的下标（参考从 1 起，本侧从 0）
+      if (const Value* p = vm.gc_.t_get(searchers, idx); p != nullptr) s = *p;
+    }
+    if (is_nil(&s)) {  // 没有更多 searcher
+      msg.erase(msg.size() - 2);  // luaL_buffsub(&msg, 2)
+      vm.error("module '" + name + "' not found:" + msg, /*skip=*/1);
+    }
+    const int sp = vm.top();
+    vm.ensure(sp + 3);
+    vm.s(sp) = s;
+    vm.s(sp + 1) = name_key;
+    vm.top() = sp + 2;
+    vm.call(sp, 1, 2);  // lua_call(L, 1, 2)：**强制**两个返回值
+    const Value r1 = vm.s(sp), r2 = vm.s(sp + 1);
+    vm.top() = sp;
+    if (tt::novariant(r1.tt) == tt::TFUNCTION) {  // 找到 loader
+      vm.ensure(base + 2);
+      vm.s(base) = r1;
+      vm.s(base + 1) = r2;
+      vm.top() = base + 2;
+      return;
+    }
+    if (is_string(&r1) || is_number(&r1))  // lua_isstring 含数字（见上）
+      msg += (is_string(&r1) ? cstr(vm.string_view_of(r1)) : num_as_text(r1)) +
+             "\n\t";
+    // 否则两个返回值都丢掉（参考 lua_pop(L, 2)）
+  }
+}
+
+/// require（ll_require，loadlib.c:650）。
+inline int c_require(VM& vm, int base, int narg) {
+  const std::string name = mod_name(vm, base, narg);  // 先拷：下面要覆写 base 槽
+  vm.top() = base + 1;  // lua_settop(L, 1)：多余实参丢掉
+  Value key;
+  set_str(vm, &key, name);
+  if (const Value* p = vm.gc_.t_get(vm.loaded, key);
+      p != nullptr && !is_nil(p) && !is_false(p)) {  // lua_toboolean
+    const Value v = *p;
+    vm.s(base) = v;
+    return 1;
+  }
+  find_loader(vm, base, name);
+  // 参考的栈序是 [data, func, name, data] → call(2,1) → [data, result]：
+  // data 在整个调用期间**留在栈上**（它是 loader 的第二个实参，也是文件名串
+  // 唯一的根），所以我照抄这个布局而不是攥在 C++ 局部里（AGENTS §4.3）。
+  const Value loader = vm.s(base), data = vm.s(base + 1);
+  const int sp = vm.top();
+  vm.ensure(sp + 4);
+  vm.s(sp) = data;
+  vm.s(sp + 1) = loader;
+  vm.s(sp + 2) = key;
+  vm.s(sp + 3) = data;
+  vm.top() = sp + 4;
+  vm.call(sp + 1, 2, 1);
+  Value result = vm.s(sp + 1);
+  if (!is_nil(&result)) vm.gc_.t_set(vm.loaded, key, result);  // LOADED[name]
+  {
+    // 参考是 `if (lua_getfield(L, 2, name) == LUA_TNIL)`：**读回来的那个值**
+    // 才是最终结果（loader 自己往 loaded 里塞东西、然后返回 nil 的形状，
+    // 参考交回的是塞进去的值，不是 nil）。实测
+    //   package.preload.pp6 = function() package.loaded.pp6 = "setinit" end
+    //   require "pp6"  ⇒  "setinit"
+    const Value* q = vm.gc_.t_get(vm.loaded, key);
+    if (q == nullptr || is_nil(q)) {  // loader 没留下值 ⇒ 用 true 当结果
+      set_bool(&result, true);
+      vm.gc_.t_set(vm.loaded, key, result);
+    } else {
+      result = *q;
+    }
+  }
+  vm.ensure(base + 2);
+  vm.s(base) = result;
+  vm.s(base + 1) = data;
+  vm.top() = base + 2;
+  return 2;  // 参考返回 (module, loader data)
+}
+
+/// package.searchpath（ll_searchpath，loadlib.c:504）：找到返回文件名，
+/// 没找到返回 (nil, 消息)。
+inline int c_searchpath(VM& vm, int base, int narg) {
+  // **实参检查顺序是 4 → 3 → 2 → 1**。参考把四个取值写在同一次调用里：
+  //   searchpath(L, luaL_checkstring(L,1), luaL_checkstring(L,2),
+  //              luaL_optstring(L,3,"."), luaL_optstring(L,4,LUA_DIRSEP))
+  // C++ **不规定**实参求值顺序，参考那套构建实测从右往左（实测：
+  // `package.searchpath()` 报 #2 而不是 #1；`("a","b",{},{})` 报 #4）。
+  // 顺序未定义的东西本来不该抄，但"与参考逐字节一致"是验收标准，
+  // 而官方语料会钉住它——所以这里照抄**观测到的**顺序，并写明它是编译器产物。
+  const std::string rep = opt_str_at(vm, base, narg, 4, kDirSep);
+  const std::string sep = opt_str_at(vm, base, narg, 3, ".");
+  const std::string path = cstr(arg_str_at(vm, base, narg, 2));
+  const std::string name = cstr(arg_str_at(vm, base, narg, 1));
+  std::string file, err;
+  if (search_path(name, path, sep, rep, file, err)) {
+    emit_str(vm, base, file);
+    return 1;
+  }
+  set_nil(&vm.s(base));
+  emit_str(vm, base + 1, err);
+  return 2;
+}
+
+/// package.loadlib（ll_loadlib，loadlib.c:575）：**HOST 口子**。参考失败时返回
+/// (fail, 消息, "open")，本侧保持同样的**形状**（三个值、第三个是 "open"），
+/// 只有消息是自家的——这样 `local f, e, m = package.loadlib(...)` 的调用方
+/// 至少还能按形状判。
+inline int c_loadlib(VM& vm, int base, int narg) {
+  arg_str_at(vm, base, narg, 1);  // 两个实参都要先查（参考先 checkstring）
+  arg_str_at(vm, base, narg, 2);
+  vm.ensure(base + 3);
+  vm.top() = base + 1;
+  set_nil(&vm.s(base));
+  emit_str(vm, base + 1, kHostMsg);
+  emit_str(vm, base + 2, "open");
+  return 3;
+}
+
+/// setpath（loadlib.c:274）：环境变量 LUA_PATH_5_5 → LUA_PATH → 默认值，
+/// 其中 ";;" 处换成默认路径。**POSIX 下 setprogdir 是空操作**（'!' 不替换），
+/// 参考的 noenv（`-E`）本侧两个驱动都不设，因此不实现。
+inline void set_path(VM& vm, obj::Table* pkg, std::string_view field,
+                     std::string_view envname, std::string_view dft) {
+  const std::string ver = std::string(envname) + "_5_5";  // LUA_VERSUFFIX
+  const char* e = std::getenv(ver.c_str());
+  if (e == nullptr) e = std::getenv(std::string(envname).c_str());
+  std::string val;
+  if (e == nullptr) {
+    val = std::string(dft);
+  } else {
+    const std::string path(e);
+    const std::size_t mark = path.find(";;");
+    if (mark == std::string::npos) {
+      val = path;
+    } else {
+      if (mark > 0) {
+        val.assign(path, 0, mark);
+        val += ';';
+      }
+      val.append(dft);
+      if (mark + 2 < path.size()) {
+        val += ';';
+        val.append(path, mark + 2, std::string::npos);
+      }
+    }
+  }
+  Value v;
+  set_str(vm, &v, val);
+  set_const(vm, pkg, field, v);
+}
+
+}  // namespace packagelib
+
+/// luaopen_package（loadlib.c:722）。**字段顺序照参考**：luaL_newlib(pk_funcs)
+/// 先写 loadlib/searchpath，再写五个 NULL 占位（占位被填成 **false**，见
+/// lauxlib.c 的 setfuncs），随后 createsearcherstable/setpath/config/loaded/
+/// preload 逐个覆盖。顺序进版本库的理由：它决定 package 与 loaded 的哈希插入
+/// 历史，而 pairs 顺序在 ADR-0009 里是可观测面。
+inline void open_package(VM& vm) {
+  using namespace packagelib;
+  obj::Table* pkg = vm.gc_.new_table(0, 8);
+  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(pkg));
+  set_field(vm, pkg, "loadlib", &c_loadlib);
+  set_field(vm, pkg, "searchpath", &c_searchpath);
+  for (std::string_view n : {"preload", "cpath", "path", "searchers", "loaded"}) {
+    Value f;
+    set_bool(&f, false);
+    set_const(vm, pkg, n, f);
+  }
+  // createsearcherstable（loadlib.c:703）：四个 searcher。参考把 package 表塞进
+  // 每个 searcher 的上值；本侧 CFn 没有上值，改挂 vm.package/vm.preload（两者
+  // 都在 roots 里 mark，见 lua.state）。
+  obj::Table* se = vm.gc_.new_table(4, 0);
+  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(se));
+  {
+    const CFn fns[] = {&c_searcher_preload, &c_searcher_lua, &c_searcher_c,
+                       &c_searcher_croot};
+    for (std::size_t i = 0; i < std::size(fns); i++) {
+      Value k, v;
+      set_int(&k, static_cast<std::int64_t>(i));  // Dialect: rawseti 从 0 起
+      state::set_cfunction(&v, fns[i]);
+      vm.gc_.t_set(se, k, v);
+    }
+  }
+  {
+    Value v;
+    set_gc(&v, reinterpret_cast<GCObject*>(se));
+    set_const(vm, pkg, "searchers", v);
+  }
+  set_path(vm, pkg, "path", "LUA_PATH", kPathDefault);
+  set_path(vm, pkg, "cpath", "LUA_CPATH", kCPathDefault);
+  {
+    Value v;
+    set_str(vm, &v, kConfig);
+    set_const(vm, pkg, "config", v);
+  }
+  {
+    Value v;
+    set_gc(&v, reinterpret_cast<GCObject*>(vm.loaded));
+    set_const(vm, pkg, "loaded", v);
+  }
+  obj::Table* pre = vm.gc_.new_table(0, 1);
+  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(pre));
+  {
+    Value v;
+    set_gc(&v, reinterpret_cast<GCObject*>(pre));
+    set_const(vm, pkg, "preload", v);
+  }
+  // 全局 package + loaded["package"] + require（参考 luaL_setfuncs(ll_funcs, 1)
+  // 把 require 装进**全局表**，上值是 package）
+  Value gk, gv;
+  vm.set_str(&gk, "package");
+  set_gc(&gv, reinterpret_cast<GCObject*>(pkg));
+  vm.gc_.t_set(vm.globals, gk, gv);
+  vm.gc_.t_set(vm.loaded, gk, gv);
+  {
+    Value rk, rv;
+    vm.set_str(&rk, "require");
+    state::set_cfunction(&rv, &c_require);
+    vm.gc_.t_set(vm.globals, rk, rv);
+  }
+  vm.preload = pre;
+  vm.package = pkg;
+  vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(pre));
+  vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(se));
+  vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(pkg));
+}
+
 using strlib::arg_str_at;  // 与 tablilib 那一段同一对 using（模块内跨 namespace）
 using strlib::check_str;
 
@@ -2276,6 +2733,11 @@ inline void open_table(VM& vm) {
 /// loaded["_G"]），其余之间没有依赖。
 inline void open(VM& vm) {
   open_base(vm);
+  // 顺序照参考的 luaL_openlibs：_G、coroutine（base 里 requiref）、package、
+  // table、io、os、string、math、utf8、debug。缺 io/os/utf8/debug 三档，
+  // 所以 loaded 的哈希插入历史与参考**不完全同**（pairs(loaded) 的顺序因此不
+  // 保证一致；namediff 早就因此不放别名用例）。
+  open_package(vm);
   open_table(vm);
   open_string(vm);  // M6 第四批：string 库（含第五批的匹配器）
   open_math(vm);    // M6 第六批：math 库（+ 本侧自己的随机数引擎，见 AGENTS §7）

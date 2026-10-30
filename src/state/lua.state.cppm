@@ -333,6 +333,18 @@ struct VM {
   /// 的搜索面（报错时给函数找点号名，见 vm::argerr）；② M6 package 那批的
   /// `package.loaded`。形状照参考：键是库名，值是库表，`"_G"` → 全局表本身。
   obj::Table* loaded = nullptr;
+  /// `package` 表与 `package.preload`（参考放在 registry 的 _PRELOAD 键）。
+  /// **两个都要在 roots 里 mark**：它们从 globals 也可达，但 `package = nil`
+  /// 之后 searchers 还得能用（参考靠"package 是 searcher 的上值"活着，本侧
+  /// CFn 没有上值，只能自己当根）。
+  obj::Table* package = nullptr;
+  obj::Table* preload = nullptr;
+  /// luaL_loadfilex 的对应物（**由宿主注入**，理由与 Collector::Ext 同：解析与
+  /// 代码生成在 lua.parse/lua.code，而 lua.load 之下没有它们；库层要的是"给我
+  /// 一个能跑的 chunk"，不该为此把整条编译链拖进 lua.libs）。
+  /// 成功：把闭包压上栈顶并返回它的槽；失败：返回 -1 并把消息写进 err。
+  int (*load_file_fn)(VM& vm, const std::string& path, std::string& err) =
+      nullptr;
   obj::Table* mt[16] = {};        // G->mt[ttype]（ltm 装配）
   obj::TString* tmname[32] = {};  // G->tmname（luaT_init 驻留，前 25 项）
   // ---- 对象存储 ----
@@ -796,6 +808,8 @@ inline void mark_roots_vm(gc::Collector& c) {
   c.mark(vm->main_co);
   c.mark(vm->globals);  // _ENV：参考放在 l_registry 里，本侧 registry 未用
   c.mark(vm->loaded);   // LOADED 等价物（pushglobalfuncname 的搜索面）
+  c.mark(vm->package);  // require 的 searchers 要从这里读 package.path/cpath
+  c.mark(vm->preload);
   for (obj::Table* t : vm->mt) c.mark(t);
   // 参考用 luaC_fix 让这 25 个元方法名永不被回收（ltm.c:51）；本侧的等价
   // 做法是当根——效果同为"永不回收"，代价是每轮多标一次。

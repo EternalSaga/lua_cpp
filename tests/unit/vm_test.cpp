@@ -3147,6 +3147,236 @@ int main() {
                       "bad argument #3 to 'warn' (string expected, got table)"));
   }
 
+  // ============================================================
+  // V129: require / package（M6 波 1-B）。差分网是 basediff（247 格，预言机是参考），
+  // 这里钉的是"以后谁把它改回合理实现"就会错的那几格：C 串截断、前缀簿记、
+  // 数字算错误消息、Croot 返回 0 个值、loader 自己写 loaded、实参检查顺序。
+  // **下面每个期望串都取自参考实测**（/tmp/opencode/v129probe.lua 的 v129_ref.out），
+  // 不是推理出来的。
+  // ============================================================
+  {
+    // V129a 缓存命中只有 1 个返回值；preload 命中返回 (值, ":preload:")
+    CHECK("V129a require 的返回值个数（缓存 1 个、preload 2 个）",
+          is_i(run(f, "return select('#', require('string'))"), 0, 1) &&
+              is_s(run(f, R"lua(
+                package.preload.v129a = function(n, d) return 'V:' .. n .. '/' .. tostring(d) end
+                local a, b = require('v129a')
+                return a .. '|' .. b
+              )lua"), 0, "V:v129a/:preload:|:preload:") &&
+              // 第二次走缓存 ⇒ 第二个返回值没了（参考：ll_require 提前 return 1）
+              is_i(run(f, R"lua(
+                package.preload.v129a2 = function() return 'X' end
+                require('v129a2')
+                return select('#', require('v129a2'))
+              )lua"), 0, 1));
+    // V129b findloader 的**前缀簿记**：进循环前先加一条 "\n\t"，每条消息后再加一条，
+    // 循环结束时 luaL_buffsub(&msg, 2) 撤掉最后一条。searchers 是空表时消息就是
+    // 光秃秃一句（多一条前缀 = 尾部多一个空行；少撤一条 = 开头多一个空行）。
+    CHECK("V129b not found 的前缀簿记",
+          is_s(run(f, R"lua(
+            local old = package.searchers
+            package.searchers = {}
+            local ok, e = pcall(require, 'v129b')
+            package.searchers = old
+            return e
+          )lua"), 0, "module 'v129b' not found:") &&
+              is_s(run(f, R"lua(
+            local old = package.searchers
+            package.searchers = {function() return 'M1' end, function() return 'M2' end}
+            local ok, e = pcall(require, 'v129b')
+            package.searchers = old
+            return e
+          )lua"), 0, "module 'v129b' not found:\n\tM1\n\tM2"));
+    // V129c searcher 返回**数字**也算错误消息（lua_isstring = ttisstring || cvt2str，
+    // lapi.c:314）；返回表则两个返回值都不算，直接丢弃（连消息都没有）。
+    CHECK("V129c searcher 返回数字算消息、返回表不算",
+          is_s(run(f, R"lua(
+            local old = package.searchers
+            package.searchers = {function() return 42 end}
+            local ok, e = pcall(require, 'v129c')
+            package.searchers = old
+            return e
+          )lua"), 0, "module 'v129c' not found:\n\t42") &&
+              is_s(run(f, R"lua(
+            local old = package.searchers
+            package.searchers = {function() return {}, 'x' end}
+            local ok, e = pcall(require, 'v129c')
+            package.searchers = old
+            return e
+          )lua"), 0, "module 'v129c' not found:"));
+    // V129d searcher_Croot：名字里没有 '.' 时**返回 0 个值**（参考注释 "is root"）。
+    // 只有从 Lua 侧直接调 searcher 才看得到——findloader 会把它当"没找到"跳过。
+    CHECK("V129d searcher_Croot 无点号时返回 0 个值",
+          is_i(run(f, R"lua(
+            local n, croot = 0, nil
+            for _, s in ipairs(package.searchers) do
+              n = n + 1
+              if n == 4 then croot = s end
+            end
+            return select('#', croot('nodot'))
+          )lua"), 0, 0) &&
+              is_s(run(f, R"lua(
+            local n, croot = 0, nil
+            for _, s in ipairs(package.searchers) do
+              n = n + 1
+              if n == 4 then croot = s end
+            end
+            local ok, m = pcall(croot, 'a.b')
+            return tostring(ok) .. '|' .. type(m) .. '|' .. m:sub(0, 7)
+          )lua"), 0, "true|string|no file "));
+    // V129e loader 返回 nil 但**自己写了 loaded** ⇒ require 交回的是写进去的值
+    // （参考是 `if (lua_getfield(L, 2, name) == LUA_TNIL)`，**读回来的那个值**才是
+    // 结果）。返回 false 也算"非 nil" ⇒ 原样存进 loaded，不被 true 顶掉。
+    CHECK("V129e loader 返回 nil 时交回 loaded 里的值，否则存 true",
+          is_s(run(f, R"lua(
+            package.preload.v129e = function() package.loaded.v129e = 'SET' end
+            local a, b = require('v129e')
+            return tostring(a) .. '|' .. tostring(b)
+          )lua"), 0, "SET|:preload:") &&
+              is_s(run(f, R"lua(
+            package.preload.v129e2 = function() end
+            return tostring(require('v129e2')) .. '|' .. tostring(package.loaded.v129e2)
+          )lua"), 0, "true|true") &&
+              is_s(run(f, R"lua(
+            package.preload.v129e3 = function() return false end
+            local a = require('v129e3')
+            return tostring(a) .. '|' .. tostring(package.loaded.v129e3)
+          )lua"), 0, "false|false"));
+    // V129f 闸门文案。注意 **path = 5 不报错**：参考用 lua_tostring（数字强转），
+    // 只有非串非数才报 "'package.path' must be a string"。
+    CHECK("V129f package.path / searchers 的类型闸门文案",
+          is_s(run(f, R"lua(
+            local old = package.path
+            package.path = {}
+            local ok, e = pcall(require, 'v129f')
+            package.path = old
+            return e
+          )lua"), 0, "'package.path' must be a string") &&
+              is_s(run(f, R"lua(
+            local old = package.searchers
+            package.searchers = false
+            local ok, e = pcall(require, 'v129f')
+            package.searchers = old
+            return e
+          )lua"), 0, "'package.searchers' must be a table") &&
+              truthy(run(f, R"lua(
+            local old = package.path
+            package.path = 5
+            local ok, e = pcall(require, 'v129f')
+            package.path = old
+            -- 数字**可以**当 path（lua_tostring 强转）⇒ 不报错，只是把 "5" 当模板
+            return e:find("\n\tno file '5'\n", 1, true) ~= nil
+          )lua"), 0, true) &&
+              is_s(run(f, "return package.config:gsub('\\n', '|')"), 0, "/|;|?|!|-|"));
+    // V129g searchpath 的切分与替换。**搜索时**结尾的 ';' 不产生条目
+    // （getnextfilename 的语义），而**错误消息**是对整条替换后的路径做 addgsub ⇒
+    // 空条目照样出现在消息里。这两件事必须分开做，第一版我按"逐条目拼消息"写，
+    // g1 那格就错了。
+    CHECK("V129g searchpath 的切分规则与 sep/rep 替换",
+          is_s(run(f, "local a, e = package.searchpath('x', 'a.;') return e"), 0,
+               "no file 'a.'\n\tno file ''") &&
+              is_s(run(f, "local a, e = package.searchpath('x', '') return e"), 0,
+                   "no file ''") &&
+              is_s(run(f, "local a, e = package.searchpath('a-b', '?;?', '-', '/') return e"),
+                   0, "no file 'a/b'\n\tno file 'a/b'") &&
+              // 默认 sep="." rep="/"：名字里的点换成目录分隔符
+              is_s(run(f, "local a, e = package.searchpath('a.b', '?') return e"), 0,
+                   "no file 'a/b'") &&
+              // 名字里没有 sep ⇒ 不替换（这里 sep='-'，名字是 'a.b'）
+              is_s(run(f, "local a, e = package.searchpath('a.b', '?', '-') return e"), 0,
+                   "no file 'a.b'") &&
+              is_i(run(f, "return select('#', package.searchpath('x', ''))"), 0, 2) &&
+              is_s(run(f, "return tostring(package.searchpath('x', ''))"), 0, "nil"));
+    // V129h **实参检查顺序 4 → 3 → 2 → 1**：参考把四个取值写在一次调用里，
+    // C++ 不规定求值顺序，参考那套构建实测从右往左（`searchpath()` 报 #2 而不是
+    // #1）。"抄观测行为而不是抄合理行为"的一格——合理实现会先查 #1。
+    // 顺带钉住函数名的两种来源：直接调用报 'searchpath'（字节码回溯 GETFIELD），
+    // 经 pcall 报 'package.searchpath'（回溯到 C 帧 ⇒ 改搜 loaded 拼点号名）。
+    CHECK("V129h searchpath 的实参检查顺序（参考实测从右往左）",
+          is_s(run(f, "local ok, e = pcall(package.searchpath) return e"), 0,
+               "bad argument #2 to 'package.searchpath' (string expected, got no value)") &&
+              is_s(run(f, "local ok, e = pcall(package.searchpath, 'a', 'b', {}, {}) return e"),
+                   0,
+                   "bad argument #4 to 'package.searchpath' (string expected, got table)") &&
+              is_s(run(f, "local ok, e = pcall(package.searchpath, 'a', 'b', 1, {}) return e"),
+                   0,
+                   "bad argument #4 to 'package.searchpath' (string expected, got table)") &&
+              is_s(run(f, "local ok, e = pcall(package.searchpath, {}, 1) return e"), 0,
+                   "bad argument #1 to 'package.searchpath' (string expected, got table)") &&
+              is_s(run(f, "local ok, e = pcall(package.searchpath, 1, {}) return e"), 0,
+                   "bad argument #2 to 'package.searchpath' (string expected, got table)"));
+    // V129i **loadlib 通篇是 C 串语义**：require("a\0b") 查的是 loaded["a"]
+    // （参考 lua_getfield → luaS_new(k) → strlen），报错文案里的名字同样截断。
+    CHECK("V129i require 的名字在第一个 NUL 处截断",
+          is_s(run(f, R"lua(
+            package.loaded['a'] = 'HIT-A'
+            return require('a' .. string.char(0) .. 'b')
+          )lua"), 0, "HIT-A") &&
+              // 报错文案里的名字同样截断（参考用 lua_pushfstring 的 %s）
+              is_s(run(f, R"lua(
+            local ok, e = pcall(require, 'z' .. string.char(0) .. 'q')
+            return e:sub(0, 20)   -- Dialect：string.sub 是 0-based ⇒ 取 21 个字符
+          )lua"), 0, "module 'z' not found:"));
+    // V129j package.loadlib 是登记过的 HOST 口子：形状照参考（三个返回值，第三个
+    // 是 "open"），只有消息是自家的。实参检查是**语句**顺序（1 再 2），与
+    // searchpath 的实参顺序不同——参考那边一个是两条语句、一个是一次调用。
+    CHECK("V129j loadlib 保持参考的返回形状（HOST 口子）",
+          is_s(run(f, R"lua(
+            local a, b, c = package.loadlib('x.so', 'y')
+            return tostring(a) .. '|' .. c
+          )lua"), 0, "nil|open") &&
+              is_i(run(f, "return select('#', package.loadlib('x.so', 'y'))"), 0, 3) &&
+              is_s(run(f, "local ok, e = pcall(package.loadlib) return e"), 0,
+                   "bad argument #1 to 'package.loadlib' (string expected, got no value)") &&
+              is_s(run(f, "local ok, e = pcall(package.loadlib, 1) return e"), 0,
+                   "bad argument #2 to 'package.loadlib' (string expected, got no value)"));
+    // V129k 循环 require：5.5 **没有** 5.1 那套 "loading in progress" 检测，
+    // 是无限递归到 C 栈溢出；报错的 loader 不留半个缓存。
+    CHECK("V129k 循环 require 报 C stack overflow（不是死锁也不是半个缓存）",
+          is_s(run(f, R"lua(
+            package.preload.v129k1 = function() return require('v129k2') end
+            package.preload.v129k2 = function() return require('v129k1') end
+            local ok, e = pcall(require, 'v129k1')
+            return tostring(ok) .. '|' .. e
+          )lua"), 0, "false|C stack overflow") &&
+              is_s(run(f, R"lua(
+            package.preload.v129k3 = function() error('boom') end
+            pcall(require, 'v129k3')
+            return tostring(package.loaded.v129k3)
+          )lua"), 0, "nil"));
+    // V129m `loaded[x] = false` **等于没加载**（参考用 lua_toboolean 判缓存）。
+    // 波 1-B 负对照实测：变异 require-cache-ignores-false 首跑**只有网响、单测全漏**，
+    // 因为原先没有一格把 false 当缓存值写过——"值比对型断言对边界值天生失明"，
+    // 与 §4.2（值比对对 use-after-free 失明）同形，只是这里失明的对象是布尔域。
+    CHECK("V129m loaded[x] = false 等于没加载；数字算缓存值；nil 等于没加载",
+          is_s(run(f, R"lua(
+            package.preload.v129m = function() return 'FRESH' end
+            package.loaded.v129m = false
+            local a = require('v129m')
+            return tostring(a) .. '|' .. tostring(package.loaded.v129m)
+          )lua"), 0, "FRESH|FRESH") &&
+              is_s(run(f, R"lua(
+            package.loaded.v129m2 = 42
+            local a, b = require('v129m2')
+            return tostring(a) .. '|' .. tostring(b)
+          )lua"), 0, "42|nil") &&
+              is_s(run(f, R"lua(
+            package.loaded.v129m3 = nil
+            local ok, e = pcall(require, 'v129m3')
+            return tostring(e):sub(0, 20)   -- Dialect：0-based，取前 21 个字符
+          )lua"), 0, "module 'v129m3' not f"));
+    // V129l require 的实参检查（checklstring ⇒ 数字转成模块名 '1'）
+    CHECK("V129l require 的实参检查与数字强转",
+          is_s(run(f, "local ok, e = pcall(require) return e"), 0,
+               "bad argument #1 to 'require' (string expected, got no value)") &&
+              is_s(run(f, "local ok, e = pcall(require, nil) return e"), 0,
+               "bad argument #1 to 'require' (string expected, got nil)") &&
+              is_s(run(f, "local ok, e = pcall(require, true) return e"), 0,
+               "bad argument #1 to 'require' (string expected, got boolean)") &&
+              is_s(run(f, "local ok, e = pcall(require, 1) return e:sub(0, 20)"), 0,
+               "module '1' not found:") &&
+              is_i(run(f, "return select('#', require('string', 1, 2))"), 0, 1));
+  }
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);
   return g_passed == g_total ? 0 : 1;
 }
