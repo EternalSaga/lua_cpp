@@ -62,7 +62,7 @@ def norm(out, is_ref):
             lines.append("COMPILE\t" + strip_loc(ln[8:]))
         elif is_ref:
             # 参考 tostring(table/function) 带地址（非确定）→ 去地址留类型名
-            lines.append(re.sub(r"^(OK\t(table|function|userdata)): 0x[0-9a-f]+$", r"\1", ln))
+            lines.append(re.sub(r"^(OK\t(table|function|userdata|thread)): 0x[0-9a-f]+$", r"\1", ln))
         else:
             lines.append(ln)
     return "\n".join(lines)

@@ -49,6 +49,14 @@ M5a（VM 底座：`lua.state`/`lua.ltm`/`lua.vm`/`lua.load` 四模块——execu
 改造）✅ — `vm_tests` 93/93 端到端（Parser→Proto→load→run），常规 + asan
 双构建全绿，七网回归全过；**第八张网 vmdiff**（VM 运行时差分对拍，基无关
 + 无 stdlib 程序喂参考 lua 与本 VM 逐字节比，含 9 类元方法）战役 6000+ 例
-regular + asan 零差异，又抓出 7 个真 bug。下一步：M5b（GC 接线 closure/
-upval tracer + TBC/`__close` + `__name`/`__gc`）。
+regular + asan 零差异，又抓出 7 个真 bug。
+M5b-1（同步版 `<close>`/TBC：OP_TBC/OP_CLOSE/RETURN-k/TFORPREP + tbclist
+展开边界关变量）✅ — `vm_tests` 99/99，含 close 语料 8000+1800(asan) 零差异。
+M5c-1（协程壳：`Thread` 执行上下文 + `Coroutine`/`CoStatus`，resume/yield
+只切 `cur` 指针（main 栈在协程运行期不动）；create/resume/yield/status/wrap/
+running/isyieldable）✅ — `vm_tests` 115/115，协程语料 8 类模板入 vmdiff。
+两处机制修正：开态上值改存 **owner 线程**（索引世界的槽位必须按所属栈解析，
+否则协程闭包读写错栈）；`return yield(x)` 走 TAILCALL 不推 CI，挂起点槽位
+记在协程上。已知缺口：yield 跨 pcall 需 CPS 续延（M5c-2）。
+下一步：M5c-2（pcall 装续延）、M5b-2（GC 接线 closure/upval/thread tracer）。
 参考实现在 `../lua-5.5.1`；官方测试套件 `tools/fetch_tests.sh`。

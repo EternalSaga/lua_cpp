@@ -261,8 +261,7 @@ inline std::string varinfo(VM& vm, const Value* o) {
   const auto* cl = state::cl_value(&vm.s(ci.func));
   for (std::size_t i = 0; i < cl->upvals.size(); i++) {
     const UpVal* uv = cl->upvals[i];
-    const bool same =
-        uv->closed ? (o == &uv->value) : (o == &vm.s(uv->p_slot));
+    const bool same = (o == &state::uv_ref(uv));  // 开态=owner 栈槽地址；闭态=&uv->value
     if (same) {
       if (const std::string* n = upvalname(p, static_cast<int>(i)))
         return " (upvalue '" + *n + "')";
@@ -681,7 +680,7 @@ inline void trymt(VM& vm, int base, std::string_view mtname, int op) {
     vm.error(std::string("attempt to ").append(mtname.substr(2)) + " a '" +
              std::string(vm.typename_of(vm.s(base).tt)) + "' with a '" +
              std::string(vm.typename_of(vm.s(base + 1).tt)) + "'",
-             /*skip_c=*/true);  // luaL_error level 1：位置取调用方 Lua 帧
+             /*skip=*/1);  // luaL_error level 1：位置取调用方 Lua 帧
   const Value tmv = *tm;
   vm.ensure(vm.top() + 1);
   for (int p = vm.top(); p > base; p--) vm.s(p) = vm.s(p - 1);  // lua_insert

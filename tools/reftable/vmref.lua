@@ -7,6 +7,9 @@ f:close()
 if src:sub(1, 9) == "--strict\n" then src = src:sub(10) end
 -- 本侧 vmdriver 注册的 C 函数在参考侧的等价物（语义对齐）
 setmt = setmetatable
+create, resume, yield = coroutine.create, coroutine.resume, coroutine.yield
+status, isyieldable = coroutine.status, coroutine.isyieldable
+running, wrap = coroutine.running, coroutine.wrap
 local chunk, cerr = load(src, "@vm")
 if not chunk then
   io.write("COMPILE\t", tostring(cerr), "\n")

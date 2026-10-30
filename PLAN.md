@@ -81,7 +81,7 @@ lua.ast    AST 节点 + Arena（RAII 展示区）
 lua.proto  字节码格式：32 位指令六格式 + opcode + Proto 结构（M4a）
 lua.parse  语法 → AST + codegen 织入（lparser.c 镜像）
 lua.code   codegen → Proto（lcode.c 移植）+ dumper
-lua.state  VM/CallInfo/UpVal/Closure/RProto/error+pos_prefix/闭包工厂（M5a）
+lua.state  VM/Thread/Coroutine/CallInfo/UpVal/Closure/RProto/error+pos_prefix/闭包工厂（M5a/M5c）
 lua.ltm    元方法分发/rawarith/varinfo 命名回溯/字符串元表（M5a）
 lua.vm     execute 单循环/全指令 step/precall-poscall/try_call（M5a）
 lua.load   Proto→RProto→主闭包加载 + C 函数注册（M5a）
@@ -103,7 +103,7 @@ lua.cli    解释器主程序
 | **M2** | **差分 fuzz harness 先行**（第一周，链接参考 liblua 对拍，双方固定 seed）+ TString（interning/短串/长串，**hash 逐位照抄**——pairs/#t 可观测，ADR-0009 判据修正）+ 浮点 I/O（**算法移植 ✅**，引擎暂 snprintf/strtod，dragon4+fast_float 延 M7 且须过同一 floatdiff）+ UTable（0-based 混合哈希，rehash 边界规则重推；lstrlib 位置站点按 ADR-0009 纪律改造） | 差分 fuzz：同语义 1-based 脚本 vs 0-based 脚本结果一致；浮点 I/O 位相同 fuzz 通过 ✅；**pairs 顺序对拍（固定 seed）+ string 位置专项 fuzz 绿**（均 ✅，匹配器站点随 M6 复用同一对换算器） | 2 周 ✅ |
 | **M3** | 词法 + 语法 → AST（RAII 展示区，`std::expected` 报错）——**M3a 词法 ✅ + M3b 解析器 ✅**（lexdiff 16024 例 + parsediff 16882 例零白名单；lex_tests 27/27、parse_tests 45/45；ADR-0010 定案） | 官方全部语法用例 parse 通过（`luac -p` 差分）✅ **达成**（34 官方文件 + 全部错误用例逐字节一致） | 2 周 ✅ |
 | **M4** | codegen + 字节码格式 + loader/dumper——**M4a 字节码格式层 ✅**（ADR-0007；dump_tests 31/31 + dumpdiff 36/36 互斥）+ **M4b codegen 织入解析器 ✅**（lua.code 移植 lcode.c + codediff 1174 例零差异 + luacpp CLI 默认严格） | `luacpp -l` 输出可读 ✅；自举编译 M6 所需脚本（M4c loader 端到端待做） | 2 周 |
-| **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike）——**M5a VM 底座 ✅**（lua.state/ltm/vm/load 四模块：execute 单循环 + Lua→Lua 压 CI 续循环 + C 函数 run_c 再入 + 可恢复展开状态机 + ltm 元方法/字符串元表 + varinfo 命名回溯 + 端到端 vm_tests 93/93） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧/`__close` 中 yield 全部正确（尾调用 O(1) ✅ 10 万层；协程/`__close` 随 M5b/M5c） | 4 周 |
+| **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike）——**M5a VM 底座 ✅**（lua.state/ltm/vm/load 四模块：execute 单循环 + Lua→Lua 压 CI 续循环 + C 函数 run_c 再入 + 可恢复展开状态机 + ltm 元方法/字符串元表 + varinfo 命名回溯 + 端到端 vm_tests 93/93）；**M5b-1 同步 `__close`/TBC ✅**（tbclist + 展开边界关变量，vm_tests 99/99）；**M5c-1 协程壳 ✅**（Thread/Coroutine，resume/yield 切 `cur` 指针；create/resume/yield/status/wrap/running/isyieldable，vm_tests 115/115） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧 ✅（尾调用 O(1) 10 万层；协程嵌套/`<close>` 跨 yield ✅）；待：`__close` 中 yield + yield 跨 pcall（M5c-2 CPS 续延）、GC 接线（M5b-2） | 4 周 |
 | **M6** | 标准库：base/string/utf8/table/math → io/os → debug/coroutine | 各库单测 | 3 周 |
 | **M7** | 新 FFI + CLI（REPL、参数处理）+ **零拷贝验收基准进 CI**（ADR-0008：FFI 调用 ≤5ns+callee、Vec3 往返零分配、string_view 零拷贝） | 嵌入示例：宿主注册 typed extern 并被脚本调用；microbench 达标 | 2 周 |
 | **M8** | 测试套件转换（`tools/dialect_trans.py`，用官方 lua 跑转换脚本）+ 全量绿 | 官方套件（转换后）100% 通过；`api/` 部分按新 FFI 重写 | 3 周 |
@@ -331,8 +331,8 @@ lua.cli    解释器主程序
 > `is_string` 就 `gc_value` 解引用——`1 .. 2` 崩；⑥ typeerror op 串 "call a"
 > 多带 " a" → "call a a nil value"；⑦ l_strcmp 段前缀比较（"ab"<"abc"）。
 > 方言运行时差异钉死：GETVARG（`...r[k]`）**0-based**、命名 vararg 表数组段
-> 0-based 而 `t.n` 不变、错误位置行号 0-based（哨兵 -1）、error() 用 skip_c
-> 变体取 level-1 Lua 帧位置、非串错误值原样透传。
+> 0-based 而 `t.n` 不变、错误位置行号 0-based（哨兵 -1）、C 库函数报错取
+> **level-1 帧**位置（`luaL_where(L,1)`：该帧是 C 帧则不加前缀）、非串错误值原样透传。
 > 教训再固化：**参考宏名会遮蔽 lopcodes 同名宏**（KB/KC/RKC 在 lvm.c 本地
 > 重定义）——移植 VM 操作数必须逐条对 lvm.c 的本地宏，不能信 lopcodes.h。
 >
@@ -343,6 +343,31 @@ lua.cli    解释器主程序
 > to_integer_ns 越界 cast UB、字符串元表缺 __index 占位）。战役 6000+ 例
 > （含 9 类元方法）regular + asan 零差异。**教训：3000 行 VM 仅 93 手测远不够，
 > 差分网才是命根子——M5a 的 14 个 bug 里 7 个是 vmdiff 抓的。**
+>
+> **M5b-1 / M5c-1 进度：同步 `__close` + 协程壳 ✅（vm_tests 115/115）。**
+> M5b-1：`OP_TBC`/`OP_CLOSE`/`OP_RETURN` 的 k 标志/`OP_TFORPREP` + ltm 的
+> call_close/close_tbc + state 的 tbclist 与 `closeprotected` 展开边界钩子
+> （可恢复版 `__close` 中 yield 随 M5c-2）。
+> M5c-1 架构：**per-协程状态抽成 `struct Thread`（stack/cis/top/pending/
+> openupvals/tbclist），VM 持 `Coroutine* cur`**；共享态（gc_/globals/元表/
+> 对象存储/c_calls/钩子）留 VM 直接成员，切换不动。resume/yield **只切 cur
+> 指针**——main 的数据在协程运行期完全不动（swap 式靠"deque swap 保元素地址"
+> 侥幸有效但脆，且 GC 接线需要"多个稳定 Thread 对象"的形状）。协程不是 OS
+> 线程：单 OS 线程 cooperative，C 函数仍走 C++ 递归（参考自身模型）。
+> yield 建模为"延迟返回的 C 调用"：抛 `Raise{Yield}`，yield 调用留在 cis 上、
+> 实参留在栈上，resume 捕获后切回 cur；下次 resume 把实参写回落点并 poscall
+> 收尾再 `execute(entry)` 续跑。`execute` 的两处 catch 对 Yield **原样上抛**
+> （保留整条 Lua 调用链），`try_call` 把 Yield 转成 "attempt to yield across
+> a C-call boundary"（M5c-1 限制：yield 不跨 pcall，CPS 续延随 M5c-2）。
+> **两个索引世界专属的坑（各配负对照，缺席必挂）**：① 开态 `UpVal` 只存槽
+> 索引不够，必须存 **owner 线程**——切线程后 `vm.s(p_slot)` 读的是当前线程的
+> 栈，协程闭包读写外层局部全错位（8 个协程测试同时挂）；② `return yield(x)`
+> 编成 **TAILCALL**，而尾调用对 C 函数**不推 CI**，所以挂起点不能从
+> `cis.back().func+1` 反推，须由 yield 记在协程上（否则取到被替换帧的首参）。
+> 另修：C 库函数错误位置是 **level-1 帧**（`luaL_where(L,1)`），不是"最近的
+> Lua 帧"——`pcall(resume, "x")` 时 level-1 是 C 帧，参考不加前缀。
+> 已知偏差（M6 前不修）：参数类型错误里的函数名，参考走 debug 库
+> `pushglobalfuncname` 全局面搜索，本侧用调用点字面名。
 
 ## 5. 测试策略
 

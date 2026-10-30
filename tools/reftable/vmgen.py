@@ -193,13 +193,154 @@ class G:
                 f"{ind}end)()")
         return body
 
+    def co_stmt(self, ind):
+        """自包含协程片段：create/resume/yield/status/wrap/running/isyieldable
+        + <close> 跨 yield。只返回原语，且**绝不让 yield 跨 pcall**（M5c-2 缺口）。"""
+        nm = self.name("co")
+        res = self.name("cores")
+        self.locals().extend([nm, res])
+        n = self.rng.choice(["1", "2", "3"])
+        lit = self.rng.choice(INTS + STR)
+        kind = self.rng.choice(
+            ["gen", "tail", "err", "wrap", "nest", "run", "close", "upval"])
+
+        if kind == "gen":  # 生成器：多次 resume 累加
+            return (
+                f"{ind}local {res} = (function()\n"
+                f"{ind}  local {nm} = create(function(seed)\n"
+                f"{ind}    local acc = seed\n"
+                f"{ind}    for i = 0, {n} do\n"
+                f"{ind}      acc = acc + i\n"
+                f"{ind}      yield(acc)\n"
+                f"{ind}    end\n"
+                f"{ind}    return acc\n"
+                f"{ind}  end)\n"
+                f"{ind}  local out = 0\n"
+                f"{ind}  for k = 0, {n} + 1 do\n"
+                f"{ind}    local ok, v = resume({nm}, {n})\n"
+                f"{ind}    if ok and type(v) == \"number\" then out = out + v end\n"
+                f"{ind}  end\n"
+                f"{ind}  return out, status({nm})\n"
+                f"{ind}end)()")
+
+        if kind == "tail":  # 尾调用形态 yield（return yield(...)）
+            return (
+                f"{ind}local {res} = (function()\n"
+                f"{ind}  local {nm} = create(function(x) return yield(x .. \"!\", x == x) end)\n"
+                f"{ind}  local o1, v1, v2 = resume({nm}, {lit})\n"
+                f"{ind}  local o2, v3 = resume({nm}, \"tail\")\n"
+                f"{ind}  return o1, v1, v2, o2, type(v3), status({nm})\n"
+                f"{ind}end)()")
+
+        if kind == "err":  # 协程内 error：位置前缀取协程帧
+            elit = self.rng.choice(INTS + ['"a"', '"foo"', "true", "nil"])
+            return (
+                f"{ind}local {res} = (function()\n"
+                f"{ind}  local {nm} = create(function()\n"
+                f"{ind}    yield({n})\n"
+                f"{ind}    error({elit})\n"
+                f"{ind}  end)\n"
+                f"{ind}  local o1, v1 = resume({nm})\n"
+                f"{ind}  local o2, e2 = resume({nm})\n"
+                f"{ind}  local o3, e3 = resume({nm})\n"
+                f"{ind}  return o1, v1, o2, type(e2), o3, e3, status({nm})\n"
+                f"{ind}end)()")
+
+        if kind == "wrap":  # wrap：多值 + 死协程 raise
+            return (
+                f"{ind}local {res} = (function()\n"
+                f"{ind}  local g = wrap(function(a, b) local c = yield(a + b, a - b) "
+                f"return c, c * {n} end)\n"
+                f"{ind}  local x1, y1 = g({n}, {n})\n"
+                f"{ind}  local x2, y2 = g({n})\n"
+                f"{ind}  local o3, e3 = pcall(g, {n})\n"
+                f"{ind}  return x1, y1, x2, y2, o3, e3\n"
+                f"{ind}end)()")
+
+        if kind == "nest":  # 嵌套 resume：内层 yield 只回到直接调用者
+            return (
+                f"{ind}local {res} = (function()\n"
+                f"{ind}  local log = \"\"\n"
+                f"{ind}  local inner = create(function(x)\n"
+                f"{ind}    log = log .. \"i\"\n"
+                f"{ind}    local y = yield(x + {n})\n"
+                f"{ind}    return y + {n}\n"
+                f"{ind}  end)\n"
+                f"{ind}  local {nm} = create(function()\n"
+                f"{ind}    local a1, v1 = resume(inner, {n})\n"
+                f"{ind}    log = log .. (a1 and \"t\" or \"f\")\n"
+                f"{ind}    local a2, v2 = resume(inner, {n})\n"
+                f"{ind}    yield(log, v2, status(inner))\n"
+                f"{ind}    return log\n"
+                f"{ind}  end)\n"
+                f"{ind}  local o1, w1, w2, w3 = resume({nm})\n"
+                f"{ind}  local o2, w4 = resume({nm})\n"
+                f"{ind}  return o1, w1, w2, w3, o2, w4, status({nm})\n"
+                f"{ind}end)()")
+
+        if kind == "run":  # running / isyieldable / 身份比较
+            return (
+                f"{ind}local {res} = (function()\n"
+                f"{ind}  local {nm}\n"
+                f"{ind}  {nm} = create(function()\n"
+                f"{ind}    local me, im = running()\n"
+                f"{ind}    return im, me == {nm}, status(me), isyieldable()\n"
+                f"{ind}  end)\n"
+                f"{ind}  local o, a, b, c, d = resume({nm})\n"
+                f"{ind}  local e = isyieldable()\n"
+                f"{ind}  local m2, im2 = running()\n"
+                f"{ind}  return o, a, b, c, d, e, im2, type(m2), status({nm})\n"
+                f"{ind}end)()")
+
+        if kind == "close":  # <close> 跨 yield：协程返回时才关
+            tag = self.rng.choice(["a", "b", "z"])
+            return (
+                f"{ind}local {res} = (function()\n"
+                f"{ind}  local log = \"\"\n"
+                f"{ind}  local mt = {{__close = function(s) log = log .. s.v end}}\n"
+                f"{ind}  local {nm} = create(function()\n"
+                f"{ind}    local x <close> = setmt({{v = \"{tag}\"}}, mt)\n"
+                f"{ind}    yield(\"y\")\n"
+                f"{ind}    log = log .. \"|mid\"\n"
+                f"{ind}    return \"r\"\n"
+                f"{ind}  end)\n"
+                f"{ind}  local o1, v1 = resume({nm})\n"
+                f"{ind}  local o2, v2 = resume({nm})\n"
+                f"{ind}  local o3, e3 = resume({nm})\n"
+                f"{ind}  return v1, v2, log, o3, status({nm})\n"
+                f"{ind}end)()")
+
+        # upval：协程改写外层局部 + 协程内闭包逃逸
+        return (
+            f"{ind}local {res} = (function()\n"
+            f"{ind}  local n = 0\n"
+            f"{ind}  local fns = {{}}\n"
+            f"{ind}  local {nm} = create(function()\n"
+            f"{ind}    for i = 0, {n} do\n"
+            f"{ind}      n = n + i\n"
+            f"{ind}      local x = n\n"
+            f"{ind}      fns[\"k\" .. i] = function() return x end\n"
+            f"{ind}      yield(n)\n"
+            f"{ind}    end\n"
+            f"{ind}    return n\n"
+            f"{ind}  end)\n"
+            f"{ind}  local last = 0\n"
+            f"{ind}  for k = 0, {n} + 1 do\n"
+            f"{ind}    local ok, v = resume({nm})\n"
+            f"{ind}    if ok and type(v) == \"number\" then last = v end\n"
+            f"{ind}  end\n"
+            f"{ind}  return n, last, fns.k0(), fns[\"k\" .. {n}](), status({nm})\n"
+            f"{ind}end)()")
+
     def stmt(self, depth, ind):
         r = self.rng.random()
-        if r < 0.10:
+        if r < 0.09:
+            return self.co_stmt(ind)
+        if r < 0.18:
             return self.close_stmt(ind)
-        if r < 0.26:
+        if r < 0.33:
             return self.metamethod_stmt(ind)
-        if r < 0.40:
+        if r < 0.47:
             nm = self.name()
             e = self.expr(depth)
             self.locals().append(nm)

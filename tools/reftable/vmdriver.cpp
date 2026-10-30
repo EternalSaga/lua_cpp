@@ -42,7 +42,7 @@ static int c_pcall(VM& vm, int base, int narg) {
 }
 static int c_error(VM& vm, int base, int) {
   const Value v = vm.s(base);
-  if (is_string(&v)) vm.error(std::string(vm.string_view_of(v)), true);
+  if (is_string(&v)) vm.error(std::string(vm.string_view_of(v)), 1);
   vm.push(v);
   throw Raise{SlotIndex{vm.top() - 1}, DeoptReason::Error};
 }

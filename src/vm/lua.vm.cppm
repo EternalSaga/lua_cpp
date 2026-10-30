@@ -39,9 +39,12 @@ export namespace lua::vm {
 using state::CallInfo;
 using state::CFn;
 using state::Closure;
+using state::Coroutine;
+using state::CoStatus;
 using state::kMaxCCalls;
 using state::kMultRet;
 using state::RProto;
+using state::Thread;
 using state::UpVal;
 using state::VM;
 using state::is_lclosure;
@@ -617,7 +620,7 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
   Closure* cl = cl_value(&vm.s(ci.func));
   auto upval_value = [&](int idx) -> Value {
     const UpVal* uv = cl->upvals[idx];
-    return uv->closed ? uv->value : vm.s(uv->p_slot);
+    return state::uv_ref(uv);  // 开态按 owner 线程栈解析（协程安全）
   };
   auto docondjump = [&](bool cond) {
     if (cond != static_cast<bool>(P::get_k(i)))
@@ -742,10 +745,7 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
     case P::OP_GETUPVAL: vm.s(ra) = upval_value(b); return;
     case P::OP_SETUPVAL: {
       UpVal* uv = cl->upvals[b];
-      if (uv->closed)
-        uv->value = vm.s(ra);
-      else
-        vm.s(uv->p_slot) = vm.s(ra);
+      state::uv_ref(uv) = vm.s(ra);  // 开态写 owner 线程栈；闭态写 uv->value
       return;
     }
     case P::OP_GETTABUP: {
@@ -1039,9 +1039,9 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
         }
         if (is_cclosure(&fv) || is_lcfunction(&fv)) {
           CFn f = is_cclosure(&fv) ? cl_value(&fv)->f : f_value(&fv);
+          ci.func -= delta;  // 先调：C 函数若 yield 抛出，poscall 需已修正的 func
           const int n = f(vm, ra + 1, nb - 1);
           vm.top() = ra + 1 + n;
-          ci.func -= delta;
           poscall(vm, n);
           return;
         }
@@ -1243,6 +1243,7 @@ inline void execute(VM& vm, std::size_t entry) {
       try {
         run_c(vm);
       } catch (const Raise& r) {
+        if (r.reason == DeoptReason::Yield) throw;  // 协程 yield：原样上抛
         vm.pending() = state::PendingErr{static_cast<int>(r.err_value.raw()),
                                        r.reason};
       }
@@ -1252,10 +1253,206 @@ inline void execute(VM& vm, std::size_t entry) {
     try {
       step(vm, ci, i);
     } catch (const Raise& r) {
+      if (r.reason == DeoptReason::Yield) throw;  // 协程 yield：原样上抛
       vm.pending() = state::PendingErr{static_cast<int>(r.err_value.raw()),
                                      r.reason};
     }
   }
+}
+
+// ---------- 协程（M5c-1：swap-free，切 cur 指针；yield 不跨 C 边界） ----------
+namespace co {
+
+/// 参数类型错误（参考 luaL_typeerror："<want> expected, got <type>"）
+[[noreturn]] inline void argerr(VM& vm, std::string_view fname, int arg,
+                                std::string_view want, std::uint8_t got) {
+  vm.error("bad argument #" + std::to_string(arg) + " to '" + std::string(fname) +
+               "' (" + std::string(want) + " expected, got " +
+               std::string(vm.typename_of(got)) + ")",
+           /*skip=*/1);
+}
+
+/// coroutine.create(f) → thread
+inline int c_create(VM& vm, int base, int narg) {
+  if (narg < 1 || !state::is_function(&vm.s(base)))
+    argerr(vm, "create", 1, "function", vm.s(base).tt);
+  vm.coroutine_store.emplace_back();
+  Coroutine* c = &vm.coroutine_store.back();
+  c->body = vm.s(base);
+  c->status = state::CoStatus::Suspend;
+  state::set_thread(&vm.s(base), c);
+  return 1;
+}
+
+/// coroutine.wrap(f) → 可调用的"自动 resume"函数（C 闭包，上值 0 = 协程）
+inline int c_wrap(VM& vm, int base, int narg);
+
+/// coroutine.yield(...)：把参数作为交回 resume 的值，抛 Yield 挂起。
+/// 参数在 [base, base+narg)，top=base+narg。yield CI 留在 cis 上供下次
+/// resume 收尾；**尾调用形态（return yield(x)）不推 CI**，故实参基址记在
+/// 协程里（参考用 ci->u2.nyield + 续延，等价）。
+inline int c_yield(VM& vm, int base, int) {
+  if (vm.cur == &vm.main_co)
+    vm.error("attempt to yield from outside a coroutine", /*skip=*/1);
+  vm.cur->yield_base = base;
+  throw Raise{SlotIndex{base}, DeoptReason::Yield};
+}
+
+enum class Kind : std::uint8_t { Returned, Yielded, Errored };
+
+/// 不可 resume 的判定（参考 lua_resume 开头，ldo.c:972-979）。空 = 可 resume。
+inline std::string_view resumable_err(const Coroutine* c) {
+  if (c->status == state::CoStatus::Running)
+    return "cannot resume non-suspended coroutine";
+  if (c->status == state::CoStatus::Dead) return "cannot resume dead coroutine";
+  return {};
+}
+
+/// 跑协程直到 yield / 返回 / 出错（参考 auxresume + lua_resume）。值写到
+/// 调用者栈 resbase..（不含 ok 位）。切 cur 指针，main 的栈在协程运行期不动。
+inline std::pair<Kind, int> resume_into(VM& vm, Coroutine* c,
+                                        const std::vector<Value>& args,
+                                        int resbase) {
+  Coroutine* caller = vm.cur;
+  const bool first = !c->started;
+  c->started = true;
+  c->status = state::CoStatus::Running;
+  vm.cur = c;
+  std::vector<Value> out;
+  Kind kind;
+  try {
+    if (first) {  // 首跑：co 栈空，body 在槽 0，cis 基 = 0
+      c->entry = 0;
+      vm.top() = 0;
+      vm.push(c->body);
+      for (const auto& a : args) vm.push(a);
+      vm.call(0, static_cast<int>(args.size()), kMultRet);
+    } else {  // 从 yield 续：实参作 yield 的返回值，收尾 yield 调用再续跑
+      vm.top() = c->yield_base;
+      for (const auto& a : args) vm.push(a);
+      poscall(vm, static_cast<int>(args.size()));
+      execute(vm, c->entry);
+    }
+    kind = Kind::Returned;
+    for (int i = 0; i < vm.top(); i++) out.push_back(vm.s(i));
+  } catch (const Raise& r) {
+    if (r.reason == DeoptReason::Yield) {
+      kind = Kind::Yielded;
+      // 值在 yield 实参处（Raise 携带）；不能用 cis.back().func——尾调用不推 CI
+      const int b = static_cast<int>(r.err_value.raw());
+      for (int i = b; i < vm.top(); i++) out.push_back(vm.s(i));
+    } else {
+      kind = Kind::Errored;
+      out.push_back(vm.s(static_cast<int>(r.err_value.raw())));
+    }
+  }
+  c->status = (kind == Kind::Yielded) ? state::CoStatus::Suspend
+                                      : state::CoStatus::Dead;
+  vm.cur = caller;  // 切回调用者
+  vm.ensure(resbase + static_cast<int>(out.size()));
+  for (std::size_t i = 0; i < out.size(); i++) vm.s(resbase + i) = out[i];
+  return {kind, static_cast<int>(out.size())};
+}
+
+/// coroutine.resume(co, ...) → ok, ...。参考 resume 从不抛错：dead/active
+/// 等一律返回 (false, msg)（luaB_coresume 的 r<0 分支）。
+inline int c_resume(VM& vm, int base, int narg) {
+  auto fail = [&](std::string_view msg) {
+    vm.ensure(base + 2);
+    set_bool(&vm.s(base), false);
+    vm.set_str(&vm.s(base + 1), msg);
+    return 2;
+  };
+  if (narg < 1 || !state::is_thread(&vm.s(base)))
+    argerr(vm, "resume", 1, "thread", vm.s(base).tt);
+  Coroutine* c = state::co_value(&vm.s(base));
+  if (auto e = resumable_err(c); !e.empty()) return fail(e);
+  std::vector<Value> args;
+  for (int i = 1; i < narg; i++) args.push_back(vm.s(base + i));
+  const auto [kind, n] = resume_into(vm, c, args, base + 1);
+  set_bool(&vm.s(base), kind != Kind::Errored);
+  return 1 + n;
+}
+
+/// wrap 产物的实现（参考 luaB_auxwrap）：出错则把错误值加调用点位置后 raise。
+/// M5c-1 未做：出错时先关协程内 tbc 变量（lua_closethread），随 M5c-2。
+inline int c_wrap_call(VM& vm, int base, int narg) {
+  Coroutine* c = state::co_value(&state::cl_value(&vm.s(base - 1))->upvalues[0]);
+  if (auto e = resumable_err(c); !e.empty()) vm.error(std::string(e), 1);
+  std::vector<Value> args;
+  for (int i = 0; i < narg; i++) args.push_back(vm.s(base + i));
+  const auto [kind, n] = resume_into(vm, c, args, base);
+  if (kind == Kind::Errored) {
+    const Value e = vm.s(base);
+    if (is_string(&e))
+      vm.error(std::string(vm.string_view_of(e)), /*skip=*/1);
+    vm.raise_value(e);
+  }
+  return n;  // wrap 不返回 ok 位（值已写在 [base..]）
+}
+
+/// coroutine.running() → co, ismain
+inline int c_running(VM& vm, int base, int) {
+  vm.ensure(base + 2);
+  state::set_thread(&vm.s(base), vm.cur);
+  set_bool(&vm.s(base + 1), vm.cur == &vm.main_co);
+  return 2;
+}
+
+/// coroutine.status(co) → "running"|"suspended"|"normal"|"dead"
+inline int c_status(VM& vm, int base, int) {
+  if (!state::is_thread(&vm.s(base)))
+    argerr(vm, "status", 1, "thread", vm.s(base).tt);
+  Coroutine* c = state::co_value(&vm.s(base));
+  std::string_view s;
+  if (c == vm.cur) s = "running";
+  else switch (c->status) {
+    case state::CoStatus::Running: s = "normal"; break;
+    case state::CoStatus::Suspend: s = "suspended"; break;
+    case state::CoStatus::Dead: s = "dead"; break;
+  }
+  vm.set_str(&vm.s(base), s);
+  return 1;
+}
+
+inline int c_isyieldable(VM& vm, int base, int) {
+  // M5c-1：只要当前在协程里（cur 非 main）即可 yield。精确判定（是否在 C
+  // 函数下）依赖 resume 只在纯 Lua 链被命中，成立。
+  set_bool(&vm.s(base), vm.cur != &vm.main_co);
+  return 1;
+}
+
+inline int c_wrap(VM& vm, int base, int narg) {
+  if (narg < 1 || !state::is_function(&vm.s(base)))
+    argerr(vm, "wrap", 1, "function", vm.s(base).tt);
+  vm.coroutine_store.emplace_back();
+  Coroutine* c = &vm.coroutine_store.back();
+  c->body = vm.s(base);
+  c->status = state::CoStatus::Suspend;
+  vm.closure_store.emplace_back(CFn{&c_wrap_call}, std::size_t{1});
+  Closure* cl = &vm.closure_store.back();
+  state::set_thread(&cl->upvalues[0], c);
+  state::set_closure(&vm.s(base), cl);
+  return 1;
+}
+
+}  // namespace co
+
+/// 注册协程库到 globals（M6 正式 base 库落地后迁移）
+inline void register_coroutine_lib(VM& vm) {
+  auto reg = [&](std::string_view n, CFn f) {
+    Value k, v;
+    vm.set_str(&k, n);
+    state::set_cfunction(&v, f);
+    vm.gc_.t_set(vm.globals, k, v);
+  };
+  reg("create", co::c_create);
+  reg("resume", co::c_resume);
+  reg("running", co::c_running);
+  reg("status", co::c_status);
+  reg("wrap", co::c_wrap);
+  reg("yield", co::c_yield);
+  reg("isyieldable", co::c_isyieldable);
 }
 
 // ---------- 装配 ----------
@@ -1275,6 +1472,11 @@ inline void setup(VM& vm) {
   });
   M::init(vm);
   if (vm.globals == nullptr) vm.globals = vm.gc_.new_table();
+  register_coroutine_lib(vm);
+  // main 也是协程对象：状态恒 Running（status(main) 非当前时 → "normal"，
+  // 参考 auxstatus 里 lua_status(main)==LUA_OK 且有帧 → COS_NORM）
+  vm.main_co.status = state::CoStatus::Running;
+  vm.main_co.started = true;
   state::current_vm = &vm;
 }
 

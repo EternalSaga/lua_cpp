@@ -65,7 +65,7 @@ struct Fixture {
   static int c_error(VM& vm, int base, int narg) {
     const Value v = vm.s(base);
     if (narg >= 1 && is_string(&v))
-      vm.error(std::string(vm.string_view_of(v)), /*skip_c=*/true);
+      vm.error(std::string(vm.string_view_of(v)), /*skip=*/1);
     vm.push(v);  // 非串值原样抛出
     throw Raise{SlotIndex{vm.top() - 1}, DeoptReason::Error};
   }
@@ -592,6 +592,250 @@ int main() {
       return log
     )");
     CHECK("V38 循环体 close", r38 && is_s(r38, 0, "!i1!i2!i3"));
+  }
+
+  // ---- M5c-1：协程（create/resume/yield/status/wrap/running） ----
+  {
+    // V39 基本往返：yield 值交回 resume，resume 实参作 yield 返回值
+    auto r39 = run(f, R"(
+      local co = create(function(a, b)
+        local c = yield(a + b, "mid")
+        return c * 2
+      end)
+      local o1, v1, v2 = resume(co, 3, 4)
+      local o2, v3 = resume(co, 10)
+      local o3, v4 = resume(co)
+      return o1, v1, v2, o2, v3, o3, v4, status(co)
+    )");
+    CHECK("V39 yield/resume 往返",
+          r39 && truthy(r39, 0, true) && is_i(r39, 1, 7) && is_s(r39, 2, "mid") &&
+              truthy(r39, 3, true) && is_i(r39, 4, 20) && truthy(r39, 5, false) &&
+              is_s(r39, 7, "dead"));
+
+    // V40 尾调用形态 yield（return yield(x)）：TAILCALL 不推 CI，必须用
+    // 协程记录的 yield_base 取值——机制缺席会取到 body 的首参（负对照）
+    auto r40 = run(f, R"(
+      local co = create(function(x) return yield(x .. "!") end)
+      local o1, v1 = resume(co, "a")
+      local o2, v2 = resume(co, "b")
+      return v1, v2
+    )");
+    CHECK("V40 尾调用 yield 取值", r40 && is_s(r40, 0, "a!") && is_s(r40, 1, "b"));
+
+    // V41 死协程：resume 不抛，返回 (false, msg)
+    auto r41 = run(f, R"(
+      local co = create(function() return 1 end)
+      resume(co)
+      local ok, e = resume(co)
+      return ok, e
+    )");
+    CHECK("V41 resume 死协程",
+          r41 && truthy(r41, 0, false) && is_s(r41, 1, "cannot resume dead coroutine"));
+
+    // V42 非挂起协程（自身 resume 自身）
+    auto r42 = run(f, R"(
+      local co
+      co = create(function() return resume(co) end)
+      local ok, a, b = resume(co)
+      return ok, a, b
+    )");
+    CHECK("V42 resume 非挂起协程",
+          r42 && truthy(r42, 0, true) && truthy(r42, 1, false) &&
+              is_s(r42, 2, "cannot resume non-suspended coroutine"));
+
+    // V43 协程内 error：位置前缀取协程帧（0-based 行号）
+    auto r43 = run(f, R"(
+      local co = create(function()
+        yield(1)
+        error("boom")
+      end)
+      resume(co)
+      local ok, e = resume(co)
+      return ok, e
+    )");
+    CHECK("V43 协程内 error 位置",
+          r43 && truthy(r43, 0, false) && is_s(r43, 1, "vmtest:3: boom"));
+
+    // V44 跨线程上值：协程改写 main 的局部（UpVal owner 机制；缺席则
+    // 写进协程自己的栈，main 看不到 → 负对照）
+    auto r44 = run(f, R"(
+      local n = 0
+      local co = create(function()
+        n = n + 1
+        yield(n)
+        n = n + 10
+      end)
+      local _, a = resume(co)
+      local mid = n
+      resume(co)
+      return a, mid, n
+    )");
+    CHECK("V44 跨协程上值读写",
+          r44 && is_i(r44, 0, 1) && is_i(r44, 1, 1) && is_i(r44, 2, 11));
+
+    // V45 协程内创建的闭包逃逸到 main
+    auto r45 = run(f, R"(
+      local fns = {}
+      local co = create(function()
+        for i = 0, 2 do
+          local x = i * 10
+          fns[i] = function() return x end
+        end
+        yield("built")
+        return "done"
+      end)
+      resume(co)
+      resume(co)
+      return fns[0]() + fns[1]() + fns[2]()
+    )");
+    CHECK("V45 协程内闭包逃逸", r45 && is_i(r45, 0, 30));
+
+    // V46 status 四态（running / suspended / normal / dead）
+    auto r46 = run(f, R"(
+      local s = {}
+      local outer
+      local inner = create(function()
+        s.a = status(running())
+        s.f = status(outer)
+        return "i"
+      end)
+      outer = create(function()
+        s.b = status(inner)
+        resume(inner)
+        s.c = status(inner)
+        return "o"
+      end)
+      s.d = status(outer)
+      resume(outer)
+      s.e = status(outer)
+      return s.d, s.b, s.a, s.f, s.c, s.e
+    )");
+    CHECK("V46 status 四态",
+          r46 && is_s(r46, 0, "suspended") && is_s(r46, 1, "suspended") &&
+              is_s(r46, 2, "running") && is_s(r46, 3, "normal") &&
+              is_s(r46, 4, "dead") && is_s(r46, 5, "dead"));
+
+    // V47 running：main 返回 ismain=true；协程内返回该协程本身 + false
+    // （co 必须先声明再赋值，否则体内 co 是全局——Lua 作用域规则）
+    auto r47 = run(f, R"(
+      local m, ismain = running()
+      local co
+      co = create(function()
+        local c, im = running()
+        return im, c == co
+      end)
+      local ok, a, b = resume(co)
+      return ismain, type(m), ok, a, b
+    )");
+    CHECK("V47 running/ismain",
+          r47 && truthy(r47, 0, true) && is_s(r47, 1, "thread") &&
+              truthy(r47, 2, true) && truthy(r47, 3, false) && truthy(r47, 4, true));
+
+    // V48 wrap：正常多值 + 出错 raise（位置=调用点，非协程内）
+    auto r48 = run(f, R"(
+      local g = wrap(function(a, b) local c = yield(a + b, a - b) return c, c * 2 end)
+      local x1, y1 = g(5, 3)
+      local x2, y2 = g(10)
+      local h = wrap(function() yield(1) error("inner") end)
+      h()
+      local ok, e = pcall(h)
+      return x1, y1, x2, y2, ok, e
+    )");
+    CHECK("V48 wrap 多值与出错",
+          r48 && is_i(r48, 0, 8) && is_i(r48, 1, 2) && is_i(r48, 2, 10) &&
+              is_i(r48, 3, 20) && truthy(r48, 4, false) &&
+              is_s(r48, 5, "vmtest:4: inner"));
+
+    // V49 嵌套 resume：外层协程两次驱动内层（内层 yield 只回到直接调用者）
+    auto r49 = run(f, R"(
+      local log = ""
+      local inner = create(function(x)
+        log = log .. "i" .. x
+        local y = yield(x * 10)
+        log = log .. "j" .. y
+        return y + 1
+      end)
+      local outer = create(function()
+        local a, v = resume(inner, 2)
+        log = log .. "|" .. v
+        local b, w = resume(inner, 5)
+        log = log .. "|" .. w
+        yield(log)
+        return log
+      end)
+      local o1, v1 = resume(outer)
+      local o2, v2 = resume(outer)
+      return o1, v1, o2, v2, status(inner), status(outer)
+    )");
+    CHECK("V49 嵌套 resume",
+          r49 && truthy(r49, 0, true) && is_s(r49, 1, "i2|20j5|6") &&
+              truthy(r49, 2, true) && is_s(r49, 3, "i2|20j5|6") &&
+              is_s(r49, 4, "dead") && is_s(r49, 5, "dead"));
+
+    // V50 <close> 跨 yield：yield 时不关，协程返回时才关（log 在 return
+    // 表达式求值时已是终值）
+    auto r50 = run(f, R"(
+      local log = ""
+      local mt = {__close = function(s) log = log .. "c" .. s.n end}
+      local co = create(function()
+        local a <close> = setmt({n = 1}, mt)
+        yield("mid")
+        log = log .. "|mid"
+        return "ret"
+      end)
+      local o1, v1 = resume(co)
+      local o2, v2 = resume(co)
+      return v1, log, v2, log, status(co)
+    )");
+    CHECK("V50 close 跨 yield",
+          r50 && is_s(r50, 0, "mid") && is_s(r50, 1, "|midc1") &&
+              is_s(r50, 2, "ret") && is_s(r50, 3, "|midc1") && is_s(r50, 4, "dead"));
+
+    // V51 main 里 yield：报"outside a coroutine"（不是 C 边界）
+    auto r51 = run(f, R"(
+      local ok, e = pcall(yield, 1)
+      return ok, e
+    )");
+    CHECK("V51 main 里 yield 报错",
+          r51 && truthy(r51, 0, false) &&
+              is_s(r51, 1, "attempt to yield from outside a coroutine"));
+
+    // V52 isyieldable：main=false，协程内=true
+    auto r52 = run(f, R"(
+      local a = isyieldable()
+      local co = create(function() return isyieldable() end)
+      local ok, b = resume(co)
+      return a, ok, b
+    )");
+    CHECK("V52 isyieldable",
+          r52 && truthy(r52, 0, false) && truthy(r52, 1, true) && truthy(r52, 2, true));
+
+    // V53 协程独立栈：深递归撑栈只长协程的栈，main 不受影响
+    auto r53 = run(f, R"(
+      local rec
+      rec = function(n) if n == 0 then return yield("deep") end return rec(n - 1) end
+      local co = create(function() return rec(200) end)
+      local o1, v1 = resume(co)
+      local o2, v2 = resume(co, "back")
+      return v1, v2, o2
+    )");
+    CHECK("V53 协程深递归",
+          r53 && is_s(r53, 0, "deep") && is_s(r53, 1, "back") && truthy(r53, 2, true));
+
+    // V54 thread 值不可运算/不可调用（错误消息带 "thread"，位置取报错帧）
+    auto r54 = run(f, R"(
+      local co = create(function() end)
+      local o1, e1 = pcall(function() return co + 1 end)
+      local o2, e2 = pcall(function() return co() end)
+      return type(co), o1, e1, o2, e2
+    )");
+    CHECK("V54 thread 值不可运算/调用",
+          r54 && is_s(r54, 0, "thread") && truthy(r54, 1, false) &&
+              is_s(r54, 2, "vmtest:2: attempt to perform arithmetic on a thread value "
+                            "(upvalue 'co')") &&
+              truthy(r54, 3, false) &&
+              is_s(r54, 4,
+                   "vmtest:3: attempt to call a thread value (upvalue 'co')"));
   }
 
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);
