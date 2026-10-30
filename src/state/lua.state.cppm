@@ -166,13 +166,23 @@ struct CallInfo {
   int nextraargs = 0;        // VAHID 隐藏实参数（u.l.nextraargs）
   bool is_c = false;
   bool fresh = false;        // CIST_FRESH：宿主边界
-  int close_level = -1;      // M5b：TBC 链（本帧待关最低槽）
-  bool in_close = false;     // M5b：展开中正在跑 __close（CIST_CLSRET）
+  /// 本帧卡在"关闭 tbc"中（参考 CIST_CLSRET），>= 0 = 待关清单的下界。
+  /// 关键：tbclist **本身就是待关清单**（close_tbc 逐条弹出），`__close` 里
+  /// yield 展开时销毁的只是 close_tbc 的 C++ 循环状态，清单还在——所以"续关"
+  /// 天然可重入，重入本帧时先续关、再补做被推迟的动作（M5c-2 Stage 3）。
+  int close_level = -1;
+  int ret_ra = 0;   // 被推迟的 RETURN：结果落点槽
+  int ret_n = -1;   // >= 0：关完要补做 poscall；-1：关完继续执行下一条指令
+  int ret_np1 = 0;  // RETURN 的 nparams1；func 右移**必须在关闭之后**做
   /// 被 yield 穿过的保护调用续延（参考 ci->u.c.k + CIST_YPCALL）。
   /// **非空即"本帧待收尾"**：它的 C++ try/catch 帧已随 yield 解退，保护点
   /// 从此由 CI 链上的数据承担（execute 的错误展开据此 findpcall 收口）。
   CCont cont = nullptr;
   bool cont_err = false;     // 续延以错误路径收尾（参考 finishpcallk 的 status）
+  /// 收口阶段（关掉被弹掉帧的 <close>）被 `__close` 里的 yield 打断时的
+  /// 错误值。**必须存这儿不能存栈上**：它得放在待关变量之上才不被 __close
+  /// 踩掉，而那个位置在 top 之上，恢复后随便一次 push 就冲掉了。
+  Value cont_errval{};
 };
 
 /// 展开状态 = 显式数据，跨 yield 存活（spike S4/S5 形态）。
@@ -462,7 +472,11 @@ struct VM {
   /// 保护调用（宪法 4 的转换点之一）：Raise → Expected::error。
   /// = luaD_pcall 边界：错误展开时先跑本范围内 <close> 的 __close
   /// （closeprotected_fn，lua.ltm），__close 再报错则换错误续关。
-  Expected<void> try_call(int func, int narg, int nresults) {
+  /// self（调用方的 CI）非空时：若 `__close` 里的 yield 打断了收口关闭，就把
+  /// 待关状态记在 self 上（close_level + cont_errval），execute 重入本帧续关。
+  /// 错误值**必须搬离栈**：它住在 top 之上，恢复后随便一次 push 就冲掉。
+  Expected<void> try_call(int func, int narg, int nresults,
+                          CallInfo* self = nullptr) {
     try {
       call(func, narg, nresults);
       return {};
@@ -471,7 +485,18 @@ struct VM {
       // resume；调用方（pcall）负责把续延挂到自己 CI 上待收尾（M5c-2）。
       if (raw_unwind(r.reason)) throw;
       int eslot = static_cast<int>(r.err_value.raw());
-      if (closeprotected_fn != nullptr) eslot = closeprotected_fn(*this, func, eslot);
+      if (self != nullptr) {
+        self->close_level = func;  // 待关下界
+        self->cont_errval = s(eslot);
+      }
+      try {
+        if (closeprotected_fn != nullptr)
+          eslot = closeprotected_fn(*this, func, eslot);
+      } catch (const Raise& r2) {
+        if (raw_unwind(r2.reason)) throw;  // 收口被打断：状态留在 self 上
+        eslot = static_cast<int>(r2.err_value.raw());
+      }
+      if (self != nullptr) self->close_level = -1;
       return std::unexpected(Error{SlotIndex{eslot}, r.reason});
     }
   }

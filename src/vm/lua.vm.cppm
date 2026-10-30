@@ -552,6 +552,18 @@ inline void poscall(VM& vm, int nres) {
   vm.cis().pop_back();
 }
 
+/// 补做被"关闭本帧 tbc"推迟的 RETURN（参考 moveresults 里 CIST_CLSRET +
+/// ci->u2.nres 的"just redo luaD_poscall"）。func 右移必须在关闭**之后**：
+/// 关闭期间 __close 里报错要用本帧的 func 找函数名与调用位置。
+inline void finish_return(VM& vm, CallInfo& ci) {
+  const int ra = ci.ret_ra, n = ci.ret_n, np1 = ci.ret_np1;
+  ci.close_level = -1;
+  ci.ret_n = -1;
+  if (np1) ci.func -= ci.nextraargs + np1;
+  vm.top() = ra + n;
+  poscall(vm, n);
+}
+
 inline void precall(VM& vm, int func, int nresults) {
   for (int tries = 0;; tries++) {
     Value& fv = vm.s(func);
@@ -974,7 +986,9 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       return;
     case P::OP_CLOSE:
       vm.close_upvals(ra);
-      M::close_tbc(vm, ra, nullptr);  // 正常关闭：__close(obj) 1 参
+      ci.close_level = ra;  // 同上：__close 里 yield 后重入本帧续关（关完
+      M::close_tbc(vm, ra, nullptr);  // 正常关闭：__close(obj) 1 参）
+      ci.close_level = -1;  // 继续执行下一条指令即可，无需补做什么
       return;
     case P::OP_TBC:
       M::register_tbc(vm, ra);  // luaF_newtbcupval
@@ -1069,7 +1083,15 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       if (P::get_k(i)) {  // 需关上值 + 跑本帧 <close> 的 __close（CLOSEKTOP）
         if (vm.top() < ci.top) vm.top() = ci.top;
         vm.close_upvals(ci.base);
+        // 先立"卡在关闭中"再关：__close 里 yield 展开后，重入本帧能续关
+        // 并补做这个 return（参考 moveresults 的 CIST_CLSRET + u2.nres）
+        ci.close_level = ci.base;
+        ci.ret_ra = ra;
+        ci.ret_n = n;
+        ci.ret_np1 = nparams1;
         M::close_tbc(vm, ci.base, nullptr);
+        finish_return(vm, ci);
+        return;
       }
       if (nparams1) ci.func -= ci.nextraargs + nparams1;  // 虚 func
       vm.top() = ra + n;
@@ -1237,6 +1259,30 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
   }
 }
 
+/// pcall 收口的关闭阶段：关掉被弹掉帧里剩余的 <close>（错误值作 __close 的
+/// 第 2 参），再把最终错误落到续延的结果位、标记走错误路径。
+/// `__close` 里 yield 时状态**全在 CI 上**（close_level + cont_errval），重入
+/// 本帧从数据续关——close_tbc 的 C++ 循环会随 yield 一起解退，参考侧则是
+/// lfunc.c 的 closecont 续延（M5c-2 Stage 3）。
+inline void close_at_boundary(VM& vm, CallInfo& ci) {
+  const int b = ci.func + 1;  // 被保护调用的 func 槽 = 续延的结果位
+  Value errval = ci.cont_errval;
+  for (;;) {
+    try {
+      M::close_tbc(vm, ci.close_level, &errval);
+      break;
+    } catch (const Raise& r) {
+      if (raw_unwind(r.reason)) throw;  // yield：close_level 仍 >= 0，待重入
+      errval = vm.s(static_cast<int>(r.err_value.raw()));  // __close 另报错
+    }
+  }
+  ci.close_level = -1;
+  vm.top() = b + 1;
+  vm.ensure(b + 1);
+  vm.s(b) = errval;
+  ci.cont_err = true;
+}
+
 inline void execute(VM& vm, std::size_t entry) {
   while (vm.cis().size() > entry) {
     if (vm.pending().has_value()) {
@@ -1257,26 +1303,24 @@ inline void execute(VM& vm, std::size_t entry) {
         const Value e = vm.s(vm.pending()->value_slot);  // 先拷：下面要覆写栈
         vm.pending().reset();
         while (vm.cis().size() > prot + 1) vm.cis().pop_back();
-        const int b = vm.cis()[prot].func + 1;  // 被保护调用的 func 槽
         // 被弹掉的帧里**未关的 <close> 必须在此处关**（对齐 try_call 边界的
         // closeprotected；参考 finishpcallk 的 close 循环）。tbclist 是
         // per-thread 的，不关就留下指向已失效帧的悬槽，之后外层帧 close_tbc
         // 会读到垃圾——实测段错误（q01/q02 漏关、q03 崩）。
-        // 错误值必须放在**当前 top 之上**：call_close 会 raise_top + push，
-        // 若把 top 压到待关变量之下，第二个变量的槽会被 __close 函数值踩掉
-        // （q02 两个 <close> 时读到垃圾 → 崩）。
-        const int eslot0 = vm.top();
-        vm.ensure(eslot0 + 1);
-        vm.s(eslot0) = e;
-        vm.top() = eslot0 + 1;
-        int eslot = eslot0;
-        if (vm.closeprotected_fn != nullptr)
-          eslot = vm.closeprotected_fn(vm, b, eslot);
-        const Value e2 = vm.s(eslot);  // __close 另报错则换错误值
-        vm.top() = b + 1;              // 续延的结果位
-        vm.ensure(b + 1);
-        vm.s(b) = e2;
-        vm.cis()[prot].cont_err = true;
+        CallInfo& prot_ci = vm.cis()[prot];
+        prot_ci.close_level = prot_ci.func + 1;  // 待关下界 = 结果位
+        prot_ci.cont_errval = e;
+        try {
+          close_at_boundary(vm, prot_ci);
+        } catch (const Raise& r) {
+          // __close 里 yield：close_level/cont_errval 已备好，恢复后重入本
+          // 帧续关（见 ci.is_c 分支）；yield 本身原样上抛给 resume
+          if (raw_unwind(r.reason)) throw;
+          prot_ci.close_level = -1;
+          vm.pending() = state::PendingErr{static_cast<int>(r.err_value.raw()),
+                                         r.reason};
+          continue;
+        }
         continue;  // 回循环头走 ci.is_c → run_c → 续延以 err=true 收尾
       }
       // —— 值驱动展开状态机（M5a：无 __close → 逐层弹帧）——
@@ -1291,12 +1335,46 @@ inline void execute(VM& vm, std::size_t entry) {
     }
     CallInfo& ci = vm.cis().back();
     if (ci.is_c) {
+      if (ci.cont != nullptr && ci.close_level >= 0) {
+        // 收口阶段被 __close 里的 yield 打断过：内层的 __close 帧跑完弹栈
+        // 后回到这里，先续关剩下的，再让 run_c 跑续延收尾
+        try {
+          close_at_boundary(vm, ci);
+        } catch (const Raise& r) {
+          if (raw_unwind(r.reason)) throw;  // 又一个 yield：继续等重入
+          ci.close_level = -1;
+          vm.pending() = state::PendingErr{static_cast<int>(r.err_value.raw()),
+                                         r.reason};
+          continue;
+        }
+      }
       try {
         run_c(vm);
       } catch (const Raise& r) {
         if (raw_unwind(r.reason)) throw;  // 协程 yield：原样上抛
         vm.pending() = state::PendingErr{static_cast<int>(r.err_value.raw()),
                                        r.reason};
+      }
+      continue;
+    }
+    if (ci.close_level >= 0) {  // M5c-2 Stage 3：重入卡在关闭中的帧
+      // 内层的 __close 帧跑完弹栈后，控制权回到本帧。此时 close_tbc 的 C++
+      // 循环已经没了，但 tbclist 还在，所以从数据续关即可。
+      try {
+        M::close_tbc(vm, ci.close_level, nullptr);
+      } catch (const Raise& r) {
+        if (raw_unwind(r.reason)) throw;  // 又一个 __close 里 yield：继续上抛
+        // 报错：本帧即将被弹掉，剩余 tbc 交给展开状态机按 level 续关
+        ci.close_level = -1;
+        ci.ret_n = -1;
+        vm.pending() = state::PendingErr{static_cast<int>(r.err_value.raw()),
+                                       r.reason};
+        continue;
+      }
+      if (ci.ret_n >= 0) {
+        finish_return(vm, ci);  // 补做被推迟的 return（本帧随之弹栈）
+      } else {
+        ci.close_level = -1;    // OP_CLOSE：接着执行下一条指令
       }
       continue;
     }
@@ -1333,7 +1411,7 @@ inline int c_pcall(VM& vm, int base, int narg) {
   bool failed = false;
   int eslot = 0;
   try {
-    auto r = vm.try_call(base, narg - 1, kMultRet);
+    auto r = vm.try_call(base, narg - 1, kMultRet, self);
     if (!r) {
       failed = true;
       eslot = static_cast<int>(r.error().value.raw());
@@ -1341,6 +1419,9 @@ inline int c_pcall(VM& vm, int base, int narg) {
   } catch (const Raise& e) {  // 只有 Yield 到这（try_call 已改为原样上抛）
     // 本帧的 C++ 保护随展开消失，保护点改由 CI 链承担：挂上续延，
     // resume 后 execute 重入本帧时由 run_c 收尾（M5c-2）。
+    // 这里恒填 false：yield 本身不是错误。若打断的是**收口关闭**（本帧
+    // close_level >= 0），重入时 close_at_boundary 会把 cont_err 改回 true，
+    // 续延仍以错误收尾——不需要在此处预判（实测：删掉此处判定 V82 仍过）。
     self->cont_err = false;
     vm.arm_cont(*self, &c_pcall_cont);
     throw;

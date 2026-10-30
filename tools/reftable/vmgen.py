@@ -195,7 +195,7 @@ class G:
 
     def co_stmt(self, ind):
         """自包含协程片段：create/resume/yield/status/wrap/running/isyieldable
-        + <close> 跨 yield。只返回原语，且**绝不让 yield 跨 pcall**（M5c-2 缺口）。"""
+        + `<close>` 跨 yield（含 yield 穿 pcall、可恢复关闭）。只返回原语。"""
         nm = self.name("co")
         res = self.name("cores")
         self.locals().extend([nm, res])
@@ -203,7 +203,7 @@ class G:
         lit = self.rng.choice(INTS + STR)
         kind = self.rng.choice(
             ["gen", "tail", "err", "wrap", "nest", "run", "close", "upval",
-             "pcallyield", "coclose"])
+             "pcallyield", "coclose", "closeyield"])
 
         if kind == "gen":  # 生成器：多次 resume 累加
             return (
@@ -309,6 +309,66 @@ class G:
                 f"{ind}  local o2, v2 = resume({nm})\n"
                 f"{ind}  local o3, e3 = resume({nm})\n"
                 f"{ind}  return v1, v2, log, o3, status({nm})\n"
+                f"{ind}end)()")
+
+        if kind == "closeyield":  # __close 中 yield（M5c-2 Stage 3）
+            tag = self.rng.choice(["a", "b", "z"])
+            variant = self.rng.randint(0, 4)
+            head = (
+                f"{ind}local {res} = (function()\n"
+                f"{ind}  local log = \"\"\n"
+                f"{ind}  local mt = {{__close = function(s) log = log .. s.v "
+                f"yield() log = log .. s.v .. \"-\" end}}\n")
+            if variant == 0:  # return 处关闭：推迟 poscall
+                body = (
+                    f"{ind}  local {nm} = create(function()\n"
+                    f"{ind}    local x <close> = setmt({{v = \"{tag}\"}}, mt)\n"
+                    f"{ind}    return \"r\"\n"
+                    f"{ind}  end)\n")
+            elif variant == 1:  # 块退出（OP_CLOSE 路径），两变量交替推进
+                body = (
+                    f"{ind}  local {nm} = create(function()\n"
+                    f"{ind}    do\n"
+                    f"{ind}      local a <close> = setmt({{v = \"1\"}}, mt)\n"
+                    f"{ind}      local b <close> = setmt({{v = \"2\"}}, mt)\n"
+                    f"{ind}    end\n"
+                    f"{ind}    log = log .. \"|\"\n"
+                    f"{ind}    return \"r\"\n"
+                    f"{ind}  end)\n")
+            elif variant == 2:  # 穿 pcall 的关闭
+                body = (
+                    f"{ind}  local {nm} = create(function()\n"
+                    f"{ind}    local ok = pcall(function()\n"
+                    f"{ind}      local x <close> = setmt({{v = \"{tag}\"}}, mt)\n"
+                    f"{ind}      return \"inner\"\n"
+                    f"{ind}    end)\n"
+                    f"{ind}    return ok, log\n"
+                    f"{ind}  end)\n")
+            elif variant == 3:  # 循环体每轮各关一次
+                body = (
+                    f"{ind}  local {nm} = create(function()\n"
+                    f"{ind}    for i = 1, {n} do\n"
+                    f"{ind}      local x <close> = setmt({{v = i}}, mt)\n"
+                    f"{ind}      log = log .. i\n"
+                    f"{ind}    end\n"
+                    f"{ind}    return \"done\"\n"
+                    f"{ind}  end)\n")
+            else:  # 错误展开到 pcall 边界后才关（收口关闭中 yield）
+                body = (
+                    f"{ind}  local {nm} = create(function()\n"
+                    f"{ind}    local ok, e = pcall(function()\n"
+                    f"{ind}      local x <close> = setmt({{v = \"{tag}\"}}, mt)\n"
+                    f"{ind}      error(\"boom\")\n"
+                    f"{ind}    end)\n"
+                    f"{ind}    return ok, type(e), log\n"
+                    f"{ind}  end)\n")
+            return head + body + (
+                f"{ind}  local s = \"\"\n"
+                f"{ind}  for k = 1, {n} + 3 do\n"
+                f"{ind}    local ok = resume({nm})\n"
+                f"{ind}    s = s .. (ok and \"T\" or \"F\")\n"
+                f"{ind}  end\n"
+                f"{ind}  return s, log, status({nm})\n"
                 f"{ind}end)()")
 
         if kind == "coclose":  # coroutine.close（M5c-2 Stage 2）

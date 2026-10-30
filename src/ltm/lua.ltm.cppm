@@ -403,6 +403,9 @@ inline int closeprotected(VM& vm, int boundary, int err_slot) {
       close_tbc(vm, boundary, &errval);
       return err_slot;
     } catch (const Raise& r) {
+      // yield 不是"__close 又报错了"：吞掉它会把挂起当错误继续关，协程状态
+      // 直接烂掉（实测 y11：resume 报 "cannot resume dead coroutine"）
+      if (raw_unwind(r.reason)) throw;
       err_slot = static_cast<int>(r.err_value.raw());  // 新错误，续关
     }
   }

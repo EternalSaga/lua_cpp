@@ -1210,6 +1210,210 @@ int main() {
           r74 && truthy(r74, 0, true) && is_i(r74, 1, 6));
   }
 
+  // ---- M5c-2 Stage 3：__close 中 yield（可恢复关闭） ----
+  {
+    // V75 关到一半挂起、resume 后续关。参考 moveresults 的 CIST_CLSRET：
+    // return 被推迟，等本帧 tbc 全关完才补做 poscall
+    auto r75 = run(f, R"(
+      local log = ""
+      local mt = {__close = function(s) log = log .. "b" yield() log = log .. "c" end}
+      local co = create(function()
+        log = "a"
+        local x <close> = setmt({}, mt)
+        log = log .. "x"
+        return "r"
+      end)
+      local o1 = resume(co)
+      local o2 = resume(co)
+      local o3 = resume(co)
+      return o1, o2, o3, log, status(co)
+    )");
+    CHECK("V75 __close 中 yield：挂起后续关",
+          r75 && truthy(r75, 0, true) && truthy(r75, 1, true) &&
+              truthy(r75, 2, false) && is_s(r75, 3, "axbc") &&
+              is_s(r75, 4, "dead"));
+
+    // V76 __close 里 yield 的返回值 = 下次 resume 的实参；且协程返回值不丢
+    // （这是"推迟 poscall"的核心证据：丢了就返回 0 个值）
+    auto r76 = run(f, R"(
+      local got = "init"
+      local mt = {__close = function(s) got = yield("fromclose") return "cv" end}
+      local co = create(function()
+        local x <close> = setmt({}, mt)
+        yield("body")
+        return "done"
+      end)
+      local o1, v1 = resume(co)
+      local o2, v2 = resume(co, "tor")
+      local o3, v3 = resume(co, "second")
+      return o1, v1, o2, v2, o3, v3, got, status(co)
+    )");
+    CHECK("V76 close 内 yield 收 resume 实参 + 返回值不丢",
+          r76 && truthy(r76, 0, true) && is_s(r76, 1, "body") &&
+              truthy(r76, 2, true) && is_s(r76, 3, "fromclose") &&
+              truthy(r76, 4, true) && is_s(r76, 5, "done") &&
+              is_s(r76, 6, "second") && is_s(r76, 7, "dead"));
+
+    // V77 两个 <close> 变量各自 yield：必须交替推进（内层关完再关外层，
+    // 每个都能挂起）。tbclist 就是待关清单，重入本帧续关
+    auto r77 = run(f, R"(
+      local log = ""
+      local mt = {__close = function(s) log = log .. s.v yield() log = log .. s.v .. "-" end}
+      local co = create(function()
+        local a <close> = setmt({v = "1"}, mt)
+        local b <close> = setmt({v = "2"}, mt)
+        return "r"
+      end)
+      local s = ""
+      for k = 1, 4 do
+        local ok = resume(co)
+        s = s .. (ok and "T" or "F")
+      end
+      return s, log, status(co)
+    )");
+    CHECK("V77 两个 close 变量各 yield：交替推进",
+          r77 && is_s(r77, 0, "TTTF") && is_s(r77, 1, "22-11-") &&
+              is_s(r77, 2, "dead"));
+
+    // V78 同上但走 OP_CLOSE（块退出）而非 OP_RETURN：关完接着执行下一条
+    // 指令即可，无需补做什么
+    auto r78 = run(f, R"(
+      local log = ""
+      local mt = {__close = function(s) log = log .. s.v yield() log = log .. s.v .. "-" end}
+      local co = create(function()
+        do
+          local a <close> = setmt({v = "1"}, mt)
+          local b <close> = setmt({v = "2"}, mt)
+        end
+        log = log .. "|"
+        return "r"
+      end)
+      local s = ""
+      for k = 1, 4 do
+        local ok = resume(co)
+        s = s .. (ok and "T" or "F")
+      end
+      return s, log, status(co)
+    )");
+    CHECK("V78 OP_CLOSE 路径多变量的可恢复关闭",
+          r78 && is_s(r78, 0, "TTTF") && is_s(r78, 1, "22-11-|") &&
+              is_s(r78, 2, "dead"));
+
+    // V79 __close 里 yield 之后再报错：错误照常杀掉协程
+    auto r79 = run(f, R"(
+      local log = ""
+      local mt = {__close = function(s) log = log .. "c" yield() error("in close") end}
+      local co = create(function()
+        local x <close> = setmt({}, mt)
+        return "r"
+      end)
+      local o1 = resume(co)
+      local o2, e2 = resume(co)
+      return o1, o2, e2, log, status(co)
+    )");
+    CHECK("V79 close 内 yield 后报错",
+          r79 && truthy(r79, 0, true) && truthy(r79, 1, false) &&
+              is_s(r79, 2, "vmtest:2: in close") && is_s(r79, 3, "c") &&
+              is_s(r79, 4, "dead"));
+
+    // V80 __close 中 yield 穿过 pcall（Stage 1 的续延 + Stage 3 的推迟返回）
+    auto r80 = run(f, R"(
+      local log = ""
+      local mt = {__close = function(s) log = log .. "1" yield() log = log .. "2" end}
+      local co = create(function()
+        local ok = pcall(function()
+          local x <close> = setmt({}, mt)
+          return "inner"
+        end)
+        return ok, log
+      end)
+      local o1 = resume(co)
+      local o2, a, b = resume(co)
+      local o3 = resume(co)
+      return o1, o2, a, b, o3, status(co)
+    )");
+    CHECK("V80 close 中 yield 穿 pcall",
+          r80 && truthy(r80, 0, true) && truthy(r80, 1, true) &&
+              truthy(r80, 2, true) && is_s(r80, 3, "12") &&
+              truthy(r80, 4, false) && is_s(r80, 5, "dead"));
+
+    // V81 循环体内每轮各关一次（OP_CLOSE 在循环里，可重入性反复验证）
+    auto r81 = run(f, R"(
+      local log = ""
+      local mt = {__close = function(s) log = log .. "c" yield() log = log .. "C" end}
+      local co = create(function()
+        for i = 1, 2 do
+          local x <close> = setmt({}, mt)
+          log = log .. i
+        end
+        return "done"
+      end)
+      local s = ""
+      for k = 1, 5 do
+        local ok = resume(co)
+        s = s .. (ok and "T" or "F")
+      end
+      return s, log, status(co)
+    )");
+    CHECK("V81 循环体每轮的可恢复关闭",
+          r81 && is_s(r81, 0, "TTTFF") && is_s(r81, 1, "1cC2cC") &&
+              is_s(r81, 2, "dead"));
+
+    // V82 最刁的一个：错误展开到 pcall 边界、边界上关 <close>、__close 里
+    // 再 yield。收口关闭只在**错误路径**上发生，所以被打断后续延必须以
+    // err=true 收尾；错误值还要搬离栈（住在 top 之上，恢复后会被冲掉）。
+    // 早先的 bug：pcall 假报成功并把栈上垃圾当结果（ok 错成 true）
+    auto r82 = run(f, R"(
+      local log = ""
+      local mt = {__close = function(s) log = log .. s.v yield() log = log .. s.v .. "-" end}
+      local co = create(function()
+        local ok, e = pcall(function()
+          local x <close> = setmt({v = "1"}, mt)
+          error("boom")
+        end)
+        return ok, e, log
+      end)
+      local o1 = resume(co)
+      local o2, a, b, c = resume(co)
+      local o3 = resume(co)
+      return o1, o2, a, b, c, o3, status(co)
+    )");
+    CHECK("V82 收口关闭中 yield：pcall 仍以错误收尾",
+          r82 && truthy(r82, 0, true) && truthy(r82, 1, true) &&
+              truthy(r82, 2, false) && is_s(r82, 3, "vmtest:6: boom") &&
+              is_s(r82, 4, "11-") && truthy(r82, 5, false) &&
+              is_s(r82, 6, "dead"));
+
+    // V83 关**别的**协程、而它的 __close 里 yield：跨线程关闭 + 挂起，
+    // 参考侧也是把两个协程都弄死（实测逐值钉住，非推测）
+    auto r83 = run(f, R"(
+      local log = ""
+      local mt = {__close = function(s) log = log .. s.v yield() log = log .. s.v .. "-" end}
+      local target = create(function()
+        local x <close> = setmt({v = "T"}, mt)
+        yield()
+        log = log .. "unreachable"
+      end)
+      resume(target)
+      local closer = create(function()
+        local ok, e = close(target)
+        return ok, e, log
+      end)
+      local o1, a1 = resume(closer)
+      local o2, a2, b2 = resume(closer)
+      local o3, a3 = resume(closer)
+      return o1, a1, o2, a2, b2, o3, a3, log, status(target), status(closer)
+    )");
+    CHECK("V83 关别的协程且其 __close 里 yield",
+          r83 && truthy(r83, 0, true) && truthy(r83, 1, false) &&
+              truthy(r83, 2, false) &&
+              is_s(r83, 3, "cannot resume dead coroutine") &&
+              is_nil(res(r83, 4)) && truthy(r83, 5, false) &&
+              is_s(r83, 6, "cannot resume dead coroutine") &&
+              is_s(r83, 7, "T") && is_s(r83, 8, "dead") &&
+              is_s(r83, 9, "dead"));
+  }
+
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);
   return g_passed == g_total ? 0 : 1;
 }
