@@ -36,6 +36,11 @@ target_sources(lua_core PUBLIC FILE_SET CXX_MODULES FILES
   src/lib/lua.libs.cppm
 )
 
+# lua.libs 的实现（ADR-0013）：模块实现单元，按普通源文件登记。
+# **不能**放进上面的 FILE_SET CXX_MODULES——CMake 4.3.4 会把实现单元
+# 当成接口单元，报 "does not provide a module interface unit or partition"。
+target_sources(lua_core PRIVATE src/lib/lua.libs.impl.cpp)
+
 add_executable(luacpp src/main.cpp)
 target_link_libraries(luacpp PRIVATE lua_core)
 

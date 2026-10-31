@@ -44,8 +44,10 @@
 **构建时间花在扇出，不在模块链**（实测：改 `src/vm/lua.vm.cppm` ⇒ asan 全量 20.9s，
 其中 `tools/reftable/vmdriver.cpp` 7.0s + `tests/unit/vm_test.cpp` 8.9s 占 76%，模块
 本体只 1.0s）。所以"把 modules 依赖图压平"不解决问题（整条链值 2.3s，中间层已在
-并行）；要快就**只建要跑的目标**：`ninja -C build-asan vmdriver` 9.0s。深层解是
-module partition 的接口/实现分离，未做，见 PLAN 的"negctl 提速"段。
+并行）；要快就**只建要跑的目标**：`ninja -C build-asan vmdriver` 9.0s。
+`lua.libs` 已按 ADR-0013 做接口/实现分离（实现是模块实现单元），改它的函数体
+不再扇出到消费者：实测 16.49s → 3.55s、消费者重编 2 → 0。`lua.vm` **仍会扇出**
+（同一种病在上一层），见 PLAN 的"negctl 提速"段。
 
 八网（`./build/<name>`，`LUACPP_BUILD=build-asan` 换 asan 侧）：
 
@@ -304,8 +306,10 @@ src/core obj gc state vm ltm load lex parse ast proto code num str err lib
 的 struct**。结构性决策留在 gc，跨模块读字段走 `Collector::Ext` 的裸函数指针
 （`size/gclist/traverse/upval_open/destroy` + `set_roots_fn`）。
 
-- `src/lib/lua.libs.cppm` — 标准库（M6 主战场）。`open()` 里有 TODO 清单，
-  已知简化都写在那儿，别当新发现
+- `src/lib/lua.libs.cppm` — 标准库的**接口**，只有 `open` / `alias_flat`
+  两个声明；**实现**在 `src/lib/lua.libs.impl.cpp`（模块实现单元，按普通源文件
+  登记，见 ADR-0013）——波 6 起写 io/os 是往实现文件里写。`open()` 里有 TODO
+  清单，已知简化都写在那儿，别当新发现
 - `src/gc/lua.gc.cppm` — GC 主体 + `check_invariant` + GC 参数量化编码
 - `src/state/lua.state.cppm` — VM/协程/CallInfo/UpVal + GC 钩子实现
 - `src/vm/lua.vm.cppm` — `execute` 循环、`base::` / `co::` 库函数

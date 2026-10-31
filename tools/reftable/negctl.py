@@ -468,7 +468,7 @@ MUTATIONS = [
     ),
     dict(
         name="fmod-check-order",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="""  const double y = check_num(vm, base, narg, 2);  // 先 2 后 1，见上面注释
   const double x = check_num(vm, base, narg, 1);""",
         new="""  const double x = check_num(vm, base, narg, 1);
@@ -480,7 +480,7 @@ MUTATIONS = [
     ),
     dict(
         name="interror-isnumber",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="""  double ignored = 0;
   if (present && lua::vm::to_number_coerce(&v, &ignored))
     argerr(vm, arg, "number has no integer representation");""",
@@ -494,7 +494,7 @@ MUTATIONS = [
     ),
     dict(
         name="log-base-special",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="""    res = b == 2.0     ? std::log2(x)
           : b == 10.0  ? std::log10(x)
                        : std::log(x) / std::log(b);""",
@@ -505,7 +505,7 @@ MUTATIONS = [
     ),
     dict(
         name="project-mersenne",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  for (int sh = 1; (lim & (lim + 1)) != 0; sh *= 2) lim |= (lim >> sh);",
         new="  // NEGCTL: 不摊开 1 位，直接拿 n 当掩码（区间端点会取不到）",
         claim="math.random 的区间投影（lmathlib.c:570）先把 n 摊成不小于它的梅森数"
@@ -515,7 +515,7 @@ MUTATIONS = [
     ),
     dict(
         name="extreme-first-wins",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="    if (vm::lessthan(vm, a, b)) best = i;",
         new="    if (!vm::lessthan(vm, b, a)) best = i;  // NEGCTL: 相等时换成后者",
         claim="math.max/math.min 相等时返回**先出现**的那个（参考只在严格小于时移动"
@@ -528,7 +528,7 @@ MUTATIONS = [
     # 一个"看起来更保守"的实现（夹住、不扩、少跳一步）反而立刻偏离逐字节。
     dict(
         name="format-add-shrinks-by-n",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="    buf.resize(start + static_cast<std::size_t>(n));",
         new="    buf.resize(buf.size() - static_cast<std::size_t>(n));  // NEGCTL",
         claim="Out::add 是 luaL_addsize：收拢成'**从 start 起** n 个字节'。从尾部丢掉 n 个"
@@ -542,7 +542,7 @@ MUTATIONS = [
     ),
     dict(
         name="format-s-no-modifier-hatch",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="        if (form.size() == 2) {  // 无修饰符 ⇒ 原样（**含内嵌 NUL 的全长**）",
         new="        if (false) {  // NEGCTL: 无修饰符也走 sprintf",
         claim="%s 的第一道逃生门：无修饰符时 luaL_addvalue **整条原样**。走 sprintf 就"
@@ -552,7 +552,7 @@ MUTATIONS = [
     ),
     dict(
         name="format-s-long-hatch",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="        if (form.find('.') == std::string::npos && s.size() >= 100) {",
         new="        if (false) {  // NEGCTL: 去掉'无精度且够长'那道逃生门",
         claim="%s 的第二道逃生门（loadlib 注释原话：no precision and string is too long"
@@ -562,7 +562,7 @@ MUTATIONS = [
     ),
     dict(
         name="format-quote-always-3digits",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old='          k + 1 < s.size() && c_isdigit(s[k + 1]);  // 参考读 NUL ⇒ false',
         new="            true;  // NEGCTL: 一律补零到三位",
         claim="addquoted 只在**下一个字符是数字**时写满三位（否则 \\1 与 \\12 读歧义）。"
@@ -572,7 +572,7 @@ MUTATIONS = [
     ),
     dict(
         name="format-quote-minint-decimal",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="        if (v.payload.i == INT64_MIN)",
         new="        if (false)  // NEGCTL: mininteger 也走十进制",
         claim="参考对 mininteger 换 0x 形式（十进制那个形状 `-9223372036854775808` 会被"
@@ -582,7 +582,7 @@ MUTATIONS = [
     ),
     dict(
         name="format-get2digits-one-digit",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="    if (p < form.size() && c_isdigit(form[p])) ++p;\n  }\n  return p;",
         new="  }\n  return p;  // NEGCTL: 宽度只吃一位",
         claim="get2digits 吃**两位**（所以 %99d 合法、%1000d 整条作废）。只吃一位的话 "
@@ -592,7 +592,7 @@ MUTATIONS = [
     ),
     dict(
         name="format-check-no-width0-rule",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  if (fat(p) != '0') {  // 宽度不能以 '0' 开头",
         new="  if (true) {  // NEGCTL: 不查'宽度以 0 开头'",
         claim="checkformat 的 `if (*spec != '0')`：宽度**不许**以 '0' 开头（'0' 只能当 "
@@ -603,7 +603,7 @@ MUTATIONS = [
     ),
     dict(
         name="format-check-precision-always",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="    if (fat(p) == '.' && precision) {",
         new="    if (fat(p) == '.') {  // NEGCTL: 忽略 precision 参数",
         claim="checkformat 第 4 参 precision：'c'/'s'/'p' 传 0（**不许带精度**），数字族"
@@ -614,7 +614,7 @@ MUTATIONS = [
     ),
     dict(
         name="format-p-null-uses-pointer",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="            has_ptr ? hex_ptr(is_lcf ? pv.payload.p : pv.payload.gc)",
         new="            hex_ptr(is_lcf ? pv.payload.p : pv.payload.gc)  // NEGCTL",
         claim="参考：`if (p == NULL) { p = \"(null)\"; form[strlen(form)-1]='s'; }` ⇒ "
@@ -624,7 +624,7 @@ MUTATIONS = [
     ),
     dict(
         name="format-pct-pct-not-escaped",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="    if (at(i) == '%') {  // %%\n      out.buf.push_back('%');",
         new="    if (false) {  // NEGCTL: %% 不转义，第二个 % 交给规格解析",
         claim="%% 必须在**主循环**里就地转义成字面 %。摘掉后第二个 % 会被当成规格开头 ⇒ "
@@ -634,7 +634,7 @@ MUTATIONS = [
     ),
     dict(
         name="format-q-modifier-check-dropped",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="        if (form.size() != 2)\n          vm.error(\"specifier '%q' cannot have modifiers\", /*skip=*/1);",
         new="        // NEGCTL: 不查修饰符",
         claim="参考判据是 `form[2] != '\\0'` ⇒ 任何修饰符（宽度/精度/flag）都直接报错，"
@@ -644,7 +644,7 @@ MUTATIONS = [
     ),
     dict(
         name="format-quotefloat-inf-as-hex",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old='  if (x == HUGE_VAL) return "1e9999";',
         new='  if (false) return "1e9999";  // NEGCTL: inf 也走 %a',
         claim="%q 的输出必须是**Lua 能读回去的常量**：inf → 1e9999、-inf → -1e9999、"
@@ -655,7 +655,7 @@ MUTATIONS = [
     ),
     dict(
         name="format-hex-a-uses-own-float-io",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="        nb = num::sfmt(buf, out.maxitem, form.c_str(), x);\n        emit_buf();\n        break;\n      }\n      case 'f':",
         new="        nb = num::sfmt(buf, out.maxitem,\n"
             "                       form.back() == 'A' ? \"%.17llX\" : \"%.17llx\", x);\n"
@@ -672,7 +672,7 @@ MUTATIONS = [
     # 代替方言 0-based、按名字给 main 而不是按哨兵。
     dict(
         name="anchor-ignores-collectable-bit",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="      : c_(c), o_(v.is_collectable() ? gc_value(&v) : nullptr) {",
         new="      : c_(c), o_(gc_value(&v)) {  // NEGCTL: 不看 collectable 位",
         claim="轻 C 函数（VLCF）与轻 userdata 的 payload 是**宿主指针**，不是 GCObject*。"
@@ -687,7 +687,7 @@ MUTATIONS = [
     ),
     dict(
         name="debug-upvaluejoin-no-barrier",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="""  vm.gc_.barrier_gc(reinterpret_cast<GCObject*>(f1),
                     reinterpret_cast<GCObject*>(up2));  // luaC_objbarrier""",
         new="""  // NEGCTL: 摘掉 luaC_objbarrier（黑闭包指白 UpVal ⇒ 前屏障）""",
@@ -710,7 +710,7 @@ MUTATIONS = [
     ),
     dict(
         name="debug-pushfail-is-false",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="""  vm.ensure(base + 1);
   set_nil(&vm.s(base));  // luaL_pushfail = lua_pushnil
   if (vm.top() < base + 1) vm.top() = base + 1;
@@ -727,7 +727,7 @@ MUTATIONS = [
     ),
     dict(
         name="debug-getupvalue-returns-nil-not-zero-values",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="""  Upvalue_ref ur;
   if (!aux_upvalue(&f, static_cast<int>(n), ur)) {
     vm.top() = base;
@@ -749,7 +749,7 @@ MUTATIONS = [
     ),
     dict(
         name="debug-index-stays-1-based",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="inline int to_ref_index(std::int64_t n) { return n >= 0 ? int(n + 1) : int(n); }",
         new="inline int to_ref_index(std::int64_t n) { return int(n); }  // NEGCTL",
         claim="DIALECT §3 把 debug.getlocal/setlocal 的变量索引翻成 0-based，本批"
@@ -759,7 +759,7 @@ MUTATIONS = [
     ),
     dict(
         name="debug-main-checks-zero",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old='    ar.what = (p.linedefined == -1) ? "main" : "Lua";',
         new='    ar.what = (p.linedefined == 0) ? "main" : "Lua";  // NEGCTL 照抄参考',
         claim="参考判 `linedefined == 0` 给 'main'，因为它的行号 1-based、主 chunk 是 0。"
@@ -769,7 +769,7 @@ MUTATIONS = [
     ),
     dict(
         name="debug-setmetatable-absent-means-nil",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  if (!present || (kind != tt::TNIL && kind != tt::TTABLE))",
         new="  if (kind != tt::TNIL && kind != tt::TTABLE)  // NEGCTL: 缺席当 nil",
         claim="参考判 `lua_type(L, 2)`，缺席是 LUA_TNONE ⇒ 报 'nil or table expected, "
@@ -779,7 +779,7 @@ MUTATIONS = [
     ),
     dict(
         name="debug-funcname-ignores-tail",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="        if (ci != nullptr && !ci->tail && frame > 0) {",
         new="        if (ci != nullptr && frame > 0) {  // NEGCTL: 不看 CIST_TAIL",
         claim="参考 getfuncname 有 `!(ci->callstatus & CIST_TAIL)`：尾调用帧**推不出"
@@ -790,7 +790,7 @@ MUTATIONS = [
     ),
     dict(
         name="debug-traceback-level-not-preincremented",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="      const int n = last - level - kLevels2 + 1;",
         new="      const int n = last - (level - 1) - kLevels2 + 1;  // NEGCTL",
         claim="参考的 `while (lua_getstack(L1, level++, &ar))` 把 level++ 放在**循环"
@@ -801,7 +801,7 @@ MUTATIONS = [
     ),
     dict(
         name="debug-lastlevel-is-size",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  return static_cast<int>(th.cis.size()) - 1;",
         new="  return static_cast<int>(th.cis.size());  // NEGCTL",
         claim="lastlevel 要的是**最高的合法 level**（合法区间 0..size-1）。写成 size "
@@ -811,7 +811,7 @@ MUTATIONS = [
     ),
     dict(
         name="debug-foreign-frame-reads-our-stack",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="    func = th->stack[static_cast<std::size_t>(th->cis[frame].func)];",
         new="    func = vm.s(th->cis[frame].func);  // NEGCTL: 拿错线程的栈",
         claim="`debug.getinfo(co, ...)` 的 ci.func 是**目标线程**的槽号。用 vm.s() "
@@ -822,7 +822,7 @@ MUTATIONS = [
     ),
     dict(
         name="debug-upvaluejoin-copies-value",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="""  f1->upvals[static_cast<std::size_t>(n1) - 1] = up2;""",
         new="""  state::uv_ref(f1->upvals[static_cast<std::size_t>(n1) - 1]) =
       state::uv_ref(up2);  // NEGCTL: 拷值而不是共享 UpVal""",
@@ -846,7 +846,7 @@ MUTATIONS = [
     ),
     dict(
         name="debug-getinfo-rejects-gt-option",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="""  if (!options.empty() && options[0] == '>')
     argerr(vm, arg + 2, "invalid option '>'");""",
         new="""  // NEGCTL: 去掉库层的 '>' argcheck，让 aux_get_info 的 default 去拒""",
@@ -1071,7 +1071,7 @@ MUTATIONS = [
     ),
     dict(
         name="hook-key-table-not-weak",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old='    vm.gc_.t_set(t, k, v);                    // hooktable.__mode = "k"',
         new="    // NEGCTL: 不建弱键（参考 ldblib.c:373 的 hooktable.__mode = k）",
         claim="官方 db.lua:328 直接断言 `getmetatable(registry._HOOKKEY).__mode == "
@@ -1082,7 +1082,7 @@ MUTATIONS = [
     ),
     dict(
         name="hook-key-metatable-not-self",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="    vm.gc_.set_metatable(t, t);               // metatable(hooktable) = hooktable",
         new="    // NEGCTL: 不给 _HOOKKEY 设元表（参考 ldblib.c:376）",
         claim="参考那张表的元表**就是它自己**（lua_pushvalue(L, -1); "
@@ -1105,7 +1105,7 @@ MUTATIONS = [
     ),
     dict(
         name="hook-sethook-count-required",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="    count = static_cast<int>(opt_int_at(vm, base, narg, arg + 3, 0));",
         new="    count = static_cast<int>(check_int_at(vm, base, narg, arg + 3));",
         claim="参考是 luaL_optinteger(L, arg+3, 0)：**缺席取 0**。改成 check 版，"
@@ -1116,7 +1116,7 @@ MUTATIONS = [
     ),
     dict(
         name="hook-sethook-checks-func-first",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="""    const Value m = strlib::str_arg_value_at(vm, base, narg, arg + 2);
     check_type(vm, vm.s(base + arg), tt::TFUNCTION, arg + 1);""",
         new="""    check_type(vm, vm.s(base + arg), tt::TFUNCTION, arg + 1);  // NEGCTL: 先判函数
@@ -1128,7 +1128,7 @@ MUTATIONS = [
     ),
     dict(
         name="hook-gethook-returns-one-value",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="""  set_str(vm, &vm.s(base + 1), lua::vm::hook::mask_string(th.hookmask));
   set_int(&vm.s(base + 2), th.basehookcount);
   return 3;""",
@@ -1214,7 +1214,7 @@ MUTATIONS = [
     # "前缀簿记""切分规则""C 串截断"这类看起来无害的细节全都有格子盯着。
     dict(
         name="require-cache-ignores-false",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="      p != nullptr && !is_nil(p) && !is_false(p)) {  // lua_toboolean",
         new="      p != nullptr && !is_nil(p)) {  // NEGCTL: false 也算缓存命中",
         claim="参考用 lua_toboolean(L, -1) 判缓存 ⇒ loaded[x] = false 等于没加载"
@@ -1223,7 +1223,7 @@ MUTATIONS = [
     ),
     dict(
         name="findloader-no-buffsub",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="      msg.erase(msg.size() - 2);  // luaL_buffsub(&msg, 2)",
         new="      // NEGCTL: 不撤最后一条前缀",
         claim="findloader 每条消息前都加了换行前缀，循环结束时要把**最后**那条撤掉"
@@ -1237,12 +1237,12 @@ MUTATIONS = [
         # `msg.erase(msg.size() - 2)` 下溢成巨大 pos → std::out_of_range。
         # 那也算"抓到了"（探针确实红），但把 C++ 异常当成判据是在骗自己：
         # 换一个"两处一起改"的写法才是这条机制真正的反命题。
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         patches=[
-            ("src/lib/lua.libs.cppm",
+            ("src/lib/lua.libs.impl.cpp",
              '  std::string msg = "\\n\\t";  // 参考：进循环前先加一条前缀',
              '  std::string msg;  // NEGCTL: 前缀改成只在每条消息后面加'),
-            ("src/lib/lua.libs.cppm",
+            ("src/lib/lua.libs.impl.cpp",
              "      msg.erase(msg.size() - 2);  // luaL_buffsub(&msg, 2)",
              "      // NEGCTL: 配套改动（否则 erase 下溢抛异常）"),
         ],
@@ -1253,7 +1253,7 @@ MUTATIONS = [
     ),
     dict(
         name="findloader-isstring-exact",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="    if (is_string(&r1) || is_number(&r1))  // lua_isstring 含数字（见上）",
         new="    if (is_string(&r1))  // NEGCTL: 按宏名理解 isstring",
         claim="lua_isstring 是 ttisstring(o) || cvt2str(o)（lapi.c:314）⇒ searcher "
@@ -1271,7 +1271,7 @@ MUTATIONS = [
         # + sp-trailing-sep 那格），切分那一半不可观察 ⇒ 不假装测过。
         uncatchable="等价变异：readable(\"\") 恒假，且消息由整条路径 addgsub 得出"
                     "⇒ 尾部空条目这一侧不可观察（消息那一侧另有变异钉住）",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="    if (j == std::string::npos) break;\n    i = j + 1;",
         new="    i = j + 1;\n    if (j == std::string::npos) break;  // NEGCTL: 多切一次",
         claim="getnextfilename 的切分：**结尾的 ; 不产生空条目**（'a;' 只有一个条目 a），"
@@ -1286,7 +1286,7 @@ MUTATIONS = [
         # **第一版是等价变异**：只把 err 那一行换成逐条目拼，而它自己再切一遍循环
         # 时照样会切出结尾的空条目 ⇒ 与 addgsub 逐字节同。要造出差别，必须让它
         # **复用搜索循环收集到的条目表**（那才是"逐条目拼消息"的真实写法）。
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="""  std::size_t i = 0;
   for (;;) {
     if (i >= sub.size()) break;
@@ -1333,11 +1333,11 @@ MUTATIONS = [
         # 两处一起改：① findfile 读的 path；② require/searcher 的模块名。
         # 只改 ① 只有 sp-nul-path 那格会响（require 的名字仍走 cstr）。
         patches=[
-            ("src/lib/lua.libs.cppm",
+            ("src/lib/lua.libs.impl.cpp",
              "  if (is_string(&v)) { out = cstr(vm.string_view_of(v)); return true; }",
              "  if (is_string(&v)) {  // NEGCTL: 保留全长（含内嵌 NUL）\n"
              "    out = std::string(vm.string_view_of(v));\n    return true;  }"),
-            ("src/lib/lua.libs.cppm",
+            ("src/lib/lua.libs.impl.cpp",
              "  return cstr(arg_str_at(vm, base, narg, 1));",
              "  return arg_str_at(vm, base, narg, 1);  // NEGCTL: 名字不截断"),
         ],
@@ -1349,7 +1349,7 @@ MUTATIONS = [
     ),
     dict(
         name="croot-nodot-returns-msg",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  if (dot == std::string::npos) return 0;",
         new='  if (dot == std::string::npos) { emit_str(vm, base, "root"); return 1; }  // NEGCTL',
         claim="searcher_Croot 在名字没有点号时**返回 0 个值**（loadlib.c:587 的 is root）。"
@@ -1360,7 +1360,7 @@ MUTATIONS = [
     ),
     dict(
         name="require-drops-loaded-value",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="      result = *q;",
         new="      // NEGCTL: 交回 loader 的返回值（nil）而不是 loaded 里读回来的值",
         claim="参考是 `if (lua_getfield(L, 2, name) == LUA_TNIL)`——**读回来的那个值**"
@@ -1370,7 +1370,7 @@ MUTATIONS = [
     ),
     dict(
         name="require-nil-not-stored",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="""    if (q == nullptr || is_nil(q)) {  // loader 没留下值 ⇒ 用 true 当结果
       set_bool(&result, true);
       vm.gc_.t_set(vm.loaded, key, result);
@@ -1385,7 +1385,7 @@ MUTATIONS = [
     ),
     dict(
         name="searchpath-args-left-to-right",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="""  const std::string rep = opt_str_at(vm, base, narg, 4, kDirSep);
   const std::string sep = opt_str_at(vm, base, narg, 3, ".");
   const std::string path = cstr(arg_str_at(vm, base, narg, 2));
@@ -1401,7 +1401,7 @@ MUTATIONS = [
     ),
     dict(
         name="setpath-no-double-semi",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="    if (mark == std::string::npos) {\n      val = path;",
         new="    if (true) {\n      val = path;  // NEGCTL: 不做 ;; 展开",
         claim="LUA_PATH 里的 ;; 要换成默认路径（setpath，loadlib.c:283）。环境里有没有"
@@ -1414,7 +1414,7 @@ MUTATIONS = [
     ),
     dict(
         name="searchers-index-one-based",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="      set_int(&idx, i);  // Dialect: lua_rawgeti 的下标（参考从 1 起，本侧从 0）",
         new="      set_int(&idx, i + 1);  // NEGCTL: 照抄参考的 1 起",
         claim="**方言站点**：findloader 的 rawgeti 循环在参考从 1 起、本侧从 0 起。"
@@ -1424,7 +1424,7 @@ MUTATIONS = [
     ),
     dict(
         name="package-loaded-not-shared",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="""    set_gc(&v, reinterpret_cast<GCObject*>(vm.loaded));
     vm.gc_.t_set(vm.registry, k, v);
     set_const(vm, pkg, "loaded", v);  // package.loaded **就是**那张表（不是副本）""",
@@ -1440,7 +1440,7 @@ MUTATIONS = [
     ),
     dict(
         name="loadlib-returns-one-value",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         # **第一版是空操作**：CFn 交回几个值由 `return N` 决定，函数体里改
         # `vm.top()` 会被 poscall/moveresults 覆写 ⇒ 摘了等于没摘。
         old="""  emit_str(vm, base + 2, "open");
@@ -1459,7 +1459,7 @@ MUTATIONS = [
     # 数字算不算串、检查顺序——每一条都是"我会怎么写"与参考不一样的地方。
     dict(
         name="tonumber-fail-returns-nothing",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="""  set_nil(&vm.s(base));  // luaL_pushfail
   return 1;
 }""",
@@ -1472,7 +1472,7 @@ MUTATIONS = [
     ),
     dict(
         name="tonumber-base-accepts-numbers",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="    check_str(vm, arg_at(vm, base, narg, 1), 1, narg >= 1);  // 数字不当串用",
         new="    if (false) check_str(vm, arg_at(vm, base, narg, 1), 1, narg >= 1);  // NEGCTL: 数字也收",
         claim="带 base 那一档参考用的是 **checktype(STRING)**，不是 checkstring ⇒ "
@@ -1482,7 +1482,7 @@ MUTATIONS = [
     ),
     dict(
         name="tonumber-base-check-order",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="""    const std::int64_t b = check_int_at(vm, base, narg, 2);
     check_str(vm, arg_at(vm, base, narg, 1), 1, narg >= 1);  // 数字不当串用
     if (!(2 <= b && b <= 36)) argerr(vm, 2, "base out of range");""",
@@ -1496,7 +1496,7 @@ MUTATIONS = [
     ),
     dict(
         name="tonumber-base-no-wrap",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="    v = v * base + digit;             // **刻意回绕**，与参考同",
         new="    if (v > (0xFFFFFFFFFFFFFFFFull - digit) / base) return false;\n"
             "    v = v * base + digit;  // NEGCTL: 改成溢出即失败",
@@ -1508,7 +1508,7 @@ MUTATIONS = [
     ),
     dict(
         name="tonumber-base-no-trailing-space",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  while (isspace_(at(i))) i++;\n  if (i != n) return false;",
         new="  if (i != n) return false;  // NEGCTL: 不吃尾部空白",
         claim="b_str2int 两端各吃一次 strspn(SPACECHARS) ⇒ `tonumber(' 10 ', 2)` = 2。"
@@ -1517,7 +1517,7 @@ MUTATIONS = [
     ),
     dict(
         name="warn-rejects-numbers",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  for (int i = 1; i <= narg; i++) parts.push_back(arg_str_at(vm, base, narg, i));",
         new="  for (int i = 1; i <= narg; i++) {\n"
             "    check_str(vm, arg_at(vm, base, narg, i), i, true);  // NEGCTL\n"
@@ -1604,7 +1604,7 @@ MUTATIONS = [
     # 响」或「只有网响」都能被发现——第七批的教训是**只挂一种探针会漏掉整条路径**。
     dict(
         name="table-insert-bounds",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="    if (!in_range(pos, 0, e)) argerr(vm, 2, \"position out of bounds\");",
         new="    if (!in_range(pos, 1, e)) argerr(vm, 2, \"position out of bounds\");",
         claim="insert 的 pos 合法区间是 [0, #t]（站点 #4，参考是 [1, #t+1]）。"
@@ -1613,7 +1613,7 @@ MUTATIONS = [
     ),
     dict(
         name="table-remove-default",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  const std::int64_t last = obj_len(vm, t, scratch) - 1;\n  std::int64_t pos = opt_int_at(vm, base, narg, 2, last);",
         new="  const std::int64_t last = obj_len(vm, t, scratch);\n  std::int64_t pos = opt_int_at(vm, base, narg, 2, last);",
         claim="remove 的默认位置是 #t-1（站点 #7：参考的 #t 同时是末元素下标）。"
@@ -1622,7 +1622,7 @@ MUTATIONS = [
     ),
     dict(
         name="table-concat-msg-index",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="               \") at index \" + std::to_string(i) + \" in table for 'concat'\",",
         new="               \"at index \" + std::to_string(i + 1) + \" in table for 'concat'\",",
         claim="concat 报错文案里的下标是**方言下标**（站点 #10，实测参考同形用例"
@@ -1631,7 +1631,7 @@ MUTATIONS = [
     ),
     dict(
         name="table-concat-loopvar",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  if (k == last) add_field(vm, t, k, scratch, out);  // 站点 #11：空区间不取",
         new="  if (i == last) add_field(vm, t, i, scratch, out);",
         claim="参考的 `if (i == last)` 判的是**循环变量**（走完区间才相等）。"
@@ -1641,7 +1641,7 @@ MUTATIONS = [
     ),
     dict(
         name="table-unpack-defaults",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  const std::int64_t i = opt_int_at(vm, base, narg, 2, 0);\n  const std::int64_t e = opt_int_at(vm, base, narg, 3, last);",
         new="  const std::int64_t i = opt_int_at(vm, base, narg, 2, 1);\n  const std::int64_t e = opt_int_at(vm, base, narg, 3, last);",
         claim="unpack 的 i 默认 0（站点 #12，参考默认 1）。抄成 1 就整体错一格，"
@@ -1650,7 +1650,7 @@ MUTATIONS = [
     ),
     dict(
         name="table-pack-n-is-count",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  set_int(&nv, narg);\n  vm.gc_.t_set(t, nk, nv);",
         new="  set_int(&nv, narg - 1);\n  vm.gc_.t_set(t, nk, nv);",
         claim="pack 的 n 字段是**计数**，不平移（站点 #14）。元素下标要减一而 n "
@@ -1659,7 +1659,7 @@ MUTATIONS = [
     ),
     dict(
         name="table-pack-index-shift",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  for (std::int64_t i = narg - 1; i >= 0; i--) {\n    Value k;",
         new="  for (std::int64_t i = narg; i >= 1; i--) {\n    Value k;",
         claim="pack 的元素落在 t[0..n-1]（站点 #14 的另一半：参考是 t[1..n]）",
@@ -1667,7 +1667,7 @@ MUTATIONS = [
     ),
     dict(
         name="table-move-eq-dropped",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="        (dstarg != 1 && !vm::equalobj(vm, &src, &dst, /*raw=*/false));",
         new="        (dstarg != 1);",
         claim="move 的方向判据里那次 lua_compare(LUA_OPEQ) **走 __eq**，而异表时"
@@ -1677,7 +1677,7 @@ MUTATIONS = [
     ),
     dict(
         name="table-sort-gate-ge1",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  if (n > 1) {  // 站点 #19：这道门在**类型检查之前**（实测 F1/F2：",
         new="  if (n >= 1) {  // 站点 #19：这道门在**类型检查之前**（实测 F1/F2：",
         claim="sort 的 n>1 门在第二参类型检查之前 => table.sort({1}, 3) 与 "
@@ -1686,7 +1686,7 @@ MUTATIONS = [
     ),
     dict(
         name="table-sort-pivot-i",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="        if (i == up - 1)  // a[up-1] < P == a[up-1]：比较器自相矛盾",
         new="        if (false)  // a[up-1] < P == a[up-1]：比较器自相矛盾",
         claim="partition 的**第一条** invalid order function 自检。摘掉就变成"
@@ -1696,7 +1696,7 @@ MUTATIONS = [
     ),
     dict(
         name="table-sort-pivot-j",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="        if (j < i) vm.error(\"invalid order function for sorting\", /*skip=*/1);",
         new="        if (false) vm.error(\"invalid order function for sorting\", /*skip=*/1);",
         claim="partition 的**第二条**自检（j < i 那处）。两条是独立代码，"
@@ -1705,7 +1705,7 @@ MUTATIONS = [
     ),
     dict(
         name="table-sort-pivot-choice",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="        p = (lo + up) / 2;  // 小区间或没有随机源：中间元素当主元",
         new="        p = lo + 1;  // 小区间或没有随机源：中间元素当主元",
         claim="主元选择是**算法逐位规格**：比较器被调的次数/顺序/实参都可观察"
@@ -1722,13 +1722,13 @@ MUTATIONS = [
         # 报错（把 check_type 的目标类型换成这里永远撞不上的 TTHREAD）。合起来的
         # 语义才是"给表也查元方法"，V126j 与 table-plain 的 checktab 族才抓得到。
         patches=[
-            ("src/lib/lua.libs.cppm",
+            ("src/lib/lua.libs.impl.cpp",
              "  const std::uint8_t tp = tt::novariant(v.tt);\n"
              "  if (tp == tt::TTABLE) return;",
              "  const std::uint8_t tp = tt::novariant(v.tt);\n"
              "  if (tp == tt::TTABLE && vm.metatable_of(v) == nullptr)\n"
              "    return;  // NEGCTL: 带元表的表也要凑齐元方法"),
-            ("src/lib/lua.libs.cppm",
+            ("src/lib/lua.libs.impl.cpp",
              "    check_type(vm, v, tt::TTABLE, k, k <= narg);",
              "    check_type(vm, v, tt::TTHREAD, k, k <= narg);  // NEGCTL"),
         ],
@@ -1738,7 +1738,7 @@ MUTATIONS = [
     ),
     dict(
         name="table-objlen-no-coerce",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  if (!vm::to_integer_coerce(vm, &vm.s(scratch), &r, vm::kF2Ieq))",
         new="  if (!to_integer_ns(&vm.s(scratch), &r))",
         claim="luaL_len 用的是 tointeger，**含串强转**（lvm.h:61 注释原话；不转的"
@@ -1749,7 +1749,7 @@ MUTATIONS = [
     ),
     dict(
         name="table-unpack-stack-check",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  if (n >= static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||\n      n + 1 > static_cast<std::uint64_t>(state::kMaxStack - base))",
         new="  if (false)",
         claim="unpack 先查「个数会不会撑爆栈」再动手，报的是 too many results to "
@@ -1759,7 +1759,7 @@ MUTATIONS = [
     ),
     dict(
         name="table-insert-argcount",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  } else if (narg == 3) {\n    pos = check_int_at(vm, base, narg, 2);",
         new="  } else if (narg >= 3) {\n    pos = check_int_at(vm, base, narg, 2);",
         claim="insert 按 lua_gettop 判 2/3，四个实参（含显式 nil）报的是 wrong "
@@ -1830,7 +1830,7 @@ MUTATIONS = [
     ),
     dict(
         name="table-scratch-no-top",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="    if (vm_.top() < from + n) vm_.top() = from + n;",
         new="    // NEGCTL: 不抬 top（临时槽只活在 C++ 里）",
         claim="Scratch 抬 top = 把临时槽挂上根（AGENTS 4.3）。insert 的移位会把 "
@@ -1887,7 +1887,7 @@ MUTATIONS = [
     ),
     dict(
         name="loaded-no-g",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="    vm.gc_.t_set(vm.loaded, k, v);\n    set_str(vm, &k, \"_VERSION\");",
         new="    set_str(vm, &k, \"_VERSION\");  // NEGCTL: loaded 里不登记 _G",
         claim="loaded[\"_G\"] = 全局表本身（参考 luaL_requiref 开 base 库那一步）。"
@@ -1987,7 +1987,7 @@ MUTATIONS = [
     ),
     dict(
         name="xpcall-msgh-anchor",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  const ScopedAnchor keep_msgh(vm.gc_, msgh);",
         new="  // NEGCTL: 摘掉 msgh 的锚",
         claim="xpcall 把实参整体下移时会**盖掉 msgh 原来所在的槽**，此后那个函数"
@@ -2319,7 +2319,7 @@ MUTATIONS = [
     ),
     dict(
         name="get-mode-B-accepted",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  if (m.find('B') != std::string::npos) argerr(vm, k, \"invalid mode\");",
         new="  // NEGCTL: 不拒大写 B",
         claim="getMode（lbaselib.c:343）把含 'B' 的 mode 判成 bad argument（参考注释 "
@@ -2330,7 +2330,7 @@ MUTATIONS = [
     ),
     dict(
         name="load-env-by-nil-not-presence",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  const int envk = narg >= 4 ? 4 : 0;",
         new="  const int envk = (narg >= 4 && !is_nil(&vm.s(base + 3))) ? 4 : 0;  // NEGCTL",
         claim="参考判的是 `!lua_isnone(L, 4)`（**在场**），不是\"非 nil\"。官方 "
@@ -2341,7 +2341,7 @@ MUTATIONS = [
     ),
     dict(
         name="load-aux-skips-env",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  if (envk != 0) {\n    Upvalue_ref ur;",
         new="  if (false) {  // NEGCTL: 不装 env\n    Upvalue_ref ur;",
         claim="load_aux 的 env 分支把实参装进 chunk 的第 1 个上值（参考系），"
@@ -2351,7 +2351,7 @@ MUTATIONS = [
     ),
     dict(
         name="load-fail-returns-false",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  set_nil(&vm.s(base));\n  vm.s(base + 1) = m;\n  return 2;",
         new="  set_bool(&vm.s(base), false);  // NEGCTL: 5.4 的 pushfail\n  vm.s(base + 1) = m;\n  return 2;",
         claim="5.5 的 luaL_pushfail 在**没定义** LUA_FAILISFALSE 时就是 pushnil"
@@ -2362,7 +2362,7 @@ MUTATIONS = [
     ),
     dict(
         name="reader-nil-not-eof",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="      if (is_nil(&v)) break;  // nil ⇒ EOF",
         new="      // NEGCTL: nil 不算 EOF",
         claim="generic_reader 里 nil 是唯一\"正常结束\"的信号。摘掉之后语料的第三跳"
@@ -2372,7 +2372,7 @@ MUTATIONS = [
     ),
     dict(
         name="reader-empty-not-eof",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="      if (piece.empty()) break;  // 空串 ⇒ size==0 ⇒ luaZ_fill 当 EOF（实测）",
         new="      // NEGCTL: 空串继续读",
         claim="luaZ_fill 判的是 `buff == NULL || size == 0` ⇒ **返回空串等于 EOF**"
@@ -2382,7 +2382,7 @@ MUTATIONS = [
     ),
     dict(
         name="reader-num-rejected",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="      if (!(is_string(&v) || is_number(&v))) {",
         new="      if (!is_string(&v)) {  // NEGCTL: 退回 5.4 的 lua_isstring",
         claim="**5.5 的 lua_isstring 是 `ttisstring(o) || cvt2str(o)`**（lapi.c:314，"
@@ -2394,7 +2394,7 @@ MUTATIONS = [
     ),
     dict(
         name="reader-error-propagates",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="        return load_fail_value(vm, base, e);",
         new="        vm.raise_value(e);  // NEGCTL: 让 reader 的错误抛出去",
         claim="lua_load 把整个解析放在保护里 ⇒ reader 里 error() **变成 load 的失败**"
@@ -2405,7 +2405,7 @@ MUTATIONS = [
     ),
     dict(
         name="reader-badtype-no-prefix",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="                       vm.pos_prefix(1) + \"reader function must return a string\");",
         new="                       \"reader function must return a string\");  // NEGCTL",
         claim="参考在 generic_reader 里用 luaL_error ⇒ 消息带 luaL_where(1) 前缀，"
@@ -2422,7 +2422,7 @@ MUTATIONS = [
     ),
     dict(
         name="dofile-error-returned-not-raised",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  if (slot < 0) vm.error_plain(err);  // lua_error：不是 (nil, msg)，是抛",
         new="  if (slot < 0) return load_fail(vm, base, err);  // NEGCTL",
         claim="luaB_dofile 的加载失败是 `return lua_error(L)`（**抛**），所以 "
@@ -2432,7 +2432,7 @@ MUTATIONS = [
     ),
     dict(
         name="dofile-results-not-moved",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  for (int i = 0; i < n; i++) vm.s(base + i) = vm.s(slot + i);  // 往下挪，不重叠",
         new="  // NEGCTL: 不挪回 base",
         claim="参考 dofilecont 返回 `gettop - 1`，结果由 poscall 从\"函数那一格\"下移到 "
@@ -2443,7 +2443,7 @@ MUTATIONS = [
     ),
     dict(
         name="dump-accepts-c-function",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  if (!state::is_lclosure(&v)) argerr(vm, 1, \"Lua function expected\");",
         new="  // NEGCTL: 不判 Lua 函数（参考是 lua_type==FUNCTION && !iscfunction）",
         claim="str_dump 的 luaL_argcheck 拒轻 C 函数与 C 闭包（实测 string.dump(print) "
@@ -2454,7 +2454,7 @@ MUTATIONS = [
     ),
     dict(
         name="dump-strip-ignored",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  const bool strip = !(is_nil(&s) || is_false(&s));  // lua_toboolean(L, 2)",
         new="  const bool strip = false;  // NEGCTL: 永远不剥调试信息",
         claim="lua_dump 的最后一个参数是 strip（剥 lineinfo/abslineinfo/locvars/"
@@ -2482,7 +2482,7 @@ MUTATIONS = [
     # 没有检查更糟"要防的形状。所以每条变异都必须被 utf8-plain / pack-plain 抓住。
     dict(
         name="utf8-push-code-first-byte-mask",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  out.push_back(static_cast<char>((~mfb << 1) | x));  // 首字节",
         new="  out.push_back(static_cast<char>((mfb << 1) | x));  // NEGCTL: 丢了 ~",
         claim="luaO_utf8esc 的首字节 = (~mfb << 1) | x，即"
@@ -2494,7 +2494,7 @@ MUTATIONS = [
     ),
     dict(
         name="utf8-codepoint-drops-last-char",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  const char* const se = s.data() + j0 + 1;",
         new="  const char* const se = s.data() + j0;  // NEGCTL: 照抄参考的 s + pose",
         claim="utf8.codepoint 的区间是**闭**的：j0 是 0-based 闭右端 ⇒ 开区间右端"
@@ -2506,7 +2506,7 @@ MUTATIONS = [
     ),
     dict(
         name="utf8-codes-cursor-no-bump",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  std::uint64_t i = static_cast<std::uint64_t>(ctl) + 1;",
         new="  std::uint64_t i = static_cast<std::uint64_t>(ctl);  // NEGCTL: 不 +1",
         claim="迭代器把\"上一轮让出的位置\"当下一轮的**下标**用。参考让出 1-based "
@@ -2519,7 +2519,7 @@ MUTATIONS = [
     ),
     dict(
         name="utf8-strict-check-dropped",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  if (strict && (res > kMaxUnicode || (0xD800u <= res && res <= 0xDFFFu)))",
         new="  if (false && (res > kMaxUnicode || (0xD800u <= res && res <= 0xDFFFu)))  // NEGCTL",
         claim="strict（= 参考的 !lax）额外拒两样：> MAXUNICODE(0x10FFFF) 与代理对 "
@@ -2531,7 +2531,7 @@ MUTATIONS = [
     ),
     dict(
         name="utf8-offset-notfound-returns-position",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  if (n != 0) {  // 没找到第 n 个字符",
         new="  if (false) {  // NEGCTL: 没找到也照样把游标交回去",
         claim="utf8.offset 找不到第 n 个字符时交回 **fail（nil）**，参考是 "
@@ -2544,7 +2544,7 @@ MUTATIONS = [
     ),
     dict(
         name="utf8-posrelat-sentinel-zero",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  if (static_cast<std::uint64_t>(-(pos + 1)) >= len) return -1;  // 0-pos > len",
         new="  if (static_cast<std::uint64_t>(-(pos + 1)) >= len) return 0;  // NEGCTL: 照抄参考的 0",
         claim="u_posrelat 越界负数在参考里返回 **0**，靠调用点的 `1 <= posi` 失败；"
@@ -2556,7 +2556,7 @@ MUTATIONS = [
     ),
     dict(
         name="utf8-charpattern-upper-bound",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  p.append(\"\\xC2-\\xFD][\");",
         new="  p.append(\"\\xC2-\\xF4][\");  // NEGCTL: 首字节上界收到 4 字节档",
         claim="UTF8PATT 的首字节集合是 [\\0-\\x7F\\xC2-\\xFD]，上界 **0xFD** 而不是 "
@@ -2569,7 +2569,7 @@ MUTATIONS = [
     ),
     dict(
         name="pack-missing-arg-says-no-value",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="inline std::int64_t pk_int(VM& vm, int base, int narg, int k) {",
         new="inline std::int64_t pk_int(VM& vm, int base, int narg, int k) {\n"
             "  if (k > narg) argerr(vm, k, \"number expected, got no value\");  // NEGCTL",
@@ -2583,7 +2583,7 @@ MUTATIONS = [
     ),
     dict(
         name="unpack-next-position-ref-frame",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  emit_int(vm, base + n, pos);",
         new="  emit_int(vm, base + n, pos + 1);  // NEGCTL: 交回参考的 1-based",
         claim="string.unpack 的\"下一位置\"是方言面（DIALECT §2：0-based 偏移 = "
@@ -2595,7 +2595,7 @@ MUTATIONS = [
     ),
     dict(
         name="packint-no-sign-extension",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  if (neg && size > kSzInt) {",
         new="  if (false && neg) {  // NEGCTL: 多出来的字节不填 0xFF",
         claim="packint 的 neg 参数：size > sizeof(lua_Integer) 时负数要把高位字节"
@@ -2607,7 +2607,7 @@ MUTATIONS = [
     ),
     dict(
         name="unpackint-skips-overflow-check",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="      if (static_cast<unsigned char>(str[islittle ? i : size - 1 - i]) != mask)",
         new="      if (false)",
         claim="unpackint 在 size > 8 时必须**查多读的那些字节**是不是纯符号扩展，"
@@ -2619,7 +2619,7 @@ MUTATIONS = [
     ),
     dict(
         name="pack-endian-always-native",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="  if (islittle) {",
         new="  if (true) {  // NEGCTL: 端序标志整个忽略，永远按 native 拷",
         claim="copywithendian 在 islittle != native 时要**倒着拷**。恒真 ⇒ "
@@ -2632,7 +2632,7 @@ MUTATIONS = [
     ),
     dict(
         name="packsize-maxsize-is-size-t-max",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="inline constexpr std::size_t kMaxSize = 0x7FFFFFFFFFFFFFFFull;",
         new="inline constexpr std::size_t kMaxSize = ~std::size_t{0};  // NEGCTL",
         claim="MAX_SIZE（llimits.h:59）在 64 位平台是 **LUA_MAXINTEGER(2^63−1)**，"
@@ -2644,7 +2644,7 @@ MUTATIONS = [
     ),
     dict(
         name="packsize-size-not-truncated-to-int",
-        file="src/lib/lua.libs.cppm",
+        file="src/lib/lua.libs.impl.cpp",
         old="    const auto shown = static_cast<std::int32_t>(static_cast<std::uint32_t>(sz));",
         new="    const auto shown = static_cast<std::int64_t>(sz);  // NEGCTL: 按值打印",
         claim="参考那句是 `luaL_error(..., \"integral size (%d) out of limits "

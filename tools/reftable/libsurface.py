@@ -33,21 +33,21 @@ REF_LIBS = [
     ("debug",     "ldblib.c",    ["base_funcs", "dbg_funcs"],  ["debugmetafuncs"]),
     ("package",   "loadlib.c",   ["pkglib", "ll_funcs"],       []),
 ]
-# 本侧：库 → 注册它的函数体名（在 lua.libs.cppm / lua.vm.cppm 里）
+# 本侧：库 → 注册它的函数体名（在 lua.libs.impl.cpp / lua.vm.cppm 里）
 OUR_SCOPES = {
     # base 的注册体在 open_base（第八批把 open() 拆成逐库入口时，这里跟着搬；
     # 指错的话 base 会显示 3/24——脚本自己不会报错，只会安静地少算）
-    "base":      [("src/lib/lua.libs.cppm", "open_base"),
+    "base":      [("src/lib/lua.libs.impl.cpp", "open_base"),
                   ("src/vm/lua.vm.cppm", "register_base_stub")],
     "coroutine": [("src/vm/lua.vm.cppm", "register_coroutine_lib")],
-    "string":    [("src/lib/lua.libs.cppm", "open_string")],
-    "table":     [("src/lib/lua.libs.cppm", "open_table")],
-    "math":      [("src/lib/lua.libs.cppm", "open_math")],
-    "utf8":      [("src/lib/lua.libs.cppm", "open_utf8")],
-    "io":        [("src/lib/lua.libs.cppm", "open_io")],
-    "os":        [("src/lib/lua.libs.cppm", "open_os")],
-    "debug":     [("src/lib/lua.libs.cppm", "open_debug")],
-    "package":   [("src/lib/lua.libs.cppm", "open_package")],
+    "string":    [("src/lib/lua.libs.impl.cpp", "open_string")],
+    "table":     [("src/lib/lua.libs.impl.cpp", "open_table")],
+    "math":      [("src/lib/lua.libs.impl.cpp", "open_math")],
+    "utf8":      [("src/lib/lua.libs.impl.cpp", "open_utf8")],
+    "io":        [("src/lib/lua.libs.impl.cpp", "open_io")],
+    "os":        [("src/lib/lua.libs.impl.cpp", "open_os")],
+    "debug":     [("src/lib/lua.libs.impl.cpp", "open_debug")],
+    "package":   [("src/lib/lua.libs.impl.cpp", "open_package")],
 }
 NAME_RE = re.compile(r'"([A-Za-z_][A-Za-z_0-9]*)"')
 
