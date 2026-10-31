@@ -1997,8 +1997,32 @@ inline const Value& arg_at(VM& vm, int base, int narg, int k) {
   return k <= narg ? vm.s(base + k - 1) : kAbsent;
 }
 /// "got <X>" 的 X：缺席就是 "no value"（参考 LUA_TNONE 的名字）。
+/// **这条只做后两档**（轻 userdata 特判 + 类型名），因为它手上只有标签。
+/// 需要 `__name` 的调用点走下面收 Value 的重载。
 inline std::string got_text(std::uint8_t tt, bool present) {
-  return present ? std::string(VM::typename_of(tt)) : std::string("no value");
+  if (!present) return "no value";
+  // **轻 userdata 只有这里说 "light userdata"**（lauxlib.c:202）。`type()` 说的是
+  // "userdata"——它走 luaL_typename，没有这条特判。两条文案同源不同规，别合并。
+  if (tt::novariant(tt) == tt::TLIGHTUSERDATA) return "light userdata";
+  return std::string(VM::typename_of(tt));
+}
+/// 完整版 = `luaL_typeerror`（lauxlib.c:197-208）的三条规则，**顺序不能换**：
+///   ① `__name` 是字符串就用它；② 轻 userdata 说 "light userdata"；③ 其余用类型名。
+/// ① 用的是 `luaL_getmetafield`（→ `lua_getmetatable`），它连**按类型共享的元表**
+/// 都查，所以 `debug.setmetatable(1, {__name = "Num"})` 之后数字也叫 Num。这与
+/// `luaT_objtypename`（只看表与全 userdata，见 `VM::objtypename`）**是两个函数**，
+/// 别互相"顺手统一"。判据：官方 errors.lua 的 "named objects (field '__name')" 块。
+inline std::string got_text(VM& vm, const Value& v, bool present) {
+  if (!present) return "no value";
+  if (obj::Table* mt = vm.metatable_of(v)) {
+    // 每次报错 intern 一枚 "__name"：参考同一路（luaS_new），且报错路径不是
+    // OOM 路径（AGENTS §4.4 禁的是**报 OOM 时**再分配）。
+    Value k;
+    vm.set_str(&k, "__name");
+    if (const Value* n = vm.gc_.t_get(mt, k); n != nullptr && is_string(n))
+      return std::string(VM::string_view_of(*n));
+  }
+  return got_text(v.tt, true);
 }
 
 /// 参数类型错误（参考 luaL_typeerror："<want> expected, got <type>"）。

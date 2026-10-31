@@ -1965,9 +1965,23 @@ MUTATIONS = [
     ),
     dict(
         name="got-text-ignores-absent",
-        file="src/vm/lua.vm.cppm",
-        old='  return present ? std::string(VM::typename_of(tt)) : std::string("no value");',
-        new='  return std::string(VM::typename_of(tt));  // NEGCTL: 缺席不当 no value',
+        # **两个重载都要摘**：机制"缺席 ⇒ no value"现在同时存在于收标签的
+        # got_text 与收 Value 的 got_text 里（ADR 之外的本次改动），只摘一处
+        # 另一处还在兜，探针不会响 ⇒ 等价变异（假对照，AGENTS §5 债-6d）。
+        # 两条 old 的正文一模一样，所以各带上**函数签名行**来消歧（预检按
+        # "恰好一次"判，不带签名就是 0 次或 2 次）。
+        patches=[
+            ("src/vm/lua.vm.cppm",
+             "inline std::string got_text(std::uint8_t tt, bool present) {\n"
+             '  if (!present) return "no value";',
+             "inline std::string got_text(std::uint8_t tt, bool present) {\n"
+             "  // NEGCTL: 缺席不当 no value"),
+            ("src/vm/lua.vm.cppm",
+             "inline std::string got_text(VM& vm, const Value& v, bool present) {\n"
+             '  if (!present) return "no value";',
+             "inline std::string got_text(VM& vm, const Value& v, bool present) {\n"
+             "  // NEGCTL: 缺席不当 no value"),
+        ],
         claim="缺席实参在参考里是 LUA_TNONE ⇒ 文案 'X expected, got **no value**'。"
               "本侧此前一律先报 'value expected'，于是 `string.find(\"abc\")` 的"
               "消息与参数号双双走偏（第七批实测矩阵）",
@@ -2653,6 +2667,27 @@ MUTATIONS = [
               "行为，照抄（AGENTS §1.2）。按值打印 ⇒ 越界宽度那条文案从 "
               "\"(-1486618625)\" 变成 \"(999999999999999999)\"",
         probes=["pack-plain", "vm_tests"],
+    ),
+    dict(
+        name="got-text-light-userdata-plain",
+        file="src/vm/lua.vm.cppm",
+        old='  if (tt::novariant(tt) == tt::TLIGHTUSERDATA) return "light userdata";',
+        new='  // NEGCTL: 去掉轻 userdata 的特判 ⇒ 参数报错说 "got userdata"',
+        claim="luaL_typeerror 对轻 userdata 的特判（lauxlib.c:202）。摘掉后 "
+              "debug.setuservalue(轻ud,{}) 的文案从 'got light userdata' 变成 "
+              "'got userdata'——而 type() 那边**本来就该**说 userdata，"
+              "两条同源不同规，只有 V136b 同时钉住两侧才分得开",
+        probes=["vm_tests"],
+    ),
+    dict(
+        name="got-text-metafield-name-dropped",
+        file="src/vm/lua.vm.cppm",
+        old="n != nullptr && is_string(n))",
+        new="n != nullptr && false)  // NEGCTL: __name 永不生效",
+        claim="luaL_typeerror 的 __name 档（先查元表字段，是字符串才用）。摘掉后 "
+              "string.rep(setmetatable({},{__name='Foo'})) 说 'got table'。"
+              "官方 errors.lua 的 named objects 块整块依赖它（M8 判据）",
+        probes=["vm_tests"],
     ),
 ]
 
