@@ -1934,6 +1934,70 @@ lua.cli    解释器主程序
 > `pkill -f "ninja -C $PWD/build-asan"` 会匹配到发起它的 shell 自己的命令行，
 > 把自己杀掉。
 
+> **M6 波 3（2026-10-31 上午）：`load` / `loadfile` / `dofile` / `string.dump`**
+>
+> 落点：`load::load_chunk`（参考 f_parser 的那一段）+ 三个入口（文件 / stdin /
+> 内存串）+ `load::dump_chunk`；库层 `baselib::c_load`/`c_loadfile`/`c_dofile` 与
+> `strlib::c_dump`。跨模块仍走 VM 上的**函数指针接缝**（`load_file_fn` 加了 mode
+> 参数，新增 `load_stdin_fn`/`load_text_fn`/`dump_fn`），理由与 `Collector::Ext`
+> 同：不把解析与 dumper 整条编译链拖进 `lua.libs`。
+>
+> **这一批的偏差几乎全是"5.5 改了 API 语义"型的**，逐条跑参考实测（不是推）：
+> ① **`lua_isstring` 在 5.5 把数字也算串**（lapi.c:314 `ttisstring(o) || cvt2str(o)`，
+> 5.4 是只判 LUA_TSTRING 的宏）⇒ reader 返回 42 **不报错**，内容拼成 "4242…"；
+> ② reader 返回**空串等于 EOF**（`luaZ_fill` 判 `size == 0`）；③ reader 自己报错
+> （含在里面 `coroutine.yield`）**不是抛出**，被 `lua_load` 的保护调用转成 load 的
+> 失败消息，错误值**原样**交回（`error({code=1})` → 第二个返回值就是那个表）；
+> ④ `load` 失败返回 **nil** 不是 false（5.5 的 `luaL_pushfail` 在未定义
+> `LUA_FAILISFALSE` 时就是 pushnil，lauxlib.h:171）；⑤ env 实参**按在场判、不按
+> 非 nil 判**（`!lua_isnone`）——`loadfile(f,'t',nil)` 把 `_ENV` 装成 nil，官方
+> files.lua:617 就断言 `f() == nil`；⑥ **chunkname 走 C 串 API**（`luaS_new` /
+> `"%s"`）⇒ 名字里的 NUL 截断，而**源文本不截**（`luaS_newlstr` 带长度）；
+> ⑦ BOM/shebang 只在 `luaL_loadfilex` 跳，`load` 不跳；⑧ 二进制判定**只看首字节**
+> 0x1b（本侧此前判四字节签名，两字节输入会被误当文本 —— 实测改掉的偏差）；
+> ⑨ shebang 之后紧跟二进制签名时，参考把"补行号那个换行"**撤掉**（lauxlib.c:841
+> 的 `lf.n = 0`），否则走不到 undump（官方 files.lua 有这一格）。
+>
+> **顺带修的一条老偏差**：`OP_GETTABUP` 把上值**拷成局部变量**再交给
+> `finishget`，于是报错时的 `varinfo`（按**身份**比对上值）认不出来 ——
+> `load(f,"c","bt",nil)` 之后取全局，参考报 `attempt to index a nil value
+> (upvalue '_ENV')`，本侧整段括号是缺的。改成传上值槽的引用（`upval_ref`，
+> 与旁边 `&vm.s(rb)` 同一类指针，用完不扩栈）。
+>
+> **网与判据**：basediff **342 → 432 格**（+90：mode 判据/检查顺序/chunkname 渲染
+> 与三条截断/reader 五种终止与报错/env 三种在场/文件面 13 格/dofile/string.dump
+> 含 strip 与"dump 有损"）；dbgdiff **162 → 183 格**（+21 条 `cs-*`，把
+> `luaO_chunkid` 三条截断分支与 45/46、59/60、56/57 三个边界**从盲区变成网内**，
+> `lex_tests` L8 的独立判据保留）；vm_tests **330 → 343**（V134a-n，钉的是
+> **行号**——basediff 刻意把消息里的 `:行号: ` 剥成 `:L:`，两侧都不许在那儿丢
+> 判据，所以行号必须由字面量钉）；negctl **148 → 169 条变异**（21 条新机制，
+> 全部有网响应，其中一条按 `miss_why` 报名"basediff 结构上看不见位置前缀"）。
+> libsurface **103 → 107/144**；gaps.json 删掉两行 PLANNED（16 → 14）。
+>
+> **triage 的效果最直观**：库缺口排名从"load 家族 + io/os/utf8"缩到只剩
+> **io(11) / os(11) / utf8(2) / bit32(1)**，14 个官方文件到 100% 覆盖，
+> 剩下的卡点是 C 测试模块（`T`/`_soft`/`_port`/`tracegc`，债-7 = 波 7 第一步）
+> 与 harness 全局（`arg`/`undef`/`fact`，M8 转换器的活）。
+>
+> **三条流程教训（都花了时间）**：
+> ① **别把手工试的变异用 `git checkout --` 还原**：我在试 `load-stdin-chunkname-plain`
+> 的编译错误时 `git checkout -- src/load/lua.load.cppm`，把该文件**未提交**的整段
+> 波 3 实现一起抹了（重写花了十分钟）。要手工试变异就先 `cp` 一份到 /tmp，从副本
+> 还原；这条与 §5"跑 negctl 期间不许碰工作树"是同族——**还原手段必须比"我以为的
+> 原始内容"更可靠**。
+> ② **变异锚点必须是整行**：`load-stdin-chunkname-plain` 第一版锚了半行，替换文本
+> 末尾的 `// NEGCTL` 把行尾剩下的实参一起注释掉 ⇒ 编不过 ⇒ 被记成**假对照**。
+> negctl 现在会把这种"编不过"判红，但预检阶段就能拦下更好（锚点唯一性已核，
+> "锚点是不是整行"目前没有机器判据）。
+> ③ **语料写错形状会让负对照集体沉默**：`rd-basic`/`rd-nil-eof`/`rd-empty-eof`/
+> `rd-num-ok` 四格第一版写成 `callres(<reader>)` 而不是 `callres(load(<reader>))`
+> ——**根本没经过 load**，于是"摘掉 EOF 判据"这类变异一条都不响（`reader-empty-not-eof`
+> 当场被判"无人抓到"）。这就是 §5"机制有测试不等于功能能用"的第三种形态：
+> 探针看着在测 load，其实测的是被加载代码之外的东西。
+> 另有一条同族的**网自身**缺陷：`libdiff.run_side` 不重定向 stdin，而波 3 之后
+> 语料能写 `loadfile()`（读 stdin）⇒ 在终端下会**阻塞到超时**。现在统一
+> `stdin=DEVNULL`，两侧同形。
+
 
 ## 5. 测试策略
 

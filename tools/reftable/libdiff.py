@@ -104,8 +104,13 @@ def run_side(cmd: list[str], timeout: int = 180) -> list[str]:
     超时不是"跳过"，是一行 `TIMEOUT`：它必须让比对失败。
     """
     t0 = time.monotonic()
+    # **stdin = DEVNULL**：波 3 之后语料能写 `loadfile()`（不传文件名 ⇒ 读 stdin）。
+    # 不重定向的话它继承父进程的 stdin——在终端下就是**阻塞等输入**，整张网挂到
+    # 超时；在 CI 里则是"上游还剩什么就读什么"，两侧可能读到不同东西。
+    # 给一个立即 EOF 的空输入，两侧同形（参考得到一个空 chunk）。
     try:
-        r = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return ["TIMEOUT"], time.monotonic() - t0
     out = r.stdout.decode("latin-1").splitlines()

@@ -151,51 +151,57 @@ inline void set_cfn(VM& vm, std::string_view name, state::CFn f) {
   vm.gc_.t_set(vm.globals, k, v);
 }
 
-/// 装配一个可运行 VM（collector 由宿主持有）
-/// luaL_loadfilex(L, path, "bt") 的对应物（波 1-B 起给 require 的 Lua searcher
-/// 用；波 3 的 load/loadfile/dofile 会共用这一条）。
+/// 参考 f_parser（ldo.c:1130-1156）里"一份源 → 一个闭包压栈"的那一段。波 3 的
+/// 三个入口（load / loadfile / dofile）与 require 的 Lua searcher 共用这一条。
 ///
-/// 与 vmdriver 走**同一条**加载链（shebang/BOM → 解析 → load_main），差别只在
-/// chunkname 是 "@path"（参考的 lua_load 同判据），以及失败要把消息交回调用方
-/// 而不是打印。**mode 参数暂不实现**（"t"/"b" 的拒收文案在波 3 补，require 用的
-/// 是 "bt" 恒放行）。
-inline int load_file_chunk(VM& vm, const std::string& path, std::string& err) {
-  // **用 stdio 而不是 ifstream**，两处都是实测逼出来的：
-  //   1. 参考的 errfile 文案是 "cannot open <p>: <strerror>" / "cannot read <p>"
-  //      ——后者**永远不带 strerror**，因为 lauxlib.c:855 在查 ferror 之前把
-  //      errno 清成 0 了（原注释 "no useful error number until here"）。
-  //   2. `readable()` 对**目录**返回真（glibc 的 fopen 对目录成功），于是这里
-  //      真会读到目录：ifstream 抛 std::__ios_failure → 无人接 → terminate
-  //      （本侧实测 core dump），而 fread 只是返回短读 + ferror。
-  //   3. 参考的 getF 也是 fread，连"短读但没出错"的判据都一样。
-  std::FILE* f = std::fopen(path.c_str(), "r");
-  if (f == nullptr) {
-    const int en = errno;  // 参考：calls to the Lua API may change errno
-    err = "cannot open " + path;
-    if (en != 0) err += std::string(": ") + std::strerror(en);
+/// * `file_semantics`：参考 luaL_loadfilex 的 skipcomment（BOM + shebang）。
+///   **只有读文件才为真**：`load("\xEF\xBB\xBFreturn 1", "c")` 在参考里是语法错
+///   `[string "c"]:1: unexpected symbol near '<\239>'`（实测），BOM 不在 load 跳。
+/// * `mode`：**nullptr 才是"缺席"**（参考的 `const char* mode`，NULL ⇒ "bt"，
+///   ldo.c:1132）。空串是用户显式给的 mode，要照它报错——实测
+///   `load("return 1", nil, "")` 得 "attempt to load a text chunk (mode is '')"。
+///   判据是 `strchr(mode,'b'/'t')`，所以 "tb"/"btx" 放行、"T" 拒文本（实测）。
+///   消息**不带位置前缀**：checkmode 是先 push 消息再 throw，位置前缀只有
+///   词法/语法错那条路才加。（本侧第一版用 string_view 传 mode，把"空串"当成了
+///   "缺席"，那一格就静默放行了 —— 是 md-empty 那格语料抓的。）
+/// * 大写 'B'（参考的 fixed-buffer undump）在这里**没有对应程序**：lbaselib.c 的
+///   getMode 在进 VM 之前就把含 'B' 的 mode 判成 bad argument，Lua 侧到不了这一支。
+/// * chunkname 是**带前缀的原样**（"@path" / "=stdin" / 用户给的串）；渲染成错误
+///   消息里的样子由 luaO_chunkid 的对应物负责（三条截断分支现在由 dbgdiff 的
+///   cs-* 格钉住，边界值另见 lex_tests L8）。
+/// * 二进制判定**只看首字节** 0x1b，不看四字节签名（实测 `load("\027x","c")` 走
+///   undump 并报 `c: bad binary format (truncated chunk)`）。本侧此前判的是
+///   `starts_with("\x1bLua")`，两字节输入会被误当文本 —— 波 3 实测改掉的偏差。
+inline int load_chunk(VM& vm, std::string src, const std::string& chunkname,
+                      const char* mode, bool file_semantics,
+                      std::string& err) {
+  // **chunkname 在参考里走的是 C 串 API**：lua_load 用 `luaS_new(chunkname)`
+  // （strlen），luaL_loadfilex 用 `lua_pushfstring("@%s", filename)`（也停在 NUL）。
+  // 于是名字里带 NUL 时后面全丢，而**源文本本身不丢**（luaL_loadbufferx 是带长度
+  // 的 luaS_newlstr）。实测：`load("return 1", "a\0b")` 之后 getinfo 的 source
+  // 长度是 1（"a"），short_src 是 `[string "a"]`（12 字节，带收尾的 `"]`）——
+  // 本侧第一版把三个字节整个交了出去，dbgdiff 的 cs-z 格当场翻脸。
+  const std::size_t z = chunkname.find('\0');
+  const std::string name =
+      z == std::string::npos ? chunkname : chunkname.substr(0, z);
+  if (file_semantics && parse::loadfile_semantics(src) &&
+      src.starts_with("\n\x1b")) {
+    // 参考 lauxlib.c:841：shebang 之后紧跟二进制签名时，那个"为了行号借来的"
+    // 换行要撤掉（`lf.n = 0`），否则签名不在首字节、走不到 undump。
+    // 官方 files.lua 的 "loading binary file with initial comment" 测的就是它。
+    src.erase(0, 1);
+  }
+  const char* const m = mode != nullptr ? mode : "bt";
+  const bool binary = !src.empty() && src[0] == '\x1b';
+  if (std::strchr(m, binary ? 'b' : 't') == nullptr) {
+    err = std::string("attempt to load a ") + (binary ? "binary" : "text") +
+          " chunk (mode is '" + m + "')";
     return -1;
   }
-  std::string src;
-  char buf[8192];
-  for (;;) {
-    const std::size_t got = std::fread(buf, 1, sizeof(buf), f);
-    src.append(buf, got);
-    if (got < sizeof(buf)) {
-      if (std::ferror(f)) {
-        std::fclose(f);
-        err = "cannot read " + path;  // 不带 strerror，见上面第 1 条
-        return -1;
-      }
-      break;
-    }
-  }
-  std::fclose(f);
-  parse::loadfile_semantics(src);  // BOM + shebang（luaL_loadfilex 语义）
-  const std::string chunkname = "@" + path;
   std::unique_ptr<proto::Proto> p;
-  if (src.starts_with(std::string_view("\x1bLua"))) {  // 二进制 chunk
+  if (binary) {
     std::vector<std::uint8_t> bytes(src.begin(), src.end());
-    auto r = dump::read(std::move(bytes), chunkname);
+    auto r = dump::read(std::move(bytes), name);
     if (!r) {
       err = r.error();
       return -1;
@@ -204,7 +210,7 @@ inline int load_file_chunk(VM& vm, const std::string& path, std::string& err) {
   } else {
     ast::Arena arena;  // 只在解析期间需要；Proto 交出去时自带所有权
     parse::Parser::Options o;
-    parse::Parser ps(src, chunkname, arena, o);
+    parse::Parser ps(src, name, arena, o);
     auto chunk = ps.parse_chunk();
     if (!chunk) {
       // message 是"chunkid:line: body"的完整渲染（0-based 行号，方言）
@@ -216,11 +222,91 @@ inline int load_file_chunk(VM& vm, const std::string& path, std::string& err) {
   return load_main(vm, std::move(p));
 }
 
+/// 读一个流到结束。**用 stdio 而不是 ifstream**，三处都是实测逼出来的：
+///   1. 参考的 errfile 文案是 "cannot open <p>: <strerror>" / "cannot read <p>"
+///      ——后者**永远不带 strerror**，因为 lauxlib.c:855 在查 ferror 之前把
+///      errno 清成 0 了（而 5.5 的 errfile 是 `if (err != 0)` 才拼 strerror，
+///      lauxlib.c:777 —— 原注释 "no useful error number until here"）。
+///   2. `readable()` 对**目录**返回真（glibc 的 fopen 对目录成功），于是这里
+///      真会读到目录：ifstream 抛 std::__ios_failure → 无人接 → terminate
+///      （本侧实测 core dump），而 fread 只是返回短读 + ferror。
+///   3. 参考的 getF 也是 fread，连"短读但没出错"的判据都一样。
+inline bool read_stream(std::FILE* f, std::string& src, std::string& err,
+                        const std::string& name) {
+  char buf[8192];
+  for (;;) {
+    const std::size_t got = std::fread(buf, 1, sizeof(buf), f);
+    src.append(buf, got);
+    if (got < sizeof(buf)) {
+      if (std::ferror(f)) {
+        err = "cannot read " + name;  // 不带 strerror，见上面第 1 条
+        return false;
+      }
+      break;
+    }
+  }
+  return true;
+}
+
+/// luaL_loadfilex(L, path, mode) 的对应物（波 1-B 起给 require 的 Lua searcher
+/// 用；mode 留空 = 参考的 NULL = "bt"，require 走的就是这一条）。与 vmdriver 走
+/// **同一条**加载链，差别只在 chunkname 是 "@path"（参考同判据），以及失败要把
+/// 消息交回调用方而不是打印。
+inline int load_file_chunk(VM& vm, const std::string& path, std::string& err,
+                           const char* mode = nullptr) {
+  std::FILE* f = std::fopen(path.c_str(), "r");
+  if (f == nullptr) {
+    const int en = errno;  // 参考：calls to the Lua API may change errno
+    err = "cannot open " + path;
+    if (en != 0) err += std::string(": ") + std::strerror(en);
+    return -1;
+  }
+  std::string src;
+  const bool ok = read_stream(f, src, err, path);
+  std::fclose(f);
+  if (!ok) return -1;
+  return load_chunk(vm, std::move(src), "@" + path, mode,
+                    /*file_semantics=*/true, err);
+}
+
+/// luaL_loadfilex(L, NULL, mode)：参考读 **stdin**，chunkname 是 "=stdin"
+/// （lauxlib.c:828-831），于是 errfile 里的文件名是剥掉前缀的 "stdin"。
+/// 官方套件没有零实参的 loadfile/dofile（实测 grep 过 *.lua），但 `loadfile()`
+/// 与 `dofile()` 这两个写法在用户脚本里合法，照抄而不是报错。
+inline int load_stdin_chunk(VM& vm, std::string& err, const char* mode = nullptr) {
+  std::string src;
+  if (!read_stream(stdin, src, err, "stdin")) return -1;
+  return load_chunk(vm, std::move(src), "=stdin", mode, /*file_semantics=*/true,
+                    err);
+}
+
+/// luaL_loadbufferx(L, s, len, name, mode) 的对应物：`load(串或数字, ...)`。
+/// **不走 file_semantics**（BOM/shebang 只在读文件时跳，实测）。
+inline int load_text_chunk(VM& vm, std::string src, const std::string& chunkname,
+                           const char* mode, std::string& err) {
+  return load_chunk(vm, std::move(src), chunkname, mode,
+                    /*file_semantics=*/false, err);
+}
+
+/// lua_dump 的对应物（lundump.c:905 luaU_dump）。**不需要第二份 dumper**：
+/// RProto 留着 `src`（编译期完整 Proto，含 lineinfo/abslineinfo/locvars/上值名），
+/// 那是 ADR-0007"运行时不搬走调试信息"留下的现账。
+/// 调用方负责先判"是 Lua 函数"（参考 str_dump 的 luaL_argcheck）。
+inline std::string dump_chunk(VM& vm, const Value& f, bool strip) {
+  const state::RProto* rp = state::cl_value(&f)->p;
+  std::vector<std::uint8_t> bytes;
+  dump::write(bytes, *rp->src, strip);
+  return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+}
+
 inline void open(VM& vm) {
   vm::setup(vm);
   // 钩子在装配期装：require 的 Lua searcher 用它加载文件，而 lua.libs 在
   // lua.load 之下（模块依赖方向），拿不到 load_file_chunk 本体。
   vm.load_file_fn = &load_file_chunk;
+  vm.load_stdin_fn = &load_stdin_chunk;
+  vm.load_text_fn = &load_text_chunk;
+  vm.dump_fn = &dump_chunk;
 }
 
 }  // namespace lua::load

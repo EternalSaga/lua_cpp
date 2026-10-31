@@ -2227,6 +2227,247 @@ MUTATIONS = [
               "永远不进 finobj 链，__gc 一次都不跑",
         probes=["vm_tests-gen"],
     ),
+    # ================= M6 波 3：load / loadfile / dofile / string.dump =================
+    # 这一族的判据主要来自 basediff 的 89 格（`base-plain`）与 vm_tests 的 V134 那批。
+    # 两条刻意的设计：
+    #   * **EOF 语义的变异不许死循环**：语料里 reader 都写成"再多跳一次就返回表
+    #     （坏类型 ⇒ 有消息、会终止）"，所以摘掉 nil/空串判据是**换一条消息**而不是
+    #     挂 1800s 超时（basegen 的 rd-nil-eof / rd-empty-eof 注释）。
+    #   * `dump-accepts-c-function` 会**当场踩内存**（拿 C 闭包的字段当 RProto 用）：
+    #     判据是 asan/段错误，不是消息——AGENTS §4.2 那条"值比对对 UAF 天生失明"
+    #     在这里是反过来用（崩得响正是我们要的）。
+    dict(
+        name="load-mode-check-gone",
+        file="src/load/lua.load.cppm",
+        old="  if (std::strchr(m, binary ? 'b' : 't') == nullptr) {",
+        new="  if (false) {  // NEGCTL: mode 一律放行",
+        claim="checkmode（ldo.c:1116）的判据是 strchr(mode,'b'/'t')：不匹配就抛 "
+              "\"attempt to load a text/binary chunk (mode is 'X')\"。摘掉之后 "
+              "load(s,nil,\"b\") 会**成功返回函数**，md-b/md-x/md-empty/md-T 全塌",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="load-mode-empty-as-absent",
+        file="src/load/lua.load.cppm",
+        old="  const char* const m = mode != nullptr ? mode : \"bt\";",
+        new="  const char* const m = (mode != nullptr && *mode != '\\0') ? mode : \"bt\";  // NEGCTL",
+        claim="参考只在 mode **为 NULL** 时兜 \"bt\"（ldo.c:1132）；空串是用户显式给的，"
+              "strchr(\"\",'t') 为空 ⇒ 必报 \"(mode is '')\"（实测）。把空串也当缺席，"
+              "md-empty 那格就从报错变成放行——与\"缺席\"混掉是这类接缝最容易犯的错",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="load-binary-full-signature",
+        file="src/load/lua.load.cppm",
+        old="  const bool binary = !src.empty() && src[0] == '\\x1b';",
+        new="  const bool binary = src.starts_with(std::string_view(\"\\x1bLua\"));  // NEGCTL",
+        claim="f_parser 判的是 `c == LUA_SIGNATURE[0]`，**只看首字节**（实测 "
+              "load(\"\\027x\",\"c\") 走 undump 报 truncated chunk）。判四字节签名会把"
+              "两字节的输入当文本，消息从 bad binary format 变成 unexpected symbol",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="load-sheb-keeps-newline",
+        file="src/load/lua.load.cppm",
+        old="    src.erase(0, 1);",
+        new="    // NEGCTL: 不撤那个换行",
+        claim="luaL_loadfilex 在\"shebang 之后紧跟二进制签名\"时把补行号用的 '\\n' "
+              "撤掉（lauxlib.c:841 的 lf.n = 0），否则签名不在首字节、走不到 undump。"
+              "官方 files.lua 的 \"loading binary file with initial comment\" 测的就是"
+              "这一支；摘掉之后 fl-sheb-fakebin 从 bad binary format 变成语法错",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="load-chunkname-nul-not-cut",
+        file="src/load/lua.load.cppm",
+        old="  const std::size_t z = chunkname.find('\\0');",
+        new="  const std::size_t z = std::string::npos;  // NEGCTL: 名字不截",
+        claim="参考的 chunkname 走 C 串 API（lua_load 的 luaS_new、loadfilex 的 \"%s\"）"
+              "⇒ 名字里带 NUL 时后面全丢，而源文本不丢（loadbufferx 是 luaS_newlstr）。"
+              "实测参考的 source 长度是 1、short_src 是 [string \"a\"]。"
+              "**只有 dbgdiff 看得见它**（short_src 是 getinfo 的面），所以两条探针都挂",
+        probes=["dbg-plain", "base-plain", "vm_tests"],
+    ),
+    dict(
+        name="load-file-chunkname-no-at",
+        file="src/load/lua.load.cppm",
+        old="  return load_chunk(vm, std::move(src), \"@\" + path, mode,",
+        new="  return load_chunk(vm, std::move(src), path, mode,  // NEGCTL: 少 @ 前缀",
+        claim="luaL_loadfilex 推的是 lua_pushfstring(\"@%s\", filename)。少了 '@'，"
+              "luaO_chunkid 就走\"字符串源\"那一支 ⇒ 文件里的语法错从 "
+              "\"path.lua:0: unexpected symbol\" 变成 \"[string \\\"path.lua\\\"]:0: ...\"",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="load-stdin-chunkname-plain",
+        file="src/load/lua.load.cppm",
+        old="  return load_chunk(vm, std::move(src), \"=stdin\", mode, /*file_semantics=*/true,",
+        new="  return load_chunk(vm, std::move(src), \"stdin\", mode, /*file_semantics=*/true,  // NEGCTL",
+        claim="参考读 stdin 时 chunkname 是 \"=stdin\"（lauxlib.c:829）。'=' 是\"字面名\""
+              "前缀，渲染成 stdin；丢了它就被当字符串源渲染成 [string \"stdin\"]。"
+              "判据是 fl-stdin-source 那格（getinfo 的 source 字段）。"
+              "**锚点必须是整行**：只写前缀的话，行尾剩下的实参会被新加的 // 注释吃掉"
+              "（本条第一版就编不过 ⇒ 记成假对照）",
+        probes=["base-plain"],
+    ),
+    dict(
+        name="get-mode-B-accepted",
+        file="src/lib/lua.libs.cppm",
+        old="  if (m.find('B') != std::string::npos) argerr(vm, k, \"invalid mode\");",
+        new="  // NEGCTL: 不拒大写 B",
+        claim="getMode（lbaselib.c:343）把含 'B' 的 mode 判成 bad argument（参考注释 "
+              "\"Lua code cannot use fixed buffers\"）。摘掉之后 'B' 会一路走到 "
+              "load_chunk——本侧没有 fixed-buffer 那一支，于是**静默按非 fixed 加载**，"
+              "两侧行为分叉（实测参考报 bad argument #3 to 'load'）",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="load-env-by-nil-not-presence",
+        file="src/lib/lua.libs.cppm",
+        old="  const int envk = narg >= 4 ? 4 : 0;",
+        new="  const int envk = (narg >= 4 && !is_nil(&vm.s(base + 3))) ? 4 : 0;  // NEGCTL",
+        claim="参考判的是 `!lua_isnone(L, 4)`（**在场**），不是\"非 nil\"。官方 "
+              "files.lua:617 断言 `loadfile(f,'t',nil)` 得到的函数调用后返回 nil"
+              "（_ENV 被装成了 nil）；按 nil 判就把 present-nil 当成没传，"
+              "_ENV 留在全局表上，ev-nil-present / V134f 当场翻脸",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="load-aux-skips-env",
+        file="src/lib/lua.libs.cppm",
+        old="  if (envk != 0) {\n    Upvalue_ref ur;",
+        new="  if (false) {  // NEGCTL: 不装 env\n    Upvalue_ref ur;",
+        claim="load_aux 的 env 分支把实参装进 chunk 的第 1 个上值（参考系），"
+              "等价于给被加载代码换 _ENV。摘掉之后 ev-table"
+              "（load(\"return _MY\",...,{_MY=5})()）从 5 变成 nil",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="load-fail-returns-false",
+        file="src/lib/lua.libs.cppm",
+        old="  set_nil(&vm.s(base));\n  vm.s(base + 1) = m;\n  return 2;",
+        new="  set_bool(&vm.s(base), false);  // NEGCTL: 5.4 的 pushfail\n  vm.s(base + 1) = m;\n  return 2;",
+        claim="5.5 的 luaL_pushfail 在**没定义** LUA_FAILISFALSE 时就是 pushnil"
+              "（lauxlib.h:171-175）。返回 false 会让 `local f, e = load(...)` 的 "
+              "`if not f` 照旧成立（假值），但 `type(f)`/`tostring(f)` 与"
+              "`f == nil` 全变——basediff 的 res2 打的就是 type，V134m 也钉着",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="reader-nil-not-eof",
+        file="src/lib/lua.libs.cppm",
+        old="      if (is_nil(&v)) break;  // nil ⇒ EOF",
+        new="      // NEGCTL: nil 不算 EOF",
+        claim="generic_reader 里 nil 是唯一\"正常结束\"的信号。摘掉之后语料的第三跳"
+              "（返回表）会走到坏类型分支 ⇒ 消息从\"加载成功\"变成 \"reader function "
+              "must return a string\"。**语料刻意写成会终止的形状**，不然这条是死循环",
+        probes=["base-plain"],
+    ),
+    dict(
+        name="reader-empty-not-eof",
+        file="src/lib/lua.libs.cppm",
+        old="      if (piece.empty()) break;  // 空串 ⇒ size==0 ⇒ luaZ_fill 当 EOF（实测）",
+        new="      // NEGCTL: 空串继续读",
+        claim="luaZ_fill 判的是 `buff == NULL || size == 0` ⇒ **返回空串等于 EOF**"
+              "（实测：reader 第一跳给 \"\" 时后面那串 \"return 7\" 根本不会被读）。"
+              "摘掉之后 chunk 从空变成 \"return 7\"，rd-empty-eof 从\"无返回值\"变\"7\"",
+        probes=["base-plain"],
+    ),
+    dict(
+        name="reader-num-rejected",
+        file="src/lib/lua.libs.cppm",
+        old="      if (!(is_string(&v) || is_number(&v))) {",
+        new="      if (!is_string(&v)) {  // NEGCTL: 退回 5.4 的 lua_isstring",
+        claim="**5.5 的 lua_isstring 是 `ttisstring(o) || cvt2str(o)`**（lapi.c:314，"
+              "5.4 是只判 LUA_TSTRING 的宏）⇒ reader 返回数字**不报错**，按 "
+              "lua_tolstring 转串拼进输入。实测参考把 12 与 \"return 3\" 拼成 "
+              "\"12return 3\" 报 malformed number near '12r'；退回 5.4 判据会得到 "
+              "\"reader function must return a string\"",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="reader-error-propagates",
+        file="src/lib/lua.libs.cppm",
+        old="        return load_fail_value(vm, base, e);",
+        new="        vm.raise_value(e);  // NEGCTL: 让 reader 的错误抛出去",
+        claim="lua_load 把整个解析放在保护里 ⇒ reader 里 error() **变成 load 的失败**"
+              "而不是抛出（实测 load(function() error({code=1}) end) 返回 "
+              "(nil, 那个表)，pcall 的 ok 是 true）。改成抛出之后 rd-err-string/"
+              "rd-err-table 两格立刻分叉（而且调用方的 pcall 语义都变了）",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="reader-badtype-no-prefix",
+        file="src/lib/lua.libs.cppm",
+        old="                       vm.pos_prefix(1) + \"reader function must return a string\");",
+        new="                       \"reader function must return a string\");  // NEGCTL",
+        claim="参考在 generic_reader 里用 luaL_error ⇒ 消息带 luaL_where(1) 前缀，"
+              "而 level 1 是\"reader 的上一格\"= **调 load 的那一行**（实测直接调得到 "
+              "\"m1.lua:2: ...\"，套在 pcall 里则没有前缀）。本侧 pos_prefix(1) 在 "
+              "c_load 里取的就是\"load 的调用点\"，同一格；调用点是 C 函数时两侧都空",
+        probes=["base-plain", "vm_tests"],
+        # base-plain **结构上看不见这条**：语料的 pos() 会把消息里的 `:行号: ` 剥成
+        # `:L: `（位置参数是方言映射面，网里不表达），而这条机制恰恰就是那个前缀。
+        # 判据只能是钉了字面量的单测（V134e 写死 "vmtest:0: reader function ..."）。
+        miss_why={"base-plain":
+                  "basediff 刻意剥位置前缀（方言 0-based 的映射面），而这条机制就是"
+                  "前缀本身 ⇒ 结构上看不见；由 vm_tests 的 V134e 用字面量钉死"},
+    ),
+    dict(
+        name="dofile-error-returned-not-raised",
+        file="src/lib/lua.libs.cppm",
+        old="  if (slot < 0) vm.error_plain(err);  // lua_error：不是 (nil, msg)，是抛",
+        new="  if (slot < 0) return load_fail(vm, base, err);  // NEGCTL",
+        claim="luaB_dofile 的加载失败是 `return lua_error(L)`（**抛**），所以 "
+              "dofile(\"nope\") 直接终止当前 chunk；改成返回 (nil,msg) 之后 "
+              "pcall(dofile,...) 的 ok 从 false 变 true，df-err/df-missing/V134i 全塌",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="dofile-results-not-moved",
+        file="src/lib/lua.libs.cppm",
+        old="  for (int i = 0; i < n; i++) vm.s(base + i) = vm.s(slot + i);  // 往下挪，不重叠",
+        new="  // NEGCTL: 不挪回 base",
+        claim="参考 dofilecont 返回 `gettop - 1`，结果由 poscall 从\"函数那一格\"下移到 "
+              "C 函数的 base。本侧 vm.call 把结果写在闭包所在槽（slot > base），"
+              "不自己挪就会**多吐一个实参槽、少一个结果**：df-multi 的 select('#') "
+              "从 3 变 0（返回值整个丢在 base 之上）",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="dump-accepts-c-function",
+        file="src/lib/lua.libs.cppm",
+        old="  if (!state::is_lclosure(&v)) argerr(vm, 1, \"Lua function expected\");",
+        new="  // NEGCTL: 不判 Lua 函数（参考是 lua_type==FUNCTION && !iscfunction）",
+        claim="str_dump 的 luaL_argcheck 拒轻 C 函数与 C 闭包（实测 string.dump(print) "
+              "与 string.dump(1) 同一句 \"Lua function expected\"）。摘掉之后 "
+              "cl_value(&v)->p 读的是**C 闭包的函数指针槽**当 RProto 用 ⇒ 直接踩内存。"
+              "**判据是 asan/段错误**（这条不是消息能表达的）",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="dump-strip-ignored",
+        file="src/lib/lua.libs.cppm",
+        old="  const bool strip = !(is_nil(&s) || is_false(&s));  // lua_toboolean(L, 2)",
+        new="  const bool strip = false;  // NEGCTL: 永远不剥调试信息",
+        claim="lua_dump 的最后一个参数是 strip（剥 lineinfo/abslineinfo/locvars/"
+              "上值名）。官方 all.lua 的 dofile 包装就写 string.dump(f, strip)。"
+              "摘掉之后 dp-strip-len 的长度差没了、dp-strip-roundtrip 的\"strip 后"
+              "错误消息没有位置前缀\"也变回有前缀（实测参考：strip 的 chunk 报错是 "
+              "\"q\"，不 strip 的是 [string \"stripped\"]:2: q）",
+        probes=["base-plain", "vm_tests"],
+    ),
+    dict(
+        name="load-text-applies-file-semantics",
+        file="src/load/lua.load.cppm",
+        old="  return load_chunk(vm, std::move(src), chunkname, mode,\n                    /*file_semantics=*/false, err);",
+        new="  return load_chunk(vm, std::move(src), chunkname, mode,\n                    /*file_semantics=*/true, err);  // NEGCTL",
+        claim="skipcomment（BOM + shebang）只在 luaL_loadfilex 里做，luaL_loadbufferx "
+              "不做。实测 load(\"\\xEF\\xBB\\xBFreturn 1\",\"c\") 参考报 "
+              "\"[string \\\"c\\\"]:1: unexpected symbol near '<\\239>'\"；"
+              "load 也跳 BOM 就变成加载成功——md-bom-in-load 那格专打它",
+        probes=["base-plain", "vm_tests"],
+    ),
 ]
 
 

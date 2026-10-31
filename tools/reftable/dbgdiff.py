@@ -28,14 +28,15 @@ locals.lua / events.lua）之后仍然要跑，那是**覆盖面**，不是替�
     `LUACPP_BUILD=build-asan`（`setlocal` 写的是**别的线程**的栈槽，asan 是
     那条路唯一的越界探测器）。
 
-**本网的一处盲区（得知道自己没覆盖什么）**：`luaO_chunkid` 的三条**截断**分支
-（`=` 取前 59、`@` 取后 56 冠 "..."、字符串包 `[string "…"]` 并保 45 字符）
-在这张网里**跑不到**——本侧驱动的 chunkname 写死 `@vm`，参考侧是临时文件路径，
-两边都短，全部走"不截断"那一支（实测：把 45 改成 46，这张网一格都不翻脸）。
-它由 `lex_tests` 的 L8 钉住，而 L8 的期望值来自**直接链 liblua.a 调
-luaO_chunkid** 的实测，比绕一张网更硬。negctl 的 `chunk-id-*` 变异探针因此
-指向 `lex_tests` 而不是本网。（要让它进网得给 vmdriver 加 `--chunkname=`，
-波 3 做 load 的 chunkname 规则时顺手补。）
+**曾经的盲区（波 3 已补，记着是怎么补上的）**：`luaO_chunkid` 的三条**截断**分支
+（`=` 取前 59、`@` 取后 56 冠 "..."、字符串包 `[string "…"]` 并保 45 字符）在这张网里
+**一度跑不到**——本侧驱动的 chunkname 写死 `@vm`，参考侧是临时文件路径，两边都短，
+全部走"不截断"那一支（实测：把 45 改成 46，这张网一格都不翻脸）。当时它只由
+`lex_tests` 的 L8 钉住（期望值来自**直接链 liblua.a 调 luaO_chunkid** 的实测）。
+波 3 有了 `load(src, chunkname)`，就能**从 Lua 侧造出任意名字** ⇒ 探针段
+`cs-*`（21 格）把三条分支与 45/46、59/60、56/57 三个边界全部钉住，顺带抓到一条
+真偏差：**chunkname 走的是 C 串 API，名字里的 NUL 会截断**（参考 source 长度 1）。
+`chunk-id-*` 那几条变异现在**同时**挂 lex_tests 与 dbg-plain（两条独立判据）。
 """
 import os
 import re

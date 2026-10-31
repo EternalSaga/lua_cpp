@@ -28,12 +28,18 @@ LOC = re.compile(r"^[^\x01:]*?:\d+: ")
 # 参考侧的模式**要求以 `/` 开头且不含 `|`**：写成 `[^\x01:]*?cases\.lua:\d+: `
 # 会把 `ERR|` 一起吞掉（`ERR|` 同样满足"非冒号非分隔符"），于是"本侧多一个
 # ERR|"被报成差异——判据自己造出来的假差异（波 1-B 实测）。
-CORPUS_REF = re.compile(r"/[^\x01:|]*cases\.lua:\d+: ")
-CORPUS_OUR = re.compile(r"\bvm:\d+: ")
+# `\d+|L`：波 3 的语料**自己**就把消息里的行号换成大写 L（`basegen.py` 的 `pos()`，
+# 因为 load 家族的消息里那个位置是位置参数，剥掉比映射稳），于是这里要认得
+# 已经剥过的形状。行号本身由 vm_tests 的 V134 那批用字面量钉死。
+CORPUS_REF = re.compile(r"/[^\x01:|]*cases\.lua:(?:\d+|L): ")
+CORPUS_OUR = re.compile(r"\bvm:(?:\d+|L): ")
 # 消息**内部**引用的另一个源的位置（require 加载的模块报语法错时，checkload 会把
 # 它拼进自己的消息）。那是位置参数：参考 1-based、方言 0-based ⇒ 本侧 +1 回参考系。
 # 只认 `<路径>.lua:<行>: ` 这个形状，免得误伤普通数字。
 MODLINE = re.compile(r"(\.lua):(\d+): ")
+# 地址（`tostring(表)` / 错误对象是表时的输出）。两侧必然不同 ⇒ 掩掉。
+# 波 3 的 rd-err-table 那格就是它：reader 里 `error({code=1})`，交回的是**表本身**。
+ADDR = re.compile(r"0x[0-9a-fA-F]+")
 
 
 def _bump(m: re.Match) -> str:
@@ -41,8 +47,9 @@ def _bump(m: re.Match) -> str:
 
 
 def norm_ref(line: str) -> str:
-    """参考侧：剥掉语料自己的位置前缀（任意位置）+ 兜一道行首前缀。"""
-    return LOC.sub("", CORPUS_REF.sub("", line), count=1)
+    """参考侧：剥掉语料自己的位置前缀（任意位置）+ 兜一道行首前缀 + 掩地址。"""
+    line = LOC.sub("", CORPUS_REF.sub("", line), count=1)
+    return ADDR.sub("ADDR", line)
 
 
 def norm_our(line: str) -> str:
@@ -55,7 +62,7 @@ def norm_our(line: str) -> str:
     这里剥掉不会漏掉"行号算错"的偏差，只是不在网上重复表达。
     """
     line = LOC.sub("", CORPUS_OUR.sub("", line), count=1)
-    return MODLINE.sub(_bump, line)
+    return ADDR.sub("ADDR", MODLINE.sub(_bump, line))
 
 
 if __name__ == "__main__":

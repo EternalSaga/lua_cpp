@@ -83,13 +83,19 @@ using proto::Proto;
 /// luacpp CLI 与所有差分驱动都必须走这里——否则官方测试套件里以 `#!../lua`
 /// 开头的文件会在驱动侧报 "unexpected symbol near '#'"（triage.py 抓出的
 /// 驱动缺口：CLI 有、vmdriver 没有）。
-inline void loadfile_semantics(std::string& src) {
+/// **返回"是否跳过了 shebang 行"**：调用方要拿它决定那个补出来的 '\n' 留不留。
+/// 参考 lauxlib.c:841 在"shebang 之后紧跟二进制签名"时把换行**撤掉**（`lf.n = 0`），
+/// 否则签名不在首字节、走不到 undump。官方 files.lua 的
+/// "loading binary file with initial comment" 一格测的就是这条。
+inline bool loadfile_semantics(std::string& src) {
   if (src.starts_with("\xEF\xBB\xBF")) src.erase(0, 3);
   if (!src.empty() && src[0] == '#') {
     const auto nl = src.find('\n');
     src = (nl == std::string::npos) ? std::string("\n")
                                     : std::string("\n") + src.substr(nl + 1);
+    return true;  // 跳过了 shebang 行（那个换行是"借"的，见函数头）
   }
+  return false;
 }
 
 class Parser {

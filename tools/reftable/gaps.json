@@ -15,32 +15,6 @@
   ],
   "gaps": [
     {
-      "id": "base-load-family",
-      "kind": "PLANNED",
-      "wave": "波 3",
-      "lib": "base",
-      "symbols": [
-        "load",
-        "loadfile",
-        "dofile"
-      ],
-      "check": "absent",
-      "reason": "load/loadfile/dofile 与 string.dump 同一批（chunkname 规则、mode 't'/'b'、env 实参）",
-      "evidence": "triage：25 个官方文件的首卡点是 load/loadfile/dofile"
-    },
-    {
-      "id": "string-dump",
-      "kind": "PLANNED",
-      "wave": "波 3",
-      "lib": "string",
-      "symbols": [
-        "dump"
-      ],
-      "check": "absent",
-      "reason": "dumper 已绿（dumpdiff/codediff 两张网），缺的是 Lua 侧入口与 strip 选项",
-      "evidence": "triage：9 个文件用 string.dump"
-    },
-    {
       "id": "string-pack-family",
       "kind": "PLANNED",
       "wave": "波 5",

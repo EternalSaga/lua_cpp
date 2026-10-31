@@ -816,6 +816,24 @@ inline void emit_str_or_int(VM& vm, int slot, const str::CapVal& c,
     emit_str(vm, slot, src.substr(c.off, static_cast<std::size_t>(c.len)));
 }
 
+/// string.dump(f [, strip])（lstrlib.c:227 str_dump）。
+/// 判据是 `lua_type(L,1)==LUA_TFUNCTION && !lua_iscfunction(L,1)` ⇒ **轻 C 函数
+/// 与 C 闭包都算"不是"**，消息统一是 "Lua function expected"（实测
+/// `string.dump(print)` 与 `string.dump(1)` 同一句）。
+/// dumper 本身（含 strip）是 dumpdiff/codediff 两张网早就钉过的，这里只是入口；
+/// 走 vm.dump_fn 是因为 dumper 在 lua.dump，不把编译链拖进 lua.libs（同 load 家族）。
+/// 定义放在 emit_str 之后是编译顺序所迫（它要用 emit_str）。
+inline int c_dump(VM& vm, int base, int narg) {
+  const Value v = arg_at(vm, base, narg, 1);
+  if (!state::is_lclosure(&v)) argerr(vm, 1, "Lua function expected");
+  if (vm.dump_fn == nullptr) vm.error_plain("no dumper (HOST)");
+  const Value s = arg_at(vm, base, narg, 2);
+  const bool strip = !(is_nil(&s) || is_false(&s));  // lua_toboolean(L, 2)
+  const std::string bytes = vm.dump_fn(vm, v, strip);
+  emit_str(vm, base, bytes);
+  return 1;
+}
+
 /// str_find_aux（lstrlib.c:807）：find=true 是 string.find（返回
 /// start, end, captures...），false 是 string.match（只返回捕获）。
 /// 方言：区间**半开** [start, end)（DIALECT §2）、init 0-based、位置捕获 0-based。
@@ -1557,6 +1575,9 @@ inline void open_string(VM& vm) {
   reg("gmatch", &strlib::c_gmatch);
   reg("gsub", &strlib::c_gsub);
   reg("format", &fmtlib::c_format);
+  // 波 3：参考的 strlib 表里 dump 排在 find 之前，本表整体与参考不同序
+  // （长程计划 §7 债-10），先挂在末尾不动既有格。
+  reg("dump", &strlib::c_dump);
   Value gk, gv;
   vm.set_str(&gk, "string");
   set_gc(&gv, reinterpret_cast<GCObject*>(lib));
@@ -2671,7 +2692,7 @@ inline int c_searcher_lua(VM& vm, int base, int narg) {
   }
   if (vm.load_file_fn == nullptr) load_error(vm, name, file, "no loader (HOST)");
   std::string load_err;
-  const int slot = vm.load_file_fn(vm, file, load_err);
+  const int slot = vm.load_file_fn(vm, file, load_err, nullptr);
   if (slot < 0) load_error(vm, name, file, load_err);
   // 顺序是承重的：**先把闭包写进 base（在 [0,top) 里挂上根），再 intern 文件名**。
   // 反过来做的话，intern 那次分配触发 GC 时闭包只活在 C++ 局部里（AGENTS §4.3）。
@@ -3110,6 +3131,33 @@ inline int c_warn(VM& vm, int base, int narg) {
   return 0;
 }
 
+// ============================================================
+// load / loadfile / dofile（M6 波 3）
+//
+// 参考 lbaselib.c:343-425（getMode / load_aux / generic_reader / luaB_load /
+// luaB_loadfile / luaB_dofile）。这一族的坑几乎全是"5.5 改了 API 语义"型的，
+// 逐条实测过（下面每条都注了实测来源），别照 5.4 的记忆抄：
+//   * **`lua_isstring` 在 5.5 把数字也算串**（lapi.c:314 `ttisstring(o) ||
+//     cvt2str(o)`）⇒ reader 返回 42 **不报错**，内容拼成 "4242…"；实测
+//     `load(function() return 42 end)` 会无限喂输入进去（不返回、不报错）。
+//   * reader 返回**空串等于 EOF**：luaZ_fill 判的是 `buff == NULL || size == 0`。
+//   * reader 自己报错（包括在里面 `coroutine.yield`）**不是抛出**：lua_load 把
+//     解析整个放在保护里，于是它变成 load 的失败消息——实测
+//     `load(function() error({code=1}) end)` 得 (nil, 那个表)，
+//     `load(function() coroutine.yield() end)` 得
+//     (nil, "attempt to yield across a C-call boundary")。
+//   * `load` 失败返回的是 **nil** 不是 false（5.5 的 luaL_pushfail 在未定义
+//     LUA_FAILISFALSE 时就是 pushnil，lauxlib.h:171-175）。
+//   * env 实参**按在场判、不按非 nil 判**（`!lua_isnone(L, 3)`）：
+//     `loadfile(f,'t',nil)` 把 _ENV 设成 nil，官方 files.lua:617 断言 `f() == nil`。
+// 这三个函数要写 chunk 的 _ENV 上值，用的是 debug 段的 aux_upvalue，所以**定义
+// 在本文件末尾**，open_base 那边只留前置声明。
+// ============================================================
+
+inline int c_load(VM& vm, int base, int narg);
+inline int c_loadfile(VM& vm, int base, int narg);
+inline int c_dofile(VM& vm, int base, int narg);
+
 /// luaopen_base：全局函数 + `_G` + `_VERSION`。
 /// TODO(M6 后段)：① yield 穿过 __pairs / xpcall 的 msgh——要往 CallInfo 上挂
 /// 续延（参考是 lua_callk/lua_pcallk + 续延），本侧 C 函数目前会让 yield 直接
@@ -3125,10 +3173,16 @@ inline void open_base(VM& vm) {
     vm.gc_.t_set(vm.globals, k, v);
   };
   reg("assert", &c_assert);
+  // 波 3 的三个入口。参考的 base_funcs 顺序是 …dofile…loadfile, load…，本表整体
+  // 与参考不同序（那是长程计划 §7 债-10：各库 pairs 顺序未对拍，先不单独动 base），
+  // 这里只保证**这三者之间**的相对顺序照参考。
+  reg("dofile", &c_dofile);
   reg("type", &c_type);
   reg("next", &c_next);
   reg("pairs", &c_pairs);
   reg("ipairs", &c_ipairs);
+  reg("loadfile", &c_loadfile);
+  reg("load", &c_load);
   reg("select", &c_select);
   reg("rawget", &c_rawget);
   reg("rawset", &c_rawset);
@@ -4096,6 +4150,191 @@ inline void open_debug(VM& vm) {
   // require"debug" 之后两边是同一张表）
   set_lib_global(vm, "debug", lib);
   vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(lib));
+}
+
+// ============================================================
+// load 家族的定义（声明在 open_base 之前，那里写了为什么定义要放到这里）
+// ============================================================
+
+// 这一段在 lua::libs 顶层，而要用的一堆工具各自住在子命名空间里（strlib 的
+// luaL_checklstring 族、dbglib 的上值工具），借名字而不是再抄一套。
+using strlib::arg_str;
+using strlib::opt_str_at;
+using dbglib::Upvalue_ref;
+using dbglib::aux_upvalue;
+
+/// getMode（lbaselib.c:343）：`luaL_optstring(L, k, NULL)`，但含大写 'B' 就
+/// bad argument（参考注释 "Lua code cannot use fixed buffers"）。'B' 是
+/// luaU_undump 的 fixed-buffer 开关，**Lua 侧到不了那一支** ⇒ load_chunk 里没有
+/// 'B' 分支不是漏抄。**空串与缺席必须分开**："" 是用户显式给的 mode，参考拿它去
+/// strchr ⇒ "attempt to load a text chunk (mode is '')"（实测），缺席才是 NULL="bt"。
+inline std::optional<std::string> get_mode(VM& vm, int base, int narg, int k) {
+  if (k > narg) return std::nullopt;
+  const Value& v = vm.s(base + k - 1);
+  if (is_nil(&v)) return std::nullopt;
+  std::string m = arg_str(vm, v, k);  // luaL_optstring：数字转串，其余报类型错
+  if (m.find('B') != std::string::npos) argerr(vm, k, "invalid mode");
+  return m;
+}
+
+/// load_aux 的失败分支（lbaselib.c:336）：(nil, 消息)。
+/// 5.5 的 `luaL_pushfail` 在没定义 LUA_FAILISFALSE 时就是 pushnil（lauxlib.h:171），
+/// 所以这里必须是 **nil** 而不是 false（实测 `load("return return")` 第一返回值是 nil）。
+inline int load_fail(VM& vm, int base, const std::string& msg) {
+  Value m;
+  set_str(vm, &m, msg);  // 先 intern：此后到写槽之间没有第二次分配
+  vm.ensure(base + 2);
+  if (vm.top() < base + 2) vm.top() = base + 2;
+  set_nil(&vm.s(base));
+  vm.s(base + 1) = m;
+  return 2;
+}
+
+/// 同上，但错误值是**任意类型**（reader 里 `error({code=1})` 实测原样交回那个表）。
+/// 错误值住在 top 之上（不是根），而 ensure 会分配 ⇒ 必须先上锚（AGENTS §4.3）。
+inline int load_fail_value(VM& vm, int base, const Value& e) {
+  const ScopedAnchor keep(vm.gc_, e);
+  vm.ensure(base + 2);
+  if (vm.top() < base + 2) vm.top() = base + 2;
+  set_nil(&vm.s(base));
+  vm.s(base + 1) = e;
+  return 2;
+}
+
+/// load_aux（lbaselib.c:326）的成功分支：把闭包交回 base，并把 env 装进它的
+/// 第 1 个上值（参考 `lua_setupvalue(L, -2, 1)`；方言平移在 aux_upvalue 里面）。
+/// **envk 是"实参在场"的槽号，0 = 没有这个实参**——参考判的是 `!lua_isnone`，
+/// 所以 `load(f, "c", "bt", nil)` 是"有 env 且它是 nil"，会把 _ENV 设成 nil。
+inline int load_aux(VM& vm, int base, int slot, int envk) {
+  const Value env = envk != 0 ? vm.s(base + envk - 1) : Value{};
+  // 顺序是承重的：先把结果槽备好、把闭包写进 [0,top)，**再**收 top。反过来做，
+  // 中间那次 ensure 分配时闭包只活在 C++ 局部里（c_searcher_lua 同一条纪律）。
+  vm.ensure(base + 1);
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  const Value cl = vm.s(slot);
+  vm.s(base) = cl;
+  if (envk != 0) {
+    Upvalue_ref ur;
+    if (aux_upvalue(&cl, 1, ur)) {
+      *ur.val = env;
+      if (ur.owner != nullptr) vm.gc_.barrier(ur.owner, ur.val);
+    }
+    // 装不上（chunk 没有那个上值）就什么都不做：参考是 lua_pop 把 env 弹掉，
+    // 本侧的 env 住在实参区，随 top 收回一起消失。
+  }
+  vm.top() = base + 1;
+  return 1;
+}
+
+/// load(chunk [, chunkname [, mode [, env]]])（luaB_load）。
+inline int c_load(VM& vm, int base, int narg) {
+  // 参考的求值顺序：lua_tolstring(1) → getMode(3) → env(4) → 才 checktype(1)
+  // ⇒ **mode 的类型错先于"arg 1 不是函数"**（实测 `load(nil, nil, "B")` 报 #3）。
+  const Value a0 = arg_at(vm, base, narg, 1);
+  const bool is_source = narg >= 1 && (is_string(&a0) || is_number(&a0));
+  const std::optional<std::string> mode = get_mode(vm, base, narg, 3);
+  const int envk = narg >= 4 ? 4 : 0;
+  const char* const md = mode ? mode->c_str() : nullptr;
+  if (vm.load_text_fn == nullptr) vm.error_plain("no loader (HOST)");
+  std::string err;
+  int slot = -1;
+  if (is_source) {
+    const std::string text = arg_str(vm, a0, 1);
+    // chunkname 的默认值是**源本身**（luaL_optstring(L, 2, s)），不是 "(load)"；
+    // 于是错误消息长成 `[string "return error('x')"]:1: x`（实测）。
+    const std::string name = opt_str_at(vm, base, narg, 2, text);
+    slot = vm.load_text_fn(vm, text, name, md, err);
+  } else {
+    check_type(vm, a0, tt::TFUNCTION, 1, narg >= 1);
+    // 默认 chunkname 是 **"=(load)"**（带 `=` 前缀，实测消息渲染成 `(load):N:`；
+    // 少写那个 `=` 会被当普通串渲染成 `[string "(load)"]`）
+    const std::string name = opt_str_at(vm, base, narg, 2, "=(load)");
+    std::string text;
+    bool bad_item = false;
+    for (;;) {  // generic_reader：每次先弹掉上一个结果，再调 reader
+      const int fs = vm.top();
+      vm.ensure(fs + 1);
+      vm.s(fs) = a0;
+      vm.top() = fs + 1;
+      auto r = vm.try_call(fs, 0, 1);
+      if (!r) {  // reader 里报的错 = load 的失败（实测：错误值原样，可以是表）
+        const Value e = vm.s(static_cast<int>(r.error().value.raw()));
+        vm.top() = fs;
+        return load_fail_value(vm, base, e);
+      }
+      const Value v = vm.s(fs);
+      vm.top() = fs;
+      if (is_nil(&v)) break;  // nil ⇒ EOF
+      if (!(is_string(&v) || is_number(&v))) {
+        bad_item = true;  // 串与数字都算（5.5 的 lua_isstring 含 cvt2str）
+        break;
+      }
+      const std::string piece = arg_str(vm, v, 1);  // 数字按 lua_tolstring 转串
+      text += piece;
+      if (piece.empty()) break;  // 空串 ⇒ size==0 ⇒ luaZ_fill 当 EOF（实测）
+    }
+    if (bad_item) {
+      // 参考在 generic_reader 里 luaL_error ⇒ 消息带 `luaL_where(1)` 前缀，而
+      // level 1 是"reader 的上一格"= **调 load 的那一行**（实测：直接调得到
+      // "m1.lua:2: reader function must return a string"；套在 pcall 里则
+      // level 1 是 C 帧 ⇒ 无前缀）。本侧 c_load 里 pos_prefix(1) 取的就是
+      // "load 的调用点"，同一格；调用点是 C 函数时它也返回空串 ⇒ 两侧同形。
+      return load_fail(vm, base,
+                       vm.pos_prefix(1) + "reader function must return a string");
+    }
+    slot = vm.load_text_fn(vm, text, name, md, err);
+  }
+  if (slot < 0) return load_fail(vm, base, err);
+  return load_aux(vm, base, slot, envk);
+}
+
+/// loadfile([filename [, mode [, env]]])（luaB_loadfile）。
+/// **不传文件名 = 读 stdin**（参考 luaL_loadfilex(L, NULL, mode)，chunkname
+/// "=stdin"）。官方套件没有零实参的 loadfile（实测 grep），但那是合法写法。
+inline int c_loadfile(VM& vm, int base, int narg) {
+  const std::optional<std::string> mode = get_mode(vm, base, narg, 2);
+  const int envk = narg >= 3 ? 3 : 0;
+  const char* const md = mode ? mode->c_str() : nullptr;
+  std::string err;
+  int slot = -1;
+  if (narg < 1 || is_nil(&vm.s(base))) {
+    if (vm.load_stdin_fn == nullptr) vm.error_plain("no loader (HOST)");
+    slot = vm.load_stdin_fn(vm, err, md);
+  } else {
+    if (vm.load_file_fn == nullptr) vm.error_plain("no loader (HOST)");
+    // arg_str = luaL_optstring 的判据：数字转串（实测 `loadfile(42)` 去开 "42"）
+    const std::string path = arg_str(vm, vm.s(base), 1);
+    slot = vm.load_file_fn(vm, path, err, md);
+  }
+  if (slot < 0) return load_fail(vm, base, err);
+  return load_aux(vm, base, slot, envk);
+}
+
+/// dofile([filename])（luaB_dofile）：mode 恒 "bt"（参考写死），加载失败**抛出**
+/// 而不是返回（`return lua_error(L)`，消息原样、无位置前缀，实测），成功就调用它
+/// 并把全部结果交回（参考 dofilecont 的 `gettop - 1`：结果落在实参槽之上，
+/// poscall 把它们下移到 base —— 本侧要自己挪）。
+inline int c_dofile(VM& vm, int base, int narg) {
+  std::string err;
+  int slot = -1;
+  if (narg < 1 || is_nil(&vm.s(base))) {
+    if (vm.load_stdin_fn == nullptr) vm.error_plain("no loader (HOST)");
+    slot = vm.load_stdin_fn(vm, err, "bt");
+  } else {
+    if (vm.load_file_fn == nullptr) vm.error_plain("no loader (HOST)");
+    const std::string path = arg_str(vm, vm.s(base), 1);
+    slot = vm.load_file_fn(vm, path, err, "bt");
+  }
+  if (slot < 0) vm.error_plain(err);  // lua_error：不是 (nil, msg)，是抛
+  vm.ensure(base + 1);
+  const Value cl = vm.s(slot);
+  vm.s(slot) = cl;
+  vm.top() = slot + 1;
+  vm.call(slot, 0, state::kMultRet);  // 结果落在 [slot, top)
+  const int n = vm.top() - slot;
+  for (int i = 0; i < n; i++) vm.s(base + i) = vm.s(slot + i);  // 往下挪，不重叠
+  vm.top() = base + n;
+  return n;
 }
 
 inline void open(VM& vm) {

@@ -3,6 +3,7 @@
 // 机制都配"缺席必挂"的消息/行为断言。
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <expected>
 #include <limits>
 #include <print>
@@ -4134,6 +4135,226 @@ int main() {
               // 第一参是线程 ⇒ 后续实参号 +1（实测 "bad argument #2"）
               is_s(run(f, "local ok, e = pcall(debug.sethook, {}, print, \"l\") "
                           "return e:match('bad argument #%d+')"), 0, "bad argument #2"));
+  }
+
+  {
+    // ===== M6 波 3：load / loadfile / dofile / string.dump =====
+    // 期望值全部来自**跑参考实测**（AGENTS §8：断言的来源是参考的行为，不是推）。
+    // 参考是 1-based 的位置，这里换回方言的 0-based。basediff 那 87 格守的是
+    // "行为 + 消息本体"（网里把行号剥成 :L:，两侧都不许在那儿丢判据），
+    // 所以**行号必须由这一批钉死**——这是 basediff docstring 里写的分工。
+    // 原始字符串一律用 R"W3(...)W3"：默认的 R"(...)" 会被内容里的 `)"`
+    // （例如 `load("return error('x')")` 结尾）提前终结，编译器就开始解析 Lua 代码。
+    auto fx = [](const char* name, std::string_view bytes) {
+      const std::string path = std::string("/tmp/opencode/vmw3_") + name;
+      std::FILE* h = std::fopen(path.c_str(), "wb");
+      std::fwrite(bytes.data(), 1, bytes.size(), h);
+      std::fclose(h);
+      return "\"" + path + "\"";
+    };
+
+    // V134a mode 的判据是 strchr(mode,'b'/'t')：缺席/NULL 放行、空串**不放行**、
+    // "tb"/"btx" 放行、大写 'B' 在进 VM 之前就被 getMode 拒（bad argument #3）。
+    CHECK("V134a mode：'b' 拒文本、\"\" 拒、'btx' 放行、'B' 报 bad argument",
+          is_s(run(f, R"W3(
+            local f1, e1 = load("return 1", "c", "b")
+            local f2, e2 = load("return 1", "c", "")
+            local f3 = load("return 1", "c", "btx")
+            local ok, e4 = pcall(load, "return 1", "c", "B")
+            return type(f1) .. "|" .. e1 .. "|" .. e2 .. "|" .. type(f3) .. "|" .. e4
+          )W3"),
+               0,
+               "nil|attempt to load a text chunk (mode is 'b')|attempt to load a "
+               "text chunk (mode is '')|function|bad argument #3 to 'load' "
+               "(invalid mode)"));
+
+    // V134b 检查顺序：mode 的类型错**先于**"arg 1 不是函数"（参考先算 getMode
+    // 再 checktype）。少了这条，两条错误文案会互相顶掉。
+    CHECK("V134b load 的 mode 先于 arg1 类型检查",
+          is_s(run(f, "local ok, e = pcall(load, nil, nil, \"B\") return e"), 0,
+               "bad argument #3 to 'load' (invalid mode)") &&
+              is_s(run(f, "local ok, e = pcall(load) return e"), 0,
+                   "bad argument #1 to 'load' (function expected, got no value)") &&
+              is_s(run(f, "local ok, e = pcall(load, {}) return e"), 0,
+                   "bad argument #1 to 'load' (function expected, got table)"));
+
+    // V134c chunkname 的默认值是**源本身**（不是 "(load)"），渲染走 luaO_chunkid；
+    // 给了名字也照样包成 [string "…"]。行号 0-based（参考实测是 1）。
+    CHECK("V134c chunkname 默认值与渲染（行号 0-based）",
+          is_s(run(f, R"W3(
+            local f1 = load("return error('x')")
+            local ok, e = pcall(f1)
+            return e
+          )W3"), 0, "[string \"return error('x')\"]:0: x") &&
+              is_s(run(f, R"W3(
+            local f2 = assert(load("return error('y')", "MYCHK"))
+            local ok, e = pcall(f2)
+            return e
+          )W3"), 0, "[string \"MYCHK\"]:0: y"));
+
+    // V134d reader：nil 终止、**空串也终止**（luaZ_fill 判 size==0）、数字按
+    // lua_tolstring 转串拼进去（实测参考把 12 与 "return 3" 拼成 "12return 3"
+    // 报 malformed number near '12r'）、返回 0 个值等价 nil。
+    CHECK("V134d reader：nil/空串终止、数字转串、零返回当 EOF",
+          is_s(run(f, R"W3(
+            local n = 0
+            local f1, e = load(function()
+              n = n + 1
+              if n == 1 then return 12 end
+              if n == 2 then return "return 3" end
+              return nil
+            end)
+            return type(f1) .. "|" .. e
+          )W3"), 0, "nil|(load):0: malformed number near '12r'") &&
+              is_s(run(f, "local f1 = load(function() return \"\" end) return type(f1)"), 0,
+                   "function") &&
+              is_s(run(f, "local f1 = load(function() end) return type(f1)"), 0, "function"));
+
+    // V134e reader 报错：错误值**原样**交回（表还是表），且 load 不抛。
+    // 坏类型的消息带 `luaL_where(1)` 前缀 = **调 load 的那一行**（实测参考直接调
+    // 得到 "m1.lua:2: ..."；本侧的 chunkname 是 @vmtest ⇒ 渲染成 vmtest）。
+    CHECK("V134e reader 报错原样交回；坏类型带调用点前缀",
+          is_s(run(f, R"W3(
+            local f1, e = load(function() error({code = 1}) end)
+            return type(f1) .. "/" .. type(e)
+          )W3"), 0, "nil/table") &&
+              is_s(run(f, R"W3(
+            local f1, e = load(function() return {} end)
+            return e
+          )W3"), 0, "vmtest:1: reader function must return a string") &&  // 1 = 语料里那条语句的 0-based 行
+              is_s(run(f, R"W3(
+            local ok, f1 = pcall(load, function() return {} end)
+            return tostring(ok) .. "/" .. type(f1)
+          )W3"), 0, "true/nil"));
+
+    // V134f env 实参**按在场判、不按非 nil 判**（参考 !lua_isnone）：
+    // 传 nil ⇒ _ENV 是 nil；不传 ⇒ _ENV 是全局表。官方 files.lua:617 就断言这个。
+    CHECK("V134f env：present-nil ≠ absent",
+          is_s(run(f, R"W3(
+            local a = load("return _ENV", "c", "bt", nil)
+            local b = load("return _ENV", "c")
+            local e = {}
+            local c = load("return _ENV", "c", "bt", e)
+            return tostring(a()) .. "/" .. tostring(type(b())) .. "/" .. tostring(c() == e)
+          )W3"), 0, "nil/table/true") &&
+              // env 不是表也照装（参考不检查类型）：取全局时报 index a number，
+              // 且**位置在被加载的 chunk 里**（chunkname "c"，方言第 0 行）
+              is_s(run(f, R"W3(
+            local g = load("return _G", "c", "bt", 42)
+            local ok, e = pcall(g)
+            return tostring(ok) .. "|" .. e
+          )W3"), 0,
+                   "false|[string \"c\"]:0: attempt to index a number value (upvalue '_ENV')"));
+
+    // V134g 文件面：shebang 跳但**行号保持**（参考 "#c\nreturn error" 报第 2 行 ⇒
+    // 方言第 1 行）、BOM 跳、空文件是合法零值 chunk、语法错带路径前缀（第 0 行）。
+    CHECK("V134g loadfile：BOM/shebang 的行号与空文件",
+          is_s(run(f, "local f1 = assert(loadfile(" +
+                          fx("sheberr2.lua", "# a comment\nreturn error('E')") +
+                          ")) local ok, e = pcall(f1) return e"),
+                   0, "/tmp/opencode/vmw3_sheberr2.lua:1: E") &&
+              is_i(run(f, "return assert(loadfile(" +
+                              fx("bom1.lua", "\xEF\xBB\xBFreturn 239") + "))()"),
+                   0, 239) &&
+              is_i(run(f, "local f1 = assert(loadfile(" + fx("empty0.lua", "") +
+                             ")) return select('#', f1())"), 0, 0) &&
+              is_s(run(f, "local f1, e = loadfile(" + fx("syn1.lua", "return return") +
+                             ") return type(f1) .. '|' .. e"),
+                   0,
+                   "nil|/tmp/opencode/vmw3_syn1.lua:0: unexpected symbol near 'return'") &&
+              // **BOM 只在读文件时跳**：loadfile 的 BOM 文件加载成功（上面那格），
+              // 而 load 的同样字节是语法错（skipcomment 只在 luaL_loadfilex 里）。
+              is_s(run(f, "local f1, e = load(\"\\xEF\\xBB\\xBFreturn 1\", \"c\") "
+                          "return type(f1) .. '|' .. e"),
+                   0,
+                   "nil|[string \"c\"]:0: unexpected symbol near '<\\239>'"));
+
+    // V134h **shebang + 二进制**：参考把"补行号的那个换行"撤掉（lauxlib.c:841），
+    // 于是签名落在首字节、走 undump。判据是消息长成 "bad binary format (...)"
+    // 而不是语法错——撤不掉就会当文本解析。官方 files.lua 有同一形状。
+    CHECK("V134h shebang 之后是二进制签名：撤掉换行走 undump",
+          is_s(run(f, "local f1, e = loadfile(" +
+                          fx("shebbin.lua", "#shebang line\n\x1bZZZjunk") +
+                          ") return type(f1) .. '|' .. e"),
+               0,
+               "nil|/tmp/opencode/vmw3_shebbin.lua: bad binary format "
+               "(not a binary chunk)") &&
+              // 二进制判定**只看首字节**（不是四字节签名）：实测参考对 "\027x"
+              // 也走 undump 并报 truncated chunk
+              is_s(run(f, "local f1, e = load(\"\\027x\", \"c\") return type(f1) .. '|' .. e"),
+                   0, "nil|c: bad binary format (truncated chunk)"));
+
+    // V134i dofile：加载失败是**抛**（不是返回 nil+消息）；结果从实参槽之上挪回
+    // base（参考靠 dofilecont 的 gettop-1 + poscall 下移）。
+    CHECK("V134i dofile：错误抛出、多返回值挪位",
+          // **要比值而不是个数**：摘掉"结果挪回 base"之后 n 仍然是 3（返回值个数
+          // 由 CFn 的 return 决定），只是那三个槽里是旧实参——negctl 的
+          // dofile-results-not-moved 第一版就是因此漏掉这条探针的。
+          is_s(run(f, "local a, b, c = dofile(" +
+                          fx("multi3.lua", "return 1, nil, 3") +
+                          ") return tostring(a) .. '/' .. tostring(b) .. '/' .. tostring(c)"),
+               0, "1/nil/3") &&
+              is_i(run(f, "return select('#', dofile(" +
+                              fx("multi3.lua", "return 1, nil, 3") + "))"), 0, 3) &&
+              is_s(run(f, "local ok, e = pcall(dofile, " +
+                              fx("derr.lua", "return error('in-file')") +
+                              ") return tostring(ok) .. '|' .. e"),
+                   0, "false|/tmp/opencode/vmw3_derr.lua:0: in-file") &&
+              is_s(run(f, "local ok, e = pcall(dofile, \"/tmp/opencode/vmw3_nope.lua\") return e"),
+                   0, "cannot open /tmp/opencode/vmw3_nope.lua: No such file or directory") &&
+              is_s(run(f, "local ok, e = pcall(dofile, {}) return e"), 0,
+                   "bad argument #1 to 'dofile' (string expected, got table)"));
+
+    // V134j string.dump：判据是 "Lua function expected"（轻 C 函数与 C 闭包都算
+    // 不是）；strip 让字节变短；roundtrip 后行为一致。
+    // **dump 的字节只与参考差一个版本字节**（ADR-0007 的 0xD5 隔离，dumpdiff 双向
+    // 钉着互斥），所以这里比长度与往返，不比字节。
+    CHECK("V134j string.dump：类型判据、strip 变短、往返",
+          is_s(run(f, "return type(string.dump(load(\"return 1\", \"c\")))"), 0, "string") &&
+              truthy(run(f, "local d = string.dump(load(\"local a = 1 return a\", \"c\")) "
+                            "local s = string.dump(load(\"local a = 1 return a\", \"c\"), true) "
+                            "return #s < #d"), 0, true) &&
+              is_i(run(f, "return assert(load(string.dump(load(\"return 7\", \"c\"))))()"),
+                   0, 7) &&
+              is_s(run(f, "local ok, e = pcall(string.dump, print) return e"), 0,
+                   "bad argument #1 to 'string.dump' (Lua function expected)") &&
+              is_s(run(f, "local ok, e = pcall(string.dump) return e"), 0,
+                   "bad argument #1 to 'string.dump' (Lua function expected)"));
+
+    // V134k dump 的**有损性**（实测参考同形）：undump 把第 1 个上值（参考系）
+    // 一律接成 _ENV ⇒ 原来读值上值的闭包，重加载后返回**全局表**。
+    // 反过来，读全局的闭包重加载后接的是**现在的**全局表。
+    CHECK("V134k dump 有损：值上值重加载后变成 _ENV",
+          is_s(run(f, R"W3(
+            local UP = 1
+            local function inner() return UP end
+            local re = load(string.dump(inner))
+            return type(re())
+          )W3"), 0, "table") &&
+              is_s(run(f, R"W3(
+            local f1 = load("return W3MARK", "c")
+            W3MARK = 77
+            local re = load(string.dump(f1))
+            return tostring(re())
+          )W3"), 0, "77"));
+
+    // V134l chunkname 走的是 **C 串** API（lua_load 的 luaS_new、loadfilex 的
+    // "%s"）⇒ 名字里带 NUL 时后面全丢，而**源文本不丢**（loadbufferx 是带长度的
+    // luaS_newlstr）。实测参考：source 长度 1、short_src 是 `[string "a"]`。
+    CHECK("V134l chunkname 在 NUL 处截断（源文本不截）",
+          is_i(run(f, "local f1 = assert(load(\"return 1\", \"a\\0b\")) "
+                      "return #debug.getinfo(f1, \"S\").source"), 0, 1) &&
+              is_s(run(f, "local f1 = assert(load(\"return 1\", \"a\\0b\")) "
+                          "return debug.getinfo(f1, \"S\").short_src"), 0,
+                   "[string \"a\"]"));
+
+    // V134m 失败返回的是 **nil**（5.5 的 luaL_pushfail 未定义 LUA_FAILISFALSE
+    // 时就是 pushnil），且**恒两个值**。
+    CHECK("V134m load 失败返回 nil 且两个值",
+          is_i(run(f, "local n = select('#', load(\"return return\")) return n"), 0, 2) &&
+              is_s(run(f, "local f1 = load(\"return return\") return tostring(f1)"), 0, "nil") &&
+              is_i(run(f, "local n = select('#', loadfile(\"/tmp/opencode/vmw3_nope.lua\")) return n"),
+                   0, 2));
   }
 
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);

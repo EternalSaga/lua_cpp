@@ -393,12 +393,25 @@ struct VM {
   /// CFn 没有上值，只能自己当根）。
   obj::Table* package = nullptr;
   obj::Table* preload = nullptr;
-  /// luaL_loadfilex 的对应物（**由宿主注入**，理由与 Collector::Ext 同：解析与
-  /// 代码生成在 lua.parse/lua.code，而 lua.load 之下没有它们；库层要的是"给我
-  /// 一个能跑的 chunk"，不该为此把整条编译链拖进 lua.libs）。
+  /// luaL_loadfilex(L, path, mode) 的对应物（**由宿主注入**，理由与 Collector::Ext
+  /// 同：解析与代码生成在 lua.parse/lua.code，而 lua.load 之下没有它们；库层要的是
+  /// "给我 一个能跑的 chunk"，不该为此把整条编译链拖进 lua.libs）。
+  /// mode 用 `const char*`：**nullptr 才是"缺席"**（参考的 NULL ⇒ "bt"），空串是
+  /// 用户显式给的 mode，两者行为不同（实测 `load(s, nil, "")` 要报错）。
   /// 成功：把闭包压上栈顶并返回它的槽；失败：返回 -1 并把消息写进 err。
-  int (*load_file_fn)(VM& vm, const std::string& path, std::string& err) =
-      nullptr;
+  int (*load_file_fn)(VM& vm, const std::string& path, std::string& err,
+                      const char* mode) = nullptr;
+  /// luaL_loadfilex(L, NULL, mode)：读 **stdin**、chunkname 是 "=stdin"。
+  /// `loadfile()` / `dofile()` 不传文件名时走这条（参考行为，实测）。
+  int (*load_stdin_fn)(VM& vm, std::string& err, const char* mode) = nullptr;
+  /// luaL_loadbufferx(L, s, len, name, mode)：`load(串或数字, 名字, mode)`。
+  /// 与文件那条的差别是**不跳 BOM/shebang**（参考只在 luaL_loadfilex 里 skipcomment）。
+  int (*load_text_fn)(VM& vm, std::string src, const std::string& chunkname,
+                      const char* mode, std::string& err) = nullptr;
+  /// lua_dump 的对应物（**同样由宿主注入**：dumper 在 lua.dump，理由与上面几条同）。
+  /// `f` 必须是 Lua 闭包（调用方负责先判，参考的判据是 "Lua function expected"）。
+  /// 返回字节串；strip = 参考 lua_dump 的最后一个参数（剥掉行号/局部变量/上值名）。
+  std::string (*dump_fn)(VM& vm, const Value& f, bool strip) = nullptr;
   obj::Table* mt[16] = {};        // G->mt[ttype]（ltm 装配）
   obj::TString* tmname[32] = {};  // G->tmname（luaT_init 驻留，前 25 项）
   // ---- 对象存储 ----

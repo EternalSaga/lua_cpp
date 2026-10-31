@@ -1049,6 +1049,12 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
     const UpVal* uv = cl->upvals[idx];
     return state::uv_ref(uv);  // 开态按 owner 线程栈解析（协程安全）
   };
+  /// 同一件事但交回**槽引用**。为什么要有第二份：报错路径的 varinfo 是按
+  /// **身份**（地址）比对上值的，传副本进去它就报不出 "(upvalue '_ENV')"。
+  /// 只在"拿到引用后立刻用完、中间不扩栈"的地方用（OP_GETTABUP 是范例）。
+  auto upval_ref = [&](int idx) -> Value& {
+    return state::uv_ref(cl->upvals[static_cast<std::size_t>(idx)]);
+  };
   auto docondjump = [&](bool cond) {
     if (cond != static_cast<bool>(P::get_k(i)))
       ci.pc++;  // 跳过伴随 JMP
@@ -1176,7 +1182,10 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       return;
     }
     case P::OP_GETTABUP: {
-      Value upv = upval_value(b);
+      // **上值槽的引用**而不是副本：_ENV 是 nil 时参考报
+      // "attempt to index a nil value (upvalue '_ENV')"，传副本就退化成无名
+      // （波 3 实测：load(f,"c","bt",nil) 之后取全局就是这个形状）。
+      Value& upv = upval_ref(b);
       const Value key = k[c];
       if (is_table(&upv)) {
         if (const Value* v =

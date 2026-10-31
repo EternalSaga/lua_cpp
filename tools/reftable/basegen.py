@@ -204,6 +204,220 @@ def emit(cases: list[tuple[str, str]]) -> list[str]:
     return [f'p("{name}", function() return {expr} end)' for name, expr in cases]
 
 
+# ===================== load / loadfile / dofile / string.dump（波 3）=====================
+# 文件语料：**字节级** fixture（BOM / shebang / 假二进制），由本生成器写在语料旁边
+# （与 require 的模块同一目录，路径用现成的 `D`）。
+#
+# **二进制 chunk 不能放"某一侧的 dump 产物"**：本侧的字节码版本字节是 0xD5，与参考
+# 互斥（ADR-0007，dumpdiff 两个方向都钉着"必报 version mismatch"）。所以这里放
+# **假签名**：两侧都必须走 undump 分支、报 "bad binary format (not a binary chunk)"
+# 而**不是**语法错。这正是"shebang 之后那个补行号的换行要撤掉"（lauxlib.c:841，
+# 官方 files.lua 的 "loading binary file with initial comment"）的判据——撤不掉
+# 就会当文本解析，消息变成 unexpected symbol。
+FIXTURES: dict[str, bytes | None] = {
+    "l_empty.lua": b"",
+    "l_sheb_noend.lua": b"#x",
+    "l_sheb.lua": b"#x\nreturn 8",
+    "l_bom.lua": b"\xef\xbb\xbfreturn 7",
+    "l_bom_sheb.lua": b"\xef\xbb\xbf# c\nreturn 234",
+    "l_syn.lua": b"return return",
+    "l_multi.lua": b"return 1, 2, 3",
+    "l_err.lua": b"return error('in-file')",
+    "l_env.lua": b"if ... then a = 15; return b else return _ENV end",
+    # shebang 之后的行号：参考 1-based 是 2、方言 0-based 是 1（本网剥行号，
+    # 这条由 vm_tests 的 V134 用字面量钉）
+    "l_line2.lua": b"# a comment\nreturn 111",
+    "l_sheb_fakebin.lua": b"#shebang line\n\x1bZZZjunk",
+    "l_truncbin.lua": b"\x1bLua",
+    "l_fakebin.lua": b"\x1bZZZjunk",
+    "l_dir.lua": None,  # 目录：readable() 对目录为真 ⇒ 走到 "cannot read"
+}
+
+
+def write_fixtures(dirpath: str) -> None:
+    """写波 3 的文件语料（幂等）。值是 None 的建**目录**。"""
+    import os
+
+    for rel, body in FIXTURES.items():
+        full = os.path.join(dirpath, rel)
+        if body is None:
+            os.makedirs(full, exist_ok=True)
+            continue
+        with open(full, "wb") as f:
+            f.write(body)
+
+
+LOAD_PRELUDE = r"""
+-- ---------- 波 3 的格式化助手 ----------
+-- 位置前缀里的行号是**位置参数**（参考 1-based / 方言 0-based）。本网**剥掉**它
+-- 而不是 +1 映射：要守的是"值的类型 + 消息本体"，行号由 vm_tests 的 V134 那批
+-- 用字面量钉死（与 require 模块行号的处理分工一致）。
+local function pos(m)
+  if type(m) ~= "string" then return tostring(m) end
+  return (m:gsub(":%d+: ", ":L: ", 1))
+end
+-- 把 (f, err) 这一对压成一个串，并带上**返回了几个值**（load 失败恒 2 个值，
+-- 少一个就是 load_aux 抄错了）。
+-- **取第 N 个返回值必须用多赋值 `local a, b = ...`**：`select(2, ...)` 是位置参数，
+-- 方言 0-based 下它取的是第三个值（本网第一版就因此把消息全打成 nil）。
+-- `select("#", ...)` 是**计数**，不受基影响，可以用。
+local function res2(...)
+  local n = select("#", ...)
+  local a, b = ...
+  return type(a) .. "/n" .. n .. "|" .. pos(b)
+end
+-- pcall(f, ...) 的形状：ok | f 的第一个返回 | f 的第二个返回
+local function res3(...)
+  local ok, a, b = ...
+  return tostring(ok) .. "|" .. type(a) .. "|" .. pos(b)
+end
+local function callres(f, ...)
+  if f == nil then return "nofn" end
+  local ok, e = pcall(f, ...)
+  return tostring(ok) .. "|" .. pos(e)
+end
+local function lf2(...)   -- loadfile 同理
+  local n = select("#", ...)
+  local a, b = ...
+  return type(a) .. "/n" .. n .. "|" .. pos(b)
+end
+"""
+
+def q(s: str) -> str:
+    """Lua 的单引号串字面量（用例表达式里嵌 Python 字符串时用，免得引号打架）。"""
+    return "'" + s + "'"
+
+
+LOAD: list[tuple[str, str]] = [
+    # ---- mode 的判据（strchr(mode,'b'/'t')，NULL ⇒ "bt"）----
+    ("md-absent", 'res2(load("return 1"))'),
+    ("md-nil", 'res2(load("return 1", "c", nil))'),
+    ("md-t", 'res2(load("return 1", "c", "t"))'),
+    ("md-b", 'res2(load("return 1", "c", "b"))'),
+    ("md-empty", 'res2(load("return 1", "c", ""))'),
+    ("md-T", 'res2(load("return 1", "c", "T"))'),
+    ("md-tb", 'res2(load("return 1", "c", "tb"))'),
+    ("md-btx", 'res2(load("return 1", "c", "btx"))'),
+    ("md-num", 'res2(load("return 1", "c", 239))'),
+    # BOM **只在读文件时跳**：load 的串里带 BOM 是语法错（实测参考
+    # `[string "c"]:1: unexpected symbol near '<\239>'`）。
+    ("md-bom-in-load", 'res2(load("\\xEF\\xBB\\xBFreturn 1", "c"))'),
+    ("md-B", 'res3(pcall(load, "return 1", "c", "B"))'),
+    ("md-B-binary", 'res3(pcall(load, "return 1", "c", "xbX"))'),
+    # ---- 参数类型与检查顺序 ----
+    ("ty-noarg", 'res3(pcall(load))'),
+    ("ty-nil", 'res3(pcall(load, nil))'),
+    ("ty-table", 'res3(pcall(load, {}))'),
+    ("ty-bool", 'res3(pcall(load, true))'),
+    # mode 的类型检查**先于**"arg1 不是函数"（参考先算 getMode 再 checktype）
+    ("ty-order", 'res3(pcall(load, nil, nil, "B"))'),
+    ("ty-name-table", 'res3(pcall(load, "return 1", {}))'),
+    ("ty-num-source", 'res2(load(42))'),
+    ("ty-num-source-named", 'res2(load(42, "CN"))'),
+    # ---- chunkname 的默认值与渲染 ----
+    ("cn-default-is-source", 'res2(load("return error(' + q('x') + ')"))'),
+    ("cn-named", 'callres(load("return error(' + q('y') + ')", "MYCHK"))'),
+    ("cn-eq", 'callres(load("return 1", "=eq"))'),
+    ("cn-at", 'callres(load("return error(' + q('z') + ')", "@at.lua"))'),
+    ("cn-bracket", 'callres(load("return error(' + q('z') + ')", "[bracket]"))'),
+    ("cn-eqparen", 'callres(load("return error(' + q('z') + ')", "=(x)"))'),
+    ("cn-bare-at", 'callres(load("return error(' + q('z') + ')", "@"))'),
+    ("cn-bare-eq", 'callres(load("return error(' + q('z') + ')", "="))'),
+    ("cn-plain-long", 'callres(load("return error(' + q('z') + ')", string.rep("L", 80)))'),
+    ("cn-eq-long", 'callres(load("return 1", "=" .. string.rep("M", 70)))'),
+    ("cn-at-long", 'callres(load("return error(' + q('z') + ')", "@" .. string.rep("M", 70) .. ".m1"))'),
+    ("cn-reader-default", 'res2(load(function() return nil end))'),
+    # ---- reader 函数 ----
+    # 阶段用**局部计数器 + 显式分支**，不用表下标（下标跟着索引基变）。
+    ("rd-basic", 'callres(load((function() local stage = 0 return function() '
+                 'stage = stage + 1 if stage == 1 then return "return " end '
+                 'if stage == 2 then return "1+1" end return nil end end)()))'),
+    # **EOF 判据的两格要"摘掉之后会走到下一步"**：nil 那格第三跳返回表
+    # （坏类型 ⇒ 有消息、会终止），空串那格第二跳返回真代码（不终止判据就变成
+    # "chunk 里多了一条 return"）。写成"reader 永远返回 nil/空串"的话，判据被摘
+    # 之后是**死循环**，negctl 要等 1800s 超时才算抓到。
+    ("rd-nil-eof", 'callres(load((function() local k = 0 return function() '
+                   'k = k + 1 if k == 1 then return "return 6" end '
+                   'if k == 2 then return nil end return {} end end)()))'),
+    ("rd-empty-eof", 'callres(load((function() local k = 0 return function() '
+                     'k = k + 1 if k == 1 then return "" end '
+                     'if k == 2 then return "return 7" end return {} end end)()))'),
+    ("rd-num-ok", 'res2(load((function() local n = 0 return function() '
+                  'n = n + 1 if n < 5 then return 42 end return nil end end)()))'),
+    ("rd-badtype", 'res2(load(function() return {} end))'),
+    ("rd-badtype-pcall", 'res3(pcall(load, function() return {} end))'),
+    ("rd-err-string", 'res2(load(function() error("boom-in-reader") end))'),
+    ("rd-err-table", 'res2(load(function() error({code = 1}) end))'),
+    ("rd-err-nil", 'res2(load(function() error(nil) end))'),
+    # 返回 0 个值的 reader：lua_call(L,0,1) 把槽填成 nil ⇒ 等价 EOF
+    ("rd-zero-returns", 'res2(load(function() end))'),
+    # ---- env 实参：在场判据（nil 也算在场）----
+    ("ev-table", 'callres(load("return _MY", "c", "bt", {_MY = 5}))'),
+    ("ev-nil-present", 'callres(load("return _ENV", "c", "bt", nil))'),
+    ("ev-absent", 'callres(load("return _G ~= nil", "c"))'),
+    ("ev-string", 'callres(load("return 1", "c", "bt", "notatable"))'),
+    ("ev-number", 'callres(load("return 1", "c", "bt", 42))'),
+    ("ev-is-env", '(function() local e = {} local f = load("return _ENV", "c", "bt", e) return tostring(f() == e) end)()'),
+    # ---- 文件面 ----
+    ("fl-empty", 'lf2(loadfile(D .. "l_empty.lua"))'),
+    ("fl-sheb-noend", 'lf2(loadfile(D .. "l_sheb_noend.lua"))'),
+    ("fl-sheb", 'callres(loadfile(D .. "l_sheb.lua"))'),
+    ("fl-bom", 'callres(loadfile(D .. "l_bom.lua"))'),
+    ("fl-bom-sheb", 'callres(loadfile(D .. "l_bom_sheb.lua"))'),
+    ("fl-syn", 'lf2(loadfile(D .. "l_syn.lua"))'),
+    ("fl-line2", 'callres(loadfile(D .. "l_line2.lua"))'),
+    ("fl-fakebin", 'lf2(loadfile(D .. "l_fakebin.lua"))'),
+    ("fl-truncbin", 'lf2(loadfile(D .. "l_truncbin.lua"))'),
+    ("fl-sheb-fakebin", 'lf2(loadfile(D .. "l_sheb_fakebin.lua"))'),
+    ("fl-sheb-fakebin-b", 'lf2(loadfile(D .. "l_sheb_fakebin.lua", "b"))'),
+    ("fl-missing", 'lf2(loadfile(D .. "nope.lua"))'),
+    ("fl-dir", 'lf2(loadfile(D .. "l_dir.lua"))'),
+    ("fl-mode-t", 'lf2(loadfile(D .. "l_empty.lua", "t"))'),
+    ("fl-mode-b", 'lf2(loadfile(D .. "l_empty.lua", "b"))'),
+    ("fl-mode-B", 'res3(pcall(loadfile, D .. "l_empty.lua", "B"))'),
+    ("fl-name-num", 'lf2(loadfile(42))'),
+    ("fl-name-table", 'res3(pcall(loadfile, {}))'),
+    ("fl-name-nil", 'lf2(loadfile(nil, "bt"))'),
+    # 不传文件名 ⇒ 读 stdin，chunkname 是 **"=stdin"**（lauxlib.c:828）。
+    # 驱动已把 stdin 接成 DEVNULL（libdiff 的 run_side），两侧都是空输入 ⇒
+    # 得到一个空 chunk，名字从 getinfo 的 source 看（这是它唯一可观察的地方）。
+    ("fl-stdin-source",
+     '(function() local f = loadfile(nil, "bt") return f and debug.getinfo(f, "S").source or "nil" end)()'),
+    # chunkname 里的 NUL：参考的 C 串 API 会截断（source 长度 1）。basediff 也要有
+    # 一格 —— 只挂 dbgdiff 的话，negctl 那条变异在 base-plain 上是"部分漏"，
+    # 而 base 网才是这一族的主判据。
+    ("cn-nul-cut",
+     '(function() local f = load("return 1", "a\\0b") return f and #debug.getinfo(f, "S").source or "nil" end)()'),
+    # ---- dofile ----
+    ("df-multi", 'select("#", dofile(D .. "l_multi.lua"))'),
+    ("df-sheb", 'dofile(D .. "l_sheb.lua")'),
+    ("df-err", 'res3(pcall(dofile, D .. "l_err.lua"))'),
+    ("df-missing", 'res3(pcall(dofile, D .. "nope.lua"))'),
+    ("df-dir", 'res3(pcall(dofile, D .. "l_dir.lua"))'),
+    ("df-table", 'res3(pcall(dofile, {}))'),
+    ("df-extra-args", 'select("#", dofile(D .. "l_multi.lua", 1, 2))'),
+    # ---- string.dump ----
+    ("dp-type", 'type(string.dump(load("return 1", "c")))'),
+    ("dp-len", '#string.dump(load("local a = 1 return a", "c"))'),
+    ("dp-strip-len", '#string.dump(load("local a = 1 return a", "c"), true)'),
+    ("dp-strip-false", '#string.dump(load("local a = 1 return a", "c"), false)'),
+    ("dp-roundtrip", 'callres(load(string.dump(load("return 7", "c"))))'),
+    ("dp-strip-roundtrip", 'callres(load(string.dump(load("return 8", "c"), true), "rt"))'),
+    ("dp-mode-t", 'res2(load(string.dump(load("return 1", "c")), "n", "t"))'),
+    ("dp-mode-b", 'res2(load(string.dump(load("return 1", "c")), "n", "b"))'),
+    ("dp-cfn", 'res3(pcall(string.dump, print))'),
+    ("dp-nonfn", 'res3(pcall(string.dump, 1))'),
+    ("dp-noarg", 'res3(pcall(string.dump))'),
+    # dump 一个**值上值**的闭包再加载：undump 把第 1 个上值（参考系）一律接成
+    # _ENV ⇒ 原来读的那个变量变成了全局表（实测参考返回 table，不是原值）。
+    ("dp-upval-lossy", '(function() local UP = 1 local function inner() return UP end local re = load(string.dump(inner)) return type(re()) end)()'),
+    # dump 一个读全局的闭包再加载：_ENV 是**新的**全局表，所以看得见现在的全局。
+    # （语料顶部是 `global <const> *` ⇒ 写全局要走 rawset，不能直接赋值。）
+    ("dp-env-rebound", '(function() rawset(_G, "W3MARK", 77) local f = load("return W3MARK", "c") local re = load(string.dump(f)) return tostring(re()) end)()'),
+    ("dp-cfn-name", 'res3(pcall(string.dump, string.dump))'),
+]
+
+
 # ===================== require / package（波 1-B）=====================
 # 约定：`D` 是模块目录的绝对路径（生成期插值），`p(标签, 函数)` 由驱动提供。
 # 每条**改过 package 字段的用例都自己改回来**（改在 pcall 之前，所以不会漏）。
@@ -545,9 +759,10 @@ def main() -> None:
 
     dirpath = os.path.dirname(os.path.abspath(a.out))
     write_mods(dirpath)
+    write_fixtures(dirpath)
     prelude = PKG_PRELUDE.replace("@@DIR@@", dirpath + "/")
-    body = prelude + "\n" + "\n".join(
-        emit(TONUMBER) + emit(WARN) + emit(PKG) + emit(FORMAT))
+    body = prelude + LOAD_PRELUDE + "\n" + "\n".join(
+        emit(TONUMBER) + emit(WARN) + emit(PKG) + emit(FORMAT) + emit(LOAD))
     with open(a.out, "w", encoding="utf-8") as f:
         f.write(DRIVER.replace("@@CASES@@", body))
 

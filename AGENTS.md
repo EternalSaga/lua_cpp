@@ -81,8 +81,10 @@ DIALECT**，难点是**三个不同的 `-1`**：`currentline=-1`（没有行号�
 语料因此保证"凡出现 `linedefined=` 的行都带 `what=`"，缺了**当场炸网**。
 第四条（波 2c）：`ftransfer=` 跟 +1，同一行的 `ntransfer=` **不跟**——前者是
 "局部变量索引"那一族（DIALECT §3），后者是计数。
-已知盲区：`luaO_chunkid` 的三条截断分支在这张网里跑不到（两侧 chunk 名都短），
-那条判据在 `lex_tests` 的 L8。
+已知盲区（波 3 已消除）：`luaO_chunkid` 的三条截断分支曾在这张网里跑不到（两侧
+chunk 名都短）；有了 `load(src, chunkname)` 就能从 Lua 侧造任意名字 ⇒
+`dbgprobe.lua` 的 `cs-*` 21 格钉住三条分支与 45/46、59/60、56/57 三个边界。
+`lex_tests` L8 那条独立判据（直接链 liblua.a 实测）保留。
 
 ```bash
 python3 tools/reftable/vmdiff.py --seeds=1-20 --per=200      # 参数必须用 =，空格形式被忽略

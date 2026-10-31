@@ -627,6 +627,48 @@ do
   end
 end
 
+-- ===== chunkname 的渲染与三条截断分支（luaO_chunkid，波 3 才进得了网）=====
+-- 波 2c 之前这一族**跑不到**：本网的 chunkname 只有驱动的 `@vm`（本侧）与临时文件
+-- 路径（参考侧），两边都短，全部走"不截断"那一支（实测：把 45 改成 46 一格都不
+-- 翻脸）。当时它只由 lex_tests 的 L8 钉着，而 L8 是**直接链 liblua.a** 的实测器。
+-- 波 3 有了 load，就能从 Lua 侧造出任意 source ⇒ 三条截断分支（`=` 取前 59、
+-- `@` 取后 56 冠 "..."、字符串包 [string "…"] 并保 45 字符）现在进网。
+-- 边界格（45/46、59/60、56/57）是**照 lex_tests L8d 的来源写的**：那条断言曾把
+-- 46 当期望值而参考其实是 45，所以这里两侧都点名生成，不靠推。
+do
+  local function vis(s) return (s:gsub("%c", "?")) end
+  local function src_of(name)
+    local f = assert(load("return 1", name))
+    return vis(debug.getinfo(f, "S").short_src)
+  end
+  local long = string.rep("L", 80)
+  show("cs-plain", src_of("plain"))
+  show("cs-eq", src_of("=eq"))
+  show("cs-at", src_of("@at.m1"))
+  show("cs-bracket", src_of("[bracket]"))
+  show("cs-eqparen", src_of("=(x)"))
+  show("cs-bare-at", src_of("@"))
+  show("cs-bare-eq", src_of("="))
+  show("cs-str-long", src_of(long))                -- [string "…"] 保 45
+  show("cs-eq-long", src_of("=" .. long))          -- = 取前 59
+  show("cs-at-long", src_of("@" .. long))          -- @ 取后 56 冠 "..."
+  show("cs-str-45", src_of(string.rep("E", 45)))
+  show("cs-str-46", src_of(string.rep("E", 46)))
+  show("cs-eq-59", src_of("=" .. string.rep("F", 59)))
+  show("cs-eq-60", src_of("=" .. string.rep("F", 60)))
+  show("cs-at-56", src_of("@" .. string.rep("G", 56)))
+  show("cs-at-57", src_of("@" .. string.rep("G", 57)))
+  show("cs-nl", src_of("a\nb"))
+  show("cs-z", src_of("a\0b"))
+  -- source 本身（**不**截断）：前缀 @/= 保留，字符串源就是源
+  local f = assert(load("return 1", "@some/path.m1"))
+  show("cs-source-at", vis(debug.getinfo(f, "S").source))
+  local g = assert(load("return 1", string.rep("H", 70)))
+  show("cs-source-long", vis(debug.getinfo(g, "S").source))
+  local h = assert(load("return 1", "=(stdin)"))
+  show("cs-source-eqparen", vis(debug.getinfo(h, "S").source))
+end
+
 -- ===== require "debug" =====
 show("require-debug", require("debug") == debug)
 show("loaded-debug", package.loaded.debug == debug)
