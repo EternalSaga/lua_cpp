@@ -428,7 +428,9 @@ MUTATIONS = [
     dict(
         name="cmp-int-fitsf",
         file="src/vm/lua.vm.cppm",
-        old="  constexpr std::int64_t b = std::int64_t{1} << 53;\n  return -b <= i && i <= b;",
+        # 只框 return：声明 `b` 留在外面，它在三元 false 臂里仍被引用
+        # ⇒ 不会产生"未使用变量"。框住整两行会被判"区域顶层含声明"。
+        old="  return -b <= i && i <= b;",
         new="  return true;  // NEGCTL: 假装任何整数都装得进 double",
         claim="l_intfitsf（整数能否精确表示为 double，|i|<=2^53）：装不下时参考把"
               "浮点取整成整数再比。一律当装得下 ⇒ maxint<2^63 从 true 变 false、"
@@ -805,6 +807,7 @@ MUTATIONS = [
         file="src/err/lua.err.cppm",
         old="  constexpr std::size_t kFree = kIdSize - (kPre.size() + kRets.size() + kPos.size()) - 1;",
         new="  constexpr std::size_t kFree = kIdSize - (kPre.size() + kRets.size() + kPos.size());  // NEGCTL",
+        no_template="`constexpr` 声明：运行期开关（`MUT`）不是常量表达式，插桩构建直接编不过。要救只能写成 `#ifdef` 双份、把`constexpr` 降级成 `const`，那会破坏「非变异路径逐字等于原文」这条支点，为 22s 不值得。",
         claim="参考 `bufflen -= LL(PRE RETS POS) + 1`，而 LL 是 sizeof-1 ⇒ 60-14-1=**45**。"
               "**这条变异是本网族的历史 bug 的活体标本**：原来那份实现写的就是 46，"
               "而它的单测断言也照抄 46 —— 实现与断言一起错，网永远绿。现在期望值来自"
@@ -903,6 +906,7 @@ MUTATIONS = [
         file="src/vm/lua.vm.cppm",
         old="  if (counthook) th.hookcount = th.basehookcount;  // resethookcount",
         new="  if (counthook) th.hookcount = 0;  // NEGCTL: 不重置",
+        no_template="锚点后面紧跟 `else`（悬挂 else）：包成 `if/else` 会关掉 if-chain，后面的 `else if` 失去配对。而最小化会把公共的 `else if` 行剥成后缀、重新制造同一个悬挂 else，所以这条**结构上**没有安全模板。",
         claim="resethookcount（ldebug.h:21）把计数恢复成 basehookcount，否则整轮只发"
               "一次 count 事件。hk-count 四档（cap=1/4/100/4000）钉的是**密度**，"
               "不只是【发过一次】",
@@ -933,6 +937,7 @@ MUTATIONS = [
         file="src/vm/lua.vm.cppm",
         old='  VM::NoYieldGuard nog{vm};  // 见上面"钩子里 yield 不可达"',
         new="  // NEGCTL: 钩子函数按可 yield 的普通调用跑（参考 hookf 用 lua_call）",
+        no_template="RAII 守卫声明（`VM::NoYieldGuard nog{vm};`）：同 emergency-topraise。",
         claim="参考的 hookf 用 lua_call（= luaD_callnoyield）调钩子函数 ⇒ "
               "coroutine.yield 在钩子里报【attempt to yield across a C-call boundary】，"
               "且 coroutine.isyieldable() 在钩子里是 **false**（两条实测都进语料了）。"
@@ -1793,6 +1798,7 @@ MUTATIONS = [
         file="src/gc/lua.gc.cppm",
         old="  static constexpr std::uint32_t kMaxHBits = 30;",
         new="  static constexpr std::uint32_t kMaxHBits = 19;",
+        no_template="同 chunk-id-string-keeps-46：`static constexpr` 无法被运行期开关驱动。",
         claim="哈希部分的容量闸门 MAXHBITS（ltable.c:91）决定 table overflow。"
               "改小之后合法容量也报错——官方 sort.lua:41 断言的就是这条边界",
         probes=["table-plain", "vm_tests"],
@@ -1909,6 +1915,7 @@ MUTATIONS = [
       return "for iterator";
     }""",
         new="    // NEGCTL: 少了 for 迭代器这一格",
+        no_template="区域以 `case proto::OP_TFORCALL: {` 开头：把 case 标签包进 `{}` 是非法 C++。",
         claim="泛型 for 的迭代器报错，名字来自 **TFORCALL** 而不是寄存器："
               "`for k in pairs(3) do end` 参考报 `bad argument #1 to 'for iterator'`",
         probes=["name-plain", "vm_tests"],
@@ -2144,6 +2151,7 @@ MUTATIONS = [
         file="src/gc/lua.gc.cppm",
         old="        Emergency_roots guard{*this};",
         new="        // NEGCTL: 紧急回收前不抬根",
+        no_template="RAII 守卫声明（`Emergency_roots guard{*this};`）：包进 `{}` 会在块尾析构，「抬根直到函数结束」这个机制被静默改掉。表达式层面无解。",
         claim="紧急回收前把 top 抬到本帧帧顶：OP_CLOSURE 把新闭包写在 top 之上的"
               "槽里，随后 find_upval 分配失败 → 回收把它 sweep → ncl->upvals[i] UAF",
         probes=["cap-closure"],
@@ -2213,6 +2221,7 @@ MUTATIONS = [
         file="src/vm/lua.vm.cppm",
         old="  state::VM::NoYieldGuard no_yield{*vm};",
         new="  // NEGCTL: __gc 里允许 yield",
+        no_template="RAII 守卫声明（`state::VM::NoYieldGuard no_yield{*vm};`）：同上。",
         claim="__gc 走 luaD_callnoyield：少了守卫，协程里的 __gc 一 yield 就会"
               "把挂起点开在回收流程中间（参考报 'across a C-call boundary'，"
               "且 isyieldable 同步变 false——两条消息不一样，别合）",
@@ -2291,8 +2300,9 @@ MUTATIONS = [
     dict(
         name="load-file-chunkname-no-at",
         file="src/load/lua.load.cppm",
-        old="  return load_chunk(vm, std::move(src), \"@\" + path, mode,",
-        new="  return load_chunk(vm, std::move(src), path, mode,  // NEGCTL: 少 @ 前缀",
+        # 锚点必须到分号：半条语句净开一个 `(`，任何模板都包不了。
+        old="  return load_chunk(vm, std::move(src), \"@\" + path, mode,\n                    /*file_semantics=*/true, err);",
+        new="  return load_chunk(vm, std::move(src), path, mode,\n                    /*file_semantics=*/true, err);  // NEGCTL: 少 @ 前缀",
         claim="luaL_loadfilex 推的是 lua_pushfstring(\"@%s\", filename)。少了 '@'，"
               "luaO_chunkid 就走\"字符串源\"那一支 ⇒ 文件里的语法错从 "
               "\"path.lua:0: unexpected symbol\" 变成 \"[string \\\"path.lua\\\"]:0: ...\"",
@@ -2301,8 +2311,8 @@ MUTATIONS = [
     dict(
         name="load-stdin-chunkname-plain",
         file="src/load/lua.load.cppm",
-        old="  return load_chunk(vm, std::move(src), \"=stdin\", mode, /*file_semantics=*/true,",
-        new="  return load_chunk(vm, std::move(src), \"stdin\", mode, /*file_semantics=*/true,  // NEGCTL",
+        old="  return load_chunk(vm, std::move(src), \"=stdin\", mode, /*file_semantics=*/true,\n                    err);",
+        new="  return load_chunk(vm, std::move(src), \"stdin\", mode, /*file_semantics=*/true,\n                    err);  // NEGCTL",
         claim="参考读 stdin 时 chunkname 是 \"=stdin\"（lauxlib.c:829）。'=' 是\"字面名\""
               "前缀，渲染成 stdin；丢了它就被当字符串源渲染成 [string \"stdin\"]。"
               "判据是 fl-stdin-source 那格（getinfo 的 source 字段）。"

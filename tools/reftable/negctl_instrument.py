@@ -275,8 +275,9 @@ def if_header(text: str):
     if not m:
         return None
     cond = m.group("cond").strip()
-    if "\n" in cond:
-        return None          # 跨行条件不在能力范围内
+    # 跨行条件**要支持**：`if (const Value* old = getgeneric(...);\n old != nullptr
+    # && !is_empty(old)) {` 是 C++17 的 init-statement 写法，两侧只差条件里的
+    # 一个子表达式，正是 T1c（只换条件、不搬花括号）的标准形状。
     return (m.group("ind"), m.group("pre"), cond,
             m.group("post"), m.group("cmt") or "")
 
@@ -326,12 +327,50 @@ def continues_into_else(src: str, end: int) -> bool:
             i = j + 2
         else:
             break
-    return src[i:i + 6] == "else" or src[i:i + 5] == "elif "
+    return re.match(r"else(?![A-Za-z0-9_])", src[i:]) is not None
+    # 上一版写的是 `src[i:i + 6] == "else"`——拿 **6 个字符**的切片去比**4 个字符**
+    # 的串，**永远为假**。也就是说这条防线从写下起就没生效过，`hook-count-never-resets`
+    # 一直是靠 `--verify` 的编译器兜住的（那正是我把它设成最终裁判的理由：正则挂了
+    # 三天没人发现，编译器一次就报 `expected expression`）。
+    # 用正则而不是切片：还要排掉 `elsewhere` 这类同前缀标识符。
 
 
-def build_replacement(mut_id: str, old: str, new: str, src: str, at: int,
-                      end: int):
-    """返回 (替换文本, 模板名) 或 (None, 跳过原因)。"""
+def split_decl_or_return(code: str):
+    """把单条语句拆成 (要逐字保留的前缀, 表达式)，只认两种形状。
+
+    为什么需要它：有一类变异**只换一个初始化式或返回值**，例如
+    `constexpr size_t kFree = A;` → `= B;`。这种包 if/else 会开新作用域，
+    于是被判"作用域外泄"丢掉——可它压根不需要新作用域：三元就能换，且
+    **非变异路径逐字保留原表达式**。实测这类住在最贵的两个文件里
+    （`lua.err` 22.5s、`lua.gc` 17.7s），每条省 20 秒上下。
+    """
+    s = code.strip()
+    if not s.endswith(";"):
+        return None
+    body = s[:-1].rstrip()
+    def _expr(x: str):
+        # **表达式里不许有 `;`**：`nullptr; (void)code_name` 是两条语句，塞进三元
+        # 臂里编不过。实测 `argerr-from-codesite` 就是这么生成出非法代码的。
+        return None if ";" in x else x.strip()
+
+    m = re.match(r"^return[ \t]+(.*)$", body, re.S)
+    if m:
+        e = _expr(m.group(1))
+        return ("return ", e) if e is not None else None
+    m = re.match(r"^((?:static\s+|constexpr\s+|const\s+|inline\s+)*"
+                 r"[A-Za-z_][\w:,<> \t\*&]*?[ \t]+[A-Za-z_]\w*)"
+                 r"[ \t]*=[ \t]*(.*)$", body, re.S)
+    if m and "\n" not in m.group(1):
+        e = _expr(m.group(2))
+        if e is None:
+            return None
+        return m.group(1).strip() + " = ", e
+    return None
+
+
+def _build_core(mut_id: str, old: str, new: str, src: str, at: int,
+                end: int):
+    """对**已最小化的锚点**选模板。返回 (替换文本, 模板名) 或 (None, 跳过原因)。"""
     o_clean = strip_comments(old)
     n_clean = strip_comments(new)
     # 形状判定用**剥掉行尾注释**的文本；发文本仍用原文（注释得留着）
@@ -361,21 +400,52 @@ def build_replacement(mut_id: str, old: str, new: str, src: str, at: int,
             return None, "T3a 锚点不自包含（会闭合外层块）"
         if is_declaration(o_code):
             return None, "T3a 会截断 RAII 守卫的生命周期（声明语句）"
-        if declared_names(o_code):
-            # 块里有声明 ⇒ 无法判断"使用是否也在块内"（那要真正的作用域分析），
-            # 而包进 `{}` 会把声明的作用域缩到块尾。宁可跳过。
-            return None, "T3a 块内含声明，包进 {} 可能缩短其生命周期"
+        if declared_names(o_code) and not starts_with_block(o_code):
+            # 声明在**区域顶层** ⇒ 包进 `{}` 会把它的作用域缩到块尾（RAII 的析构
+            # 就是一次"使用"，`used_after` 看不见它）。但区域若以块构造开头，
+            # 声明早就关在自己那个块里了，外面再包一层不改变生命周期。
+            return None, "T3a 区域顶层含声明，包进 {} 可能缩短其生命周期"
         if used_after(src, at, end, declared_names(o_code)):
             return None, "T3a 声明在站点之后仍被引用"
         body = "\n".join(f"  {ln}" if ln.strip() else ln
                          for ln in o_clean.split("\n"))
         return (f"{ind}if (!MUT({mut_id})) {{\n{body}\n{ind}}}\n", "T3a")
 
+    # ── T5：两侧都是同一形状的 `HEAD = EXPR;` / `return EXPR;` ⇒ 只换表达式 ──
+    # 不开新作用域，声明/返回的位置一字不动；两臂类型不合由编译器拒绝
+    # （`--verify` 的插桩构建是这条模板的最终裁判）。
+    so, sn = split_decl_or_return(o_code), split_decl_or_return(n_code)
+    if so and sn and re.search(r"\b(constexpr|constinit)\b", o_code):
+        # **运行期开关驱动不了 constexpr**：`MUT(id)` 在插桩构建里是一次函数调用，
+        # 而 `constexpr` 要求常量表达式 ⇒ 插桩构建直接编不过（实测
+        # `constexpr variable 'kFree' must be initialized by a constant expression`）。
+        # 这不是模板写错了，是机制层面的限制：要让 `constexpr` 参与运行期选择，
+        # 就得把它降级成 `const`，那会动被测代码的约束（可能被别处的 constexpr 用着）。
+        # 与 RAII 同类 ⇒ 登记为不可表达，留在源码变异档。
+        return None, ("constexpr/constinit 声明：运行期开关不是常量表达式，"
+                      "结构上无法插桩")
+    if so and sn and re.sub(r"\s+", " ", so[0]) == re.sub(r"\s+", " ", sn[0]):
+        head, oe, ne = so[0], so[1], sn[1]
+        return (f"{ind}// {MARK} {mut_id}\n"
+                f"{ind}{head}MUT({mut_id}) ? ({ne}) : ({oe});\n", "T5")
+
     # ── T1c：两侧都是 if 头（含 `} else if (…) {`）⇒ **只换条件**，不搬花括号 ──
     ho, hn = if_header(o_code), if_header(n_code)
     if ho and hn and ho[1] == hn[1] and ho[3] == hn[3]:
         _i, pre, oc, post, _c = ho
         _i2, _p, nc, _q, _d = hn
+        # **init-statement 条件**（`if (init; cond)`）只能换 `;` 之后那半段：
+        # 三元臂里不能有声明。实测 `tset-deleted-hash-is-present` 就是被这条
+        # 生成出 `if (MUT ? (const Value* old = …; …) : (…))` 而编不过的。
+        if ";" in oc or ";" in nc:
+            oi, _, orest = oc.partition(";")
+            ni, _, nrest = nc.partition(";")
+            if not _ or not ni or oi.strip() != ni.strip():
+                return None, "条件含 `;` 但 init 部分两侧不同，无法只换后半段"
+            return (f"{ind}// {MARK} {mut_id}\n"
+                    f"{ind}{pre}if ({oi.strip()}; "
+                    f"MUT({mut_id}) ? ({nrest.strip()}) : ({orest.strip()})){post}"
+                    .rstrip() + "\n", "T1c-init")
         return (f"{ind}// {MARK} {mut_id}\n"
                 f"{ind}{pre}if (MUT({mut_id}) ? ({nc}) : ({oc})){post}".rstrip()
                 + "\n", "T1c")
@@ -391,10 +461,15 @@ def build_replacement(mut_id: str, old: str, new: str, src: str, at: int,
     leaked = used_after(src, at, end, decls)
     if leaked:
         return None, f"作用域外泄：{sorted(leaked)} 在站点之后仍被引用"
-    if decls:
-        # 有声明但"之后没人用"也不代表安全：析构函数本身就是使用（RAII）。
-        # 与 T3a 同律——判"使用是否也在块内"要真正的作用域分析，宁可跳过。
-        return None, f"块内含声明 {sorted(decls)}，包进 {{}} 可能缩短生命周期"
+    # **逐侧判**：只有"含声明的**那一侧**"会因包进 `{}` 而缩短生命周期，
+    # 另一侧没有声明，包它无害。上一版要求两侧都像块构造才放行，于是
+    # `hook-cret-results-not-relocated`（OLD 是完整 if/else 含 `dst`，NEW 是
+    # 一条赋值）被无谓地拦掉。
+    leaky = ((declared_names(o_code) and not starts_with_block(o_code))
+             or (declared_names(n_code) and not starts_with_block(n_code)))
+    if leaky:
+        # "之后没人用"也不代表安全——析构本身就是使用（RAII）。
+        return None, f"区域顶层含声明 {sorted(decls)}，包进 {{}} 可能缩短生命周期"
     if is_declaration(o_code) or is_declaration(n_code):
         return None, "一侧是声明语句，包进 {} 会改变其作用域/生命周期"
     if not o_clean or not n_clean:
@@ -672,10 +747,92 @@ def verify_files(rels: list[str], done: list, skipped: list):
                 break
     if not ok:
         print(f"  !! 仍编不过，本轮不产出插桩档：{err[:300]}")
+        # **必须还原**：否则树里留着 N 个站点、而 `done` 是空的，随后
+        # `emit_header(current_ids())` 会按树发一张 N 项的 id 表，日志却写
+        # "0 处通过编译器"——两个数互相矛盾，读的人无法判断树到底是什么状态。
+        reset_to([])
         return [], skipped
     print("  ✓ 插桩构建通过")
     return survivors, skipped
 
+
+def bracket_net(text: str) -> dict:
+    """三种括号各自的净数量（不要求不跌破，只要求归零）。"""
+    t = strip_literals(text)
+    d = {"(": 0, "[": 0, "{": 0}
+    for ch in t:
+        if ch in OPENERS:
+            d[ch] += 1
+        elif ch in CLOSERS:
+            d[PAIRS[ch]] -= 1
+    return d
+
+
+def starts_with_block(code: str) -> bool:
+    """区域是否**以块构造开头**（`if (`/`for (`/`{`…）。
+
+    决定"块内含声明"到底危不危险：`if (idx>0) { const T& prev = …; … }` 里的
+    `prev` 已经关在自己的块里，我们在外面再包一层 `{}` **不改变它的生命周期**；
+    而裸的 `const T& p = …;` 被包进 `{}` 就会提前析构。`case X:` 单列——把 case
+    标签包进块里是非法 C++。
+    """
+    first = code.strip().split("\n")[0].strip()
+    if first.startswith("case ") or first.startswith("default:"):
+        return False
+    return bool(re.match(r"^(?:if|for|while|switch|do)\b|^\{", first))
+
+
+def minimize(old: str, new: str):
+    """剥掉 OLD/NEW 的**公共前后缀行**，返回 (前缀, 核心OLD, 核心NEW, 后缀)。
+    ...
+    """
+    o_ln, n_ln = old.split("\n"), new.split("\n")
+    lo = 0
+    while lo < len(o_ln) and lo < len(n_ln) and o_ln[lo] == n_ln[lo]:
+        lo += 1
+    if lo >= len(o_ln) or lo >= len(n_ln):
+        lo = 0                     # 两侧全同 ⇒ 不剥
+    hi_o, hi_n = len(o_ln), len(n_ln)
+    while hi_o > lo and hi_n > lo and o_ln[hi_o - 1] == n_ln[hi_n - 1]:
+        hi_o -= 1
+        hi_n -= 1
+    pfx = "\n".join(o_ln[:lo])
+    pfx = pfx + "\n" if pfx else ""
+    sfx = "\n".join(o_ln[hi_o:])
+    sfx = "\n" + sfx if sfx else ""
+    core_o = "\n".join(o_ln[lo:hi_o])
+    core_n = "\n".join(n_ln[lo:hi_n])
+    # **不加"剥离必须配平"的守卫**：`pfx`/`sfx` 是原样重发的，所以整段区域的
+    # 括号平衡与剥离无关。曾经加过这条守卫，结果把好剥离也挡了（`case X: {` 这行
+    # 净开一个 `{`，剥掉它正是 T1c 需要的形状）。真正的兜底放在
+    # `build_replacement` 里：**最小化做不了就退回整段**。
+    return pfx, core_o, core_n, sfx
+
+
+def build_replacement(mut_id: str, old: str, new: str, src: str, at: int,
+                      end: int):
+    """先最小化、再选模板；**最小化反而做不了就退回整段**。
+
+    为什么要有这一步回退（实测）：`return load_chunk(…, "@" + path, mode,` 后面
+    那行 `/*file_semantics=*/true, err);` 是公共的，剥掉它核心就成了"半条语句"
+    （净收一个 `)`），任何模板都做不了。退回整段之后它是一条完整的
+    `return …;`，T5 直接能做。**两个候选都试，取能做的那个**——比在剥离上加
+    一堆平衡启发式可靠得多。
+    """
+    pfx, core_old, core_new, sfx = minimize(old, new)
+    if core_old.strip() or core_new.strip():
+        cat = at + len(pfx)
+        out, info = _build_core(mut_id, core_old, core_new, src, cat,
+                                cat + len(core_old))
+        if out is not None:
+            return pfx + out + sfx, f"{info}+min"
+    # 退路 1：整段（最小化不适用、或最小化后反而做不了）
+    out, info = _build_core(mut_id, old, new, src, at, end)
+    if out is not None:
+        return out, info
+    if not core_old.strip() and not core_new.strip():
+        return None, "两侧全同 ⇒ 等价变异（摘掉它不改变任何行为）"
+    return None, info
 
 def sites():
     """(变异名, 文件, old, new) —— 一条变异可能有多个补丁点。"""
@@ -931,8 +1088,90 @@ def cmd_revert() -> int:
     return 0
 
 
+def selftest() -> int:
+    """生成器自己的判据也得有负对照——`continues_into_else` 就刚被抓出**从写下起
+    永远返回 False**（拿 6 字符切片比 4 字符串）。没有下面这些用例，那条防线还能
+    再躺三天。**能被证伪的才是判据。**
+    """
+    bad = 0
+
+    def want(label, got, exp):
+        nonlocal bad
+        ok = got == exp
+        if not ok:
+            bad += 1
+        print(f"  {'✓' if ok else '✗'} {label}：{got!r}" + ("" if ok else f"（要 {exp!r}）"))
+
+    E = "  if (a) f();\n  else if (b) g();\n"
+    at = E.index("if (a) f();")
+    want("锚点后紧跟 else ⇒ True",
+         continues_into_else(E, at + len("if (a) f();")), True)
+    N = "  if (a) f();\n  g();\n"
+    at = N.index("if (a) f();")
+    want("锚点后是普通语句 ⇒ False",
+         continues_into_else(N, at + len("if (a) f();")), False)
+    W = "  if (a) f();\n  elsewhere = 1;\n"
+    at = W.index("if (a) f();")
+    want("同前缀标识符 elsewhere ⇒ False",
+         continues_into_else(W, at + len("if (a) f();")), False)
+    B = "  if (a) { f();\n  } else if (b) g();\n"
+    at = B.index("f();")
+    want("块内末条语句后才是 } else ⇒ False（块没被搬）",
+         continues_into_else(B, at + len("f();")), False)
+    C = "  if (a) f();  // 注释\n  else g();\n"
+    at = C.index("if (a) f();")
+    want("行尾注释后紧跟 else ⇒ True",
+         continues_into_else(C, at + len("if (a) f();  // 注释")), True)
+
+    # minimize：两类实测被它救回来的形状
+    p1, co1, cn1, sf1 = minimize("case X: {\n  if (c) {\n",
+                                  "case X: {\n  if (false) {\n")
+    want("剥公共首行 ⇒ 前缀 1 行", (p1, co1.strip(), cn1.strip()),
+         ("case X: {\n", "if (c) {", "if (false) {"))
+    p2, co2, cn2, sf2 = minimize("a(b))\n  return;\n  finish();\n",
+                                 "a(b))\n  return;\n")
+    want("剥公共前缀后核心自包含",
+         (co2.strip(), cn2.strip(), sf2), ("finish();", "", ""))
+    p3, co3, cn3, sf3 = minimize("x = 1;\n", "x = 1;\n")
+    want("两侧全同 ⇒ 核心两边都空（由 build_replacement 报等价变异）",
+         (co3.strip(), cn3.strip()), ("", ""))
+
+    # T5：只换表达式。三条实测形状 + 两条必须**不**误判的（比较运算符）。
+    want("T5 声明换初始化式",
+         split_decl_or_return("  static constexpr std::uint32_t kMaxHBits = 30;"),
+         ("static constexpr std::uint32_t kMaxHBits = ", "30"))
+    want("T5 return 换表达式",
+         split_decl_or_return("    return is_integer(r) ? 1 : 2;"),
+         ("return ", "is_integer(r) ? 1 : 2"))
+    want("T5 初始化式里的 == 不算分隔点",
+         split_decl_or_return("int x = a == b;"), ("int x = ", "a == b"))
+    want("T5 比较语句不被误认成声明",
+         split_decl_or_return("if (a == b) x();"), None)
+    want("T5 多行 return 也能拆",
+         split_decl_or_return("return static_cast<double>(li) <\n  (c ? 1 : 2);")[0],
+         "return ")
+    want("T5 不是语句 ⇒ None", split_decl_or_return("x = 1"), None)
+    _src = "  constexpr int k = 1;\n"
+    _r, _why = build_replacement("k_x", "  constexpr int k = 1;",
+                                 "  constexpr int k = 2;", _src, 0,
+                                 len("  constexpr int k = 1;"))
+    want("T5 拒绝 constexpr（运行期开关不是常量表达式）", _r, None)
+    want("T5 拒收含 `;` 的『表达式』（那是两条语句）",
+         split_decl_or_return("const char* k = nullptr; (void)x;"), None)
+    _src2 = "  if (const int* p = f(); p != 0) {\n"
+    _r2, _w2 = build_replacement(
+        "k_y", "  if (const int* p = f(); p != 0) {",
+        "  if (const int* p = f(); p != 0 && g(p)) {", _src2, 0, len(_src2) - 1)
+    want("T1c 对 init-statement 只换后半段", _w2, "T1c-init+min")
+
+    print("== negctl_instrument 自测:", "有失败 ==" if bad else "全过 ==")
+    return 1 if bad else 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--selftest", action="store_true",
+                    help="验生成器自己的判据（不碰工作树）")
     ap.add_argument("--survey", action="store_true")
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--only", default=None)
@@ -946,6 +1185,9 @@ def main() -> int:
                     default=None,
                     help="生成后让编译器+八网+插桩构建裁决（--all 时默认开）")
     a = ap.parse_args()
+
+    if a.selftest:
+        return selftest()
 
     if a.survey:
         return cmd_survey()
