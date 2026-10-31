@@ -586,8 +586,13 @@ MUTATIONS = [
     dict(
         name="format-p-null-uses-pointer",
         file="src/lib/lua.libs.impl.cpp",
-        old="            has_ptr ? hex_ptr(is_lcf ? pv.payload.p : pv.payload.gc)",
-        new="            hex_ptr(is_lcf ? pv.payload.p : pv.payload.gc)  // NEGCTL",
+        # 锚点必须**带上三元表达式的 else 支**：只摘问号那半的话，剩下的
+        # `: std::string("(null)");` 会留在原地 ⇒ `expected ';' at end of
+        # declaration`，变异编不过（波 8 实测，上一轮还把这种记成"抓到"了）。
+        old="""            has_ptr ? hex_ptr(is_lcf ? pv.payload.p : pv.payload.gc)
+                    : std::string("(null)");""",
+        new="""            hex_ptr(is_lcf ? pv.payload.p : pv.payload.gc);  // NEGCTL
+            // 摘掉 (null) 分支：nil/数/布尔 也照指针打""",
         claim="参考：`if (p == NULL) { p = \"(null)\"; form[strlen(form)-1]='s'; }` ⇒ "
               "nil/数/布尔给 (null)（实测 `[%10p]` 配 nil 得 `[    (null)]`，宽度作用在"
               "**字符串**上）。直接喂指针给 %p 除了崩溃没有可比的形式",
@@ -2903,6 +2908,30 @@ def main():
             print(f"{m['name']:22s} {m['claim']}")
         return 0
 
+    # ---- 源码档：只跑插桩档覆盖不了的形状 ----
+    # 模板表达得了的变异在插桩档里已经跑过（1 次构建 + 每条 ~1s）；源码档再
+    # 逐条重建一次纯属重复——160 条 × 13.8s ≈ 37 分钟，把 10 分钟的 negctl
+    # 顶回 50 分钟，于是 `test.sh negctl` 的 1800s 挂死探测直接把它砍成 HANG
+    # （波 8 现场）。分工本来就是这样：**插桩档管能插的，源码档管插不了的，
+    # 两档合起来才是全量**（AGENTS §2 补二）。
+    # 三条边界：
+    #   * `--only` 显式点名时**不跳过**（点名要看的就是源码变异本身，
+    #     `negctl_instr_ab.py` 的两档对拍也靠它）；
+    #   * 生成表不存在（没跑过生成器）时**不跳过**——宁可慢，不可少跑；
+    #   * 跳过的条数必须报出来，否则"本档只跑了 38 条"会被读成"187 条都过了"。
+    skipped_here = 0
+    if not a.instrumented and only is None:
+        try:
+            covered = instrumented_ids()
+        except OSError:
+            covered = set()
+        if covered:
+            before = len(muts)
+            muts = [m for m in muts if m["name"] not in covered]
+            skipped_here = before - len(muts)
+            print(f"源码档：跳过 {skipped_here} 条已由插桩档覆盖的变异"
+                  f"（本档跑 {len(muts)} 条）")
+
     if not os.path.exists(os.path.join(ASAN, "vmdriver")):
         sys.exit(f"缺 asan 构建 {ASAN}（先 ./build.sh asan）")
 
@@ -3331,7 +3360,9 @@ def main():
     if blind:
         print(f"{blind} 处盲区：这些机制被摘掉后**没有任何网**会响")
         return 1
-    print("每个被摘掉的机制都有网响应")
+    extra = (f"（本档另跳过 {skipped_here} 条已由插桩档覆盖的变异）"
+             if skipped_here else "")
+    print("每个被摘掉的机制都有网响应" + extra)
     return 0
 
 
