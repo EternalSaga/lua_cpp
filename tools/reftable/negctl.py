@@ -2891,6 +2891,9 @@ def main():
     results, touched = {}, {}
     # build_fail：变异编不过（不是"抓到了"）；partial：某条探针漏了但别的抓到了
     build_fail, partial = {}, []
+    # flaky_mut：判为"漏"但复跑不一致的变异。**不能记盲区**——那会把一个
+    # 不存在的问题写进台账，比漏一条盲区严重得多。
+    flaky_mut = {}
     # 插桩档：能运行期激活的变异名（来自生成的 id 表），以及本档跑不了的
     instr_ids, not_instr = set(), []
     if a.instrumented:
@@ -2956,45 +2959,69 @@ def main():
                         results[m["name"]] = None
                         continue
                 touched[m["name"]] = rels
-                caught = {}
-                for name, cmd, _ in probes(tmp):
-                    if name not in wanted:
-                        continue
-                    if cmd is None:
-                        p = CFG.probe(name)
-                        net = p["net"] + ".py"
-                        seeds = p.get("seeds", a.seeds)
-                        per = p.get("per", a.per)
-                        env = dict(os.environ, LUACPP_BUILD=ASAN)
-                        if p.get("vmflags"):
-                            env["VMFLAGS"] = " ".join(p["vmflags"])
-                        env.update(p.get("env", {}))
-                        cmd = [sys.executable, os.path.join(HERE, net),
-                               f"--seeds={seeds}", f"--per={per}"]
-                        rc, out = run(cmd, env=env)
-                    elif cmd[0] == "caps":
-                        rc, out = run_caps(os.path.join(ASAN, "vmdriver"),
-                                           cmd[1],
-                                           cmd[2] if len(cmd) > 2 else None)
-                    else:
-                        rc, out = run(cmd)
-                    want = "blind" not in m or name not in m.get("blind", [])
-                    # miss_why：报名"这张探针本来就抓不到这个机制"（附原因）。
-                    # 报名要写清为什么，且**它响的时候照样打印**（只是不算盲区）——
-                    # 悄悄少一条判据与悄悄多一条判据一样糟（AGENTS §1.3）。
-                    why = m.get("miss_why", {}).get(name) or \
-                          ("**整条变异已登记为压不到**：" + m["uncatchable"]
-                           if "uncatchable" in m else None)
-                    ok = (rc != 0) == want or bool(why and rc == 0)
-                    caught[name] = ok
-                    tag = ("抓到" if rc != 0 else "漏了") if want else \
-                          ("如期变瞎" if rc == 0 else "不该还响!")
-                    if why and rc == 0:
-                        tag = "如期漏（已报名）：" + why
-                    print(f"  {'✓' if ok else '✗ 盲区':4s} {name}：{tag}"
-                          f"（退出 {rc}）")
-                    if not ok:
-                        print("     输出尾部: " + out.strip()[-160:].replace("\n", " / "))
+
+                def one_pass(label: str) -> dict:
+                    caught = {}
+                    for name, cmd, _ in probes(tmp):
+                        if name not in wanted:
+                            continue
+                        if cmd is None:
+                            p = CFG.probe(name)
+                            net = p["net"] + ".py"
+                            seeds = p.get("seeds", a.seeds)
+                            per = p.get("per", a.per)
+                            env = dict(os.environ, LUACPP_BUILD=ASAN)
+                            if p.get("vmflags"):
+                                env["VMFLAGS"] = " ".join(p["vmflags"])
+                            env.update(p.get("env", {}))
+                            cmd = [sys.executable, os.path.join(HERE, net),
+                                   f"--seeds={seeds}", f"--per={per}"]
+                            rc, out = run(cmd, env=env)
+                        elif cmd[0] == "caps":
+                            rc, out = run_caps(
+                                os.path.join(ASAN, "vmdriver"), cmd[1],
+                                cmd[2] if len(cmd) > 2 else None)
+                        else:
+                            rc, out = run(cmd)
+                        want = ("blind" not in m
+                                or name not in m.get("blind", []))
+                        # miss_why：报名"这张探针本来就抓不到这个机制"（附原因）。
+                        # 报名要写清为什么，且**它响的时候照样打印**（只是不算盲区）
+                        # ——悄悄少一条判据与悄悄多一条判据一样糟（AGENTS §1.3）。
+                        why = m.get("miss_why", {}).get(name) or \
+                              ("**整条变异已登记为压不到**：" + m["uncatchable"]
+                               if "uncatchable" in m else None)
+                        ok = (rc != 0) == want or bool(why and rc == 0)
+                        caught[name] = ok
+                        tag = ("抓到" if rc != 0 else "漏了") if want else \
+                              ("如期变瞎" if rc == 0 else "不该还响!")
+                        if why and rc == 0:
+                            tag = "如期漏（已报名）：" + why
+                        print(f"  {'✓' if ok else '✗ 盲区':4s} {name}：{tag}"
+                              f"（退出 {rc}）{label}")
+                        if not ok:
+                            print("     输出尾部: "
+                                  + out.strip()[-160:].replace("\n", " / "))
+                    return caught
+
+                caught = one_pass("")
+                # **判为"漏"的必须复跑一遍。** 盲区是这套工具最重的结论——它说
+                # "这条机制没有任何网会响"。而它可能只是**不可复现**：长跑里的
+                # 构建状态、机器负载、上一轮的残留都可能让它翻脸。把 flaky 记成
+                # 盲区，比漏一条盲区严重得多：前者会让人去"补探针"或"登记
+                # uncatchable"，把一个不存在的问题写进台账。
+                # 现场：111 条的 A/B 里 `load-sheb-keeps-newline` 两条探针全漏，
+                # 单独跑、11 条切片跑都是全抓到。原因至今没定位，所以先让工具
+                # 自己抓得住，而不是再猜第四个假设。
+                hard = [n for n, v in caught.items() if not v]
+                if hard:
+                    print(f"  · {len(hard)} 条判为漏 ⇒ 复跑核可复现性")
+                    again = one_pass("（复跑）")
+                    flaky = [n for n in hard if again.get(n) != caught.get(n)]
+                    if flaky:
+                        flaky_mut[m["name"]] = flaky
+                        print(f"  !! 不可复现：{flaky}"
+                              " ⇒ 不记盲区，本轮判红（结论不可信，请重跑并查因）")
                 results[m["name"]] = caught
             finally:
                 if a.instrumented:
@@ -3045,6 +3072,11 @@ def main():
               f"   本轮结论不可信：请重跑，并查为什么 finally 没写回去")
         return 3
 
+    if flaky_mut:
+        print(f"\n!! {len(flaky_mut)} 条变异的判定**不可复现**：")
+        for k, v in sorted(flaky_mut.items()):
+            print(f"   {k:38s} {v}")
+        print("   ⇒ 本轮结论不可信。这些既不算盲区也不算通过，先查因。")
     print("\n================ 负对照汇总 ================")
     blind = 0
     for m in muts:
@@ -3074,6 +3106,13 @@ def main():
             print(f"  {m['name']:22s} 变异编不过 ⇒ **假对照**（没有任何程序可跑，"
                   f"探针不可能响）：{build_fail[m['name']]}")
             continue
+        if m["name"] in flaky_mut:
+            # 复跑不一致 ⇒ 既不是盲区也不是通过。**绝不能记盲区**：那会让人去
+            # "补探针"或"登记 uncatchable"，把一个不存在的问题写进台账。
+            blind += 1
+            print(f"  {m['name']:22s} **判定不可复现**（复跑结果不同）⇒ 不记盲区，"
+                  f"本轮判红：{flaky_mut[m['name']]}")
+            continue
         missed = [k for k, v in r.items() if not v]
         if missed and len(missed) == len(r):
             blind += 1
@@ -3101,6 +3140,7 @@ def main():
         with open(a.emit_verdicts, "w", encoding="utf-8") as fh:
             json.dump({"results": results, "build_fail": build_fail,
                        "partial": partial, "blind": blind,
+                       "flaky": {k: v for k, v in flaky_mut.items()},
                        "not_instrumented": sorted(not_instr),
                        "instrumented": bool(a.instrumented),
                        "uncatchable": sorted(m["name"] for m in muts
