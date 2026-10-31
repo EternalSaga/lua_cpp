@@ -500,7 +500,19 @@ class Trans:
         """把锚点的取值改成"参考值 − 1"。"""
         k = n["k"]
         if k == "int":
-            self.edit(n, str(n["v"] - 1), rule if rule != "key-literal"
+            v = n["v"]
+            # **字符串位置是条件式映射**（DIALECT §2）：`p > 0 → p−1；p <= 0 原样`。
+            # 两侧对 `p <= 0` 的含义本来就重合：参考 `posrelat(p) = len+p+1` 再夹到
+            # `>= 1`，方言 `len+p` 再夹到 `>= 0`——落到同一个字符上。
+            # 以前无条件 −1，于是 `sub(s,-4)` 变成 `sub(s,-5)`、
+            # `sub(s,0,0)` 变成 `sub(s,-1,-1)`：官方 strings.lua 的 18 条断言当场炸
+            # （实测 0/142，而且**每一行都错**，看输出像"整体错一行"）。
+            # 表位置（`table-pos`）**不适用**：表键的全域平移是 k−1（ADR-0012），
+            # 含 0 与负数，所以那条保持无条件 −1。
+            if rule == "string-pos" and v <= 0:
+                self.edit(n, str(v), rule)
+                return
+            self.edit(n, str(v - 1), rule if rule != "key-literal"
                       else "key-literal")
             return
         if k == "flt":
@@ -511,6 +523,12 @@ class Trans:
                 return  # 键变量：值已平移
             self.edit(n, f"(({FRAG}) - 1)", "key-wrap")
             return
+        if k == "un" and n["op"] == "-" and n.get("c", {}).get("k") == "int":
+            # 负数字面量在 AST 里是 `un(-, int)`，不是 `int(-4)`；不特判就会落到
+            # 最后那条"无条件包一层 −1"上（实测 `sub(s,-4)` → `sub(s,((-4) - 1))`）。
+            # 字符串位置下负数**原样**（DIALECT §2 的 `p <= 0` 规则）。
+            if rule == "string-pos":
+                return
         if k == "un" and n["op"] == "#":
             self.edit(n, f"(({FRAG}) - 1)", "key-len")
             return
