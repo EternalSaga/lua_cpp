@@ -45,6 +45,7 @@ using state::Closure;
 using state::Coroutine;
 using state::CoStatus;
 using state::kMaxCCalls;
+using state::kMinStack;
 using state::kMultRet;
 using state::RProto;
 using state::Thread;
@@ -653,7 +654,28 @@ inline void moveresults(VM& vm, int res, int nres, int wanted) {
   vm.top() = res + wanted;
 }
 
+// ---------- 调试钩子（前向：调用机制要用，主体在 vmcall 之后）----------
+namespace hook {
+/// 事件号（lua.h 的 LUA_HOOK*）与掩码位（lua.h 的 LUA_MASK*）。放在前向块里
+/// 是因为 precall 也要用，而它排在钩子主体之前。注意 **count 位不在掩码串里**：
+/// makemask 是"串里有 c/r/l 或 count>0"四选一，unmakemask 只回写 c/r/l。
+constexpr int kCall = 0, kRet = 1, kLine = 2, kCount = 3, kTailCall = 4;
+constexpr int kMaskCall = 1 << 0, kMaskRet = 1 << 1, kMaskLine = 1 << 2,
+              kMaskCount = 1 << 3;
+inline void call_hook(VM& vm, int event, int line, int ftransfer, int ntransfer);
+inline void hook_call(VM& vm, CallInfo& ci);
+inline void trace_call(VM& vm, CallInfo& ci);
+inline void rethook(VM& vm, std::size_t idx, int nres);
+}  // namespace hook
+
 inline void poscall(VM& vm, int nres) {
+  // 参考 luaD_poscall（ldo.c:607）：RET 钩子在**把结果挪给调用者之前**发，
+  // 因为它读的是被返回函数自己留在栈上的那串值（firstres = top - nres）。
+  // 有 <close> 要关的帧不走这条：参考在 moveresults 里关完之后补发
+  // （"if needed, call hook after '__close's"），本侧对应 finish_return
+  // ——它正是"关完了才调 poscall"，所以这里无条件发就对了。
+  if (vm.cur->thread.hookmask != 0)
+    hook::rethook(vm, vm.cis().size() - 1, nres);
   CallInfo& ci = vm.cis().back();
   moveresults(vm, ci.func, nres, ci.nresults);
   vm.cis().pop_back();
@@ -691,6 +713,11 @@ inline void precall(VM& vm, int func, int nresults, int nccmt0 = 0) {
         set_nil(&vm.s(vm.top()++));
       }
       vm.cis().push_back(ci);
+      // 参考在 lvm.c 的 startfunc 发 CALL 钩子（luaG_tracecall）。本侧的 execute
+      // 循环没有"刚进帧"这个一次性时刻（yield/错误重入都从同一个循环头进），
+      // 所以挂在推帧之后——两处等价：precall 每帧只走一次，且此时 func/base/top
+      // 与参考的 startfunc 完全同形。
+      hook::trace_call(vm, vm.cis().back());
       return;
     }
     if (is_cclosure(&fv) || is_lcfunction(&fv)) {
@@ -702,6 +729,12 @@ inline void precall(VM& vm, int func, int nresults, int nccmt0 = 0) {
       ci.cf = is_cclosure(&fv) ? cl_value(&fv)->f : f_value(&fv);
       ci.nccmt = tries + nccmt0;
       vm.cis().push_back(ci);
+      // 参考 precallC（ldo.c:651）：C 函数的 CALL 钩子在**推帧之后**发，
+      // ntransfer=实参数，ftransfer=1（"第一个实参"的 1-based 编号 ⇒ 方言 0）。
+      // 钩子可能重入 VM（钩子函数里调 C 函数），所以这里之后不许再用 `fv`
+      // 这类指向栈上的引用。
+      if (vm.cur->thread.hookmask & hook::kMaskCall)
+        hook::call_hook(vm, hook::kCall, -1, 0, vm.top() - func - 1);
       return;
     }
     // MAX_CCMT 的字段是 4 位（lstate.h：`0xfu << CIST_CCMT`）⇒ **上限 15**，
@@ -726,7 +759,22 @@ inline void run_c(VM& vm) {
   } else {
     n = ci.cf(vm, base, narg);
   }
-  vm.top() = base + n;
+  // **RET 钩子的射程**（波 2c）：参考的 C 函数把结果**压**在实参之上
+  // （precallC 不抬 L->top ⇒ 返回时 top = 参数区之上 n 个），而本侧的 CFn
+  // 契约是"结果写回 base"（base 同时是第一个实参的槽）。这个布局差会从
+  // `ftransfer` 漏到可观测面：钩子里 `debug.getlocal(2, ftransfer)` 要读到的
+  // 正是那串结果。所以装了 return 钩子时，按参考的落点把结果重摆一遍再发
+  // 事件——moveresults 随后照样从 top-nres 搬回 func，值一个不少。
+  // 没装 return 钩子这段**完全不跑**（零回归风险；代价是钩子开着时多一次
+  // n 个值的拷贝，反向拷贝是因为 dst > base 可能重叠）。
+  if (vm.cur->thread.hookmask & hook::kMaskRet) {
+    const int dst = base + narg;
+    vm.ensure(dst + n);
+    for (int i = n - 1; i >= 0; i--) vm.s(dst + i) = vm.s(base + i);
+    vm.top() = dst + n;
+  } else {
+    vm.top() = base + n;
+  }
   poscall(vm, n);
 }
 
@@ -740,6 +788,250 @@ inline int vmcall(VM& vm, int func, int narg, int nresults, int nccmt0 = 0) {
   execute(vm, entry);
   return vm.top() - func;
 }
+
+// ---------- 调试钩子（M6 波 2c）----------
+// 参考把这套机制切成三块，本侧对应关系：
+//   * ldebug.c 的 lua_sethook/settraps    → set_hooks（库层 debug.sethook 调它）
+//   * ldo.c 的 luaD_hook/hookcall/rethook → call_hook/hook_call/rethook
+//   * ldebug.c 的 luaG_tracecall/traceexec → trace_call/trace_exec
+// 与参考的**结构差**：参考的钩子处理器是宿主 C 函数指针（L->hook），Lua 侧
+// debug.sethook 注册的是固定桩 ldblib.c 的 hookf，它再去 registry._HOOKKEY
+// 查真正的 Lua 函数。本侧没有宿主 API，所以 L->hook 这一层直接省掉，
+// **_HOOKKEY 仍是唯一的存储**（弱键表 ⇒ "钩子函数被谁引用"这个 GC 事实两侧一致）。
+namespace hook {
+
+/// hooknames（ldblib.c:327）。"tail call" 中间是空格，不是下划线。
+inline std::string_view event_name(int event) {
+  switch (event) {
+    case kCall: return "call";
+    case kRet: return "return";
+    case kLine: return "line";
+    case kCount: return "count";
+    default: return "tail call";
+  }
+}
+
+/// luaP_isIT（lopcodes.c:120）：**用 top 当"参数个数"的指令**。这些指令的
+/// top 是语义量，抬到帧顶会把它踩掉（参考 ldebug.c:957 就为此分了两支）。
+inline bool uses_top(Instruction i) {
+  switch (P::get_op(i)) {
+    case P::OP_SETLIST: return P::get_vb(i) == 0;
+    case P::OP_VARARGPREP: return true;  // 恒真：它自己就要读 top
+    case P::OP_CALL:
+    case P::OP_TAILCALL:
+    case P::OP_RETURN: return P::get_b(i) == 0;
+    default: return false;
+  }
+}
+
+/// 本线程的 Lua 钩子函数（hookf 开头那三行：registry._HOOKKEY[本线程]）。
+/// 返回 nullptr = 这一项不是函数（没装过、已关、或线程值被回收后弱表项消失）。
+/// **每次事件都查表**不是浪费：参考也是每事件查一次，而"表项在两次事件之间被
+/// 改掉"是可观察的（debug.setmetatable 能换掉 _HOOKKEY 的元表 ⇒ 弱性变强）。
+inline const Value* find_hook(VM& vm) {
+  if (vm.registry == nullptr) return nullptr;
+  Value k;
+  vm.set_str(&k, "_HOOKKEY");
+  const Value* tab = vm.gc_.t_get(vm.registry, k);
+  if (tab == nullptr || !is_table(tab)) return nullptr;
+  Value key;
+  state::set_thread(&key, vm.cur);
+  const Value* f = vm.gc_.t_get(obj::gco2t(gc_value(tab)), key);
+  if (f == nullptr || !is_function(f)) return nullptr;
+  return f;
+}
+
+/// luaD_hook（ldo.c:443）：发一次钩子事件。
+/// 三处"抬栈顶"是承重的，别当冗余删：
+///   1. `top = ci.top`——钩子能在**任意**指令边界进来，那时 top 只覆盖到参数区，
+///      活动寄存器全在 top 之上；不抬的话下面任何一次分配触发的标记路径就
+///      扫不到它们（本仓 GC 的第一号 bug 形状，见 execute 头部注释）。
+///      参考用 `!uses_top(i)` 躲开"top 是语义量"的那几条指令。
+///   2. `ensure(top + MINSTACK)` + 抬 ci.top——钩子函数自己要至少 20 个槽。
+///   3. 收尾把 top/ci.top 还原——钩子跑完，本帧回到原来的形状。
+/// **钩子里 yield 不可达**：参考的 hookf 用 lua_call（= luaD_callnoyield）调
+/// 钩子函数，所以 `coroutine.yield` 在钩子里报 "attempt to yield across a
+/// C-call boundary"（实测），`coroutine.isyieldable()` 返回 false。本侧用
+/// NoYieldGuard 对齐同一机制，因此 ldo.c/ldebug.c 里那套 CIST_HOOKYIELD
+/// （钩子里 yield 后 resume 要回退一条指令）在本侧**没有对应程序**。
+inline void call_hook(VM& vm, int event, int line, int ftransfer,
+                      int ntransfer) {
+  Thread& th = vm.cur->thread;
+  if (th.hookmask == 0 || !th.allowhook) return;  // 参考：if (hook && L->allowhook)
+  CallInfo& ci = vm.cis().back();
+  const int saved_top = th.top;
+  const int saved_ci_top = ci.top;
+  th.ftransfer = ftransfer;
+  th.ntransfer = ntransfer;
+  if (!ci.is_c && th.top < ci.top) th.top = ci.top;  // protect entire activation register
+  vm.ensure(th.top + kMinStack);
+  if (ci.top < th.top + kMinStack) ci.top = th.top + kMinStack;
+  // **查表排在抬 top 之后**（参考同序：luaD_hook 先存/抬 top，再调 hookf 去查表）。
+  // intern("_HOOKKEY") 是一次可失败分配，而紧急回收挂在**任何**一次分配上、不受
+  // 安全点约定保护；先查后抬的话，那一刻活动寄存器还全在 top 之上。
+  const Value* fn = find_hook(vm);
+  if (fn == nullptr) {  // 表里没有本线程的函数 ⇒ 静默什么都不做（同 hookf），
+    ci.top = saved_ci_top;   // 但 top/ci.top 的还原参考也照样走（luaD_hook 尾部）
+    th.top = saved_top;
+    return;
+  }
+  const Value f = *fn;  // 先拷出来：下面 intern 事件名会触发 GC，可能改表
+  // 钩子函数与两个实参压栈。顺序要求：**函数值先上栈（top 覆盖到它）之后
+  // 才允许第二次分配**，否则它只活在 C++ 局部 `f` 里，intern 触发的 GC 会
+  // 把它收掉——参考把函数放在栈槽里天然没这个问题。
+  const int slot = th.top;
+  vm.ensure(slot + 3);
+  vm.s(slot) = f;
+  th.top = slot + 1;
+  vm.set_str(&vm.s(slot + 1), event_name(event));  // 1st 参：事件名
+  th.top = slot + 2;
+  // 2nd 参：行号。**没有行号时交回 nil 而不是 0**（hookf 的
+  // `if (ar->currentline >= 0)`），而 call/ret/count 三种事件传的都是 -1。
+  if (line >= 0) set_int(&vm.s(slot + 2), line);
+  else set_nil(&vm.s(slot + 2));
+  th.top = slot + 3;
+  VM::NoYieldGuard nog{vm};  // 见上面"钩子里 yield 不可达"
+  th.allowhook = false;      // cannot call hooks inside a hook
+  ci.hooked = true;
+  vmcall(vm, slot, 2, 0);  // 钩子的返回值一律丢弃（lua_call(L, 2, 0)）
+  th.allowhook = true;
+  ci.top = saved_ci_top;
+  th.top = saved_top;
+  ci.hooked = false;
+}
+
+/// luaD_hookcall（ldo.c:478）：Lua 帧的 CALL / TAILCALL 事件。
+/// `pc++ / pc--` 那对不是笔误：钩子里 `debug.getinfo(2,"l")` 看到的是
+/// **第一条指令之后**的位置（参考"hooks assume 'pc' is already incremented"），
+/// 而 CALL 事件的行号是 -1 ⇒ 交回 nil。
+inline void hook_call(VM& vm, CallInfo& ci) {
+  Thread& th = vm.cur->thread;
+  th.oldpc = 0;  // 新函数：给行钩子一个"换行了"的起点
+  if ((th.hookmask & kMaskCall) == 0) return;
+  const int event = ci.tail ? kTailCall : kCall;
+  ci.pc++;
+  // 参考这里写死 ftransfer=1，那是"第一个实参"的 **1-based** 编号；方言里
+  // 同一个槽的编号是 0（DIALECT：`debug.getlocal` 的变量索引 0-based，而
+  // ftransfer 就是这套编号里的一个索引）。
+  call_hook(vm, event, -1, 0, ci.p->src->numparams);
+  ci.pc--;
+}
+
+/// rethook（ldo.c:496）：RET 事件，外加**无条件**给调用者设 oldpc。
+/// 后半句即使 return 钩子关着也要做——行钩子拿 oldpc 判"行变过没有"，漏了它，
+/// 函数返回后的第一条指令会被当成换行（多一次 line 事件）。
+/// `idx` 是**正在返回的帧**在 cis 里的下标（此时还没弹栈，调用者是 idx-1）。
+inline void rethook(VM& vm, std::size_t idx, int nres) {
+  Thread& th = vm.cur->thread;
+  CallInfo& ci = vm.cis()[idx];
+  if (th.hookmask & kMaskRet) {
+    const int firstres = th.top - nres;  // 结果区（调用方给它的落点）
+    int delta = 0;                       // vararg 函数的"虚 func"修正
+    if (!ci.is_c && (ci.p->src->flag & P::kPfVaHid) != 0)
+      delta = ci.nextraargs + ci.p->src->numparams + 1;
+    ci.func += delta;
+    // `firstres - ci.func` 是参考的 1-based 局部变量编号（base = func+1 是
+    // 第 1 号）；方言同一槽的编号是 0-based ⇒ **减 1**。
+    call_hook(vm, kRet, -1, firstres - ci.func - 1, nres);
+    ci.func -= delta;
+  }
+  if (idx > 0) {
+    const CallInfo& prev = vm.cis()[idx - 1];
+    if (!prev.is_c) th.oldpc = static_cast<int>(prev.pc) - 1;  // pcRel
+  }
+}
+
+/// luaG_tracecall（ldebug.c:910）：进入一个 Lua 帧时装 trap，必要时发 CALL 钩子。
+/// 两条"先不响"的路要分清：
+///   * `ci.pc != 0`：不是刚进来（参考判 savedpc == p->code）。
+///   * **变参函数**：trap 照装，但 CALL 钩子推迟到 OP_VARARGPREP——因为
+///     adjustvarargs 会**移动 func/base**，在它之前发钩子，钩子看到的帧是歪的。
+inline void trace_call(VM& vm, CallInfo& ci) {
+  Thread& th = vm.cur->thread;
+  ci.trap = th.hookmask != 0;  // 参考 startfunc 的 trap = L->hookmask
+  if (!ci.trap || ci.pc != 0) return;
+  if (P::is_vararg(*ci.p->src)) return;
+  hook_call(vm, ci);
+}
+
+/// luaG_traceexec（ldebug.c:935）：每条指令前的行/计数钩子。
+/// 返回**要执行的指令下标**。钩子会把 ci.pc 前移一位（参考的 savedpc 同款
+/// 口径），这样钩子里 `debug.getinfo(2,"l")` 看到的才是正在执行的那条指令。
+inline std::size_t trace_exec(VM& vm, CallInfo& ci) {
+  Thread& th = vm.cur->thread;
+  const int mask = th.hookmask;
+  const std::size_t k = ci.pc;  // 即将执行的指令（参考的 pcRel(pc, p)）
+  // **变参函数的第 0 条（VARARGPREP）不走这里**：参考的 luaG_tracecall 对它
+  // `return 0`——注意那是把**局部** trap 归零，`ci->u.l.trap` 仍是 1，所以
+  // CALL 钩子改由 OP_VARARGPREP 自己补发（见 step 里那条指令）。本侧只有一份
+  // trap 标志，不补这一档的话，行钩子会抢在 CALL 钩子前面多发一次（实测：
+  // 参考是 `line 42, call, line 40, …`，本侧第一版多出 `line 40, call` 在前）。
+  if (k == 0 && P::is_vararg(*ci.p->src)) return k;
+  if ((mask & (kMaskLine | kMaskCount)) == 0) {
+    ci.trap = false;  // 只剩 call/ret 钩子：本帧不必再逐指令停
+    return k;
+  }
+  ci.pc = static_cast<std::uint32_t>(k + 1);  // savepc
+  const bool counthook = (mask & kMaskCount) != 0 && --th.hookcount == 0;
+  if (counthook) th.hookcount = th.basehookcount;  // resethookcount
+  else if ((mask & kMaskLine) == 0) return k;
+  if (!uses_top(ci.p->src->code[k])) vm.top() = ci.top;
+  if (counthook) call_hook(vm, kCount, -1, 0, 0);
+  if (mask & kMaskLine) {
+    const P::Proto& p = *ci.p->src;
+    // oldpc 可能是**别的函数的**下标（钩子里报错后从别的帧回来），越界就当 0
+    // 用——参考的注释说得很清楚："A wrong but valid oldpc at most causes an
+    // extra call to a line hook"。
+    const int oldpc = th.oldpc < static_cast<int>(p.code.size()) ? th.oldpc : 0;
+    if (static_cast<int>(k) <= oldpc ||  // 往回跳（循环体）⇒ 算换行
+        P::changed_line(p, oldpc, static_cast<int>(k)))
+      call_hook(vm, kLine, P::get_func_line(p, static_cast<int>(k)), 0, 0);
+    th.oldpc = static_cast<int>(k);
+  }
+  return k;
+}
+
+/// lua_sethook（ldebug.c:133）+ settraps（ldebug.c:116）。
+/// 参考的 `func == NULL || mask == 0` 那一支把函数与掩码一起清零，本侧没有
+/// 函数指针字段 ⇒ 只看 mask。`count` 在关钩子时也归 0（否则 gethook 会报出
+/// 一个"关着的钩子"的旧计数）。
+/// **settraps 是承重的**：钩子是"在跑的过程中"装的，已经站在栈上的那些 Lua
+/// 帧的 trap 还是 false，不沿 CI 链补一遍，本层剩下的代码一条行事件都不会发
+/// （官方 db.lua:27 `debug.sethook(f,"l"); load(s)()` 那类形状测不到它，
+/// 因为它装钩子时栈上只有刚进来的那一帧）。
+inline void set_hooks(VM& vm, Thread& th, int mask, int count) {
+  (void)vm;
+  if (mask == 0) count = 0;
+  th.hookmask = mask;
+  th.basehookcount = count;
+  th.hookcount = count;
+  if (mask == 0) return;
+  for (CallInfo& c : th.cis)
+    if (!c.is_c) c.trap = true;
+}
+
+/// makemask（ldblib.c:341）：串掩码 → 位掩码。`count > 0` 才置 count 位，
+/// 而串里认不出的字母**不报错**（实测 `debug.sethook(f, "x")` 静默无效）。
+inline int make_mask(std::string_view smask, int count) {
+  int mask = 0;
+  if (smask.find('c') != std::string_view::npos) mask |= kMaskCall;
+  if (smask.find('r') != std::string_view::npos) mask |= kMaskRet;
+  if (smask.find('l') != std::string_view::npos) mask |= kMaskLine;
+  if (count > 0) mask |= kMaskCount;
+  return mask;
+}
+
+/// unmakemask（ldblib.c:352）：位掩码 → 串掩码。**顺序固定 c,r,l**，
+/// 且 count 位不占字符（所以 `sethook(f,"",4)` 之后 gethook 给的是空串）。
+inline std::string mask_string(int mask) {
+  std::string s;
+  if (mask & kMaskCall) s += 'c';
+  if (mask & kMaskRet) s += 'r';
+  if (mask & kMaskLine) s += 'l';
+  return s;
+}
+
+}  // namespace hook
 
 // ---------- 指令分发（luaV_execute 的 step） ----------
 inline void step(VM& vm, CallInfo& ci, Instruction i) {
@@ -1181,6 +1473,9 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
           // `=` 与 `|=` 等价；新帧由 CallInfo 的默认成员初值给 false。
           ci.tail = true;
           vm.top() = func + nb;
+          // 参考：luaD_pretailcall 返回 -1 之后 `goto startfunc` ⇒ 尾调用的
+          // 事件是 **tail call** 而不是 call（luaG_tracecall 读 CIST_TAIL 分流）。
+          hook::trace_call(vm, ci);
           return;
         }
         if (is_cclosure(&fv) || is_lcfunction(&fv)) {
@@ -1223,6 +1518,11 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       return;
     }
     case P::OP_RETURN0: {
+      if (vm.cur->thread.hookmask != 0) {  // 参考 lvm.c:1209：有钩子就走慢路
+        vm.top() = ra;                     // 快路不推 poscall ⇒ RET 钩子发不出
+        poscall(vm, 0);                    // "no hurry..."：结果由 moveresults 摆
+        return;
+      }
       int nres = ci.nresults;  // kMultRet(-1)：循环 nres>0 不补位 = 返 0 值
       const int func = ci.func;
       vm.cis().pop_back();
@@ -1234,6 +1534,11 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       return;
     }
     case P::OP_RETURN1: {
+      if (vm.cur->thread.hookmask != 0) {  // 同上（参考 lvm.c:1224）
+        vm.top() = ra + 1;
+        poscall(vm, 1);
+        return;
+      }
       int nres = ci.nresults;  // kMultRet(-1)：返 1 值（补位循环 nres>1 不跑）
       const int func = ci.func;
       const Value v = vm.s(ra);
@@ -1352,6 +1657,13 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       return;
     case P::OP_VARARGPREP:
       adjustvarargs(vm, ci, *ci.p->src);
+      // 参考 lvm.c:1962：变参函数的 CALL 钩子在**调整好变参之后**补发
+      // （trace_call 对变参函数提前返回，就是为了让到这里），发完把 oldpc
+      // 设成 1 ⇒ 下一条指令被行钩子当成"换行了"。
+      if (ci.trap) {
+        hook::hook_call(vm, ci);
+        vm.cur->thread.oldpc = 1;
+      }
       ci.base = ci.func + 1;  // updatebase
       return;
     case P::OP_MMBIN: {
@@ -1530,14 +1842,29 @@ inline void execute(VM& vm, std::size_t entry) {
         continue;
       }
       if (ci.ret_n >= 0) {
-        finish_return(vm, ci);  // 补做被推迟的 return（本帧随之弹栈）
+        // 补做被推迟的 return（本帧随之弹栈）。**必须在 try 里**：RET 钩子就在
+        // poscall 里发，钩子报错要走本循环的 pending 状态机（逐层弹帧 + 关 tbc），
+        // 直接漏出去会跳过整套展开。
+        try {
+          finish_return(vm, ci);
+        } catch (const Raise& r) {
+          if (raw_unwind(r.reason)) throw;
+          vm.pending() = state::PendingErr{static_cast<int>(r.err_value.raw()),
+                                         r.reason};
+        }
       } else {
         ci.close_level = -1;    // OP_CLOSE：接着执行下一条指令
       }
       continue;
     }
-    const Instruction i = ci.p->src->code[ci.pc++];
+    // 钩子的逐指令入口（参考 lvm.c:1191 的 vmfetch）。trace_exec 可能推 CI、
+    // 跑 Lua 代码、报错，所以它必须在 try 里；它把 ci.pc 前移一位（钩子里
+    // getinfo 要看到"正在执行"的那条），所以取指用返回的下标，之后再落 pc。
+    std::size_t k = ci.pc;
     try {
+      if (ci.trap) k = hook::trace_exec(vm, ci);
+      const Instruction i = ci.p->src->code[k];
+      ci.pc = static_cast<std::uint32_t>(k + 1);
       step(vm, ci, i);
     } catch (const Raise& r) {
       if (raw_unwind(r.reason)) throw;  // 协程 yield：原样上抛
@@ -1897,7 +2224,11 @@ inline int c_yield(VM& vm, int base, int) {
   // （实测："attempt to yield across a C-call boundary"），
   // 而 main 里 yield 报的是上面那条。两条消息不同，别合。
   if (vm.cur->thread.n_noyield > 0)
-    vm.error("attempt to yield across a C-call boundary", /*skip=*/1);
+    // **skip=0 同理**：这句也是 lua_yieldk 里的 luaG_runerror，判据是
+    // `isLua(L->ci)`，而 ci 是 coroutine.yield 自己的 **C 帧** ⇒ 参考永远
+    // 不加位置前缀（实测：钩子里 yield 打的是光的一句）。本侧此前 skip=1
+    // 取调用点，调用点是 Lua 帧时就多出一段 "vm:156: "。
+    vm.error("attempt to yield across a C-call boundary", /*skip=*/0);
   vm.cur->yield_base = base;
   throw Raise{SlotIndex{base}, DeoptReason::Yield};
 }

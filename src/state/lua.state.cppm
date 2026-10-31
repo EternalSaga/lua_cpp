@@ -169,6 +169,7 @@ inline int do_close_upvals(std::vector<UpVal*>& open, int level, Getter&& get) {
 inline constexpr int kMultRet = -1;     // LUA_MULTRET
 inline constexpr int kMaxStack = 1 << 20;  // 参考 LUA_MAXSTACK（超限报 "stack overflow"）
 inline constexpr int kMaxCCalls = 200;  // LUAI_MAXCCALLS（"C stack overflow"）
+inline constexpr int kMinStack = 20;    // LUA_MINSTACK（钩子/调用点保证的最小余量）
 
 /// 调用信息（lstate.h CallInfo 的数据化）：全部是索引/值，可搬移。
 struct CallInfo {
@@ -195,6 +196,15 @@ struct CallInfo {
   /// 已经把那个字节码跨过去了）。`debug.traceback` 还会在此时追加
   /// "\n\t(...tail calls...)"。
   bool tail = false;
+  /// 参考 `CallInfo.u.l.trap`：**本帧要在每条指令前停一下**（行/计数钩子）。
+  /// 它是"本帧要不要进 trace_exec"的唯一判据，所以 `sethook` 必须沿 CI 链把它
+  /// 置起来（参考 ldebug.c:116 的 `settraps`），否则已经跑起来的帧永远看不见
+  /// 新装的钩子。
+  bool trap = false;
+  /// CIST_HOOKED：**本帧正在跑钩子**。两个可观察后果：① `getinfo(…,"r")` 只在
+  /// 这个标志下才给 ftransfer/ntransfer（ldebug.c:377）；② 报错时函数名解析
+  /// 对它给 `("?")`/`"hook"`（ldebug.c:661）。
+  bool hooked = false;
   /// 本帧卡在"关闭 tbc"中（参考 CIST_CLSRET），>= 0 = 待关清单的下界。
   /// 关键：tbclist **本身就是待关清单**（close_tbc 逐条弹出），`__close` 里
   /// yield 展开时销毁的只是 close_tbc 的 C++ 循环状态，清单还在——所以"续关"
@@ -242,6 +252,25 @@ struct Thread {
   /// C-call boundary"**（不是"outside a coroutine"——那条是 main 专属），
   /// 且 `coroutine.isyieldable()` 在协程里的 `__gc` 内返回 **false**。
   int n_noyield = 0;
+  // ---- 调试钩子（lstate.h:287-311 的 hookmask/basehookcount/hookcount/
+  //      allowhook/oldpc/transferinfo）----
+  // 参考还有一个 `lua_Hook hook`（宿主 C 函数指针），本侧的钩子处理器是 Lua
+  // 函数，存在 registry 的 `_HOOKKEY[本线程]` 里（就是参考 `hookf` 查的那张表），
+  // 所以这里**不需要**函数字段：`hookmask != 0` 与参考的 `hook != NULL` 等价
+  // （lua_sethook 把两者一起清零）。
+  /// 位掩码：c=1、r=2、l=4、count=8（lua.h 的 LUA_MASK*）。
+  int hookmask = 0;
+  int basehookcount = 0;  ///< debug.sethook 的第 3 参（debug.gethook 的第 3 返回值）
+  int hookcount = 0;      ///< 剩余计数（resethookcount 把它重置成上面那个）
+  bool allowhook = true;  ///< 钩子里不许再进钩子（参考同名标志）
+  /// 上一次行钩子时的"下一条指令下标"，用来判"行变了没有"（ldebug.c:963）。
+  /// 可以是 **-1**（rethook 从 `pcRel(savedpc)` 算出来的，savedpc 指着 code[0]
+  /// 时就是 -1），所以它是有符号量而不是下标。
+  int oldpc = 0;
+  /// 本次钩子事件转移的值范围（`getinfo(…,"r")` 的 ftransfer/ntransfer）。
+  /// 参考放在 global_State 旁边的 per-thread 结构里，且**只有 hooked 帧**读得到。
+  int ftransfer = 0;
+  int ntransfer = 0;
 };
 
 /// 开态上值的值引用：**始终按所属线程的栈**解析（vm.s() 走 cur，协程里
@@ -635,6 +664,12 @@ struct VM {
   /// 错误值**必须搬离栈**：它住在 top 之上，恢复后随便一次 push 就冲掉。
   Expected<void> try_call(int func, int narg, int nresults,
                           CallInfo* self = nullptr) {
+    // 参考 luaD_pcall（ldo.c:1087/1093）：进保护点前存 allowhook，出错时还原。
+    // 这条不是可有可无：钩子里报错会**跳过** call_hook 尾部的 allowhook=true
+    // （参考靠 longjmp 天然跳过），没有保护边界上的这次还原，一次钩子报错
+    // 之后本线程从此再也收不到钩子事件（官方 db.lua 的"钩子里报错"那几段
+    // 紧接着还要继续用钩子，就是靠它）。
+    const bool old_allowhook = cur->thread.allowhook;
     try {
       call(func, narg, nresults);
       return {};
@@ -642,6 +677,7 @@ struct VM {
       // yield 穿过本保护点：不转错误、不跑 closeprotected，原样上抛给
       // resume；调用方（pcall）负责把续延挂到自己 CI 上待收尾（M5c-2）。
       if (raw_unwind(r.reason)) throw;
+      cur->thread.allowhook = old_allowhook;
       int eslot = static_cast<int>(r.err_value.raw());
       if (self != nullptr) {
         self->close_level = func;  // 待关下界

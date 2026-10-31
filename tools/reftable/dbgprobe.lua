@@ -311,6 +311,322 @@ show("uv-set", e(function() return debug.setuservalue(1, {}) end))
 show("uv-set-badn", e(function() return debug.setuservalue(1, {}, "x") end))
 show("uv-get-badn", e(function() return debug.getuservalue(1, "x") end))
 
+-- ===== 钩子（波 2c）=====
+-- 每一段都盯着一条机制：事件序列（五类）、行号口径（trace_exec 前移 pc）、
+-- 变参推迟到 VARARGPREP、计数与重置、ftransfer/ntransfer（含 C 帧结果落点）、
+-- 钩子里报错后 allowhook 的还原、钩子不许重入、_HOOKKEY 的弱键自指形状、
+-- 钩子里 yield 的文案、报错名走 "hook"/"?"。
+do
+  local ev = ""
+  local function rec(event, line)
+    ev = ev .. event .. " currentline=" .. tostring(line) .. " "
+  end
+  local function off() debug.sethook() end
+
+  -- 1. line 钩子：换行才发、回跳也发（oldpc 的两条判据）
+  debug.sethook(function (a, b) rec(a, b) end, "l")
+  local x = 0
+  for i = 1, 3 do x = x + 1 end
+  off()
+  show("hk-line-loop", ev)
+
+  -- 2. call/return：Lua 函数与 C 函数；开头那对是 sethook 自己那次 C 调用
+  --    返回时发的（参考同形，别当噪声删）
+  ev = ""
+  local function f2(a, b) return a + b end
+  local function f3(a) return f2(a, 1) end
+  debug.sethook(function (a, b) rec(a, b) end, "cr")
+  f3(1)
+  math.sin(1)
+  off()
+  show("hk-cr", ev)
+
+  -- 3. tail call：被尾调用的 Lua 帧给 "tail call"，C 目标给 "call"
+  ev = ""
+  local function g2(n) if n == 0 then return 0 else return g2(n - 1) end end
+  local function g3(n) if n == 0 then return math.sin(n) else return g3(n - 1) end end
+  debug.sethook(function (a, b) rec(a, b) end, "crt")
+  g2(2)
+  g3(1)
+  off()
+  show("hk-tail", ev)
+
+  -- 4. 变参函数：CALL 钩子推迟到 VARARGPREP。判据是**顺序**——call 必须排在
+  --    被调函数体的第一条 line 之前（本侧第一版反了，就是这条抓出来的）
+  ev = ""
+  local function h4(...) return select('#', ...) end
+  debug.sethook(function (a, b) rec(a, b) end, "cl")
+  h4(1, 2, 3)
+  off()
+  show("hk-vararg", ev)
+
+  -- 5. 钩子里 getinfo(2,"l") 看到的行号（pc 口径：trace_exec 前移一位、
+  --    hook_call 的 ++/--）
+  ev = ""
+  debug.sethook(function (a)
+    if a == "line" or a == "call" then
+      ev = ev .. " " .. a .. " currentline=" .. tostring(debug.getinfo(2, "l").currentline)
+    end
+  end, "lc")
+  local y = 1
+  y = y + 1
+  off()
+  show("hk-pc", ev)
+
+  -- 5b. 行钩子 + 函数调用返回：rethook 给调用者设 oldpc 的判据。
+  --     `noop(); p = p + 1` 在同一行 ⇒ 返回后的那条指令**不该**再发一次 line
+  --     事件（参考 rethook 的 oldpc 那半句在 `if (hookmask & MASKRET)` 之外，
+  --     与 return 钩子开关无关）。摘掉它，oldpc 会留着"被调函数里"的旧值 ⇒
+  --     多一次 line 事件。
+  ev = ""
+  local function noop() end
+  debug.sethook(function (a, b) rec(a, b) end, "l")
+  local p = 1
+  noop(); p = p + 1
+  noop()
+  p = p + 1
+  debug.sethook()
+  show("hk-line-call", ev)
+
+  -- 6. count 钩子：cap 决定密度；cap 大于总指令数 ⇒ 一次都不发
+  for _, cap in ipairs({1, 4, 100, 4000}) do
+    local c = 0
+    debug.sethook(function () c = c + 1 end, "", cap)
+    for i = 1, 100 do end
+    off()
+    show("hk-count", cap, c)
+  end
+
+  -- 7. gethook 的三返回值与掩码串（count 不占字符；认不出的字母静默无效）
+  do
+    local function hk() end
+    debug.sethook(hk, "lcr", 7)
+    local a, b, c = debug.gethook()
+    show("hg-3", a == hk, b, c, select('#', debug.gethook()))
+    debug.sethook(hk, "", 4)
+    local _, b2, c2 = debug.gethook()
+    show("hg-countonly", b2, c2)
+    debug.sethook(hk, "x")
+    local b3 = select(2, debug.gethook())
+    show("hg-badmask", tostring(b3))
+    debug.sethook()
+    local d1, d2, d3 = debug.gethook()
+    show("hg-off", tostring(d1), tostring(d2), tostring(d3), select('#', debug.gethook()))
+    debug.sethook(hk, "", 2^24 - 1)
+    local _, _, c4 = debug.gethook()
+    show("hg-count-upper", c4)
+    debug.sethook()
+    show("hg-nilarg", select('#', debug.gethook(nil)))
+  end
+
+  -- 8. 参数检查的**判序**（先 mask 串后函数类型）与 count 缺席取 0
+  show("hg-arg-num", e(function() debug.sethook(5) end))
+  show("hg-arg-tbl", e(function() debug.sethook({}, 5) end))
+  show("hg-arg-badcount", e(function() debug.sethook(print, "l", "x") end))
+  show("hg-arg-floatcount", e(function() debug.sethook(print, "l", 1.5) end))
+  show("hg-arg-nomask", e(function() debug.sethook(print) end))
+  show("hg-arg-none", e(function() debug.sethook() end))
+  show("hg-arg-badco", e(function() debug.sethook({}, print, "l") end))
+  show("hg-arg-nummask", e(function() debug.sethook(print, 5) end))
+
+  -- 9. ftransfer/ntransfer，并把值真读出来（C 帧结果落点的判据：本侧 CFn
+  --    契约把结果写回 base，钩子边界上按参考的落点重摆，所以 getlocal 读到的
+  --    必须还是那串结果）
+  do
+    local rep = ""
+    local on = false
+    local function hk(event)
+      if not on then return end
+      local ar = debug.getinfo(2, "ruS")
+      local vals = ""
+      for i = ar.ftransfer, ar.ftransfer + ar.ntransfer - 1 do
+        local nm, v = debug.getlocal(2, i)
+        vals = vals .. (vals == "" and "" or ",") .. tostring(nm) .. "=" .. tostring(v)
+      end
+      rep = rep .. event .. " ftransfer=" .. ar.ftransfer .. " ntransfer=" ..
+            ar.ntransfer .. " [" .. vals .. "] "
+    end
+    debug.sethook(hk, "cr")
+    on = true; math.sin(3); on = false
+    show("tf-sin", rep)
+    rep = ""
+    on = true; table.concat({"a", "b"}, "x"); on = false
+    show("tf-concat", rep)
+    rep = ""
+    local function foo(a, ...) return ... end
+    on = true; foo(7, 8, 9); on = false
+    show("tf-vararg", rep)
+    rep = ""
+    on = true; (function (...) return ... end)(1, 2, 3); on = false
+    show("tf-vararg2", rep)
+    rep = ""
+    on = true; (function () end)(); on = false
+    show("tf-zero", rep)
+    rep = ""
+    on = true; math.max(1, 2, 3); on = false
+    show("tf-max", rep)
+    off()
+  end
+
+  -- 10. 别的线程当目标
+  do
+    ev = ""
+    local co = coroutine.create(function (a)
+      debug.sethook(function (p, q) rec(p, q) end, "c")
+      local z = a + 1
+      debug.sethook()
+      return z
+    end)
+    local ok, v = coroutine.resume(co, 1)
+    show("ht-co", ok, v, ev)
+    local g1, g2x, g3x = debug.gethook()
+    show("ht-main-off", tostring(g1), tostring(g2x), tostring(g3x))
+    local h1, h2, h3 = debug.gethook(co)
+    show("ht-co-hook", tostring(h1), tostring(h2), tostring(h3))
+  end
+
+  -- 11. 钩子里报错被 pcall 吃掉之后，钩子必须还活着（allowhook 的还原）
+  do
+    local n = 0
+    debug.sethook(function (p)
+      n = n + 1
+      if n > 1 then debug.sethook(); error("boom") end
+    end, "l")
+    local ok, msg = pcall(function () local q = 1; q = q + 1 end)
+    show("he-caught", ok, tostring(msg):match("boom") ~= nil, n)
+    debug.sethook()
+    n = 0
+    debug.sethook(function () n = n + 1 end, "l")
+    local z = 1
+    z = z + 1
+    debug.sethook()
+    show("he-alive", n > 0)
+  end
+
+  -- 12. 钩子里再调 Lua 函数：钩子不许重入（allowhook）。装不上的话这里是
+  --     无限递归 ⇒ 直接炸栈，不是"数字不一样"
+  do
+    local n = 0
+    local function helper() n = n + 1; return n end
+    debug.sethook(function () helper(); helper() end, "l")
+    local q = 1
+    q = q + 1
+    debug.sethook()
+    show("hn-reentry", n)
+  end
+
+  -- 13. 钩子里关钩子（settraps/trap 的即时性）
+  do
+    local n = 0
+    debug.sethook(function () n = n + 1; if n == 2 then debug.sethook() end end, "l")
+    local a = 1
+    a = a + 1
+    a = a + 1
+    debug.sethook()
+    show("hn-self-off", n)
+  end
+
+  -- 14. RET 钩子在 __close **之后**（参考 moveresults 的 CIST_TBC 分支）
+  do
+    local order = ""
+    local function closable()
+      return setmetatable({}, {__close = function () order = order .. "close " end})
+    end
+    local function withclose()
+      local c <close> = closable()
+      return 5
+    end
+    debug.sethook(function (p) if p == "return" then order = order .. "ret " end end, "r")
+    local v = withclose()
+    debug.sethook()
+    show("hc-order", order, v)
+  end
+
+  -- 15. 钩子函数是 C 函数且报参数错：报错名走 "hook"/"?"（参考的
+  --     CIST_HOOKED 分支）。摘掉那条分支，这里就会从调用点推出 "pcall" 之类
+  --     的名字。用**协程**隔离：钩子是线程局的，协程被这次报错打死就把它一起
+  --     带走了，主线程不受影响（否则"关掉钩子"那一句自己又先触发一次事件）。
+  do
+    local co = coroutine.create(function ()
+      debug.sethook(math.sin, "l")
+      local v = 1
+      v = v + 1
+      return v
+    end)
+    local ok, msg = coroutine.resume(co)
+    show("hn-errname", ok, tostring(msg):match("bad argument.*"))
+    show("hn-errname-status", coroutine.status(co))
+    local g1 = select(1, debug.gethook())
+    show("hn-main-hook", tostring(g1))
+  end
+
+  -- 16. traceback 在钩子里（hooked 帧与钩子函数自己的帧怎么进栈轨迹）
+  do
+    local tb = ""
+    debug.sethook(function (p)
+      if p == "call" and tb == "" then tb = debug.traceback("M", 2) end
+    end, "c")
+    local function inner() end
+    inner()
+    debug.sethook()
+    show("htb", (tb:gsub("\n", "/")))
+  end
+
+  -- 17. _HOOKKEY 的形状：弱键 + 元表就是自己（官方 db.lua 钉着），
+  --     装钩子建条目、关钩子清条目。
+  do
+    local hk = debug.getregistry()._HOOKKEY
+    local mt = debug.getmetatable(hk)
+    show("hookkey", type(hk), type(mt), tostring(mt.__mode), mt == hk)
+    local me = coroutine.running()
+    debug.sethook(function () end, "l")
+    show("hookkey-entry", hk[me] ~= nil)
+    debug.sethook()
+    show("hookkey-cleared", hk[me] == nil)
+  end
+
+  -- 18. **钩子里 yield 不成立**：参考的 hookf 用 lua_call（= luaD_callnoyield）
+  --     调钩子函数 ⇒ 报"跨 C 边界"，且**没有位置前缀**（luaG_runerror 只在
+  --     isLua(ci) 时加前缀，而此刻 ci 是 coroutine.yield 自己的 C 帧）。
+  --     同一条判据的姊妹分支（"outside a coroutine"）此前修过，这条是漏改的源头。
+  --     正因为不可 yield，参考那套 CIST_HOOKYIELD 簿记在本侧没有对应程序。
+  do
+    local co = coroutine.create(function ()
+      debug.sethook(function (p)
+        if p == "line" then return coroutine.yield() end
+      end, "l")
+      local v = 1
+      return v
+    end)
+    local ok, msg = coroutine.resume(co)
+    show("hy-yield", ok, tostring(msg), coroutine.status(co))
+    local co2 = coroutine.create(function ()
+      local r = "never"
+      debug.sethook(function () r = tostring(coroutine.isyieldable()) end, "l")
+      local v = 1
+      debug.sethook()
+      return r
+    end)
+    local ok2, v2 = coroutine.resume(co2)
+    show("hy-isyieldable", ok2, v2)
+  end
+
+  -- 19. 钩子里报错的**位置前缀**：error() 走 luaL_where(level)，它取的是钩子
+  --     函数自己的帧（不是被钩住那一帧）——与上面那条对照，两者机制不同。
+  do
+    local co = coroutine.create(function ()
+      debug.sethook(function (p)
+        if p == "call" then error("from hook") end
+      end, "c")
+      local function inner() end
+      inner()
+    end)
+    local ok, msg = coroutine.resume(co)
+    show("he-prefix", ok, tostring(msg):match("from hook") ~= nil,
+         tostring(msg):match("^.-:") ~= nil)
+  end
+end
+
 -- ===== require "debug" =====
 show("require-debug", require("debug") == debug)
 show("loaded-debug", package.loaded.debug == debug)

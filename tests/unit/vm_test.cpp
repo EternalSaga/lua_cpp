@@ -3837,6 +3837,305 @@ int main() {
                    0, "true/41/42"));
   }
 
+  // ============================================================
+  // V133: 调试钩子（M6 波 2c）。
+  // 期望值全部来自**实测**（`/tmp/opencode/measure.py` 逐条量过），而实测的
+  // 正确性由 dbgdiff 的 158 格对拍背书 —— 单测在这里的角色是"没有参考时也能
+  // 跑的红/绿"，不是判据的来源（AGENTS §8：断言的正确来源是参考的行为）。
+  // 片段一律**多行**：单行 chunk 里所有指令同一行，行钩子本来就不该响
+  // （这本身就是一条判据，见 V133a 的第二段）。
+  // ============================================================
+  {
+    // V133a 行钩子：换行才发。同一个"每行都变"的形状发 3 次；而**单行**程序
+    // 一次都不发（不是漏发，是压根没换行）。
+    CHECK("V133a 行钩子按换行发；单行程序零次",
+          is_i(run(f, R"(
+            local n = 0
+            debug.sethook(function (e, l) n = n + 1 end, "l")
+            local x = 1
+            x = x + 1
+            debug.sethook()
+            return n
+          )"), 0, 3) &&
+              is_i(run(f, "local n = 0 debug.sethook(function () n = n + 1 end, "
+                          "\"l\") local x = 1 x = x + 1 debug.sethook() return n"),
+                   0, 0) &&
+              // 行号交回的是**正在执行**那条指令的行（trace_exec 先落 pc 再发事件）
+              truthy(run(f, R"(
+                local last = -2
+                debug.sethook(function (e, l) last = l end, "l")
+                local x = 1
+                debug.sethook()
+                return last >= 0
+              )"), 0, true));
+
+    // V133b call/return 配对，含 C 函数。开头那个 return 是 `debug.sethook`
+    // 自己那次 C 调用返回时发的（参考同形，别当噪声删）。
+    CHECK("V133b call/return 序列（Lua 与 C 函数都算）",
+          is_s(run(f, R"(
+            local s = ""
+            local function f2(a, b) return a + b end
+            debug.sethook(function (e) s = s .. e .. " " end, "cr")
+            f2(1, 2)
+            debug.sethook()
+            return s
+          )"), 0, "return call return call ") &&
+              // 尾调用的 Lua 目标给 "tail call"（参考靠 CIST_TAIL 分流）
+              is_s(run(f, R"(
+                local s = ""
+                local function g(n) if n == 0 then return 0 else return g(n - 1) end end
+                debug.sethook(function (e) s = s .. e .. " " end, "crt")
+                g(1)
+                debug.sethook()
+                return s
+              )"), 0, "return call tail call return call "));
+
+    // V133c **变参函数的 CALL 钩子推迟到 VARARGPREP**（本批由语料抓出的真 bug：
+    // 参考的 luaG_tracecall 对它 return 0 只清"局部 trap"，本侧只有一份标志，
+    // 第一版让行钩子抢在了 CALL 前面）。判据是**顺序**：C 必须在 L 之前。
+    CHECK("V133c 变参函数：call 排在被调函数体的 line 之前",
+          is_s(run(f, R"(
+            local s = ""
+            local function h(...) return select("#", ...) end
+            debug.sethook(function (e) s = s .. (e == "call" and "C" or "L") .. " " end, "cl")
+            h(1, 2, 3)
+            debug.sethook()
+            return s
+          )"), 0, "L C L C L C ") &&
+              is_i(run(f, R"(
+                local n = 0
+                local function h(...) n = n + 1 return n end
+                debug.sethook(function (e) if e == "call" then n = n + 100 end end, "c")
+                h(1, 2, 3)
+                debug.sethook()
+                return n
+              )"), 0, 201));  // 201 = h 一次 + 收尾的 sethook 一次（各 +100）+ h 体内 +1
+
+    // V133d count 钩子：密度由 cap 决定（两侧字节码同源 ⇒ 这个数就是判据），
+    // cap 大于总指令数 ⇒ 一次都不发。
+    CHECK("V133d count 钩子的密度与重置",
+          is_i(run(f, R"(
+            local c = 0
+            debug.sethook(function () c = c + 1 end, "", 4)
+            for i = 1, 100 do end
+            debug.sethook()
+            return c
+          )"), 0, 26) &&
+              is_i(run(f, R"(
+                local c = 0
+                debug.sethook(function () c = c + 1 end, "", 4000)
+                for i = 1, 100 do end
+                debug.sethook()
+                return c
+              )"), 0, 0));
+
+    // V133e gethook 交回**三个**值；关钩子是 luaL_pushfail ⇒ **一个** nil。
+    // 掩码串顺序固定 c,r,l，而 count 不占字符。认不出的字母静默无效（掩码 0
+    // 等于关钩子），数字掩码走串强转。
+    CHECK("V133e gethook 三返回值 / 关钩子一个 nil / 掩码串顺序",
+          is_s(run(f, R"(
+            local hk = function () end
+            debug.sethook(hk, "lcr", 7)
+            local a, b, c = debug.gethook()
+            local n = select('#', debug.gethook())
+            debug.sethook()
+            local d, e2, f2 = debug.gethook()
+            return tostring(a == hk) .. "/" .. b .. "/" .. c .. "/" .. n .. "/" ..
+                   tostring(d) .. "/" .. tostring(e2) .. "/" .. tostring(f2) .. "/" ..
+                   select('#', debug.gethook())
+          )"), 0, "true/crl/7/3/nil/nil/nil/1") &&
+              is_s(run(f, R"(
+                local hk = function () end
+                debug.sethook(hk, "x")
+                local a, b = debug.gethook()
+                debug.sethook(hk, 5)
+                local c, d = debug.gethook()
+                debug.sethook(hk, "l", 0)
+                local e, g = debug.gethook()
+                debug.sethook()
+                return tostring(a) .. "/" .. tostring(b) .. "/" .. tostring(c) .. "/" ..
+                       tostring(e == hk) .. "/" .. g
+              )"), 0, "nil/nil/nil/true/l"));
+
+    // V133f **钩子里 yield 不成立**：参考的 hookf 用 lua_call（=
+    // luaD_callnoyield）调钩子函数 ⇒ 报"跨 C 边界"，且**没有位置前缀**
+    // （luaG_runerror 只在 isLua(ci) 时加前缀，而此刻 ci 是 yield 自己的 C 帧）。
+    // 同一条判据的姊妹分支（outside a coroutine）此前修过，这次是这条。
+    CHECK("V133f 钩子里 yield 报跨 C 边界（无前缀）；isyieldable 为 false",
+          is_s(run(f, R"(
+            local co = coroutine.create(function ()
+              debug.sethook(function (e) if e == "line" then return coroutine.yield() end end, "l")
+              local v = 1
+              return v
+            end)
+            local ok, msg = coroutine.resume(co)
+            return tostring(ok) .. "/" .. tostring(msg) .. "/" .. coroutine.status(co)
+          )"), 0, "false/attempt to yield across a C-call boundary/dead") &&
+              is_s(run(f, R"(
+                local co = coroutine.create(function ()
+                  local r = "never"
+                  debug.sethook(function () r = tostring(coroutine.isyieldable()) end, "l")
+                  local v = 1
+                  debug.sethook()
+                  return r
+                end)
+                local ok, v = coroutine.resume(co)
+                return tostring(ok) .. "/" .. v
+              )"), 0, "true/false"));
+
+    // V133g allowhook 的还原点在**保护边界**（参考 luaD_pcall），不在钩子里：
+    // 钩子报错会跳过 call_hook 尾部的 allowhook=true。少了那次还原，
+    // 一次报错之后本线程再也收不到任何事件。
+    CHECK("V133g 钩子里报错被 pcall 吃掉之后，钩子必须还活着",
+          is_s(run(f, R"(
+            local n = 0
+            debug.sethook(function (e)
+              n = n + 1
+              if n > 1 then debug.sethook() error("boom") end
+            end, "l")
+            local ok = pcall(function () local q = 1 q = q + 1 end)
+            local first = n
+            debug.sethook()
+            n = 0
+            debug.sethook(function () n = n + 1 end, "l")
+            local z = 1
+            z = z + 1
+            debug.sethook()
+            return tostring(ok) .. "/" .. tostring(first > 1) .. "/" .. tostring(n > 0)
+          )"), 0, "false/true/true"));
+
+    // V133h ftransfer/ntransfer：CALL 是"第一个实参"（方言 0 ⇒ 参考的 1），
+    // RET 是结果区。**C 帧那一格同时是"结果落点按参考布局重摆"的判据**：
+    // 本侧 CFn 契约把结果写回 base，不重摆的话这里读到的不是那串结果。
+    CHECK("V133h ftransfer 读得到转移的值（含 C 函数结果落点）",
+          is_s(run(f, R"(
+            local rep = ""
+            local on = false
+            local function hk(e)
+              if not on then return end
+              local ar = debug.getinfo(2, "ru")
+              local nm, v = debug.getlocal(2, ar.ftransfer)
+              rep = rep .. e .. "=" .. ar.ntransfer .. ":" .. tostring(v) .. " "
+            end
+            debug.sethook(hk, "cr")
+            on = true; math.sin(3); on = false
+            debug.sethook()
+            return rep
+          )"), 0, "call=1:3 return=1:0.14112000805986721 ") &&
+              // 零个值转移：ntransfer 是 0，循环一次都不跑
+              is_i(run(f, R"(
+                local n = -1
+                local on = false
+                debug.sethook(function (e)
+                  if not on then return end
+                  local ar = debug.getinfo(2, "r")
+                  n = ar.ntransfer
+                end, "c")
+                on = true; (function () end)(); on = false
+                debug.sethook()
+                return n
+              )"), 0, 0));
+
+    // V133i _HOOKKEY：弱键表且**元表就是自己**（官方 db.lua 钉着），
+    // 装钩子建条目、关钩子清条目。
+    CHECK("V133i _HOOKKEY 弱键自指形状与条目增删",
+          is_s(run(f, R"(
+            debug.sethook(function () end, "l")
+            local hk = debug.getregistry()._HOOKKEY
+            local mt = debug.getmetatable(hk)
+            local me = coroutine.running()
+            local before = hk[me] ~= nil
+            debug.sethook()
+            return tostring(mt == hk) .. "/" .. tostring(mt.__mode) .. "/" ..
+                   tostring(before) .. "/" .. tostring(hk[me] == nil)
+          )"), 0, "true/k/true/true"));
+
+    // V133j 钩子不许重入（allowhook 闸门）：摘掉闸门这里是**无限递归爆栈**，
+    // 不是"数字差一点"。钩子里关钩子当场生效（settraps/trap 的即时性）。
+    CHECK("V133j 钩子不重入；钩子里关钩子当场生效",
+          is_i(run(f, R"(
+            local n = 0
+            local function helper() n = n + 1 return n end
+            debug.sethook(function () helper() helper() end, "l")
+            local q = 1
+            q = q + 1
+            debug.sethook()
+            return n
+          )"), 0, 6) &&
+              is_i(run(f, R"(
+                local n = 0
+                debug.sethook(function () n = n + 1 if n == 2 then debug.sethook() end end, "l")
+                local a = 1
+                a = a + 1
+                a = a + 1
+                debug.sethook()
+                return n
+              )"), 0, 2));
+
+    // V133k RET 钩子在 __close **之后**（参考 moveresults 的 CIST_TBC 分支：
+    // "call hook after '__close's"）；而 OP_RETURN0/1 是零分配快路，
+    // 必须查 hookmask 改走 poscall，否则 return 事件发不出来。
+    CHECK("V133k RET 钩子在 __close 之后；RETURN0/1 快路也发事件",
+          is_s(run(f, R"(
+            local order = ""
+            local function closable()
+              return setmetatable({}, {__close = function () order = order .. "c" end})
+            end
+            local function withclose()
+              local x <close> = closable()
+              return 5
+            end
+            debug.sethook(function (e) if e == "return" then order = order .. "R" end end, "r")
+            local v = withclose()
+            debug.sethook()
+            return order .. "/" .. v
+          )"), 0, "RRRcRR/5") &&
+              is_s(run(f, R"(
+                local s = ""
+                debug.sethook(function (e) if e == "return" then s = s .. "R " end end, "r")
+                local function zero() end
+                local function one() return 1 end
+                zero()
+                one()
+                debug.sethook()
+                return s
+              )"), 0, "R R R "));
+
+    // V133l 钩子函数是 **C 函数**且它报参数错 ⇒ 它的调用者帧就是被钩住的那一帧，
+    // 参考对带 CIST_HOOKED 的帧给 ("?")/"hook"（AGENTS §7 namediff 欠账 ③）。
+    // 摘掉那条分支，名字会从被钩住那帧的字节码推出来（实测是 'pcall' 一类）。
+    CHECK("V133l 被钩住的帧：报错名走 '?'（namewhat=hook）",
+          is_s(run(f, R"(
+            local co = coroutine.create(function ()
+              debug.sethook(math.sin, "l")
+              local v = 1
+              v = v + 1
+              return v
+            end)
+            local ok, msg = coroutine.resume(co)
+            return tostring(ok) .. "/" .. tostring(msg):match("bad argument #1 to '.?'")
+          )"), 0, "false/bad argument #1 to '?'"));
+
+    // V133m 钩子是**线程局**的：给协程装钩子不影响主线程，反过来也一样
+    // （参考 L->hook 每 lua_State 一份，_HOOKKEY 以线程值为键）。
+    CHECK("V133m 钩子按线程隔离",
+          is_s(run(f, R"(
+            local hit = ""
+            local co = coroutine.create(function (a)
+              debug.sethook(function (e) hit = hit .. e .. " " end, "cr")
+              local y = math.sin(a)
+              debug.sethook()
+              return y
+            end)
+            local ok, v = coroutine.resume(co, 1)
+            local g1 = debug.gethook()
+            return tostring(ok) .. "/" .. hit .. "/" .. tostring(g1)
+          )"), 0, "true/return call return call /nil") &&
+              // 第一参是线程 ⇒ 后续实参号 +1（实测 "bad argument #2"）
+              is_s(run(f, "local ok, e = pcall(debug.sethook, {}, print, \"l\") "
+                          "return e:match('bad argument #%d+')"), 0, "bad argument #2"));
+  }
+
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);
   return g_passed == g_total ? 0 : 1;
 }

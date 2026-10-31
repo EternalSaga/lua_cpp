@@ -8,13 +8,15 @@
 locals.lua / events.lua）之后仍然要跑，那是**覆盖面**，不是替代。
 
 判据 = 两侧同一份程序（索引基按侧填，见 dbggen.py）+ 下面这份**声明式的方言
-映射**。映射只有三条，全部来自 DIALECT：
+映射**。映射只有四条，全部来自 DIALECT：
 
   * `CHUNK:<行号>` → +1（报错位置与 traceback 里的行号，方言 0-based）
   * `linedefined=` / `lastlinedefined=` → **+1，-1 也跟**（本侧主 chunk 的哨兵
     是 -1、参考是 0，跟着 +1 正好对上）
   * `currentline=` → +1，但 **-1 不动**（那是"没有行号"：C 函数与剥了行号的帧，
     参考同样用 -1。DIALECT §3 行号域 `[-1, ∞)`）
+  * `ftransfer=` → +1（波 2c：它是"局部变量索引"那一族，DIALECT §3 明写
+    0-based）；同一行的 `ntransfer=` 是**计数**，不跟
 
   后两条**看着像一条、其实不是一条**：两个 -1 的语义不同（"主 chunk" vs
   "无行号"）。本网第一版把它们合成一条规则，主 chunk 那格就永远对不上。
@@ -50,6 +52,10 @@ ADDR = re.compile(r"0x[0-9a-fA-F]+")
 # 另三个是 debug.getinfo 的字段——语料里一律以 `键=值` 的形式输出，就是为了
 # 让这里能**按名字**施加映射，而不是猜位置。
 ALL_SHIFT = re.compile(r"(CHUNK:|linedefined=|lastlinedefined=|currentline=)(-?\d+)")
+# 波 2c 新增：钩子事件的 `ftransfer` 是**局部变量索引**（DIALECT §3 那一族），
+# 所以它跟 +1；而 `ntransfer` 是**计数**，不跟。语料把两者都摊出来，
+# 这样"少平移一个"这种错不会静默通过。
+HOOK_SHIFT = re.compile(r"(ftransfer=)(-?\d+)")
 
 
 def norm_ref(line: str) -> str:
@@ -71,6 +77,7 @@ def norm_our(line: str) -> str:
     的行都带 what=**，缺了就当场炸网，而不是悄悄少映射一格。
     """
     s = ADDR.sub("ADDR", OUR_CHUNK.sub("CHUNK", line))
+    s = HOOK_SHIFT.sub(lambda m: f"{m.group(1)}{int(m.group(2)) + 1}", s)
     is_c = "what=C" in s
     if "linedefined=" in s and not re.search(r"what=\w+", s):
         raise AssertionError(f"语料某行有 linedefined= 却没有 what=：{line}")

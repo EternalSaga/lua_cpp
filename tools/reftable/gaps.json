@@ -65,19 +65,6 @@
       "evidence": "triage：3 个文件用 utf8."
     },
     {
-      "id": "debug-hook",
-      "kind": "PLANNED",
-      "wave": "波 2c",
-      "lib": "debug",
-      "symbols": [
-        "sethook",
-        "gethook"
-      ],
-      "check": "absent",
-      "reason": "hook 要往 VM 里加机制：CALL/LINE/RET/RETURN 四类事件 + CIST_HOOKED（execute 循环里的安全点、dbgdiff 的 ftransfer/ntransfer 两格也欠着）",
-      "evidence": "triage：官方 36 处 debug.sethook、12 处 debug.gethook；db.lua:328 还要 registry._HOOKKEY 的弱键元表"
-    },
-    {
       "id": "debug-repl",
       "kind": "HOST",
       "lib": "debug",
@@ -199,6 +186,16 @@
       "reason": "arg 是 CLI（lua.c）装的全局，不是库；参考侧驱动 refrun 也不装 ⇒ 两侧都读到 nil",
       "evidence": "实测 `global <const> * print(arg)` 两侧都是 nil；all.lua 第 18 行 `_G.ARG = arg` 因此两侧同样得 nil",
       "why-not-checkable": "两侧一致地是 nil ⇒ 差分上不可观察。M8 若要让 CLI 提供 arg（lua.c:230 那套），要连 `arg[-1]`/`arg[0]` 的方言像一起定（长程计划 §5）"
+    },
+    {
+      "id": "debug-gethook-external",
+      "kind": "HOST",
+      "lib": "debug",
+      "symbols": [],
+      "check": "none",
+      "reason": "参考的 db_gethook 有一支 `hook != hookf` → 交回字符串 \"external hook\"，那是给**宿主用 lua_sethook 注册的 C 钩子**看的。本仓没有宿主钩子 API（能力来自宿主 FFI），那条分支不可达 ⇒ 不假造。同族的另一条：钩子里 yield 在参考里也**不成立**（hookf 用 lua_call = luaD_callnoyield，实测报 \"attempt to yield across a C-call boundary\"），所以 ldo.c/ldebug.c 那套 CIST_HOOKYIELD 簿记在本侧没有对应程序——两侧同行为，不是偏差，登记在此只为下次读到参考那段代码时不再疑惑",
+      "evidence": "ldblib.c:386 db_gethook；实测 refrun：钩子里 coroutine.yield → false attempt to yield across a C-call boundary；钩子里 coroutine.isyieldable() → false（两条都进了 dbgdiff 语料）",
+      "why-not-checkable": "不可达分支没有可观察输出：要触发它得能从宿主调 lua_sethook(自定义 C 函数)，而本仓的对外接口里没有这条路。M7/M9 接 FFI 时若开放宿主钩子，要连这一支与 yield 语义一起补"
     }
   ]
 }

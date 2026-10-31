@@ -199,4 +199,24 @@ inline int get_func_line(const Proto& f, int pc) {
   return baseline;
 }
 
+/// changedline（ldebug.c:880）：两条指令之间行号变过没有——**行钩子的判据**。
+/// 快路是把 lineinfo 的增量逐条累加（撞上 ABSLINEINFO 就作废），增量太远
+/// （>= MAXIWTHABS/2）或中间有绝对行号时退回"两端各算一次绝对行号"。
+/// `oldpc` 可以是 **-1**（函数定义行那个虚拟位置，见 get_func_line），
+/// 所以循环从 `++pc` 起步而不是从 `pc` 起步——照抄参考，别"顺手改成" pc。
+inline bool changed_line(const Proto& f, int oldpc, int newpc) {
+  if (f.lineinfo.empty()) return false;  // 无调试信息（strip 过的 dump）
+  if (newpc - oldpc < 128 / 2) {         // MAXIWTHABS
+    int delta = 0;
+    int pc = oldpc;
+    for (;;) {
+      const std::int8_t li = f.lineinfo[static_cast<std::size_t>(++pc)];
+      if (li == kAbsLineInfo) break;  // 算不出增量：退回绝对行号
+      delta += li;
+      if (pc == newpc) return delta != 0;
+    }
+  }
+  return get_func_line(f, oldpc) != get_func_line(f, newpc);
+}
+
 }  // namespace lua::proto

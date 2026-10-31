@@ -2887,7 +2887,8 @@ inline void set_path(VM& vm, obj::Table* pkg, std::string_view field,
 /// 就建一张新的塞回去。**registry 是唯一入口**：`debug.getregistry()` 交回的
 /// 就是这张表，所以 package.loaded/preload 必须从这里取，另建一张就会
 /// 出现"package.loaded.x = v 喂不进 require 的缓存"那种错（波 1-B 实测过）。
-inline obj::Table* registry_sub(VM& vm, std::string_view key) {
+inline obj::Table* registry_sub(VM& vm, std::string_view key,
+                                bool* created = nullptr) {
   if (vm.registry == nullptr) {
     obj::Table* r = vm.gc_.new_table(0, 4);
     vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(r));
@@ -2897,8 +2898,11 @@ inline obj::Table* registry_sub(VM& vm, std::string_view key) {
   Value k;
   set_str(vm, &k, key);  // 到 registry 已挂根之间没有第二次可失败分配
   if (const Value* v = vm.gc_.t_get(vm.registry, k);
-      v != nullptr && is_table(v))
+      v != nullptr && is_table(v)) {
+    if (created != nullptr) *created = false;
     return obj::gco2t(gc_value(v));
+  }
+  if (created != nullptr) *created = true;
   obj::Table* t = vm.gc_.new_table(0, 1);
   vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(t));
   Value vv;
@@ -3213,13 +3217,17 @@ constexpr std::size_t kNoFrame = static_cast<std::size_t>(-1);
 /// getthread（ldblib.c:96）：第一参是**线程**就拿它当操作对象，并把后续实参的
 /// 槽位号 +1（`arg`）。本侧的线程值是协程对象——main 也是（ADR-0002），所以
 /// `debug.getinfo(coroutine.running())` 那条路走得通。
-inline Thread* get_thread(VM& vm, int base, int narg, int& arg) {
+/// 要"线程值本身"的场合（钩子表拿它当键）用下面的 get_co。
+inline state::Coroutine* get_co(VM& vm, int base, int narg, int& arg) {
   if (narg >= 1 && state::is_thread(&vm.s(base))) {
     arg = 1;
-    return &state::co_value(&vm.s(base))->thread;
+    return state::co_value(&vm.s(base));
   }
   arg = 0;
-  return &vm.cur->thread;
+  return vm.cur;
+}
+inline Thread* get_thread(VM& vm, int base, int narg, int& arg) {
+  return &get_co(vm, base, narg, arg)->thread;
 }
 
 /// lua_getstack（ldebug.c:162）。**level 从本 C 函数自己的帧数起**：level 0 =
@@ -3321,13 +3329,14 @@ inline Local_ref find_local(const Thread& th, std::size_t idx, int n) {
 // ---------- getinfo（funcinfo / auxgetinfo / collectvalidlines） ----------
 
 /// lua_Debug 的对应物。`ftransfer`/`ntransfer` 在参考里也只有 CIST_HOOKED
-/// （hook 里）才非 0，波 2c 之前恒 0——**字段照样给**，因为官方 db.lua 读它。
+/// （钩子里）才非 0，其余场合恒 0——**字段照样给**，因为官方 db.lua 读它。
 struct Info {
   std::string source = "=[C]", short_src, what = "C";
   int linedefined = -1, lastlinedefined = -1;
   int currentline = -1;
   int nups = 0, nparams = 0, isvararg = 1;
   int istailcall = 0, extraargs = 0;
+  int ftransfer = 0, ntransfer = 0;
   std::string namewhat;  // 空 = 没找到（参考此时把 name 置 NULL ⇒ 字段是 nil）
   std::string name;
   bool has_name = false;
@@ -3453,8 +3462,18 @@ inline bool aux_get_info(VM& vm, std::string_view what, const Value* func,
         }
         break;
       }
-      case 'r':  // ftransfer/ntransfer：参考只在 CIST_HOOKED 时给值 ⇒ 恒 0
+      case 'r': {
+        // 参考 ldebug.c:377：只有**正被钩子占着**的帧才给值，其余恒 0。
+        // 细节：参考读的是 `L->transferinfo`，而 L 是**调用 debug.getinfo 的
+        // 那个线程**（不是 ci 所属的线程）。跨线程查一个"停在钩子里"的协程时
+        // 两者会分家——照抄参考，别"顺手改成 th"。
+        if (ci == nullptr || !ci->hooked) ar.ftransfer = ar.ntransfer = 0;
+        else {
+          ar.ftransfer = vm.cur->thread.ftransfer;
+          ar.ntransfer = vm.cur->thread.ntransfer;
+        }
         break;
+      }
       case 'L':
       case 'f':  // 要往栈/表上放东西，由调用方处理
         break;
@@ -3782,8 +3801,8 @@ inline int c_getinfo(VM& vm, int base, int narg) {
     put_s("namewhat", ar.namewhat);
   }
   if (has('r')) {
-    put_i("ftransfer", 0);
-    put_i("ntransfer", 0);
+    put_i("ftransfer", ar.ftransfer);
+    put_i("ntransfer", ar.ntransfer);
   }
   if (has('t')) {
     put_b("istailcall", ar.istailcall != 0);
@@ -3961,25 +3980,117 @@ inline int c_traceback(VM& vm, int base, int narg) {
   return 1;
 }
 
+// ---------- 钩子（ldblib.c 的 db_sethook/db_gethook + registry._HOOKKEY）----------
+
+/// registry._HOOKKEY（db_sethook 里那次 luaL_getsubtable）。首次创建时初始化成
+/// **弱键表，且元表就是自己**：官方 db.lua:328 钉着这个自指形状
+/// （`getmetatable(registry._HOOKKEY).__mode == "k"`）。
+/// 这张表是钩子函数的**唯一存储**：参考的 `L->hook` 只是指向固定桩 hookf，
+/// 真函数同样存在这张表里，所以"钩子函数被谁引用"两侧一致——线程活着就强引用
+/// （`__mode` 是 "k"，只弱键不弱值），线程被回收则整项消失。
+inline obj::Table* hook_table(VM& vm, bool* created = nullptr) {
+  bool fresh = false;
+  obj::Table* t = registry_sub(vm, "_HOOKKEY", &fresh);
+  if (created != nullptr) *created = fresh;
+  if (fresh) {
+    // 两个 intern 之间可能撞紧急回收（见 Collector::reallocate），而这两个串
+    // 此刻只活在 C++ 局部里 ⇒ 各自上锚。表本身已经挂在 registry 上，不用锚。
+    obj::TString* mk = vm.intern("__mode");
+    vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(mk));
+    obj::TString* mv = vm.intern("k");
+    vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(mv));
+    Value k, v;
+    set_gc(&k, reinterpret_cast<GCObject*>(mk));
+    set_gc(&v, reinterpret_cast<GCObject*>(mv));
+    vm.gc_.t_set(t, k, v);                    // hooktable.__mode = "k"
+    vm.gc_.set_metatable(t, t);               // metatable(hooktable) = hooktable
+    vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(mv));
+    vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(mk));
+  }
+  return t;
+}
+
+/// debug.sethook([co,] f[, mask[, count]])（ldblib.c:356）。
+/// f 是 nil 或压根没给 ⇒ 关钩子（参考还顺手 lua_settop 把栈截到 arg+1，
+/// 本侧用"func 保持 nil"表达同一件事）。
+inline int c_sethook(VM& vm, int base, int narg) {
+  int arg = 0;
+  state::Coroutine* co = get_co(vm, base, narg, arg);
+  Thread& th = co->thread;
+  Value func{};  // nil = 关钩子
+  int mask = 0, count = 0;
+  if (arg + 1 <= narg && !is_nil(&vm.s(base + arg))) {  // lua_isnoneornil
+    // **判序照参考**：先 checkstring(mask)，再 checktype(function)，最后
+    // optinteger(count)。于是 `debug.sethook(5)` 报的是 #2（串）而不是 #1。
+    const Value m = strlib::str_arg_value_at(vm, base, narg, arg + 2);
+    check_type(vm, vm.s(base + arg), tt::TFUNCTION, arg + 1);
+    // 参考是 `(int)luaL_optinteger(L, arg+3, 0)`：**缺席取 0**（不是报错），
+    // 且**截成 int**。db.lua:612 拿 2^24-1 试上界，而 gethook 交回时也按 int
+    // 读回，两侧同形。
+    count = static_cast<int>(opt_int_at(vm, base, narg, arg + 3, 0));
+    mask = lua::vm::hook::make_mask(vm.string_view_of(m), count);
+    func = vm.s(base + arg);
+  }
+  obj::Table* ht = hook_table(vm);
+  Value key;
+  state::set_thread(&key, co);
+  vm.gc_.t_set(ht, key, func);  // hooktable[L1] = 新钩子（nil 即移除）
+  lua::vm::hook::set_hooks(vm, th, mask, count);
+  return 0;
+}
+
+/// debug.gethook([co]) → 函数, 掩码串, count（ldblib.c:386）。
+/// **三个返回值**：只给一个的写法在这里必挂——掩码是"顺序固定的串"
+/// （c,r,l），count 是当初那个原始计数而不是剩余计数。
+inline int c_gethook(VM& vm, int base, int narg) {
+  int arg = 0;
+  state::Coroutine* co = get_co(vm, base, narg, arg);
+  Thread& th = co->thread;
+  vm.ensure(base + 3);
+  if (th.hookmask == 0) {  // 参考：hook == NULL ⇒ luaL_pushfail，交回单个 nil
+    set_nil(&vm.s(base));
+    return 1;
+  }
+  // 参考这里还有一支 `hook != hookf` → 交回 "external hook"（宿主注册的 C
+  // 钩子）。本侧没有宿主钩子 API ⇒ 那条**不可达**，不做（AGENTS §5：没有
+  // 判据的机制不留；登记见 PLAN 波 2c 段）。
+  obj::Table* ht = hook_table(vm);  // 参考注释："hook table must exist"
+  Value key;
+  state::set_thread(&key, co);
+  // 先拷走再分配：下面 intern 掩码串可能触发紧急回收，而弱表项在那一刻之前
+  // 是这张表里唯一引用着钩子函数的地方。
+  if (const Value* f = vm.gc_.t_get(ht, key); f != nullptr)
+    vm.s(base) = *f;
+  else
+    set_nil(&vm.s(base));
+  set_str(vm, &vm.s(base + 1), lua::vm::hook::mask_string(th.hookmask));
+  set_int(&vm.s(base + 2), th.basehookcount);
+  return 3;
+}
+
 }  // namespace dbglib
 
-/// debug 库（ldblib.c 的 dblib，去掉波 2c 的三条）。
-/// **注册面 13/16**：sethook/gethook 在波 2c，debug（REPL）是 HOST 口子。
+/// debug 库（ldblib.c 的 dblib，去掉 `debug` 那一格 REPL——HOST 口子）。
+/// **注册面 15/16**（波 2c 补上 sethook/gethook）。
+/// 注册顺序照参考的 `dblib` 数组：它决定这张表的哈希插入历史，而 `pairs(debug)`
+/// 的顺序按 ADR-0009 是可观测面（各库的这条统一记进 docs/长程计划 §7 债-9）。
 inline void open_debug(VM& vm) {
   obj::Table* lib = vm.gc_.new_table(0, 16);
   vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(lib));
-  set_field(vm, lib, "getregistry", &dbglib::c_getregistry);
-  set_field(vm, lib, "getmetatable", &dbglib::c_getmetatable);
-  set_field(vm, lib, "setmetatable", &dbglib::c_setmetatable);
   set_field(vm, lib, "getuservalue", &dbglib::c_getuservalue);
-  set_field(vm, lib, "setuservalue", &dbglib::c_setuservalue);
+  set_field(vm, lib, "gethook", &dbglib::c_gethook);
   set_field(vm, lib, "getinfo", &dbglib::c_getinfo);
   set_field(vm, lib, "getlocal", &dbglib::c_getlocal);
-  set_field(vm, lib, "setlocal", &dbglib::c_setlocal);
+  set_field(vm, lib, "getregistry", &dbglib::c_getregistry);
+  set_field(vm, lib, "getmetatable", &dbglib::c_getmetatable);
   set_field(vm, lib, "getupvalue", &dbglib::c_getupvalue);
-  set_field(vm, lib, "setupvalue", &dbglib::c_setupvalue);
-  set_field(vm, lib, "upvalueid", &dbglib::c_upvalueid);
   set_field(vm, lib, "upvaluejoin", &dbglib::c_upvaluejoin);
+  set_field(vm, lib, "upvalueid", &dbglib::c_upvalueid);
+  set_field(vm, lib, "setuservalue", &dbglib::c_setuservalue);
+  set_field(vm, lib, "sethook", &dbglib::c_sethook);
+  set_field(vm, lib, "setlocal", &dbglib::c_setlocal);
+  set_field(vm, lib, "setmetatable", &dbglib::c_setmetatable);
+  set_field(vm, lib, "setupvalue", &dbglib::c_setupvalue);
   set_field(vm, lib, "traceback", &dbglib::c_traceback);
   // 全局 debug + loaded["debug"]（loaded 就是 registry._LOADED，所以
   // require"debug" 之后两边是同一张表）

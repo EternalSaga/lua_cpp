@@ -179,6 +179,32 @@ CALLNIL_CASES = [
 ]
 
 
+# 钩子族（波 2c）。**两侧跑同一份程序且这张网没有映射**，所以每格都必须与索引基
+# 无关：只报参数号与名字，不碰下标、不碰行号（前缀本来就被剥掉）。
+HOOK_CASES = [
+    # 判序：mask 先于 function ⇒ 这两格报 #2，换序就报 #1
+    'debug.sethook(5)',
+    'debug.sethook(print)',
+    # count 是第 3 参：非数与"没有整数表示"是两条不同文案
+    'debug.sethook(print, "l", "x")',
+    'debug.sethook(print, "l", 1.5)',
+    # 线程实参占一格 ⇒ 后面的参数号 +1
+    'debug.sethook(coroutine.running(), print, "l", "x")',
+    'debug.sethook(coroutine.running(), 5)',
+    # 掩码是 luaL_checkstring ⇒ 数字串强转成 "5"，认不出 c/r/l ⇒ 关钩子（不报错）
+    'debug.sethook(print, 5) return "off"',
+    # 被钩住的帧：报错名走 '?'（namewhat=hook）
+    'local co = coroutine.create(function() '
+    'debug.sethook(math.sin, "l") local v = 1 v = v + 1 return v end) '
+    'local ok, m = coroutine.resume(co) return tostring(ok) .. "|" .. tostring(m)',
+    # 对照格：钩子函数是**不报错的** C 函数（rep("line", 行号) 合法）⇒ 事件照发、
+    # 返回值丢弃、协程正常跑完。少了这格，"名字对"可能只是因为"根本没进钩子"。
+    'local co = coroutine.create(function() '
+    'debug.sethook(string.rep, "l") local v = 1 v = v + 1 return v end) '
+    'local ok, m = coroutine.resume(co) return tostring(ok) .. "|" .. tostring(m)',
+]
+
+
 def render(tmpl: str, fn: str, args: str) -> str:
     """把模板里的 {F}/{A}/{P} 换成实际值（{A} 允许为空 ⇒ 缺席实参）。"""
     return (tmpl.replace("{F}", fn).replace("{A}", args)
@@ -250,6 +276,14 @@ def main() -> None:
               "function() return nil end) return m",
               "local c = coroutine.create(function() error() end) "
               "local ok, m = coroutine.resume(c) return m"]:
+        emit("e({i}, function() %s end)" % c)
+    # 9) 钩子族（波 2c）。两族判据：① **参数检查的判序**——`db_sethook` 先
+    #    checkstring(mask) 再 checktype(function) ⇒ `sethook(5)` 报 #2 而不是 #1
+    #    （换序就露）；线程实参占一格 ⇒ 参数号整体 +1。② **被钩住的帧怎么命名**——
+    #    钩子函数是 C 函数且它报参数错时，它的调用者帧就是被钩住那一帧，参考对带
+    #    CIST_HOOKED 的帧给 ("?")/"hook" ⇒ 名字是 '?' 而不是 'pcall'。用协程隔离
+    #    （钩子是线程局的，协程被这次报错打死就把它一起带走，不污染后面的格子）。
+    for c in HOOK_CASES:
         emit("e({i}, function() %s end)" % c)
 
     with open(a.out, "w", encoding="utf-8") as fh:

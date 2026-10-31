@@ -853,6 +853,354 @@ MUTATIONS = [
               "'等价变异'：先手工验'摘掉之后输出真的变了'再登记",
         probes=["dbg-plain", "vm_tests"],
     ),
+    # ============ M6 波 2c：debug.sethook/gethook（ldebug.c + ldo.c + ldblib.c）====
+    # 这一族的特色：机制**长在 VM 里**，摘掉之后多数表现为【事件序列少一格/多一格】，
+    # 而语料把五类事件、行号口径、ftransfer 都摊成了文本 ⇒ 一格都不能差。
+    # 两条 GC/内存方向的（uses_top、抬 top）另说，见各自 claim。
+
+    dict(
+        name="hook-settraps-missing",
+        file="src/vm/lua.vm.cppm",
+        old="""  if (mask == 0) return;
+  for (CallInfo& c : th.cis)
+    if (!c.is_c) c.trap = true;""",
+        new="""  if (mask == 0) return;
+  // NEGCTL: 不沿 CI 链补 trap（参考 ldebug.c:116 的 settraps）""",
+        claim="钩子是【在跑的过程中】装的：已经站在栈上的 Lua 帧的 trap 还是 false，"
+              "不沿 CI 链补一遍，**本层剩下的代码一条事件都不发**（新函数才在 "
+              "trace_call 里装 trap）。摘掉之后 hk-line-loop 起全空",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-vararg-no-defer",
+        file="src/vm/lua.vm.cppm",
+        old="  if (k == 0 && P::is_vararg(*ci.p->src)) return k;",
+        new="  // NEGCTL: 变参函数的第 0 条也照常走 trace_exec",
+        claim="参考的 luaG_tracecall 对变参函数 return 0（局部 trap 归零），CALL "
+              "钩子推迟到 OP_VARARGPREP 之后发；本侧只有一份 trap 标志，不补这一档，"
+              "行钩子就会**抢在 CALL 钩子前面**多发一次（实测：参考是 line 42, call, "
+              "line 40，本侧第一版是 line 42, line 40, call）。这是本批**由语料抓出来"
+              "的真 bug**，不是假想反命题",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-rethook-no-oldpc",
+        file="src/vm/lua.vm.cppm",
+        old="""  if (idx > 0) {
+    const CallInfo& prev = vm.cis()[idx - 1];
+    if (!prev.is_c) th.oldpc = static_cast<int>(prev.pc) - 1;  // pcRel
+  }""",
+        new="  // NEGCTL: 只发 RET 事件，不给调用者设 oldpc（参考 ldo.c:512）",
+        claim="rethook 的后半句**与 return 钩子开关无关**：行钩子拿 oldpc 判【行变过"
+              "没有】，漏了它，函数返回后的第一条指令会被当成换行 ⇒ 多一次 line 事件。"
+              "参考把它放在 hookmask & MASKRET 那个 if 之外是有意的",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-callhook-no-pc-advance",
+        file="src/vm/lua.vm.cppm",
+        old="""  ci.pc++;
+  // 参考这里写死 ftransfer=1，那是"第一个实参"的 **1-based** 编号；方言里
+  // 同一个槽的编号是 0（DIALECT：`debug.getlocal` 的变量索引 0-based，而
+  // ftransfer 就是这套编号里的一个索引）。
+  call_hook(vm, event, -1, 0, ci.p->src->numparams);
+  ci.pc--;""",
+        new="""  // NEGCTL: 不前后移动 pc（参考 ldo.c:484 的 savedpc++/--）
+  call_hook(vm, event, -1, 0, ci.p->src->numparams);""",
+        claim="参考注释原话【hooks assume 'pc' is already incremented】：CALL 钩子里 "
+              "`debug.getinfo(2,\"l\")` 看到的是**第一条指令之后**的位置。摘掉这一对，"
+              "hk-pc 的 call 档行号就错一格",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-traceexec-no-savepc",
+        file="src/vm/lua.vm.cppm",
+        old="  ci.pc = static_cast<std::uint32_t>(k + 1);  // savepc",
+        new="  // NEGCTL: 行/计数钩子期间不落 pc（参考 ldebug.c:947）",
+        claim="行钩子里 `debug.getinfo(2,\"l\").currentline` 必须是**正在执行**的那条"
+              "指令的行。参考在 luaG_traceexec 里先存 savedpc 再发事件；本侧对应把 "
+              "ci.pc 前移。摘掉后钩子看到的行号退一条（hk-pc 的 line 档）",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-count-never-resets",
+        file="src/vm/lua.vm.cppm",
+        old="  if (counthook) th.hookcount = th.basehookcount;  // resethookcount",
+        new="  if (counthook) th.hookcount = 0;  // NEGCTL: 不重置",
+        claim="resethookcount（ldebug.h:21）把计数恢复成 basehookcount，否则整轮只发"
+              "一次 count 事件。hk-count 四档（cap=1/4/100/4000）钉的是**密度**，"
+              "不只是【发过一次】",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-allowhook-gate-gone",
+        file="src/vm/lua.vm.cppm",
+        old="  th.allowhook = false;      // cannot call hooks inside a hook",
+        new="  // NEGCTL: 不关重入（参考 ldo.c:458）",
+        claim="钩子里再触发事件会**无限递归**：本侧 hn-reentry 那格在钩子里调两个 Lua "
+              "函数，闸门一摘就是爆栈（不是【数字差一点】）。参考同一条 "
+              "lua_assert(!L->allowhook)",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-allowhook-not-restored-at-pcall",
+        file="src/state/lua.state.cppm",
+        old="      cur->thread.allowhook = old_allowhook;",
+        new="      // NEGCTL: 不在保护边界还原 allowhook（参考 ldo.c:1093）",
+        claim="钩子里报错会跳过 call_hook 尾部的 allowhook=true（参考靠 longjmp 天然"
+              "跳过，还原点在 luaD_pcall）。少了这条还原，**一次钩子报错之后本线程"
+              "再也收不到任何钩子事件**；he-caught 之后紧跟的 he-alive 就是盯它的",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-yieldable",
+        file="src/vm/lua.vm.cppm",
+        old='  VM::NoYieldGuard nog{vm};  // 见上面"钩子里 yield 不可达"',
+        new="  // NEGCTL: 钩子函数按可 yield 的普通调用跑（参考 hookf 用 lua_call）",
+        claim="参考的 hookf 用 lua_call（= luaD_callnoyield）调钩子函数 ⇒ "
+              "coroutine.yield 在钩子里报【attempt to yield across a C-call boundary】，"
+              "且 coroutine.isyieldable() 在钩子里是 **false**（两条实测都进语料了）。"
+              "顺带：正因为不可 yield，参考那套 CIST_HOOKYIELD（钩子里 yield 后 resume "
+              "要回退一条指令）在本侧没有对应程序",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-ftransfer-not-shifted",
+        file="src/vm/lua.vm.cppm",
+        old="    call_hook(vm, kRet, -1, firstres - ci.func - 1, nres);",
+        new="    call_hook(vm, kRet, -1, firstres - ci.func, nres);  // NEGCTL: 1-based",
+        claim="ftransfer 是**局部变量索引**（DIALECT §3 那一族，0-based），参考的 "
+              "firstres - ci->func 是 1-based ⇒ 方言必须减 1。不减的话 "
+              "`debug.getlocal(2, ftransfer)` 读到的是**下一个**槽（tf-* 六格全红）。"
+              "CALL 事件同族：参考写死 1，本侧写死 0",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-cret-results-not-relocated",
+        file="src/vm/lua.vm.cppm",
+        old="""  if (vm.cur->thread.hookmask & hook::kMaskRet) {
+    const int dst = base + narg;
+    vm.ensure(dst + n);
+    for (int i = n - 1; i >= 0; i--) vm.s(dst + i) = vm.s(base + i);
+    vm.top() = dst + n;
+  } else {
+    vm.top() = base + n;
+  }""",
+        new="  vm.top() = base + n;  // NEGCTL: 不按参考布局重摆 C 帧结果",
+        claim="参考的 C 函数把结果**压**在实参之上，本侧的 CFn 契约是【结果写回 base】。"
+              "这个布局差会从 ftransfer 的**射程**漏到可观测面：钩子里 "
+              "`debug.getlocal(2, ftransfer + k)` 要读到的正是那串结果。重摆只在装了 "
+              "return 钩子时发生（常规路径零改动），代价是钩子开着时多一次 n 格拷贝。"
+              "摘掉它 tf-sin/tf-concat/tf-max 读回 nil",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-return01-fastpath-ignores-hookmask",
+        file="src/vm/lua.vm.cppm",
+        old="""    case P::OP_RETURN0: {
+      if (vm.cur->thread.hookmask != 0) {  // 参考 lvm.c:1209：有钩子就走慢路""",
+        new="""    case P::OP_RETURN0: {
+      if (false) {  // NEGCTL: 快路不查钩子（参考 lvm.c:1209 要查）""",
+        claim="OP_RETURN0/1 是【零分配返回】的快路，它自己弹帧、不走 poscall ⇒ RET "
+              "钩子发不出来。参考为此在 L->hookmask 非 0 时改走 poscall（源码注释 "
+              "no hurry...）。摘掉之后 function () end() 这类返回一个值的函数少一格 "
+              "return",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-poscall-no-rethook",
+        file="src/vm/lua.vm.cppm",
+        old="""  if (vm.cur->thread.hookmask != 0)
+    hook::rethook(vm, vm.cis().size() - 1, nres);""",
+        new="  // NEGCTL: 收尾不发 RET 钩子（参考 ldo.c:607 的 luaD_poscall）",
+        claim="RET 事件的唯一发点在 luaD_poscall 开头（moveresults 之前），因为它读的"
+              "是被返回函数自己留在栈上的那串值。摘掉之后 hk-cr 只剩 call",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-ccall-no-callhook",
+        file="src/vm/lua.vm.cppm",
+        old="""      if (vm.cur->thread.hookmask & hook::kMaskCall)
+        hook::call_hook(vm, hook::kCall, -1, 0, vm.top() - func - 1);""",
+        new="      // NEGCTL: C 函数不发 CALL 钩子（参考 precallC，ldo.c:651）",
+        claim="C 函数同样进 CALL 事件（参考在 precallC 里、**推帧之后**发），官方 "
+              "db.lua 的 eqseq(inp, {3}) 就是拿 math.sin 测的。摘掉之后 "
+              "hk-cr/hk-tail/tf-sin 全红",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-lua-entry-no-tracecall",
+        file="src/vm/lua.vm.cppm",
+        old="      hook::trace_call(vm, vm.cis().back());",
+        new="      // NEGCTL: 进 Lua 帧不装 trap、不发 CALL 钩子（luaG_tracecall）",
+        claim="这一行同时管两件事：给新帧装 trap（行/计数钩子的开关），以及发 Lua "
+              "函数的 CALL 钩子。摘掉之后 Lua 函数一侧全哑",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-tailcall-no-tracecall",
+        file="src/vm/lua.vm.cppm",
+        old="          hook::trace_call(vm, ci);",
+        new="          // NEGCTL: 尾调用复用帧不补 trace_call（参考 goto startfunc）",
+        claim="尾调用的 Lua 目标**复用当前帧**（不经过 precall），所以参考靠 goto "
+              "startfunc 重新走一遍入口逻辑；本侧必须在改写完之后自己调一次。摘掉之后 "
+              "hk-tail 少掉全部 tail call 事件",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-find-hook-uses-main-thread",
+        file="src/vm/lua.vm.cppm",
+        old="""  Value key;
+  state::set_thread(&key, vm.cur);
+  const Value* f = vm.gc_.t_get(obj::gco2t(gc_value(tab)), key);""",
+        new="""  Value key;
+  state::set_thread(&key, vm.main_co);  // NEGCTL: 恒查主线程的钩子
+  const Value* f = vm.gc_.t_get(obj::gco2t(gc_value(tab)), key);""",
+        claim="钩子是**线程局**的（参考 L->hook 每 lua_State 一份，hookf 用 "
+              "lua_pushthread 取键）。恒查主线程 ⇒ debug.sethook(co, f, \"c\") 那种给"
+              "协程装钩子的形状全哑（ht-co）；反过来【协程里装的钩子漏到主线程】也会被 "
+              "hk-* 的序列抓到",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-key-table-not-weak",
+        file="src/lib/lua.libs.cppm",
+        old='    vm.gc_.t_set(t, k, v);                    // hooktable.__mode = "k"',
+        new="    // NEGCTL: 不建弱键（参考 ldblib.c:373 的 hooktable.__mode = k）",
+        claim="官方 db.lua:328 直接断言 `getmetatable(registry._HOOKKEY).__mode == "
+              "\"k\"`。弱键的意义是【线程死了钩子函数就跟着放掉】——不弱就是拿 registry "
+              "当协程的墓碑。**注意：摘掉 __mode 不会让 hookkey-entry/cleared 两格变红**，"
+              "它们测的是 rawset/rawremove 的可见性，不是生死；钉形状的是 hookkey 那格",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-key-metatable-not-self",
+        file="src/lib/lua.libs.cppm",
+        old="    vm.gc_.set_metatable(t, t);               // metatable(hooktable) = hooktable",
+        new="    // NEGCTL: 不给 _HOOKKEY 设元表（参考 ldblib.c:376）",
+        claim="参考那张表的元表**就是它自己**（lua_pushvalue(L, -1); "
+              "lua_setmetatable(L, -2)）——一个少见的自指结构，官方 db.lua 靠 "
+              "`getmetatable(...).__mode` 读到 k 正是走这条自指。摘掉之后 hookkey 那格"
+              "的 mt 变 nil",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-mask-string-order",
+        file="src/vm/lua.vm.cppm",
+        old="""  if (mask & kMaskCall) s += 'c';
+  if (mask & kMaskRet) s += 'r';""",
+        new="""  if (mask & kMaskRet) s += 'r';
+  if (mask & kMaskCall) s += 'c';  // NEGCTL: 交换 c/r 的出串顺序""",
+        claim="unmakemask 的出串顺序是**固定的 c,r,l**（ldblib.c:352）。lcr 装进去、"
+              "gethook 交回的是 crl 而不是 lcr——顺序不是排版细节，它是这个 API 的"
+              "返回值本身（hg-3 钉死）",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-sethook-count-required",
+        file="src/lib/lua.libs.cppm",
+        old="    count = static_cast<int>(opt_int_at(vm, base, narg, arg + 3, 0));",
+        new="    count = static_cast<int>(check_int_at(vm, base, narg, arg + 3));",
+        claim="参考是 luaL_optinteger(L, arg+3, 0)：**缺席取 0**。改成 check 版，"
+              "debug.sethook(f, \"l\")（不写 count，最常见的那种写法）直接报 number "
+              "expected, got no value。**这条是本批第一版真实写错并被冒烟测试抓住的**，"
+              "登记在此作为【合理实现不等于参考实现】的样本",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-sethook-checks-func-first",
+        file="src/lib/lua.libs.cppm",
+        old="""    const Value m = strlib::str_arg_value_at(vm, base, narg, arg + 2);
+    check_type(vm, vm.s(base + arg), tt::TFUNCTION, arg + 1);""",
+        new="""    check_type(vm, vm.s(base + arg), tt::TFUNCTION, arg + 1);  // NEGCTL: 先判函数
+    const Value m = strlib::str_arg_value_at(vm, base, narg, arg + 2);""",
+        claim="db_sethook 的判序是 checkstring(mask) → checktype(function) → "
+              "optinteger(count)。换序之后 debug.sethook(5) 报 #1（函数）而参考报 #2"
+              "（串）——**参数检查的顺序也是可观测面**（namediff 一族早就为此立过规矩）",
+        probes=["dbg-plain", "dbg-stress", "name-plain"],
+    ),
+    dict(
+        name="hook-gethook-returns-one-value",
+        file="src/lib/lua.libs.cppm",
+        old="""  set_str(vm, &vm.s(base + 1), lua::vm::hook::mask_string(th.hookmask));
+  set_int(&vm.s(base + 2), th.basehookcount);
+  return 3;""",
+        new="""  set_str(vm, &vm.s(base + 1), lua::vm::hook::mask_string(th.hookmask));
+  return 2;  // NEGCTL: 少交回 count（参考 db_gethook 是 3 个）""",
+        claim="db_gethook 交回**三个**值（函数/掩码串/原始计数）。少一个的写法在 "
+              "`local f, m, c = debug.gethook()` 里表现为 c 是 nil；hg-3 还钉了 "
+              "`select('#', debug.gethook()) == 3`，以及关钩子时是**一个** nil",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-funcname-ignores-hooked",
+        file="src/ltm/lua.ltm.cppm",
+        old="""  if (ci.hooked) {  // CIST_HOOKED：钩子里报错。位置算不出（钩子是被 VM 调的，
+    static const std::string kHookName("?");  // 没有调用点那条字节码可走）
+    *name = &kHookName;
+    return "hook";
+  }""",
+        new="  // NEGCTL: 不认 CIST_HOOKED（参考 ldebug.c:661）",
+        blind=["name-plain"],
+        miss_why={
+            "name-plain": "namediff 的形状里分不出来：行钩子落在\u201c这一行的第一条指令\u201d，"
+                          "而那条指令通常不是 CALL/SETPARAMS ⇒ funcnamefromcode 本来就"
+                          "推不出名字，摘掉 CIST_HOOKED 分支也照样退回 '?'。判据的家在 "
+                          "dbgdiff 的 hn-errname（那里的行形状第一条指令是 pcall 的调用，"
+                          "摘掉分支会报 'pcall'）。**探针不抓就别挂**（AGENTS §5）",
+        },
+        claim="钩子函数是 **C 函数**且它报参数错时，它的调用者帧就是那个被钩住的帧，"
+              "而参考对带 CIST_HOOKED 的帧给 ?/hook。语料 hn-errname 用 "
+              "`debug.sethook(math.sin, \"l\")` 打这个形状：带分支得到 bad argument #1 "
+              "to '?'，摘掉分支后从被钩住那一帧的字节码推出 'pcall'。**这条补掉 AGENTS "
+              "§7 挂了两批的 namediff 欠账（③ 的第一格）**；另一格 CIST_FIN 仍然不做"
+              "（本侧 __gc 报错静默丢弃，无对应程序）",
+        probes=["dbg-plain", "dbg-stress", "name-plain"],
+    ),
+    dict(
+        name="hook-yield-error-gets-position",
+        file="src/vm/lua.vm.cppm",
+        old='    vm.error("attempt to yield across a C-call boundary", /*skip=*/0);',
+        new='    vm.error("attempt to yield across a C-call boundary", /*skip=*/1);',
+        claim="luaG_runerror 只在 isLua(L->ci) 时加位置前缀，而报这句时 ci 是 "
+              "coroutine.yield 自己的 **C 帧** ⇒ 参考打的是光的一句（实测）。skip=1 取"
+              "调用点，调用点是 Lua 帧时就多出一段 vm:NNN:。**同一条判据此前已经修过"
+              "一次**（outside a coroutine 那支），这次是它的姊妹分支漏改——两条消息不"
+              "一样，但加前缀的规则一样",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-uses-top-always-raise",
+        file="src/vm/lua.vm.cppm",
+        old="  if (!uses_top(ci.p->src->code[k])) vm.top() = ci.top;",
+        new="  vm.top() = ci.top;  // NEGCTL: 无条件抬 top（参考 ldebug.c:957 分两支）",
+        claim="uses_top（luaP_isIT）认的是【用 top 当参数个数】的指令：CALL/TAILCALL/"
+              "RETURN 的 B==0 档与 SETLIST 的 vB==0 档，外加 VARARGPREP。对它们**不能**"
+              "抬 top——top 就是实参个数，抬到帧顶等于凭空多出一串实参。语料 hk-vararg"
+              "（h4(1,2,3) 的 select('#', ...)）与 tf-vararg 直接读得到多出来的参数",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+    dict(
+        name="hook-call-no-frame-top-protect",
+        file="src/vm/lua.vm.cppm",
+        old="  if (!ci.is_c && th.top < ci.top) th.top = ci.top;  // protect entire activation register",
+        new="  // NEGCTL: 发钩子前不抬 top（参考 ldo.c:455 同一句）",
+        claim="钩子在**任意指令边界**进来，那时 top 只覆盖到参数区，活动寄存器全在 top "
+              "之上；而发钩子必然分配（intern 事件名）⇒ 标记路径扫不到那些槽。**预期是"
+              "【值全对、只有 asan/内存帽看得见】**（AGENTS §4.2 的老账）。实现照抄参考，"
+              "不因判据缺席而删",
+        blind=["dbg-plain", "dbg-stress"],
+        miss_why={
+            "dbg-plain": "常规档 GC 按 debt 推进，钩子事件名是短串（intern 命中即不分配），"
+                         "压不出【刚扫过、对象只活在未扫槽里】的时机",
+            "dbg-stress": "--gc-stress 的循环头本来就把 top 抬到 ci.top（AGENTS §4.1），"
+                          "抬不抬看不出区别",
+        },
+        uncatchable="需要【钩子事件正好落在标记期、且白对象只活在 top 之上的槽里】，而 "
+                    "--gc-stress 自己就抬 top（掩盖）、常规档压不到那个时机。与 "
+                    "table-scratch-inv 同族：要压它得给钩子语料配一条内存帽探针，排进"
+                    "债-5（cap 档扩语料）而不是留在这里空挂",
+    ),
     # ============ M6 波 2a：debug 的内省面（ldblib.c + ldebug.c）============
     # ============ M6 波 1-B：require / package（loadlib.c 逐字照抄）============
     # 这一族的特色：**消息文本本身就是判据**（not found 的整段路径清单），所以

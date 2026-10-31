@@ -1802,6 +1802,102 @@ lua.cli    解释器主程序
 > （唯一剩下的"部分漏"是 `chunk-id-string-keeps-46` 之于 vm_tests——设计如此，
 > 那条判据的家在 `lex_tests`）。
 
+> **M6 波 2c（2026-10-31 早晨）：`debug.sethook`/`gethook` 与 VM 的五类执行事件**
+>
+> debug 库剩下的那一半，也是 M6 里**唯一长在 VM 上**的一块：CALL/RET/LINE/COUNT/
+> TAILCALL 五个事件 + `transferinfo`（`ftransfer`/`ntransfer`）+ `CIST_HOOKED` +
+> `_HOOKKEY` 弱键表。注册面 101 → **103/144**（debug **15/16**，只剩 `debug.debug`
+> 那个 REPL 是 HOST 口子），dbgdiff 语料 114 → **158 格**，负对照新增 **27 条变异**。
+>
+> **两条"参考有、本侧没有对应程序"的分支，实测之后不假造**：① `db_gethook` 的
+> `hook != hookf` → 交回 `"external hook"`——本侧没有宿主 C 钩子 API，那条不可达；
+> ② `CIST_HOOKYIELD`（钩子里 yield 后 resume 要回退一条指令）——**钩子里 yield 根本
+> 不成立**：参考的 `hookf` 用 `lua_call`（= `luaD_callnoyield`）调钩子函数，实测
+> `coroutine.yield` 在钩子里报 **"attempt to yield across a C-call boundary"**，
+> `coroutine.isyieldable()` 在钩子里是 **false**。本侧用现成的 `NoYieldGuard` 对齐
+> 同一机制，于是那套 yield 簿记在本侧没有对应程序（AGENTS §5"没有判据的机制不留"
+> 管的是自己造的机制；照抄参考的分支不可达时只登记，不删）。
+>
+> **结构差一处（省一层，不省存储）**：参考的钩子处理器是宿主 C 函数指针 `L->hook`，
+> Lua 侧 `debug.sethook` 注册的是固定桩 `hookf`，真函数存在 `registry._HOOKKEY[线程]`。
+> 本侧没有宿主 API ⇒ `L->hook` 这一层直接省掉（`hookmask != 0` 与参考的 `hook != NULL`
+> 等价，因为 `lua_sethook` 把两者一起清零），**但 `_HOOKKEY` 仍是唯一存储**：
+> 弱键 ⇒ "钩子函数被谁引用"这个 GC 事实两侧一致（线程活着强引用，线程死了整项消失），
+> 而每次事件查表也和 `hookf` 同形（表被 `debug.setmetatable` 改掉是可观察的）。
+>
+> **本批由语料抓出的真 bug 三条**（都是"合理实现"与参考实现分家）：
+> ① **变参函数的第 0 条指令不经过 `luaG_traceexec`**。参考有两个 trap：帧上的
+> `ci->u.l.trap` 与 `luaV_execute` 的**局部** `trap`；`luaG_tracecall` 对变参函数
+> `return 0` 只清局部（CALL 钩子改由 OP_VARARGPREP 补发）。本侧只有一份标志，
+> 于是行钩子抢在 CALL 钩子前面多发一次——实测参考是 `line 42, call, line 40`，
+> 本侧第一版是 `line 42, line 40, call`。**把两个标志合成一个之前，先问它们有没有
+> 分开过的时刻**。
+> ② `debug.sethook(f, "l")`（不写 count）报 "number expected, got no value"——
+> 参考是 `luaL_optinteger(L, arg+3, 0)`，**缺席取 0** 而不是报错。最常见的写法第一下就挂。
+> ③ 钩子里 yield 的文案多了一段位置前缀。`luaG_runerror` 只在 `isLua(L->ci)` 时加前缀，
+> 而报这句时 ci 是 `coroutine.yield` 自己的 **C 帧**。**同一条判据在"outside a
+> coroutine"那支修过一次，这次是姊妹分支漏改**——一条规则的两个出口要一起改。
+>
+> **`ftransfer` 是"局部变量索引"那一族，方言要减 1**（DIALECT §3 已把
+> `debug.getlocal` 的索引列为 0-based，而 `ftransfer` 就是这套编号里的一个索引：
+> 参考写死 1 = 第一个实参，本侧写死 0）。**顺带暴露一处实现布局泄漏到可观测面**：
+> 参考的 C 函数把结果**压**在实参之上（`precallC` 不抬 `L->top`），而本侧的 CFn 契约是
+> "结果写回 base"（base 同时是第一个实参槽）⇒ 同一个 `ftransfer` 指向的槽里两侧放的
+> 东西不同，钩子里 `debug.getlocal(2, ftransfer + k)` 就读不出那串结果。修法是在
+> **钩子边界**上按参考的落点把结果重摆一遍（`run_c` 里，只在装了 return 钩子时跑，
+> 常规路径零改动），于是 `ftransfer` 与参考**恰好差 -1**、读出的值逐字节同形。
+> **反面选择是"数值对齐但读出的值是垃圾"**——那会把 API 变成谎话，而官方 db.lua 的
+> `eqseq(inp, {3})` 那类断言读的就是值。
+>
+> **三条"顺序"判据**（都不是排版细节）：① RET 钩子在 `__close` **之后**发（参考
+> `moveresults` 的 `CIST_TBC` 分支注释 "call hook after '__close's"），本侧对应
+> `finish_return` 关完才调 `poscall`；② `OP_RETURN0/1` 是零分配快路，自己弹帧、
+> 不走 `poscall` ⇒ `hookmask` 非 0 时必须改走慢路（参考源码里那句 "no hurry..."），
+> 否则 `function () end()` 这类返回少一格 return；③ `rethook` 给调用者设 `oldpc`
+> 那半句**与 return 钩子开关无关**（参考把它放在 `if (hookmask & MASKRET)` 之外），
+> 漏了它，函数返回后的第一条指令会被行钩子当成换行。
+>
+> **`allowhook` 的还原点在保护边界，不在钩子里**：钩子报错时参考靠 longjmp 天然跳过
+> `luaD_hook` 尾部的 `allowhook = 1`，真正把还原做掉的是 `luaD_pcall`（ldo.c:1093）。
+> 本侧对应 `VM::try_call` 存/还一次。少了它，**一次钩子报错之后本线程再也收不到任何
+> 钩子事件**——语料 `he-caught` 之后紧跟 `he-alive` 就是盯这一格的（官方 db.lua 的
+> "钩子里报错"几段紧接着还要继续用钩子，靠的也是它）。
+>
+> **补掉 AGENTS §7 挂了两批的 namediff 欠账 ③ 第一格**：`funcnamefromcall` 认
+> `CIST_HOOKED` → `("?")`/`"hook"`。判据形状不是"钩子里报错"，而是**钩子函数本身是
+> C 函数且它报参数错**——此时它的调用者帧就是那个被钩住的帧。语料用
+> `debug.sethook(math.sin, "l")`：带分支得到 `bad argument #1 to '?'`，摘掉分支会从
+> 被钩住那帧的字节码推出 `'pcall'`。另一格 `CIST_FIN`（"__gc"）仍然不做：本侧 `__gc`
+> 的报错是静默丢弃的，无对应程序。
+>
+> **dbgdiff 长出第四条方言映射**：`ftransfer=` 跟 +1，同一行的 `ntransfer=` **不跟**
+> （它是计数不是索引）。语料把两者并排摊出来，就是为了"少平移一个"不能静默通过。
+>
+> **一处系统性欠账（记债-10，本批只对齐 debug 库）**：各库表的字段插入顺序与
+> `luaL_Reg` 声明顺序不同（`open_string` 是 len/reverse/upper…，参考 strlib 是
+> byte/char/dump/find…），`new_table` 的容量也与 `luaL_newlib` 的不一致 ⇒
+> `pairs(库)` 的顺序两侧不同。debug 库本批已改成照 `dblib` 顺序；**判据（一张跨库的
+> `pairs(库)` 顺序网）还没有**，所以这条不是"改完就完"，是要连网一起补。
+>
+> 验收：双构建 + 八网（vm 317 → **330**，新增 V133a-m 十三格）+ dbgdiff 四档
+> （**162 格**）+ basediff 五档（342 格）+ 前端七网与 orderdiff/matchdiff/mathdiff/
+> namediff（**220 格/种子**，钩子族 9 格）/tablediff/weakdiff + vmdiff 两档（4000 例）+
+> memcap 四档（常规 **262** / asan **248** / tight **425** / tight+asan **404** 例压到
+> 重试路径）+ gapcheck（台账 16 行：`debug-hook` 销账、`debug-gethook-external` 新登记）
+> + libsurface **103/144**。负对照新增 27 条钩子变异（26 条有网响应；
+> `hook-call-no-frame-top-protect` 手工复现过常规与 asan 两档确实压不到，登记
+> uncatchable，理由见 claim）。
+>
+> **两条流程教训（都花了时间，记进 AGENTS §5）**：① **跑 negctl 期间不许碰工作树**——
+> 它的还原是整文件覆盖启动快照，我中途改的 `call_hook` 顺序被静默抹掉；我另起
+> `ninja -C build-asan` 与它抢同一棵树，导致"上一条变异的产物出现在下一条的结果里"
+> （`hook-call-no-frame-top-protect` 看起来"反向断言失败"就是这个）。② **登记盲区之前
+> 先手工跑一次变异**：别拿工具的红色当结论，也别拿工具的绿色当结论——那条变异我是
+> 常规 + asan 各跑一遍才确认"确实压不到"。③ 顺带一条同族的：V133c 的期望值我按
+> "钩子只在 `h` 上响"推成 101，实测 201（收尾的 `debug.sethook()` 自己也是一次 C 调用）
+> ——**单测的期望值必须量，不能推**。
+>
+
 
 ## 5. 测试策略
 

@@ -67,12 +67,14 @@
 只报计数不报 `#t`——border 在方言与参考之间本来就差一。三条纪律：只用
 `collectgarbage("collect")` 不用 `step`；弱键必须是表；**要活下来的对象从创建
 那一刻起就要有强引用**，否则 `--gc-stress` 档比的是"GC 恰好跑在哪一步"）
-**`dbgdiff`**（debug 内省面；语料是**一份静态程序** `dbgprobe.lua`，生成器只按侧填
-索引基 `IDX`——那一处 sed 就是 M8 转换器机械平移的样本）。映射**只有三条且全部来自
+**`dbgdiff`**（debug 内省面 + 钩子面；语料是**一份静态程序** `dbgprobe.lua`，生成器只按侧填
+索引基 `IDX`——那一处 sed 就是 M8 转换器机械平移的样本）。映射**只有四条且全部来自
 DIALECT**，难点是**三个不同的 `-1`**：`currentline=-1`（没有行号）不动、
 `linedefined=-1` 且 `what=C` 不动、`linedefined=-1` 且 `what=main` 要 +1（本方言把
 "没有行号"与"主 chunk"合成同一个 -1 ⇒ 映射不是单值函数，必须借 `what` 消歧）。
 语料因此保证"凡出现 `linedefined=` 的行都带 `what=`"，缺了**当场炸网**。
+第四条（波 2c）：`ftransfer=` 跟 +1，同一行的 `ntransfer=` **不跟**——前者是
+"局部变量索引"那一族（DIALECT §3），后者是计数。
 已知盲区：`luaO_chunkid` 的三条截断分支在这张网里跑不到（两侧 chunk 名都短），
 那条判据在 `lex_tests` 的 L8。
 
@@ -215,7 +217,22 @@ python3 tools/reftable/negctl.py            # 全跑，慢：每个变异一次�
 **方法论：观察到一次失败，先问"换个形状还成立吗"。** 单次观察到的相关性写成因果
 之前，必须有第二个形状做对照。这一条我错过一次，代价是污染了三处文档和注释。
 
-新增机制时，同步在 `MUTATIONS` 里加一条变异 + 一个探针。没有负对照的机制等于没测。
+**新增机制时，同步在 `MUTATIONS` 里加一条变异 + 一个探针。没有负对照的机制等于没测。**
+
+**跑 negctl 期间不许碰工作树**（波 2c 现场，两个后果都花了时间）：
+`apply_mut` 之后 `finally` 里的还原是**整文件覆盖启动快照**（"认权威快照，不认我以为
+的原始内容"），所以我中途改的 `src/` 一行在下一个变异边界就被静默抹掉；而我自己另起
+一个 `ninja -C build-asan` 会和它的重建抢同一棵树，结果是**上一条变异的产物出现在
+下一条变异的结果里**（实测：`hook-call-no-frame-top-protect` 的探针输出里带着前一条
+`skip=1` 变异的文案，看起来像"反向断言失败"）。要并行就给它一份独立的树。
+
+**探针"抓到了"不等于"按登记的道理抓到了"**（同批）：那条变异登记为盲区，negctl 报
+"没变瞎"，第一眼像机制被别的格子抓了；手工复现（常规 + asan 各一遍）才发现是污染。
+**登记盲区之前先手工跑一次变异**，别拿工具的红色当结论。
+
+**单测的期望值必须量，不能推**（同批）：V133c 第二格我按"钩子只在 `h` 上响"推了
+101，实测是 201（收尾那句 `debug.sethook()` 自己也是一次 C 调用，也发 CALL 事件）。
+这条与 §8"断言的正确来源是参考的行为"是同一条：这里连"推"都不该有。
 
 **负对照自己也会造假结果**（波 1-B 一次抓到三种，详见长程计划 §7 债-6d）：
 
@@ -284,7 +301,10 @@ src/core obj gc state vm ltm load lex parse ast proto code num str err lib
 - 模块接口里用 libc 格式化函数（`snprintf`）会触发 `-WTU-local-entity-exposure`，
   手写小工具替代（见 `hex_ptr`）。
 - CFn 契约：**结果写回 base，而 base 同时是第一个实参所在槽**——凡"先写结果、
-  再读实参"必错。
+  再读实参"必错。**后果不止这一条**（波 2c）：参考的 C 函数把结果**压**在实参之上，
+  所以钩子里 `debug.getinfo(…,"r")` 的 `ftransfer` 指向的是"参数之上"，本侧同一个
+  编号指向 base。`run_c` 因此在**装了 return 钩子时**按参考的落点重摆结果再发事件
+  （常规路径零改动）——否则实现布局就从 `ftransfer` 的射程漏到可观测面。
 - 协程是 cooperative 单 OS 线程（ADR-0002）。普通 C 函数**不可 yield**，但 yield
   可以**穿过**它（Raise 传播 + CallInfo 上挂续延）。
 - 探针只能用参考侧和本侧**都有的原语**。string 库没做的时候拿 `string.rep` 写
@@ -327,8 +347,14 @@ src/core obj gc state vm ltm load lex parse ast proto code num str err lib
   `xpcall(f, msgh)` 里 msgh 看到的是 `"<no error object>"` 而不是 nil（消息本身已对齐）；
   ② 别名（同一函数挂两个名字）报哪个，取决于遍历 loaded 的哈希序，两侧建表历史
   不同，**不保证同序**，namediff 刻意不放别名用例；③ 参考 `funcnamefromcall` 还认
-  `CIST_HOOKED`（"hook"）与 `CIST_FIN`（"__gc"）两格，本侧没有这两个标志（debug
-  库那批补），没名字可给时直接退回全局搜索。
+  `CIST_HOOKED`（"hook"）与 `CIST_FIN`（"__gc"）两格：**`CIST_HOOKED` 已在波 2c 补上**
+  （判据形状 = 钩子函数本身是 C 函数且它报参数错，语料 `hn-errname`），`CIST_FIN`
+  仍无对应物——本侧 `__gc` 的报错是静默丢弃的，没名字可给时直接退回全局搜索。
+- **`registry._HOOKKEY` 被外部改掉时，参考是段错误，本侧是静默不发事件**（波 2c
+  实测：`debug.sethook(f,"l")` 之后 `debug.getregistry()._HOOKKEY = nil`，参考的
+  `hookf` 拿 nil 当表做 `lua_rawget` ⇒ SIGSEGV，退出码 139；本侧 `find_hook` 判到
+  非表就返回"没有钩子"）。**不 emulate 崩溃**：参考在这里没有定义行为，跟着崩
+  只会把一次误用变成不可诊断的现场。要接宿主钩子（M7/M9 FFI）时再一起定。
 - "C stack overflow" 的触发深度两侧恒定偏移 +3（每级 C++ 帧数不同）。消息与级联
   形状逐字节同形，官方 `errors.lua` 只卡 170<n<300 的窗口，不受影响。
 - `collectgarbage("count")` 的**绝对值不可对拍**（本侧只统计走 Collector 的字节）。

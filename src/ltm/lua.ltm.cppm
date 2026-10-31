@@ -321,14 +321,18 @@ inline const char* funcname_fromcode(const proto::Proto& p, int pc,
 }
 
 /// funcnamefromcall（ldebug.c:659）：按"这个帧是怎么调起来的"给帧找名字。
-/// 参考还认两个标志，本侧**没有对应物，先不假造**（记进 PLAN）：
-///   * CIST_HOOKED → "?" / "hook"（debug 库的钩子里报错，M6 debug 那批）；
-///   * CIST_FIN    → "__gc" / "metamethod"（终结器里报错；本侧 __gc 报错是
-///     静默丢弃的，见 vm.cppm 的 call_gc）。
-/// 参考的签名要 `lua_State *L`，只为那两个分支服务；两条都不做，所以本函数
+/// 参考还认一条 CIST_FIN → "__gc"/"metamethod"（终结器里报错），本侧**没有
+/// 对应物，先不假造**：`__gc` 的报错是静默丢弃的（见 vm.cppm 的 call_gc），
+/// 那条在本侧没有对应程序。
+/// 参考的签名要 `lua_State *L`，只为那一条分支服务；不做它，所以本函数
 /// **不接 VM**（接了就是个没人用的参数）。
 inline const char* funcname_fromcall(const CallInfo& ci,
                                      const std::string** name) {
+  if (ci.hooked) {  // CIST_HOOKED：钩子里报错。位置算不出（钩子是被 VM 调的，
+    static const std::string kHookName("?");  // 没有调用点那条字节码可走）
+    *name = &kHookName;
+    return "hook";
+  }
   if (ci.is_c || ci.p == nullptr) return nullptr;  // C 帧没有可走的字节码
   // ci.pc 是**下一条**指令（参考 savedpc 同款），所以正在执行的是 pc-1。
   return funcname_fromcode(*ci.p->src, static_cast<int>(ci.pc) - 1, name);
