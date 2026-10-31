@@ -1,0 +1,1011 @@
+#!/usr/bin/env python3
+"""negctl_instrument — 把 negctl 的变异点插桩成"运行期选一个生效"。
+
+**为什么要有它**：negctl 原来每条变异都要"改源码 → 增量重建 → 跑探针 → 还原"。
+实测单条边际 13.8s，其中约 100% 是编译（`lua.vm` 等接口单元改一行会扇出到
+`vmdriver.cpp` 7.0s + `vm_test.cpp` 8.9s），183 条 ≈ 43 分钟。插桩后 183 次
+编译收敛到 1 次构建 + 183 次"换环境变量跑探针"。
+
+**核心安全要求：非变异路径必须逐字等价于原始代码。** 所以：
+
+  * 站点**由本工具生成，不手写**。手写 183 处必然出现"else 支与原始代码不一致"，
+    而那种漂移不会让任何编译或测试变红——它只是悄悄改了对照组。
+  * 拿不准的形状**宁可跳过**（留在源码变异通道），不要硬插。跳过会打印原因，
+    不是静默降级。
+  * `--check` 档核"当前源码里的站点是否仍与 `MUTATIONS` 一致"。这是插桩档唯一
+    的新漂移面：有人改了原始表达式而没重跑生成器 ⇒ 对照组悄悄变了。
+
+模板（按安全性排序，`--survey` 看当前分布）：
+
+  T1   NEW 是纯注释 + OLD 是 `if (COND) …`  ⇒  `if (!MUT(id) && COND) …`
+  T1b  NEW 是纯注释 + OLD 是单条语句        ⇒  `if (!MUT(id)) STMT;`
+  T3a  NEW 是纯注释 + OLD 是多行整段        ⇒  `if (!MUT(id)) { … }`
+  T2/T3b/T4  换内容                          ⇒  `if (MUT(id)) { NEW } else { OLD }`
+        **仅当两侧都不声明"站点之后还要用"的变量**，否则跳过。
+
+用法：
+    python3 tools/reftable/negctl_instrument.py --survey
+    python3 tools/reftable/negctl_instrument.py --all
+    python3 tools/reftable/negctl_instrument.py --only=load-k-barrier,cmp-int-fitsf
+    python3 tools/reftable/negctl_instrument.py --check      # 漂移守卫
+    python3 tools/reftable/negctl_instrument.py --revert     # 全部还原
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import hashlib
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+sys.path.insert(0, str(HERE))
+
+import negctl  # noqa: E402
+
+GEN_HEADER = ROOT / "src" / "core" / "lua.negctl_gen.h"
+MECH_HEADER = ROOT / "src" / "core" / "lua.negctl.h"
+MARK = "NEGCTL-INSTR"          # 站点标记，--check/--revert 靠它认
+
+# 注释行：允许缩进（实际补丁里的 NEW 是 `    // NEGCTL: …`，顶格写法的正则会把
+# 50 个"纯删除"误判成"换内容"——survey 第一次跑就是这么翻车的）
+COMMENT_ONLY = re.compile(r"^\s*(//.*)?$")
+# 声明：`const double y = …` / `auto x = …` / `std::string s = …`
+DECL = re.compile(
+    r"^\s*(?:const\s+|constexpr\s+|static\s+)*"
+    r"(?:[A-Za-z_]\w*::)*[A-Za-z_]\w*\s*[*&]*\s*"
+    r"([A-Za-z_]\w*)\s*=(?!=)", re.M)
+DECL_AUTO = re.compile(r"^\s*(?:const\s+|constexpr\s+)?auto\s+([A-Za-z_]\w*)\s*=",
+                       re.M)
+IF_HEAD = re.compile(r"^(\s*)if\s*\((.*)\)\s*(.*)$", re.S)
+
+
+def strip_comments(s: str) -> str:
+    return "\n".join(ln for ln in s.split("\n") if not COMMENT_ONLY.match(ln)) \
+             .strip()
+
+
+def is_pure_removal(new: str) -> bool:
+    """NEW 只剩注释 ⇒ 这条变异是"把 OLD 那段拿掉"。"""
+    return not strip_comments(new)
+
+
+def declared_names(text: str) -> set[str]:
+    names = set(DECL.findall(text)) | set(DECL_AUTO.findall(text))
+    return {n for n in names if n not in {"return", "if", "for", "while"}}
+
+
+def id_name(mut_name: str) -> str:
+    """枚举名统一小写 + 下划线。
+
+    为什么必须小写：变异名里有大写（`get-mode-B-accepted`），而各处扫描站点/
+    读 id 表的正则都写成 `k_[a-z0-9_]+`。大写会让那条站点扫不出来 ⇒ id 表缺项
+    ⇒ **常规构建编得过**（`MUT(id)` 折叠成 `false`，不引用枚举），插桩构建才炸。
+    实测就是这个原因让 `--verify` 全绿而插桩构建编不过。
+    """
+    return "k_" + re.sub(r"[^a-z0-9]", "_", mut_name.lower())
+
+
+def assert_ids_consistent() -> None:
+    """源码里的每个 `MUT(k_…)` 都必须在 id 表里，且反向也成立。
+
+    这是**不花钱的那道门**：上面那个大写 bug，靠编译要等到插桩构建才发现；
+    而它其实是纯文本就能核的不变式。放在 `--all` 收尾与 `--check` 两处。
+    """
+    used = set()
+    for rel in sorted({r for _, r, _, _ in sites()}):
+        p = ROOT / rel
+        if not p.exists():
+            continue
+        used |= set(re.findall(r"MUT\((k_\w+)\)", p.read_text(encoding="utf-8")))
+    if not GEN_HEADER.exists():
+        if used:
+            raise SystemExit(f"id 表不存在，但源码里有 {len(used)} 处 MUT() 站点")
+        return
+    txt = GEN_HEADER.read_text(encoding="utf-8")
+    declared = set(re.findall(r"^\s+(k_\w+) = \d+,", txt, re.M))
+    # **往返自检**：表里的名字串必须是 MUTATIONS 里的真名。
+    # 少这条就会漏掉实测踩过的那个 bug：`id_name()` 把大写折成小写后，
+    # 反推出来的名字与真名不符 ⇒ 表里存的是小写名 ⇒ `LUACPP_MUT=<真名>`
+    # 匹配不上，运行期选不到变异。
+    real = {m["name"] for m in negctl.MUTATIONS}
+    hdr_names = set(re.findall(r'\{\s*"([^"]+)"\s*,\s*k_\w+\s*\}', txt))
+    bogus = sorted(hdr_names - real)
+    if bogus:
+        raise SystemExit(
+            f"id 表里有 {len(bogus)} 个名字不是 MUTATIONS 的真名：{bogus[:6]}\n"
+            "⇒ 运行期按真名传 LUACPP_MUT 会匹配不上（选不到变异）。"
+            "检查 emit_header 的入参是不是从枚举名反推的。")
+    missing = sorted(used - declared)
+    extra = sorted(declared - used)
+    if missing or extra:
+        raise SystemExit(
+            f"id 表与站点不一致：\n  站点用了但表里没有：{missing}\n"
+            f"  表里有但没人用：{extra}\n"
+            "⇒ 常规构建照样编得过（MUT 折叠成 false），只有插桩构建会炸。"
+            "重跑 negctl_instrument.py")
+
+
+def enclosing_tail(src: str, end: int) -> str:
+    """站点之后、**直到所在块结束**的文本。
+
+    为什么不是"往后扫固定 4000 字符"：那会让 `f`、`i`、`kind` 这类短名在任何
+    后续无关代码里撞上，把大量本可插桩的站点误判成"作用域外泄"（实测第一版就
+    因此一个都没插进去）。按花括号定界只看到本层块结束，才是"这个声明出了作用域
+    会不会有人还在用"的正确射程。
+    """
+    depth = 0
+    i = end
+    n = len(src)
+    while i < n:
+        c = src[i]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            if depth == 0:
+                return src[end:i]      # 已经出了所在块
+            depth -= 1
+        i += 1
+    return src[end:]
+
+
+def used_after(src: str, at: int, end: int, names: set[str]) -> set[str]:
+    """站点之后（限所在块内）还引用哪些名字。
+
+    宁可误报成"要跳过"，也不能漏报——漏报的后果是**编译失败**（还好），
+    或者更糟：变量被遮蔽后语义变了而编译通过（那才是灾难）。
+    """
+    if not names:
+        return set()
+    tail = enclosing_tail(src, end)
+    return {n for n in names if re.search(r"\b" + re.escape(n) + r"\b", tail)}
+
+
+def indent_of(text: str) -> str:
+    m = re.match(r"[ \t]*", text.split("\n", 1)[0])
+    return m.group(0) if m else ""
+
+
+IF_LINE = re.compile(r"^(\s*)if\s*\((.*)\)\s*(\{?)\s*$", re.S)
+
+
+PAIRS = {")": "(", "]": "[", "}": "{"}
+OPENERS = set("([{")
+CLOSERS = set(")]}")
+
+
+def strip_literals(text: str) -> str:
+    """剥掉行注释与字符串/字符字面量，避免把 `"(x"` 里的括号算进配平。
+
+    判错方向是**安全**的：误剥会让锚点看起来更不自包含 ⇒ 跳过，不会错插。
+    """
+    out, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if c in "\"'":
+            q, i = c, i + 1
+            while i < n and text[i] != q:
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+            out.append("S")
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def code_only(text: str) -> str:
+    """剥掉每行的**行尾注释**，只留代码，用于形状判定。
+
+    为什么不能只用 `strip_comments`：它只丢整行注释。实测 `hook-yieldable` 的
+    锚点是 `VM::NoYieldGuard nog{vm};  // 见上面…` —— 带着行尾注释，于是
+    `endswith(";")` 为假、绕过了 T1b 的 RAII 防线，掉进当时还没有声明检查的
+    T3a，守卫被包进 `{}` 后在块尾析构，`vm_tests` V133f 当场挂。
+    **判形状用剥过的文本，发文本用原文**（注释得留着）。
+    """
+    out = []
+    for ln in text.split("\n"):
+        i, n, in_str = 0, len(ln), None
+        while i < n:
+            c = ln[i]
+            if in_str:
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == in_str:
+                    in_str = None
+            elif c in "\"'":
+                in_str = c
+            elif c == "/" and i + 1 < n and ln[i + 1] == "/":
+                ln = ln[:i]
+                break
+            i += 1
+        out.append(ln.rstrip())
+    return "\n".join(out).strip()
+
+
+def self_contained(text: str) -> bool:
+    """锚点是否**自包含**：`()`/`[]`/`{}` 的运行深度都永不跌破 0，且都收尾归 0。
+
+    两个实测翻车点，说明"只看花括号"和"只看净配平"都不够：
+      * `} else if (o->tt == …) {` —— 花括号净增 0，但开头闭合了外层块
+        （`k_weak_checkinvariant_no_string`，编译器在 1015 行报 expected expression）
+      * `vm.gc_.t_set_existing(…, v))\\n    return;` —— 花括号全程 0，但**圆括号**
+        是破的：它开头在外层 `if (` 的条件里，结尾那个 `)` 替外层收口
+        （`k_table_seti_raw_only`）
+    自包含才是"这段可以整体搬进一个块里"的正确判据。
+    """
+    t = strip_literals(text)
+    depth = {"(": 0, "[": 0, "{": 0}
+    for ch in t:
+        if ch in OPENERS:
+            depth[ch] += 1
+        elif ch in CLOSERS:
+            depth[PAIRS[ch]] -= 1
+            if depth[PAIRS[ch]] < 0:
+                return False
+    return all(v == 0 for v in depth.values())
+
+
+
+
+def balanced(text: str) -> bool:
+    """整个文件的净花括号（落盘 backstop 用，判"改动前后是否一致"）。"""
+    return text.count("{") - text.count("}")
+
+
+# `} else if (COND) {` / `else if (COND)` / `if (COND) {` —— 只换条件是安全的，
+# 因为不搬动任何花括号。放宽到这里能救回"多行块片段"里的一大片。
+IF_ANY = re.compile(
+    r"^(?P<ind>[ \t]*)(?P<pre>\}?\s*(?:else\s+)?)if\s*\((?P<cond>.*)\)"
+    r"(?P<post>\s*\{?)\s*(?P<cmt>//[^\n]*)?$", re.S)
+
+
+def if_header(text: str):
+    """解析"if 头"片段，返回 (缩进, 前缀, 条件, 后缀, 尾注释) 或 None。"""
+    m = IF_ANY.match(text.strip("\n"))
+    if not m:
+        return None
+    cond = m.group("cond").strip()
+    if "\n" in cond:
+        return None          # 跨行条件不在能力范围内
+    return (m.group("ind"), m.group("pre"), cond,
+            m.group("post"), m.group("cmt") or "")
+
+
+
+
+def is_declaration(stmt: str) -> bool:
+    """`Emergency_roots guard{*this};` / `NoYieldGuard g{vm};` 这类**声明**。
+
+    T1b 把声明包进 `if (!MUT(id)) Decl;` 会把它的作用域缩到这一条语句 ⇒
+    **RAII 守卫立刻析构**。它编译得过、测试也可能过，但"锚住直到函数结束"这个
+    机制已经被悄悄改掉——这是静默错插，比编译失败严重（AGENTS §1.3）。
+    实测抓到两处：`k_emergency_topraise`、`k_gc_noyield_guard`。
+    """
+    s = stmt.strip()
+    if not s.endswith(";"):
+        return False
+    head = s[:-1]
+    return bool(re.match(r"^(?:const\s+|constexpr\s+|auto\s+|static\s+)*"
+                         r"(?:[A-Za-z_]\w*::)*[A-Za-z_]\w*\s+"
+                         r"[A-Za-z_]\w*\s*[{(=]", head))
+
+
+def continues_into_else(src: str, end: int) -> bool:
+    """锚点之后（跳过空白与注释）是否紧跟 `else`。
+
+    实测踩坑（`k_hook_count_never_resets`）：原代码是
+        if (counthook) th.hookcount = th.basehookcount;
+
+        else if ((mask & kMaskLine) == 0) return k;
+    锚点自身括号全配平，但它**在语法上延续到后面那个 `else`**。包成
+    `if (MUT) {…} else {…}` 会关掉这条 if-chain，后面的 `else if` 失去配对
+    ⇒ `expected expression`。
+    """
+    i = end
+    n = len(src)
+    while i < n:
+        if src[i].isspace():
+            i += 1
+        elif src[i:i + 2] == "//":
+            while i < n and src[i] != "\n":
+                i += 1
+        elif src[i:i + 2] == "/*":
+            j = src.find("*/", i)
+            if j < 0:
+                return False
+            i = j + 2
+        else:
+            break
+    return src[i:i + 6] == "else" or src[i:i + 5] == "elif "
+
+
+def build_replacement(mut_id: str, old: str, new: str, src: str, at: int,
+                      end: int):
+    """返回 (替换文本, 模板名) 或 (None, 跳过原因)。"""
+    o_clean = strip_comments(old)
+    n_clean = strip_comments(new)
+    # 形状判定用**剥掉行尾注释**的文本；发文本仍用原文（注释得留着）
+    o_code = code_only(old)
+    n_code = code_only(new)
+    ind = indent_of(old)
+
+    if is_pure_removal(new):
+        m = IF_HEAD.match(o_code)
+        if m and "\n" not in m.group(2):
+            cond, rest = m.group(2).strip(), m.group(3)
+            return (f"{ind}if (!MUT({mut_id}) && {cond}) {rest}".rstrip() + "\n",
+                    "T1")
+        if o_code.endswith(";") and "\n" not in o_code:
+            if is_declaration(o_code):
+                return None, "T1b 会截断 RAII 守卫的生命周期（声明语句）"
+            body = o_clean.strip()
+            return (f"{ind}if (!MUT({mut_id})) {body}".rstrip() + "\n", "T1b")
+        if not self_contained(o_code):
+            # 片段（如 `} else if (cond) {`）不能整体搬，但**只换条件**是安全的
+            ho = if_header(o_code)
+            if ho:
+                _i, pre, oc, post, _c = ho
+                return (f"{ind}// {MARK} {mut_id}\n"
+                        f"{ind}{pre}if (MUT({mut_id}) ? (false) : (({oc}))){post}"
+                        .rstrip() + "\n", "T1d")
+            return None, "T3a 锚点不自包含（会闭合外层块）"
+        if is_declaration(o_code):
+            return None, "T3a 会截断 RAII 守卫的生命周期（声明语句）"
+        if declared_names(o_code):
+            # 块里有声明 ⇒ 无法判断"使用是否也在块内"（那要真正的作用域分析），
+            # 而包进 `{}` 会把声明的作用域缩到块尾。宁可跳过。
+            return None, "T3a 块内含声明，包进 {} 可能缩短其生命周期"
+        if used_after(src, at, end, declared_names(o_code)):
+            return None, "T3a 声明在站点之后仍被引用"
+        body = "\n".join(f"  {ln}" if ln.strip() else ln
+                         for ln in o_clean.split("\n"))
+        return (f"{ind}if (!MUT({mut_id})) {{\n{body}\n{ind}}}\n", "T3a")
+
+    # ── T1c：两侧都是 if 头（含 `} else if (…) {`）⇒ **只换条件**，不搬花括号 ──
+    ho, hn = if_header(o_code), if_header(n_code)
+    if ho and hn and ho[1] == hn[1] and ho[3] == hn[3]:
+        _i, pre, oc, post, _c = ho
+        _i2, _p, nc, _q, _d = hn
+        return (f"{ind}// {MARK} {mut_id}\n"
+                f"{ind}{pre}if (MUT({mut_id}) ? ({nc}) : ({oc})){post}".rstrip()
+                + "\n", "T1c")
+
+    # ── 通用防线：任何要整体搬进 `{}` 的模板，两侧都必须自包含 ──
+    if not self_contained(o_code) or not self_contained(n_code):
+        return None, "锚点不自包含（会闭合外层块），换内容模板做不了"
+    if continues_into_else(src, end):
+        return None, "锚点后面紧跟 else（悬挂 else），包成 if/else 会拆掉 if-chain"
+
+    # 换内容：包 if/else 会开新作用域 ⇒ 先确认没有"站点之后还要用"的声明
+    decls = declared_names(o_code) | declared_names(n_code)
+    leaked = used_after(src, at, end, decls)
+    if leaked:
+        return None, f"作用域外泄：{sorted(leaked)} 在站点之后仍被引用"
+    if decls:
+        # 有声明但"之后没人用"也不代表安全：析构函数本身就是使用（RAII）。
+        # 与 T3a 同律——判"使用是否也在块内"要真正的作用域分析，宁可跳过。
+        return None, f"块内含声明 {sorted(decls)}，包进 {{}} 可能缩短生命周期"
+    if is_declaration(o_code) or is_declaration(n_code):
+        return None, "一侧是声明语句，包进 {} 会改变其作用域/生命周期"
+    if not o_clean or not n_clean:
+        return None, "一侧剥掉注释后为空"
+
+    def block(text: str) -> str:
+        lines = text.split("\n")
+        if len(lines) == 1:
+            return f"  {lines[0].strip()}"
+        return "\n".join(f"  {ln}" if ln.strip() else ln for ln in lines)
+
+    out = (f"{ind}// {MARK} {mut_id}\n"
+           f"{ind}if (MUT({mut_id})) {{\n{block(n_clean)}\n{ind}}} else {{\n"
+           f"{block(o_clean)}\n{ind}}}\n")
+    return out, "T2/T3b"
+
+
+MODULE_DECL = re.compile(r"^(?:export\s+)?module\s+[\w.]+\s*;", re.M)
+
+
+def include_line(rel: str) -> str:
+    """按包含者目录算相对路径。
+
+    本项目**没有** `target_include_directories`，引号 include 按包含者目录解析
+    （`src/proto/lua.proto.cppm` 的 `#include "opcodes_gen.inc"` 就是先例）。
+    实测写死 `"core/lua.negctl.h"` 从 `src/load/` 编不过 ⇒ 层级必须自己算。
+    """
+    ups = len(Path(rel).parts) - 2       # src/lib/x.cppm → 1 层
+    return '#include "' + "../" * max(ups, 0) + 'core/lua.negctl.h"'
+
+
+def ensure_include(src: str, rel: str) -> tuple[str, bool]:
+    """把 include 放进 GMF（`module;` 段）——宏不跨模块边界，只能在这儿 include。
+
+    位置取"第一条 `module xxx;` 声明之前"，那正是 GMF 末尾。
+    """
+    if "lua.negctl.h" in src:
+        return src, False
+    m = MODULE_DECL.search(src)
+    if not m:
+        return src, False
+    at = m.start()
+    return src[:at] + include_line(rel) + "\n\n" + src[at:], True
+
+
+BUILD_DIR = ROOT / "build"
+
+
+def obj_target(rel: str) -> str:
+    """`src/vm/lua.vm.cppm` → `CMakeFiles/lua_core.dir/src/vm/lua.vm.cppm.o`。"""
+    return f"CMakeFiles/lua_core.dir/{rel}.o"
+
+
+def compile_ok(rel: str, timeout: int = 600) -> bool:
+    import subprocess
+    try:
+        r = subprocess.run(["ninja", "-C", str(BUILD_DIR), obj_target(rel)],
+                           capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False
+    return r.returncode == 0
+
+
+UNIT_TESTS = ("gc_tests", "str_tests", "num_tests", "lex_tests",
+              "parse_tests", "dump_tests", "code_tests", "vm_tests")
+
+
+def behavior_ok() -> bool:
+    """编译通过**不等于**语义等价——必须跑判据。
+
+    现场：117 处站点全部通过 `--verify` 的编译检查，`vm_tests` 却静默挂掉
+    V133f（RAII 守卫被包进 `{}` 后提前析构）。只看编译器的话，这个错会一路
+    带到 A/B 门甚至带进提交。八网合计 0.24s，没有理由不跑。
+    """
+    import subprocess
+    r = subprocess.run(["ninja", "-C", str(BUILD_DIR), *UNIT_TESTS],
+                       capture_output=True, text=True, timeout=1800)
+    if r.returncode != 0:
+        return False
+    for t in UNIT_TESTS:
+        p = subprocess.run([str(BUILD_DIR / t)], capture_output=True,
+                           text=True, timeout=600)
+        if p.returncode != 0:
+            return False
+    return True
+
+
+def bisect_bad(names: list[str]) -> list[str]:
+    """二分找出"单独插会让八网变红"的站点。返回**坏**的名字列表。"""
+    import subprocess
+    origs = {}
+    for rel in sorted({r for _, r, _, _ in sites()}):
+        p = ROOT / rel
+        if p.exists():
+            origs[rel] = subprocess.run(["git", "show", f"HEAD:{rel}"],
+                                        capture_output=True,
+                                        text=True).stdout
+
+    def apply_only(ns):
+        for rel, text in origs.items():
+            p = ROOT / rel
+            if p.exists() and p.read_text(encoding="utf-8") != text:
+                p.write_text(text, encoding="utf-8")
+        if ns:
+            instrument(set(ns), dry=False)
+        emit_header([(n, id_name(n)) for n in sorted(ns)])
+
+    def bad_one(pool):
+        """pool 整体坏 ⇒ 二分定位其中一条坏的。"""
+        while len(pool) > 1:
+            mid = len(pool) // 2
+            for half in (pool[:mid], pool[mid:]):
+                apply_only(half)
+                if not behavior_ok():
+                    pool = half
+                    break
+            else:
+                return None          # 两半各自都好 ⇒ 是相互作用
+        return pool[0]
+
+    bad = []
+    pool = list(names)
+    while pool:
+        apply_only(pool)
+        if behavior_ok():
+            break
+        b = bad_one(pool)
+        if b is None:
+            print("    · 这一批是**站点间相互作用**，二分定位不到单条")
+            return None
+        print(f"    · 行为判据抓到坏站点：{b}")
+        bad.append(b)
+        pool = [x for x in pool if x != b]
+    return bad
+
+
+INSTR_BUILD = "/tmp/opencode/bneg"
+
+
+def compile_instrumented() -> tuple[bool, str]:
+    """编**插桩构建**——`--verify` 原来只编常规构建，那是漏验的那一半。
+
+    为什么非编不可（实测踩到）：常规构建里 `MUT(id)` 折叠成 `(false)`，**根本
+    不引用枚举**，所以"id 表少一项"在它眼里完全正常；八网也全绿。只有插桩构建
+    会把它编成 `::lua::negctl::on(::lua::negctl::k_xxx)`，于是
+    `no member named 'k_get_mode_B_accepted'` 只在插桩构建里炸。
+    同理，任何"只在 MUT 为真时才不合法"的形状（比如三元两臂类型不同）也只有
+    这个构建能发现。
+    """
+    cfg = ["cmake", "-S", str(ROOT), "-B", INSTR_BUILD, "-G", "Ninja",
+           "-DCMAKE_CXX_COMPILER=clang++",
+           "-DCMAKE_BUILD_TYPE=RelWithDebInfo", "-DLUACPP_SANITIZERS=ON",
+           "-DCMAKE_CXX_FLAGS=-DLUACPP_NEGCTL"]
+    r = subprocess.run(cfg, capture_output=True, text=True)
+    if r.returncode != 0:
+        return False, "cmake 配置失败"
+    r = subprocess.run(["ninja", "-C", INSTR_BUILD], capture_output=True,
+                       text=True, timeout=3600)
+    if r.returncode != 0:
+        errs = [l for l in (r.stdout or "").split("\n") if "error:" in l]
+        return False, "; ".join(errs)[:400]
+    return True, ""
+
+
+def verify_files(rels: list[str], done: list, skipped: list):
+    """编译器是裁判：我的正则只做快速过滤，**最终由它说这条插桩合不合法**。
+
+    为什么不能一直靠加正则：这一轮我已经连撞五种"锚点是片段"的形状（块开头、
+    块中段 `} else if {`、外层 `if(` 的条件内部、悬挂 else、RAII 声明），
+    每种都要人肉看 diff 才发现，漏掉一种就是编不过或静默改坏。
+
+    **必须逐文件隔离**：`ninja <obj>` 会连带编译依赖模块的 BMI。测
+    `lua.load.cppm` 的站点时若 `lua.vm.cppm` 还带着坏的全量插桩，load 的每个
+    站点都会被判死——实测就是这样把 `load-k-barrier`（手工验过单独编得过）
+    误杀成"编译器拒绝"的。
+    """
+    import subprocess
+    origs = {}
+    for rel in sorted({d[1] for d in done}):
+        r = subprocess.run(["git", "show", f"HEAD:{rel}"],
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            origs[rel] = r.stdout
+
+    def reset_to(names):
+        """把树恢复到"只有这些变异被插桩"的状态（其余全部 revert）。"""
+        for rel, text in origs.items():
+            p = ROOT / rel
+            if p.read_text(encoding="utf-8") != text:
+                p.write_text(text, encoding="utf-8")
+        if names:
+            instrument(set(names), dry=False)
+
+    survivors = [d for d in done if d[1] not in origs]
+    for rel in sorted(origs):
+        here = [d for d in done if d[1] == rel]
+        if not here:
+            continue
+        reset_to([d[0] for d in here])
+        if compile_ok(rel):
+            survivors.extend(here)
+            continue
+        print(f"  ✗ {rel} 整体编不过 ⇒ 逐条定位（{len(here)} 条）")
+        good = []
+        for d in here:
+            reset_to([d[0]])
+            if compile_ok(rel):
+                good.append(d)
+            else:
+                skipped.append((d[0], f"{rel}: 编译器拒绝（形状超出模板能力）"))
+        reset_to([g[0] for g in good])
+        if not good:
+            print(f"  · {rel}: 单条也全被拒，本文件 0 存活")
+            continue
+        if compile_ok(rel):
+            survivors.extend(good)
+            print(f"  ✓ {rel}: 保住 {len(good)}/{len(here)}")
+        else:
+            # 单条都能过、合起来不过 ⇒ 站点相互作用。整文件撤下并**点名**，
+            # 绝不静默保留一部分。
+            for g in good:
+                skipped.append((g[0], f"{rel}: 与其它站点相互作用"))
+            print(f"  ✗ {rel}: {len(good)} 条单条都过但组合不过 ⇒ 整文件撤下")
+            reset_to([])
+    # 最终合验：所有幸存站点一起插，逐个文件编一次。少了这一步，"每个文件
+    # 各自能过"会被当成"整棵树能过"——而跨文件的 BMI 传播正是没验的那件事。
+    reset_to([d[0] for d in survivors])
+    for rel in sorted(origs):
+        if not compile_ok(rel):
+            print(f"  ✗ 合验失败：{rel}（单文件都过，合起来不过）")
+            for d in [x for x in survivors if x[1] == rel]:
+                skipped.append((d[0], f"{rel}: 合验失败"))
+            survivors = [d for d in survivors if d[1] != rel]
+    reset_to([d[0] for d in survivors])
+
+    # ── **行为判据**：编译过了不代表语义没变 ──
+    # 现场：117 处全过编译检查，`vm_tests` 却静默挂 V133f（RAII 守卫提前析构）。
+    print("\n=== 行为判据：八网必须全绿（非变异路径等价）===")
+    if not behavior_ok():
+        print("  ✗ 有站点改变了非变异路径的行为 ⇒ 二分定位")
+        bad = bisect_bad([d[0] for d in survivors])
+        if bad is None:
+            print("  !! 定位不到单条，保守起见整批撤下")
+            for d in survivors:
+                skipped.append((d[0], "行为判据失败（站点间相互作用）"))
+            survivors = []
+        else:
+            survivors = [d for d in survivors if d[0] not in bad]
+            for b in bad:
+                skipped.append((b, "行为判据抓到：改变了非变异路径"))
+            reset_to([d[0] for d in survivors])
+            if not behavior_ok():
+                print("  !! 撤完仍不绿 ⇒ 有非站点因素，本轮结论不可用")
+                return [], skipped
+    print("  ✓ 八网全绿")
+
+    # ── 插桩构建必须也编得过（`MUT(id)` 为真的那一半）──
+    print("\n=== 插桩构建编译（-DLUACPP_NEGCTL）===")
+    ok, err = compile_instrumented()
+    if not ok:
+        # 编译器已经把肇事者写在错误里了（`no member named 'k_xxx'`、
+        # `… :1234:5: error:` 附近的 MUT(k_xxx)）。从错误文本点名撤下，比二分
+        # 便宜两个数量级：每次插桩构建 ~12s，二分要 111 次。
+        for _ in range(12):
+            named = set(re.findall(r"\bk_[a-z0-9_]+\b", err))
+            if not named:
+                break
+            print(f"  ✗ 插桩构建点名撤下 {len(named)} 条：{sorted(named)[:6]}")
+            survivors = [d for d in survivors if d[0] not in named]
+            for n in named:
+                skipped.append((n[2:].replace("_", "-"), "插桩构建编译失败"))
+            reset_to([d[0] for d in survivors])
+            ok, err = compile_instrumented()
+            if ok:
+                break
+    if not ok:
+        print(f"  !! 仍编不过，本轮不产出插桩档：{err[:300]}")
+        return [], skipped
+    print("  ✓ 插桩构建通过")
+    return survivors, skipped
+
+
+def sites():
+    """(变异名, 文件, old, new) —— 一条变异可能有多个补丁点。"""
+    for m in negctl.MUTATIONS:
+        for rel, old, new in negctl.patches_of(m):
+            yield m["name"], rel, old, new
+
+
+def enforce_atomic(names: set[str] | None, done: list, skipped: list):
+    """一条变异**要么全插、要么全不插**。
+
+    为什么这是正确性要求而不是洁癖：`table-checktab-checks-tables` 有 2 个补丁
+    点，第一轮只插上 1 个 ⇒ 激活这个 id 得到的是"半个变异"，与 `MUTATIONS` 里
+    登记的那条**不是同一个东西**。它的探针大概不响，于是 negctl 报一个根本不
+    存在的盲区；或者更糟——恰好响了，让人以为那条机制被验过了。
+
+    返回 (真正的 done, 补上的 skipped)。若有变异被撤，调用方必须**重做**一遍
+    插桩（把已经写进去的那半个站点也撤掉），所以这里只报名单，不改树。
+    """
+    want = {}
+    for m in negctl.MUTATIONS:
+        want[m["name"]] = len(negctl.patches_of(m))
+    got = collections.Counter(mn for mn, _, _ in done)
+    dropped = {mn for mn, n in got.items() if n < want.get(mn, n)}
+    for mn in sorted(dropped):
+        skipped.append((mn, f"原子性：只插得上 {got[mn]}/{want[mn]} 个站点"))
+    if not dropped:
+        return done, skipped
+    return [d for d in done if d[0] not in dropped], skipped
+
+
+def instrument(names: set[str] | None, dry: bool = False):
+    """返回 (成功列表, 跳过列表)。按文件分组改写，保证锚点计数正确。"""
+    by_file = collections.defaultdict(list)
+    for mn, rel, old, new in sites():
+        if names is not None and mn not in names:
+            continue
+        by_file[rel].append((mn, old, new))
+
+    done, skipped = [], []
+    for rel, items in sorted(by_file.items()):
+        path = ROOT / rel
+        if not path.exists():
+            skipped.extend((mn, f"{rel} 不存在") for mn, _, _ in items)
+            continue
+        src = path.read_text(encoding="utf-8")
+        if f"{MARK} " in src or "MUT(k_" in src:
+            # 已插桩的文件：重复插会套两层。要求先 --revert。
+            skipped.extend((mn, f"{rel} 已有插桩站点，先 --revert")
+                           for mn, _, _ in items)
+            continue
+        # 先算出这个文件里**能插**的站点，再决定要不要加 include：
+        # 一个都没插成功却留个孤零零的 include，是凭空给发布版加依赖。
+        planned = []
+        for mn, old, new in items:
+            n = src.count(old)
+            if n != 1:
+                skipped.append((mn, f"锚点在 {rel} 里出现 {n} 次（要恰好 1 次）"))
+                continue
+            planned.append((mn, old, new))
+
+        if planned:
+            src, _ = ensure_include(src, rel)
+        for mn, old, new in planned:
+            # **每次替换前就地重核锚点**：同一文件里两条变异的锚点可能互相包含，
+            # 插完前一个就把后一个的锚点吃掉（实测 `src.index` 直接抛
+            # ValueError: substring not found）。建表时核过一次不够。
+            if src.count(old) != 1:
+                skipped.append((mn, f"{rel}: 锚点被同文件更早的站点吃掉"
+                                    "（两条变异的锚点互相包含）"))
+                continue
+            at = src.index(old)
+            end = at + len(old)
+            repl, tmpl = build_replacement(id_name(mn), old, new, src, at, end)
+            if repl is None:
+                skipped.append((mn, f"{rel}: {tmpl}"))
+                continue
+            src = src[:at] + repl + src[end:]
+            done.append((mn, rel, tmpl))
+        if not planned or not done:
+            # 全部锚点/形状都不合格 ⇒ 别把 include 写进去
+            src = path.read_text(encoding="utf-8")
+        else:
+            # **落盘前的结构 backstop**：整个文件的净花括号必须与原始一致。
+            # 为什么要有这条：模板造出多余 `}` 时，编译器要等到文件末尾才报
+            # `expected '}'`（实测报在 2669 行，真错在 832 行），而生成器一声不响。
+            # 把"结构被改坏"从"编译器慢慢告诉你"变成"生成器当场拒绝并点名"。
+            orig = path.read_text(encoding="utf-8")
+            if balanced(src) != balanced(orig):
+                raise SystemExit(
+                    f"内部错误：{rel} 插桩后净花括号从 {balanced(orig):+d} 变成 "
+                    f"{balanced(src):+d}\n"
+                    f"  ⇒ 某个模板产出了不自配平的替换。已拒绝落盘（树未被改坏）。\n"
+                    f"  本轮成功的站点：{[d[0] for d in done if d[1] == rel]}")
+        if not dry and src != path.read_text(encoding="utf-8"):
+            path.write_text(src, encoding="utf-8")
+    return done, skipped
+
+
+def emit_header(ids: list[tuple[str, str]], dry: bool = False) -> str:
+    """生成 id 表。`ids` = [(变异名, 枚举名)]，顺序即 id（从 1 起，0 = 没开）。"""
+    body = ["/* lua.negctl_gen.h —— 变异 id 表（**由 negctl_instrument.py 生成，"
+            "勿手改**）\n"
+            " *\n"
+            " * 为什么 id 要生成而不是手写：id 必须与 `negctl.MUTATIONS` 的名字一"
+            "一对应。\n"
+            " * 手写就会漂移，而漂移的后果不是编译失败，是**运行期选不到变异**——"
+            "探针安静、\n"
+            " * negctl 报『全部有网响应』，正是 AGENTS §5 里『零工作量也算通过』那"
+            "一类假绿。\n"
+            " * `--check` 档核对本文件与已插桩站点是否一致。\n"
+            " */\n"
+            "#ifndef LUA_NEGCTL_GEN_H\n#define LUA_NEGCTL_GEN_H\n\n"
+            "#include <utility>\n\nnamespace lua::negctl {\n\n"
+            "inline constexpr unsigned kMutNone = 0;\n\nenum : unsigned {"]
+    for i, (mn, en) in enumerate(ids, 1):
+        body.append(f"  {en} = {i},")
+    body.append("};\n")
+    body.append("\n/* 名字 → id。线性扫（只在启动时跑一次），所以不必是 map。 */\n"
+                "inline constexpr std::pair<const char*, unsigned> "
+                "kMutByNameArr[] = {")
+    for mn, en in ids:
+        body.append(f'    {{"{mn}", {en}}},')
+    body.append("};\n"
+                "inline constexpr int kMutByNameN =\n"
+                "    static_cast<int>(sizeof(kMutByNameArr) / "
+                "sizeof(kMutByNameArr[0]));\n\n"
+                "struct MutNameTable {\n"
+                "  const std::pair<const char*, unsigned>* b = kMutByNameArr;\n"
+                "  const std::pair<const char*, unsigned>* e =\n"
+                "      kMutByNameArr + kMutByNameN;\n"
+                "  constexpr const std::pair<const char*, unsigned>* begin() "
+                "const { return b; }\n"
+                "  constexpr const std::pair<const char*, unsigned>* end() "
+                "const { return e; }\n"
+                "};\n"
+                "inline constexpr MutNameTable kMutByName{};\n\n"
+                "}  // namespace lua::negctl\n\n"
+                "#endif  /* LUA_NEGCTL_GEN_H */\n")
+    text = "\n".join(body)
+    if not dry:
+        GEN_HEADER.write_text(text, encoding="utf-8")
+    return text
+
+
+def enum_to_name() -> dict[str, str]:
+    """枚举名 → **变异真名**。必须经 `id_name()` 正向建表反查。
+
+    为什么不能拿字符串反推（`en[2:].replace("_","-")`）：`id_name()` 会把大写
+    折成小写、把非法字符换成 `_`，反推出来的名字与 `MUTATIONS` 里的对不上
+    （实测 `get-mode-B-accepted` 变成 `get-mode-b-accepted`）⇒ id 表里的名字串
+    是错的 ⇒ `LUACPP_MUT=<真名>` 匹配不上，运行期**选不到变异**。
+    """
+    return {id_name(m["name"]): m["name"] for m in negctl.MUTATIONS}
+
+
+def current_ids() -> list[str]:
+    """从已插桩站点反推当前生效的**变异真名**集合。"""
+    rev = enum_to_name()
+    out = []
+    for rel in {r for _, r, _, _ in sites()}:
+        p = ROOT / rel
+        if not p.exists():
+            continue
+        for m in re.finditer(r"MUT\((k_\w+)\)", p.read_text("utf-8")):
+            name = rev.get(m.group(1))
+            if name and name not in out:
+                out.append(name)
+    return out
+
+
+def cmd_survey() -> int:
+    c = collections.Counter()
+    for mn, rel, old, new in sites():
+        o_clean = strip_comments(old)
+        if is_pure_removal(new):
+            m = IF_HEAD.match(o_clean)
+            k = ("T1  删整个 if" if m and "\n" not in m.group(2)
+                 else "T1b 删单条语句" if o_clean.endswith(";")
+                 and "\n" not in o_clean.strip() else "T3a 删整段")
+        else:
+            decls = declared_names(old) | declared_names(new)
+            path = ROOT / rel
+            src = path.read_text(encoding="utf-8") if path.exists() else ""
+            at = src.index(old) if old in src else 0
+            leaked = used_after(src, at, at + len(old), decls)
+            k = "跳过（作用域外泄）" if leaked else "T2/T3b 换内容"
+        c[k] += 1
+    for k, v in c.most_common():
+        print(f"{v:4d}  {k}")
+    print(f"\n合计 {sum(c.values())} 个补丁点")
+    return 0
+
+
+def cmd_check() -> int:
+    """漂移守卫：站点集合必须与 id 表一致，且锚点仍能对得上。"""
+    assert_ids_consistent()
+    ids = current_ids()
+    if GEN_HEADER.exists():
+        txt = GEN_HEADER.read_text(encoding="utf-8")
+        rev = enum_to_name()
+        enums = re.findall(r'^\s+(k_\w+) = \d+,', txt, re.M)
+        in_hdr = [rev.get(e, '?' + e) for e in enums]
+        miss = sorted(set(ids) - set(in_hdr))
+        extra = sorted(set(in_hdr) - set(ids))
+        if miss or extra:
+            print(f"FAIL：id 表与站点不一致\n  站点有、表里没有：{miss}"
+                  f"\n  表里有、站点没有：{extra}")
+            print("⇒ 重跑 negctl_instrument.py（表是生成的，不该手改）")
+            return 1
+    # 每条已插桩的变异：它的**原始锚点**必须仍能在 HEAD 里找到
+    # （工作树已被插桩，所以拿 git 的原始版本核）
+    drift = []
+    for mn in ids:
+        m = next((x for x in negctl.MUTATIONS if x["name"] == mn), None)
+        if m is None:
+            drift.append(f"{mn}: MUTATIONS 里已经没有这条了")
+            continue
+        for rel, old, _new in negctl.patches_of(m):
+            r = subprocess_run(["git", "show", f"HEAD:{rel}"])
+            if r is None or old not in r:
+                drift.append(f"{mn}: 锚点在 HEAD:{rel} 里已不存在"
+                             " ⇒ 原始代码被改过，else 支不再等价")
+    if drift:
+        print("FAIL：以下站点与原始代码漂移")
+        for d in drift:
+            print("  " + d)
+        return 1
+    print(f"ok：{len(ids)} 个站点，id 表一致，锚点未漂移")
+    return 0
+
+
+def subprocess_run(cmd: list[str]):
+    import subprocess
+    r = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def cmd_revert() -> int:
+    rels = sorted({r for _, r, _, _ in sites()})
+    n = 0
+    for rel in rels:
+        p = ROOT / rel
+        if not p.exists():
+            continue
+        import subprocess
+        before = p.read_text(encoding="utf-8")
+        subprocess.run(["git", "checkout", "--", rel], cwd=str(ROOT),
+                       capture_output=True)
+        if p.read_text(encoding="utf-8") != before:
+            n += 1
+    print(f"还原 {n} 个文件")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--survey", action="store_true")
+    ap.add_argument("--all", action="store_true")
+    ap.add_argument("--only", default=None)
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--revert", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    # **`--all` 默认带 verify**：不带的话会留下编不过的树（实测 122 个 id 里
+    # 有 11 个是编译器会撤的），而"跑一下生成器"是最自然的用法——happy path
+    # 不该把树弄坏。
+    ap.add_argument("--verify", action=argparse.BooleanOptionalAction,
+                    default=None,
+                    help="生成后让编译器+八网+插桩构建裁决（--all 时默认开）")
+    a = ap.parse_args()
+
+    if a.survey:
+        return cmd_survey()
+    if a.check:
+        return cmd_check()
+    if a.revert:
+        return cmd_revert()
+
+    # `instrument()` 用 None 表示"全部"，所以这里必须用**独立的标志**判断
+    # "用户到底给没给范围"——上一版拿 `names is None` 兼作两义，`--all` 直接
+    # 走进了"要 --all 或 --only"的报错分支。
+    if a.all:
+        names = None
+    elif a.only:
+        names = set(x for x in a.only.split(",") if x)
+    else:
+        cur = current_ids()
+        if not cur:
+            print("没给范围，且当前没有已插桩站点：要 --all 或 --only=a,b")
+            return 2
+        names = set(cur)
+
+    done, skipped = instrument(names, dry=a.dry_run)
+    # **原子性收敛**：有变异只插上一半 ⇒ 撤掉它、重做一遍（把已写进去的半个也
+    # 撤干净），否则 id 表里会留着"半个变异"。循环到没有新的被撤为止。
+    while not a.dry_run:
+        done2, skipped = enforce_atomic(names, done, skipped)
+        if len(done2) == len(done):
+            break
+        done = done2
+        print(f"原子性撤下若干站点，重做插桩（剩 {len(done)} 处）…")
+        subprocess.run(["git", "checkout", "--", "src/"], cwd=str(ROOT),
+                       capture_output=True)
+        done, skipped2 = instrument({d[0] for d in done}, dry=False)
+        skipped = skipped + [s for s in skipped2 if s not in skipped]
+    print(f"插桩 {len(done)} 处，跳过 {len(skipped)} 处")
+    for mn, rel, tmpl in done:
+        print(f"  ✓ {mn:38s} {tmpl:8s} {rel}")
+    for mn, why in skipped:
+        print(f"  · 跳过 {mn:36s} {why}")
+    if done and not a.dry_run:
+        # **先按候选全集发 id 表，再让编译器裁决**：机制头 include 了 id 表，
+        # 表不在 ⇒ 每个文件都"编不过"，verify 会把 132 条全判死（实测就是这么
+        # 翻车的：`fatal error: 'lua.negctl_gen.h' file not found` × 7 个文件）。
+        emit_header([(n, id_name(n)) for n in sorted(current_ids())])
+    do_verify = a.verify if a.verify is not None else bool(a.all)
+    if done and not a.dry_run and do_verify:
+        rels = sorted({d[1] for d in done})
+        print(f"\n=== 编译器裁决：逐文件语法检查（{len(rels)} 个文件）===")
+        done, skipped = verify_files(rels, done, skipped)
+        print(f"验完：{len(done)} 处通过编译器，{len(skipped)} 处被撤下/跳过")
+
+    if not a.dry_run:
+        ids = [(n, id_name(n)) for n in sorted(current_ids())]
+        emit_header(ids)
+        assert_ids_consistent()
+        print(f"\n写 {GEN_HEADER.relative_to(ROOT)}：{len(ids)} 个 id")
+        print("下一步：cmake ... -DCMAKE_CXX_FLAGS=-DLUACPP_NEGCTL && ninja")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

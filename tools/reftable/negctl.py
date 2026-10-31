@@ -22,21 +22,48 @@
 **本工具已经推翻过一条结论**，值得留在这里：上一轮我写"自检必须挂在 step()
 之前，否则 GC 会把违规擦掉"，依据是"换顺序后负对照不响"。但那个探针用的是
 `bar.lua`（白元表挂在**当前帧的槽**里），而 `--gc-stress` 会把 top 抬到
-`ci->top`，当前帧槽位全是根——**那个形状在两种顺序下都不响**。对照实测：
-摘掉元表屏障后 `bar.lua` 前/后都是 0，`bar3.lua` 前/后都是 SIGABRT。
+`ci->top`，当前帧槽位全是根——**那个形状在两种顺序下都不响**。
 **顺序不承重，承重的是白对象的可达形状。** 所以这里没有"顺序"这条变异：
 它不是任何网的保护对象。教训写死：**观察到一次失败，先问换个形状还成立吗**。
+
+**上面那句"bar3.lua 前/后都是 SIGABRT"已经不再成立**（本轮实测：摘掉元表屏障后
+`bar3-inv` 退出 0，源码档与插桩档都不响；`gc_tests` 的 T31d/T31e 抓到）。
+`setmt` 确实走 `set_metatable`（vmdriver.cpp:35），所以不是"探针没打到被测函数"，
+而是**这个形状在当前的 GC 参数/自检时机下不再产生可观测违规**——为什么以前响、
+现在不响，**没查**，别把它当已解释的现象引用。三条 bar* 探针的共同根因见
+`hash-value-barrier` 的 miss_why：`--gc-stress` 会在白对象入表前先把它标了。
 """
 import argparse
+import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
 
+from testconfig import load_config, print_config, split_config_args
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-ASAN = os.environ.get("NEGCTL_BUILD", os.path.join(ROOT, "build-asan"))
+CFG = None
+ASAN = None
+RUN_TIMEOUT = 1800
+
+
+def init_config(argv):
+    """先剥 `--config= / --no-config / --print-config`，再让 argparse 看剩下的。
+
+    这一步必须在任何 `CFG.get(...)` 之前：`ASAN` 与探针注册表都从配置来。
+    """
+    global CFG, ASAN, RUN_TIMEOUT
+    rest, opts = split_config_args(argv)
+    CFG = load_config(opts["path"], enabled=opts["enabled"])
+    if opts["print"]:
+        print_config(CFG)
+        raise SystemExit(0)
+    ASAN = str(CFG.path("paths.build_asan"))
+    RUN_TIMEOUT = int(CFG.get("negctl.run_timeout_s", 1800))
+    return rest
 
 # ---------------------------------------------------------------- 探针
 # 探针 = (名字, 命令, 期望)。期望 "fail" 表示这个机制被摘掉后它必须失败。
@@ -68,125 +95,59 @@ print("len", #s)
 """
 
 
+def set_asan(path: str) -> None:
+    """切到插桩构建目录。单独成函数是因为 `main()` 里 `ASAN` 在预检阶段已被读过，
+    在函数中段写 `global ASAN` 会撞 SyntaxError。"""
+    global ASAN
+    ASAN = path
+
+
+def instrumented_ids() -> set[str]:
+    """从生成的 id 表读"哪些变异可以运行期激活"。
+
+    读的是 `src/core/lua.negctl_gen.h`（站点与它由 negctl_instrument.py 同步生成）。
+    **表读不到就必须硬失败**：返回空集会让每条变异都走"未插桩"分支、一条都不跑，
+    而汇总只看 `results` 非空与否——那是一次彻底的空跑冒充完成（§5 的头号病）。
+    """
+    hdr = os.path.join(HERE, "..", "..", "src", "core", "lua.negctl_gen.h")
+    if not os.path.exists(hdr):
+        sys.exit(f"插桩档需要 {hdr}（先跑 negctl_instrument.py --all --verify）")
+    text = open(hdr, encoding="utf-8").read()
+    names = re.findall(r'\{\s*"([A-Za-z0-9._\-]+)"\s*,\s*k_\w+\s*\}', text)
+    if not names:
+        sys.exit(f"{hdr} 里一个 id 都没有 ⇒ 插桩档会一条都不跑，拒绝继续")
+    return set(names)
+
+
 def probes(tmp):
+    """探针注册表来自 testconfig.toml 的 `[[negctl.probes]]`。
+
+    形状仍然承重，别为了"统一"把它们合并：
+      * bar3/4/5：白对象只活在**没被扫的帧槽**里；放进当前帧会被 --gc-stress
+        的 top 抬升变成根，漏屏障被掩盖。
+      * xpcall-msgh：msgh 的栈槽被实参盖掉后只活在 C++ 局部里，值全对，
+        只有 asan 看得见 UAF。
+      * load-stress：加载期每个安全点做完整一轮收集；一步式会时响时不响。
+      * sib-proto：兄弟子 proto 的加载期屏障窗口。
+      * cap-* / table-scratch-inv：只有内存帽能请出紧急回收抬根。
+      * corpus-* / gen-corpus / match-*：语料是参考侧预言机，不是自家断言。
+    """
     drv = os.path.join(ASAN, "vmdriver")
-    return [
-        ("gc_tests", [os.path.join(ASAN, "gc_tests")], "fail"),
-        ("vm_tests", [os.path.join(ASAN, "vm_tests")], "fail"),
-        # 元表漏屏障的形状：新元表只活在**被调函数的帧槽**里。
-        # 不能写成 `setmt(t, {})` 直挂——--gc-stress 的块会把 top 抬到
-        # ci->top（ldo.c:455），当前帧的临时槽于是全成了根，下一次 step 就把
-        # 那个白元表标了，漏屏障被掩盖。放进被调帧、返回后只剩 t->metatable
-        # 这一条引用，违规才活得过一次标记。
-        ("bar3-inv", [drv, "--gc-stress", "--inv-check",
-                      os.path.join(tmp, "bar3.lua")], "fail"),
-        ("bar4-inv", [drv, "--gc-stress", "--inv-check",
-                      os.path.join(tmp, "bar4.lua")], "fail"),
-        ("bar5-inv", [drv, "--gc-stress", "--inv-check",
-                      os.path.join(tmp, "bar5.lua")], "fail"),
-        # xpcall 的 msgh：它的栈槽会被实参盖掉，此后只活在 C++ 局部里 ⇒ 必须上锚。
-        # 摘掉锚之后**值全对**（msgh 照常被调、消息照原样），只有 asan 看得见那块
-        # 内存是释放的——AGENTS §4.2"值比对型测试对 use-after-free 天生失明"的
-        # 又一个现场（第七批加 error-object 语料格时才踩到）。
-        ("xpcall-msgh-inv", [drv, "--gc-stress", "--inv-check",
-                             os.path.join(tmp, "xpcall_msgh.lua")], "fail"),
-        # **不设"只开 --inv-check、不开 --gc-stress"那种探针**：实测它是空转的
-        # （本工具第一轮跑出来的）。不推 GC 时状态几乎恒为 Pause，而 Pause 期
-        # 所有对象都是白的——自检压根没黑对象可查。所以 --inv-check 必须和
-        # --gc-stress 成对出现，单独挂它等于挂了一张不会响的网。
-        # 语料：预言机是参考，不是我们的断言。这是唯一能抓"值比对天生失明"
-        # 那类 bug 的探针（开态上值 UAF 就靠它）。
-        ("corpus-stress", None, "fail"),
-        ("corpus-plain", None, "fail"),
-        # ---- 缺口 ②：加载期锚点 + 紧急回收抬根 ----
-        # 加载期压力：每个加载期安全点做**完整一轮**收集。摘掉任一条锚，
-        # "半成品只活在 C++ 局部里"那段就变成 asan 报告。
-        # 为什么不是"推进一步"：一步走多远随对象数与 work2do 变，同一个变异
-        # 时响时不响（实测摘掉主闭包那条锚，一步式在改进步进机后就不响了）。
-        ("load-stress", [drv, "--load-gc-stress",
-                         os.path.join(tmp, "load1.lua")], "fail"),
-        # 加载期**屏障**（不是锚点）：兄弟子 proto 的窗口，见 sib_proto_src
-        ("sib-proto", [drv, "--gc-gen", os.path.join(tmp, "sib.lua")], "fail"),
-        ("gc_tests-anchor", [os.path.join(ASAN, "gc_tests")], "fail"),
-        # 紧急回收抬根：紧急回收挂在**任意一次分配**上，不受安全点约束，
-        # 所以只有内存帽能把它请出来。
-        ("cap-closure", ("caps", os.path.join(tmp, "clo1.lua")), "fail"),
-        ("cap-wrap", ("caps", os.path.join(tmp, "wrap1.lua")), "fail"),
-        # ---- M5b-3：__gc + 分代 ----
-        ("vm_tests-gen", [os.path.join(ASAN, "vm_tests")], "fail"),
-        # 分代语料：vmdiff 此前一律跑增量，而分代是另一套生死判据
-        # （age + 屏障 + sweepgen）。现场证据就是它一开始没响。
-        ("gen-corpus", None, "fail"),
-        # ---- M6 第五批：匹配器（第十张网 matchdiff）----
-        # 为什么单独一条：matchdiff 的语料是**一个大程序**（几千个常量 + 若干
-        # 嵌套函数），加载期就会踩进分代周期里——vmdiff 的小程序不会。
-        # 加载期屏障那条真 bug 正是它先抓到的（见 MUTATIONS 的 load-*-barrier）。
-        ("match-gen", None, "fail"),
-        # 常规档：方言站点（#718 位置捕获、#814 find 起点）改错了要在这里响。
-        ("match-plain", None, "fail"),
-        # ---- M6 第六批：math 库（第十一张网 mathdiff）----
-        # 只挂常规档：分代/压力档（VMFLAGS=--gc-gen --gc-stress）留给**每批验收
-        # 门槛**跑，不进 negctl——目前没有哪条机制是"只有 mathdiff 压力档才抓得到"
-        # 的，挂上去就是空挂（第六批实测：load-k-barrier 它就漏了）。
-        ("math-plain", None, "fail"),
-        # ---- M6 波 2a：debug 内省面（第十六张网 dbgdiff）----
-        ("dbg-plain", None, "fail"),
-        # 压力档：debug.setlocal 写的是**别的线程**的栈槽，getinfo/getlocal 读它
-        # 们时不产生任何分配——这一档改的是"标记发生在读之前还是之后"的时机。
-        ("dbg-stress", None, "fail"),
-        # 前端八网之一：luaO_chunkid 的截断分支只有 lex_tests 够得着
-        # （dbgdiff 两侧 chunk 名都短，截断压根不触发）
-        ("lex_tests", [os.path.join(ASAN, "lex_tests")], "fail"),
-        # ---- M6 波 1-A：tonumber / warn（第十五张网 basediff）----
-        ("base-plain", None, "fail"),
-        # ---- M6 波 1-B：require / package 的两档附加探针 ----
-        # 压力档：require 在 C 帧里调 Lua（searcher、loader），而 --gc-stress 改变
-        # "刚 intern 的文件名串什么时候可能被收"的时机——searcher_Lua 那条"先把闭包
-        # 挂根、再 intern 文件名"的顺序靠这一档盯。
-        ("base-stress", None, "fail"),
-        # 环境档：setpath 的 ";;" 展开只在环境里有 LUA_PATH/LUA_CPATH 时才走得到
-        # （常规档上那条变异是等价的）
-        ("base-env", None, "fail"),
-        # ---- M6 波 1.5：弱表（第十四张网 weakdiff）----
-        # 三档都要：弱表的语义**依赖 GC 发生的时机**，所以压力档不是"更严"而是
-        # "另一种时机"（语料已按 weakgen docstring 第 5 条对它免疫）；分代是另一套
-        # 生死判据（age + 屏障 + sweepgen）。
-        ("weak-plain", None, "fail"),
-        ("weak-stress", None, "fail"),
-        ("weak-gen", None, "fail"),
-        # ---- M6 第八批：table 库（第十三张网 tablediff）----
-        # 语料档：预言机是参考。本批变异绝大多数是「差一格下标」级别的语义，
-        # 只有逐字节对拍才盯得住（单测只钉得住我点名写进断言的那几格）。
-        ("table-plain", None, "fail"),
-        # 压力档：摘掉 Scratch 的抬 top 之后**值全对**（临时槽里的串照样读得
-        # 出来），只有 asan + 每指令推 GC 才看得见那块内存是释放的。
-        ("table-stress", None, "fail"),
-        # insert 的移位会把 __index 现造的新串放在临时槽里，再交给 t_set
-        # （可能 rehash ⇒ 分配 ⇒ GC）。Scratch 不抬 top 就撞这条。
-        # **为什么不是 --gc-stress**（第八批实测：那条档下两个探针全漏）：
-        # gc-stress 为了照 ldo.c:455 会把 top 抬到 ci->top，当前 C 帧的临时槽
-        # 于是**全都成了根**，抬不抬 top 看不出区别——AGENTS §4.1"gc-stress
-        # 系统性掩盖屏障 bug"盖住的第三样东西（前两次是屏障与自检顺序）。
-        # 紧急回收挂在**任意一次分配**上、不受安全点约束，只有内存帽请得动它
-        # （与 cap-closure/cap-wrap 同一族）。
-        ("table-scratch-inv", ("caps", os.path.join(tmp, "table_scratch.lua")),
-         "fail"),
-        # ---- M6 第七批：报错消息里的函数名（第十二张网 namediff）----
-        # 这张网测的是**消息**，不是值，所以 GC 档不会多抓到东西（名字解析不分配
-        # 活对象跨代的形状）；只挂常规档。
-        ("name-plain", None, "fail"),
-        # ---- M6 波 2a 收尾：msgh 是轻 C 函数（锚点表被钉进代码地址）----
-        # 只在 asan + 压力档响：常规构建里那块内存没人管，值又全对。
-        ("msgh-lightc", [drv, "--gc-stress", "--inv-check=8",
-                         os.path.join(tmp, "msgh_lightc.lua")], "fail"),
-        # ---- M6 波 5：utf8 库（第十四张网）+ pack 三件套（第十五张网）----
-        # 只挂常规档：这两张网测的是**字节与位置**，GC 时机不参与（库函数不跨代
-        # 持有活对象），挂压力档只会让每条变异多跑 20 秒而不多抓一样东西。
-        # 上一批 mathdiff 那条教训在这里同样成立：没有哪条机制是"只有压力档才
-        # 抓得到"，挂上去就是空挂。
-        ("utf8-plain", None, "fail"),
-        ("pack-plain", None, "fail"),
-    ]
+    out = []
+    for p in CFG.get("negctl.probes"):
+        name, kind = p["name"], p["kind"]
+        if kind == "exe":
+            cmd = [os.path.join(ASAN, p["target"])]
+        elif kind == "driver":
+            cmd = [drv, *p.get("flags", []), os.path.join(tmp, p["corpus"])]
+        elif kind == "caps":
+            cmd = ("caps", os.path.join(tmp, p["corpus"]))
+        elif kind == "net":
+            cmd = None
+        else:  # _validate_probes 已经拦过；这里只是防御
+            raise SystemExit(f"testconfig: 探针 {name} 的 kind 不认识：{kind}")
+        out.append((name, cmd, "fail"))
+    return out
 
 
 MSGH_LIGHTC = """-- msgh 是**轻 C 函数**（tostring / string.upper）：它的 payload 是宿主代码
@@ -315,7 +276,7 @@ RETRY_RE = re.compile(r"^RETRY\t(\d+)", re.MULTILINE)
 OOM_RE = re.compile(r"^OOM\t(\d+)", re.MULTILINE)
 
 
-def run(cmd, env=None, timeout=1800):
+def run(cmd, env=None, timeout=None):
     """跑一条命令，返回 (退出码, stdout+stderr)。
 
     **binary + latin-1，不用 text=True**：语料打印的字段里可能有任意字节
@@ -325,7 +286,8 @@ def run(cmd, env=None, timeout=1800):
     1 字节 ↔ 1 字符的双射，判据只看"退没退出"，不受影响。
     """
     try:
-        r = subprocess.run(cmd, capture_output=True, env=env, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, env=env,
+                           timeout=RUN_TIMEOUT if timeout is None else timeout)
         # utf-8 + errors="replace"：**不许用 text=True**（残缺序列会抛，把整个
         # 运行掀掉），也不许用 latin-1（中文日志全成乱码，读不懂的日志等于没有）。
         dec = lambda b: b.decode("utf-8", errors="replace")  # noqa: E731
@@ -366,11 +328,13 @@ def corpus_need(drv, path):
         return (rc == 0 and "not enough memory" not in out
                 and "TIMEOUT" not in out and not ASAN_HIT.search(out))
 
-    lo, hi = 1024, 8_000_000
+    lo = int(CFG.get("negctl.baseline_min", 1024))
+    hi = int(CFG.get("negctl.baseline_max", 8_000_000))
+    step = int(CFG.get("negctl.baseline_step", 512))
     if not fits(hi):
         _NEED_CACHE[key] = None  # 这份语料在 8M 下都跑不通（变异把它改坏了）
         return None
-    while lo + 512 < hi:
+    while lo + step < hi:
         mid = (lo + hi) // 2
         if fits(mid):
             hi = mid
@@ -393,18 +357,23 @@ def caps_ladder(drv, path):
       这条是本批用手工密集扫帽才发现的——**梯子的密度本身就是判据的一部分**。
     """
     need = corpus_need(drv, path)
+    base_min = int(CFG.get("negctl.baseline_min", 1024))
+    base_max = int(CFG.get("negctl.baseline_max", 8_000_000))
     if need is None:
-        return [8_000_000, 4_000_000, 2_000_000, 1_000_000]
+        return [base_max, base_max // 2, base_max // 4, base_max // 8]
     caps = set()
-    c = max(1024, need // 16)
-    while c <= need * 2:
+    c = max(base_min, need // int(CFG.get("negctl.coarse_start_div", 16)))
+    while c <= need * int(CFG.get("negctl.coarse_end_mul", 2)):
         caps.add(c)
-        c = int(c * 1.25) + 1
-    step = max(32, need // 1024)
-    lo, hi = max(1024, int(need * 0.7)), int(need * 1.15)
+        c = int(c * float(CFG.get("negctl.coarse_ratio", 1.25))) + 1
+    step = max(int(CFG.get("negctl.fine_step_min", 32)),
+               need // int(CFG.get("negctl.fine_step_div", 1024)))
+    lo = max(base_min, int(need * float(CFG.get("negctl.fine_lo", 0.7))))
+    hi = int(need * float(CFG.get("negctl.fine_hi", 1.15)))
     n = 0
     c = lo
-    while c <= hi and n < 400:  # 上限 400 档：单次运行 ~10ms，最多数秒
+    # 上限 400 档：单次运行 ~10ms，最多数秒
+    while c <= hi and n < int(CFG.get("negctl.fine_max", 400)):
         caps.add(c)
         c += step
         n += 1
@@ -2050,6 +2019,13 @@ MUTATIONS = [
         new="    // NEGCTL: 摘掉元表前向屏障",
         claim="set_metatable 的前向屏障：黑表挂白元表不补标 → 元表被回收",
         probes=["bar3-inv", "gc_tests"],
+        miss_why={
+            "bar3-inv": "实测不响（两档都是退出 0）。`setmt` 确实走 `set_metatable`，"
+                        "所以不是没打到被测函数；是这个形状在当前 GC 参数下不再产生"
+                        "可观测违规。**根因未查**，与 bar4/bar5 同批报名（见 "
+                        "hash-value-barrier 的 miss_why）。真网是 gc_tests 的 "
+                        "T31d/T31e。",
+        },
     ),
     dict(
         name="array-barrier",
@@ -2072,7 +2048,17 @@ MUTATIONS = [
         old="    barrier_back(obj2gco(t), &v);  // 值屏障（C 在 OP_SETTABLE 层做）",
         new="    // NEGCTL: 摘掉哈希值后向屏障",
         claim="t_set 新键插入的哈希值后向屏障：黑表收白值不重访 → 值被回收",
-        probes=["bar4-inv"],
+        # 真网是 gc_tests 的 T31f（从收集器产品入口 t_set 打）。bar4-inv 报名为
+        # **结构上响不了**：见 miss_why。
+        probes=["gc_tests", "bar4-inv"],
+        miss_why={
+            "bar4-inv": "**这条探针结构上不可能响**（实测：摘掉屏障后退出 0，"
+                        "源码档与插桩档都不响）。`--gc-stress` 在每个指令边界推进一步，"
+                        "而新建的白值在存进表之前至少有一个边界躺在被扫的槽里 ⇒ 当场被标。"
+                        "更糟的是锚点只在**新键**路径（lua.gc.cppm:459），语料 "
+                        "`o.k = v` 的键恒定 ⇒ 只有第 0 轮走那条路，那时 t 还是白的。"
+                        "（AGENTS §4.1 的镜像：压力档既掩盖 bug，也造不出 bug）",
+        },
     ),
     dict(
         name="hash-key-barrier",
@@ -2081,7 +2067,14 @@ MUTATIONS = [
         new="    // NEGCTL: 摘掉哈希键后向屏障",
         claim="newkey 的 luaC_barrierback(t, key)：黑表收白键不重访 → 键被回收，"
               "表里留下死键",
-        probes=["bar5-inv"],
+        # 真网是 gc_tests 的 T31g。键与值是两条不同的代码路（1316 vs 459），
+        # 摘一条另一条照旧 ⇒ 必须各钉一格，否则"哈希屏障有网"是假的覆盖。
+        probes=["gc_tests", "bar5-inv"],
+        miss_why={
+            "bar5-inv": "同 bar4-inv：`--gc-stress` 下白键在入表前就被扫到 ⇒ 结构上"
+                        "响不了（实测两档都不响）。这条与值那半边是**同一个根**，"
+                        "不是两个独立的探针缺陷。",
+        },
     ),
     dict(
         name="upval-unlink",
@@ -2711,15 +2704,25 @@ def apply_mut(m, root):
 
 
 def main():
+    argv = init_config(sys.argv[1:])
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default=None)
     ap.add_argument("--list", action="store_true")
-    ap.add_argument("--seeds", default="1-3")
-    ap.add_argument("--per", default="80")
+    ap.add_argument("--seeds", default=CFG.get("negctl.seeds", "1-3"))
+    ap.add_argument("--per", default=str(CFG.get("negctl.per", 80)))
+    ap.add_argument("--jobs", type=int, default=CFG.get("negctl.jobs", 8))
     # 逃生阀 + A/B 用：默认按需建（只建探针要跑的目标）。加这个就退回"每条变异
     # 全量重建"，两条路径的结果必须一致——不一致说明 targets_for 认漏了目标。
     ap.add_argument("--full-build", action="store_true")
-    a = ap.parse_args()
+    # 把逐条判定写成 JSON。**A/B 门的判据是"每条变异的谁抓住"逐字一致，光有
+    # 退出码不够**——退出码只说"有盲区"，不说"哪条变异的哪条探针漏了"。
+    # 插桩档（LUACPP_NEGCTL）与源码变异档比判定集时，这是唯一的公共口径。
+    ap.add_argument("--emit-verdicts", default=None)
+    # 插桩档：用**已经编好的** `-DLUACPP_NEGCTL` 构建跑变异，不 patch 源码、不重建。
+    # 值是那个构建目录。183 次编译收敛到 1 次就靠它。
+    ap.add_argument("--instrumented", default=None,
+                    help="插桩构建目录；给了就走运行期选变异，不改源码不重建")
+    a = ap.parse_args(argv)
 
     # --only 支持逗号分隔多条（以前写成整串子串匹配，`--only=a,b` 静默筛空，
     # 跑完还报"每个被摘掉的机制都有网响应"——0 条变异也算全过，正是本工具
@@ -2735,13 +2738,14 @@ def main():
         for m in muts:
             print(f"{m['name']:22s} {m['claim']}")
         return 0
+
     if not os.path.exists(os.path.join(ASAN, "vmdriver")):
         sys.exit(f"缺 asan 构建 {ASAN}（先 ./build.sh asan）")
 
     # **参考侧必须真的能跑**，否则语料探针会"因为起不来而失败"，于是挂在它
     # 上面的每个变异都看起来被抓到。现场教训：/tmp 被清之后跑了一轮，四个变异
     # 全绿，其实 matchdiff 连参考都没启动（本工具立身要防的正是这种假绿）。
-    refdir = open(os.path.join(ROOT, "tools", ".refdir")).read().strip()
+    refdir = str(CFG.refdir())
     reflua = os.path.join(refdir, "refrun")
     if not os.path.exists(reflua):
         reflua = os.path.join(refdir, "src", "lua")
@@ -2770,16 +2774,37 @@ def main():
     # 第六批现场：某条变异没还原，下一条把"带着上一条变异"的内容当成原始文件存
     # 下来，还原链一路传染，最后工具绿着退出、树里却留着一条被摘掉的机制
     # （V121 挂、mathdiff 4 处差异，差点就这么提交了）。所以：还原只认这张快照。
-    snapshot = {}
-    for m in muts:
-        for rel, _, _ in patches_of(m):
-            if rel not in snapshot:
-                snapshot[rel] = open(os.path.join(ROOT, rel),
-                                     encoding="utf-8").read()
-    residue = [rel for rel, text in snapshot.items() if "NEGCTL" in text]
-    if residue:
-        sys.exit(f"开工前这些文件里就有 NEGCTL 标记（上一轮没还原干净）：{residue}\n"
-                 f"先手工复原再跑，否则这一轮的结论建立在变异的源码上")
+    if a.instrumented:
+        # 插桩档**不 patch 源码**，"变异没还原"这个风险类别对它不存在；而插桩后的
+        # 源码**合法地**带着 `NEGCTL-INSTR` 标记（且变异支里保留 `// NEGCTL:` 尾
+        # 注释），残留预检会把整套插桩误判成"上一轮没还原干净"而拒绝开工。
+        # 它真正的风险是**二进制与源码不同步**（拿旧插桩构建下结论），所以换成
+        # 那条判据——比原来更强，不是更松。
+        print("插桩档：跳过 NEGCTL 残留预检（本档不改源码），改查构建是否最新")
+        r = subprocess.run(["ninja", "-C", a.instrumented, "-n"],
+                           capture_output=True, text=True)
+        stale = [l for l in (r.stdout or "").splitlines()
+                 if l.strip() and "no work to do" not in l
+                 and not l.startswith("ninja:")]
+        if stale:
+            print(f"插桩构建不是最新的（{len(stale)} 个目标待建）：\n  "
+                  + "\n  ".join(stale[:5]))
+            print("⇒ 拿它下结论等于用旧二进制。先 ninja -C "
+                  f"{a.instrumented}")
+            return 2
+        print("  ✓ 插桩构建与源码同步")
+        snapshot = {}
+    else:
+        snapshot = {}
+        for m in muts:
+            for rel, _, _ in patches_of(m):
+                if rel not in snapshot:
+                    snapshot[rel] = open(os.path.join(ROOT, rel),
+                                         encoding="utf-8").read()
+        residue = [rel for rel, text in snapshot.items() if "NEGCTL" in text]
+        if residue:
+            sys.exit(f"开工前这些文件里就有 NEGCTL 标记（上一轮没还原干净）："
+                     f"{residue}\n先手工复原再跑，否则这一轮的结论建立在变异的源码上")
 
     tmp = tempfile.mkdtemp(prefix="negctl.")
     for name, src in (("bar3.lua", BAR3), ("bar4.lua", BAR4),
@@ -2819,11 +2844,18 @@ def main():
                 stale.append(f"{m['name']}: 没有 {rel}")
             elif open(path, encoding='utf-8').read().count(old) != 1:
                 stale.append(f"{m['name']}: 锚点在 {rel} 里不是恰好一次")
-    if stale:
+    if stale and not a.instrumented:
         print("这些变异的锚点已经对不上源码（源码改过，变异要跟着改）：")
         for x in stale:
             print("  " + x)
         return 2
+    if stale and a.instrumented:
+        # 插桩档**不 patch 源码**，锚点早被生成器换成了 `if (MUT(id)) {…} else {…}`
+        # ⇒ 这里报"失配"是必然的，不是问题。它的等价守卫是生成器的
+        # `negctl_instrument.py --check`（核 else 支是否仍逐字等于原始代码），
+        # 那条不在这里做，是因为它需要 git 里的原始版本，语义完全不同。
+        print(f"插桩档：{len(stale)} 条锚点已被插桩替换（预期）；"
+              "等价守卫请跑 negctl_instrument.py --check")
 
     # 反向提示（不判失败）：没人挂的探针只在预检里响过，抓不到任何东西
     used = {p for m in MUTATIONS
@@ -2859,6 +2891,22 @@ def main():
     results, touched = {}, {}
     # build_fail：变异编不过（不是"抓到了"）；partial：某条探针漏了但别的抓到了
     build_fail, partial = {}, []
+    # 插桩档：能运行期激活的变异名（来自生成的 id 表），以及本档跑不了的
+    instr_ids, not_instr = set(), []
+    if a.instrumented:
+        set_asan(a.instrumented)
+        drv = os.path.join(ASAN, "vmdriver")
+        if not os.path.exists(drv):
+            print(f"插桩档缺 {drv}（先 cmake … -DCMAKE_CXX_FLAGS=-DLUACPP_NEGCTL"
+                  f" && ninja）")
+            return 2
+        # 探针必须**真的跑在插桩构建上**：LUACPP_BUILD 是 nets 找 vmdriver 的入口，
+        # 不覆盖它就会拿干净的 build-asan/ 去跑，`LUACPP_MUT` 无人读取 ⇒
+        # 所有变异都表现为"没生效" ⇒ 183 条全判盲区（响，但响的是错的因）。
+        os.environ["LUACPP_BUILD"] = ASAN
+        instr_ids = instrumented_ids()
+        print(f"=== 插桩档：{len(instr_ids)} 条变异可运行期激活 "
+              f"（构建 {ASAN}）===")
     try:
         for m in muts:
             plist = patches_of(m)
@@ -2875,69 +2923,52 @@ def main():
                 continue
             tgts = None if a.full_build else targets_for(wanted, tmp)
             print(f"\n=== 变异 {m['name']}：{m['claim']}"
-                  + (f"\n  只建：{' '.join(tgts)}" if tgts else "\n  建全部（探针认不全）"))
+                  + ("" if a.instrumented else
+                     (f"\n  只建：{' '.join(tgts)}" if tgts
+                      else "\n  建全部（探针认不全）")))
             try:
-                apply_mut(m, ROOT)
-                r = subprocess.run(["ninja", "-C", ASAN, "-j8"] + (tgts or []),
-                                   capture_output=True, text=True, timeout=3600)
-                if r.returncode != 0:
-                    errs = [l for l in r.stdout.split("\n") if "error:" in l]
-                    print("  重建失败：\n" + "\n".join(errs)[:800])
-                    # **绝不能记成"抓到"**。旧版记的是 {"build": "FAIL"}，而汇总
-                    # 里 `missed = [k for k, v in r.items() if not v]` 见它值为真
-                    # ⇒ missed 为空 ⇒ 打印"全部探针响应 ✓"。一条**编不过**的变异
-                    # 根本没产出可运行的程序，任何探针都不可能响——它是假对照，
-                    # 与本工具立身要防的"不可能失败的检查"同类，而且更隐蔽。
-                    build_fail[m["name"]] = errs[0][:160] if errs else "（无 error 行）"
-                    results[m["name"]] = None
-                    continue
+                if a.instrumented:
+                    # **插桩档：不改源码、不重建**，只把要激活的变异名塞进环境。
+                    # 没插桩的变异必须**点名**，绝不能混进"跑过了"里——那正是
+                    # §5 记的"零工作量也算通过"。它们留给源码变异通道单独跑。
+                    if m["name"] not in instr_ids:
+                        not_instr.append(m["name"])
+                        print("  · 未插桩 ⇒ 本档跳过（留给源码变异通道）")
+                        continue
+                    os.environ["LUACPP_MUT"] = m["name"]
+                else:
+                    apply_mut(m, ROOT)
+                    r = subprocess.run(["ninja", "-C", ASAN, f"-j{a.jobs}"]
+                                       + (tgts or []),
+                                       capture_output=True, text=True,
+                                       timeout=int(CFG.get("negctl.build_timeout_s",
+                                                           3600)))
+                    if r.returncode != 0:
+                        errs = [l for l in r.stdout.split("\n") if "error:" in l]
+                        print("  重建失败：\n" + "\n".join(errs)[:800])
+                        # **绝不能记成"抓到"**。旧版记的是 {"build": "FAIL"}，而汇总
+                        # 里 `missed = [k for k, v in r.items() if not v]` 见它值为真
+                        # ⇒ missed 为空 ⇒ 打印"全部探针响应 ✓"。一条**编不过**的变异
+                        # 根本没产出可运行的程序，任何探针都不可能响——它是假对照，
+                        # 与本工具立身要防的"不可能失败的检查"同类，而且更隐蔽。
+                        build_fail[m["name"]] = (errs[0][:160] if errs
+                                                 else "（无 error 行）")
+                        results[m["name"]] = None
+                        continue
                 touched[m["name"]] = rels
                 caught = {}
                 for name, cmd, _ in probes(tmp):
                     if name not in wanted:
                         continue
                     if cmd is None:
+                        p = CFG.probe(name)
+                        net = p["net"] + ".py"
+                        seeds = p.get("seeds", a.seeds)
+                        per = p.get("per", a.per)
                         env = dict(os.environ, LUACPP_BUILD=ASAN)
-                        net, seeds, per = "vmdiff.py", a.seeds, a.per
-                        if name == "corpus-stress":
-                            env["VMFLAGS"] = "--gc-stress --inv-check=8"
-                        elif name == "gen-corpus":
-                            env["VMFLAGS"] = "--gc-gen"
-                        elif name == "match-gen":
-                            # 分代 + 压力：加载期屏障的窗口就在这条档上
-                            env["VMFLAGS"] = "--gc-gen --gc-stress"
-                            net, seeds, per = "matchdiff.py", "1-2", "300"
-                        elif name == "match-plain":
-                            net, seeds, per = "matchdiff.py", "1-2", "300"
-                        elif name == "math-plain":
-                            net, seeds, per = "mathdiff.py", "1-2", "300"
-                        elif name == "name-plain":
-                            net, seeds, per = "namediff.py", "1-2", "200"
-                        elif name in ("base-plain", "base-stress", "base-env"):
-                            net, seeds, per = "basediff.py", "1-1", "0"
-                            if name == "base-stress":
-                                env["VMFLAGS"] = "--gc-stress --inv-check=8"
-                            elif name == "base-env":
-                                env["LUA_PATH"] = "/lp/;;/rp/?.lua"
-                                env["LUA_CPATH"] = ";;/rcp/?.so"
-                        elif name in ("weak-plain", "weak-stress", "weak-gen"):
-                            net, seeds, per = "weakdiff.py", "1-1", "0"
-                            if name == "weak-stress":
-                                env["VMFLAGS"] = "--gc-stress --inv-check=8"
-                            elif name == "weak-gen":
-                                env["VMFLAGS"] = "--gc-gen"
-                        elif name in ("dbg-plain", "dbg-stress"):
-                            net, seeds, per = "dbgdiff.py", "1-1", "0"
-                            if name == "dbg-stress":
-                                env["VMFLAGS"] = "--gc-stress --inv-check=8"
-                        elif name in ("table-plain", "table-stress"):
-                            net, seeds, per = "tablediff.py", "1-2", "200"
-                            if name == "table-stress":
-                                env["VMFLAGS"] = "--gc-stress --inv-check=8"
-                        elif name == "utf8-plain":
-                            net, seeds, per = "utf8diff.py", "1-2", "300"
-                        elif name == "pack-plain":
-                            net, seeds, per = "packdiff.py", "1-2", "300"
+                        if p.get("vmflags"):
+                            env["VMFLAGS"] = " ".join(p["vmflags"])
+                        env.update(p.get("env", {}))
                         cmd = [sys.executable, os.path.join(HERE, net),
                                f"--seeds={seeds}", f"--per={per}"]
                         rc, out = run(cmd, env=env)
@@ -2966,28 +2997,41 @@ def main():
                         print("     输出尾部: " + out.strip()[-160:].replace("\n", " / "))
                 results[m["name"]] = caught
             finally:
-                for rel in rels:      # 认权威快照，不认"我以为的原始内容"
-                    open(os.path.join(ROOT, rel), "w",
-                         encoding="utf-8").write(snapshot[rel])
+                if a.instrumented:
+                    # 插桩档没碰过源码，也没什么可还原的；**必须清掉
+                    # LUACPP_MUT**，否则下一条变异继承上一条的激活态——那等于
+                    # 两条变异同时生效，而"谁抓住"就不再对应任何登记过的机制。
+                    os.environ.pop("LUACPP_MUT", None)
+                else:
+                    for rel in rels:  # 认权威快照，不认"我以为的原始内容"
+                        open(os.path.join(ROOT, rel), "w",
+                             encoding="utf-8").write(snapshot[rel])
                 # 这里**不再重建**（原来每条变异收尾都全量建一次）。按需建之后，
                 # 下一条变异会自己把它要的目标建出来，而 ninja 按 mtime 判定：
                 # 还原写回文件 ⇒ 时间戳变 ⇒ 依赖它的目标必然重编，不会拿旧二进制。
                 # 收尾统一建一次全量（见下面的 finally），树的可执行文件才回到干净态。
     except KeyboardInterrupt:
         print("\n中断——正在恢复源码…")
+        os.environ.pop("LUACPP_MUT", None)
         for rel, text in snapshot.items():
             open(os.path.join(ROOT, rel), "w", encoding="utf-8").write(text)
         raise
     finally:
-        # 本轮只建了探针要用的目标 ⇒ 离开循环时必须把整棵树补全，否则下一个
-        # 用 build-asan/ 的人（包括 memcap.py、手工复现）会看到上一轮变异留下的
-        # 旧可执行文件。走 finally 是为了中断时也补。失败只打印不抛：它不该
-        # 掩盖本轮的盲区结论（那比一棵没建干净的树更值得看）。
-        rb = subprocess.run(["ninja", "-C", ASAN, "-j8"],
-                            capture_output=True, timeout=3600)
-        if rb.returncode != 0:
-            print("!! 收尾的全量重建失败（build-asan/ 可能还留着变异的产物）：\n"
-                  + (rb.stdout or b"").decode(errors="replace")[-600:])
+        # 插桩档全程没改过源码、也没重建过任何东西 ⇒ 不需要收尾补全量。
+        # 少这一层不是省事：它让"插桩档不碰工作树"成为**可验证的**性质
+        # （跑完 `git status --porcelain src/` 必须为空）。
+        if not a.instrumented:
+            # 本轮只建了探针要用的目标 ⇒ 离开循环时必须把整棵树补全，否则下一个
+            # 用 build-asan/ 的人（包括 memcap.py、手工复现）会看到上一轮变异留下的
+            # 旧可执行文件。走 finally 是为了中断时也补。失败只打印不抛：它不该
+            # 掩盖本轮的盲区结论（那比一棵没建干净的树更值得看）。
+            rb = subprocess.run(["ninja", "-C", ASAN, f"-j{a.jobs}"],
+                                capture_output=True,
+                                timeout=int(CFG.get("negctl.build_timeout_s",
+                                                    3600)))
+            if rb.returncode != 0:
+                print("!! 收尾的全量重建失败（build-asan/ 可能还留着变异的产物）：\n"
+                      + (rb.stdout or b"").decode(errors="replace")[-600:])
 
     # **收尾自查**：跑完必须一个字节都不差。本工具的全部价值是"没有检查会白过"，
     # 所以它自己改过的东西没还原干净时，绝不能报"全部有网响应"。
@@ -3042,6 +3086,26 @@ def main():
         else:
             print(f"  {m['name']:22s} 全部探针响应 ✓")
     print("==========================================")
+    if not_instr:
+        # **未插桩的变异必须点名，且不能报"每个机制都有网响应"**。
+        # 混过去的方式很自然：它们不进 `results` ⇒ 汇总循环里 `if not r` 走
+        # "未跑成"分支，看着像响；但如果哪天有人把那条分支放宽，就变成空跑。
+        # 所以这里显式数出来并单独判。
+        print(f"!! {len(not_instr)} 条变异**未插桩**，本档一条都没跑它们："
+              f"{sorted(not_instr)[:8]}{' …' if len(not_instr) > 8 else ''}")
+        print("   ⇒ 它们要走源码变异通道（不带 --instrumented）补跑，"
+              "两档结论合起来才是全量")
+    if a.emit_verdicts:
+        # 给父进程/A/B 门的机器可读出口。**必须在 `partial` 打印之前写**，
+        # 否则中途任何 print 异常会让判定丢失，父进程只能看到"子进程没交卷"。
+        with open(a.emit_verdicts, "w", encoding="utf-8") as fh:
+            json.dump({"results": results, "build_fail": build_fail,
+                       "partial": partial, "blind": blind,
+                       "not_instrumented": sorted(not_instr),
+                       "instrumented": bool(a.instrumented),
+                       "uncatchable": sorted(m["name"] for m in muts
+                                             if m.get("uncatchable"))},
+                      fh, ensure_ascii=False, sort_keys=True)
     if partial:
         print(f"{len(partial)} 条变异有**弱探针**（别的网抓到了，这条没抓到）：")
         for name, missed in partial:

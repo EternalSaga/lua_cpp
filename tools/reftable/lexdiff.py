@@ -5,18 +5,38 @@
 （tools/fetch_tests.sh 获取）。映射（参考 1-based → 方言 0-based）：
   T 行号字段 -1；ERR 行号字段 -1；body 内 "starting at line N" -1
   （body 是 hex，解码→映射→重编码）。其余逐字节比。
+
+参数：`--seeds=11,12,13 --per=1500 --only=corpus`；也读 testconfig.toml 的
+`[nets.lexdiff]`，旧变量 `LEX_SEEDS/LEX_N/LEX_ONLY` 仍生效（优先级见 net_value）。
 """
 import os
 import re
 import subprocess
 import sys
 
+from testconfig import load_config, net_value, print_config, split_config_args
+
 HERE = os.path.dirname(os.path.abspath(__file__))
-REFDIR = open(os.path.join(HERE, "..", ".refdir")).read().strip()
-TESTSDIR = open(os.path.join(HERE, "..", ".testsdir")).read().strip()
+CFG = None
+TESTSDIR = None
 TOKREF = os.path.join(HERE, "tokdump_ref")
-OURTOK = os.path.join(
-    os.environ.get("OURDIR", os.path.join(HERE, "..", "..", "build")), "ourtok")
+OURTOK = None
+TIMEOUT = 300
+
+
+def init_config(argv):
+    """把散在环境变量里的参数收进配置层（ADR-0014）。"""
+    global CFG, TESTSDIR, OURTOK, TIMEOUT
+    rest, opts = split_config_args(argv)
+    CFG = load_config(opts["path"], enabled=opts["enabled"])
+    if opts["print"]:
+        print_config(CFG)
+        raise SystemExit(0)
+    TESTSDIR = str(CFG.testsdir())
+    OURTOK = os.path.join(str(CFG.path("paths.build")), "ourtok")
+    TIMEOUT = int(net_value(CFG, "lexdiff", "timeout_s", argv=rest,
+                            default=300))
+    return rest
 
 
 def map_ref_line(ln: str) -> str:
@@ -35,18 +55,22 @@ def map_ref_line(ln: str) -> str:
 
 def run(drv: str, inp: str) -> list[str]:
     r = subprocess.run([drv], input=inp, capture_output=True, text=True,
-                       timeout=300)
+                       timeout=TIMEOUT)
     if r.returncode != 0:
         raise RuntimeError(f"{drv} rc={r.returncode}: {r.stderr[:300]}")
     return r.stdout.splitlines()
 
 
-def corpus() -> str:
+def corpus(argv) -> str:
     out = []
-    for seed in os.environ.get("LEX_SEEDS", "11,12,13").split(","):
+    seeds = str(net_value(CFG, "lexdiff", "seeds", argv=argv,
+                          env=("LEX_SEEDS",), default="11,12,13"))
+    n = str(net_value(CFG, "lexdiff", "per", argv=argv,
+                      env=("LEX_N",), default="1500"))
+    for seed in seeds.split(","):
         out.append(subprocess.run(
             [sys.executable, os.path.join(HERE, "lexgen.py"),
-             "--seed", seed, "--n", os.environ.get("LEX_N", "1500")],
+             "--seed", seed, "--n", n],
             capture_output=True, text=True, check=True).stdout)
     nfiles = 0
     for root, _, files in os.walk(TESTSDIR):
@@ -57,13 +81,16 @@ def corpus() -> str:
                 chunk = ("@" + f).encode().hex()
                 out.append(f"C {chunk} {data.hex()}\n")
                 nfiles += 1
-    print(f"语料：3 组生成 + {nfiles} 个官方文件")
+    print(f"语料：{len(seeds.split(','))} 组生成 + {nfiles} 个官方文件")
     return "".join(out)
 
 
-def main() -> int:
-    cases = corpus()
-    if os.environ.get("LEX_ONLY") == "corpus":
+def main(argv=None) -> int:
+    argv = init_config(sys.argv[1:] if argv is None else argv)
+    only_corpus = str(net_value(CFG, "lexdiff", "only", argv=argv,
+                                env=("LEX_ONLY",), default="")) == "corpus"
+    cases = corpus(argv)
+    if only_corpus:
         print(cases[:2000])
         return 0
     ref = run(TOKREF, cases)

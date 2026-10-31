@@ -15,14 +15,31 @@ import subprocess
 import sys
 import tempfile
 
+from testconfig import load_config, net_value, print_config, split_config_args
+
 HERE = os.path.dirname(os.path.abspath(__file__))
-REF = open(os.path.join(HERE, "..", ".refdir")).read().strip()
-TESTSDIR = open(os.path.join(HERE, "..", ".testsdir")).read().strip()
-LUAC = os.path.join(REF, "src", "luac")
-LUA = os.path.join(REF, "src", "lua")
-OUR = os.path.join(
-    os.environ.get("OURDIR", os.path.join(HERE, "..", "..", "build")),
-    "ourdump")
+CFG = None
+REF = TESTSDIR = LUAC = LUA = OUR = BUILD = None
+
+
+def init_config(argv):
+    """本文件是**脚本**（模块级直接跑），所以配置在 import 时就初始化。"""
+    global CFG, REF, TESTSDIR, LUAC, LUA, OUR, BUILD
+    rest, opts = split_config_args(argv)
+    CFG = load_config(opts["path"], enabled=opts["enabled"])
+    if opts["print"]:
+        print_config(CFG)
+        raise SystemExit(0)
+    BUILD = str(CFG.path("paths.build"))
+    REF = str(CFG.refdir())
+    TESTSDIR = str(CFG.testsdir())
+    LUAC = os.path.join(REF, "src", "luac")
+    LUA = os.path.join(REF, "src", "lua")
+    OUR = os.path.join(BUILD, "ourdump")
+    return rest
+
+
+argv = init_config(sys.argv[1:])
 
 fails = 0
 count = 0
@@ -72,10 +89,10 @@ with tempfile.TemporaryDirectory() as td:
 
     # 方向二 b：解析器生成的方言 chunk（luacpp -o）→ 参考 lua 必拒
     # （端到端互斥：证明真实编译产物带 0xD5 头，而不只是 fixture）
-    luacpp = os.path.join(
-        os.environ.get("OURDIR", os.path.join(HERE, "..", "..", "build")),
-        "luacpp")
-    for f in files[:10]:
+    luacpp = os.path.join(BUILD, "luacpp")
+    # 第二方向只抽样：调大是覆盖率，不是判据。样本数来自 [nets.dumpdiff]。
+    limit = int(CFG.net("dumpdiff").get("sample_limit", 10))
+    for f in files[:limit]:
         bc2 = os.path.join(td, "our2.bc")
         rc, out = run([luacpp, "--lua55-compat", "-o", bc2, f])
         if rc != 0:

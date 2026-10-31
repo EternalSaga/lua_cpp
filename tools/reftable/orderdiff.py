@@ -30,18 +30,43 @@ import subprocess
 import sys
 import tempfile
 
+from testconfig import load_config, net_value, print_config, split_config_args
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
+CFG = None
 SEED = "0x55aa1234"          # 与本侧 Collector 默认值一致
 ALT_SEED = "0xdeadbeef"      # 负对照用
+TIMEOUT = 600
+
+
+def init_config(argv):
+    """把路径与种子搬进配置层。
+
+    **SEED 不是一颗普通旋钮**：本侧 vmdriver 走 Collector 的默认种子，参考侧
+    靠 `LUA_SEED` 环境变量指定。改配置里的 seed 必须同时改 `src/gc/lua.gc.cppm`
+    与 `tools/reftable/refrun.c`，否则这张网比的是两个不同种子——差异是假的。
+    """
+    global CFG, SEED, ALT_SEED, TIMEOUT
+    rest, opts = split_config_args(argv)
+    CFG = load_config(opts["path"], enabled=opts["enabled"])
+    if opts["print"]:
+        print_config(CFG)
+        raise SystemExit(0)
+    net = CFG.net("orderdiff")
+    SEED = str(net_value(CFG, "orderdiff", "seed", argv=rest, default=SEED))
+    ALT_SEED = str(net_value(CFG, "orderdiff", "alt_seed", argv=rest,
+                             default=ALT_SEED))
+    TIMEOUT = int(net.get("timeout_s", 600))
+    return rest
 
 
 def paths():
-    refdir = open(os.path.join(ROOT, "tools", ".refdir")).read().strip()
+    refdir = str(CFG.refdir())
     refrun = os.path.join(refdir, "refrun")
     if not os.path.exists(refrun):
         sys.exit("缺 refrun：先跑 tools/build_ref.sh")
-    build = os.environ.get("LUACPP_BUILD", os.path.join(ROOT, "build"))
+    build = str(CFG.path("paths.build"))
     driver = os.path.join(build, "vmdriver")
     if not os.path.exists(driver):
         sys.exit(f"缺 vmdriver：{driver}（先 ./build.sh）")
@@ -52,7 +77,8 @@ def run(cmd, seed=None):
     env = dict(os.environ)
     if seed:
         env["LUA_SEED"] = seed
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=env)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT,
+                       env=env)
     return r.stdout
 
 
@@ -133,8 +159,9 @@ def emit(cases, idx, attr, path):
             f.write(c[idx])
 
 
-def main():
-    negctl = "--negctl" in sys.argv
+def main(argv=None):
+    argv = init_config(sys.argv[1:] if argv is None else argv)
+    negctl = "--negctl" in argv
     refrun, driver = paths()
     cases = gen_cases()
     kinds = {}

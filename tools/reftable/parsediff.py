@@ -6,18 +6,42 @@
 "at line N"/"on line N" -1（解码→映射→重编码）。ERRRAW 原样比。
 已知合法分歧（白名单，逐条注明）：codegen 限制类错误（本侧 M3b 不实现）
 ——出现即报告为 SKIP 并计数，不判失败。
+
+参数：`--seeds=31,32,33 --per=1200 --strict`；也读 `[nets.parsediff]`，
+旧变量 `PARSE_SEEDS/PARSE_N/PARSE_STRICT` 仍生效。
 """
 import os
 import re
 import subprocess
 import sys
 
+from testconfig import load_config, net_value, print_config, split_config_args
+
 HERE = os.path.dirname(os.path.abspath(__file__))
-TESTSDIR = open(os.path.join(HERE, "..", ".testsdir")).read().strip()
+CFG = None
+TESTSDIR = None
 REF = os.path.join(HERE, "parsedriver")
-OUR = os.path.join(
-    os.environ.get("OURDIR", os.path.join(HERE, "..", "..", "build")),
-    "ourparse")
+OUR = None
+TIMEOUT = 600
+STRICT = False
+
+
+def init_config(argv):
+    global CFG, TESTSDIR, OUR, TIMEOUT, STRICT
+    rest, opts = split_config_args(argv)
+    CFG = load_config(opts["path"], enabled=opts["enabled"])
+    if opts["print"]:
+        print_config(CFG)
+        raise SystemExit(0)
+    TESTSDIR = str(CFG.testsdir())
+    OUR = os.path.join(str(CFG.path("paths.build")), "ourparse")
+    TIMEOUT = int(net_value(CFG, "parsediff", "timeout_s", argv=rest,
+                            default=600))
+    strict = net_value(CFG, "parsediff", "strict", argv=rest,
+                       env=("PARSE_STRICT",), default=False)
+    STRICT = ("--strict" in rest or
+              str(strict).strip().lower() in {"1", "true", "yes", "on"})
+    return [a for a in rest if a != "--strict"]
 
 # codegen 限制类（M4 实现；本侧不报 → 白名单）
 CODEGEN_LIMITS = (
@@ -48,22 +72,25 @@ def map_ref_line(ln: str) -> str:
 
 def run(drv: str, inp: str) -> list[str]:
     cmd = [drv]
-    if os.environ.get("PARSE_STRICT") == "1" and "ourparse" in drv or \
-            os.environ.get("PARSE_STRICT") == "1" and "parsedriver" in drv:
+    if STRICT and ("ourparse" in drv or "parsedriver" in drv):
         cmd.append("--strict")
     r = subprocess.run(cmd, input=inp.encode("latin-1"),
-                       capture_output=True, timeout=600)
+                       capture_output=True, timeout=TIMEOUT)
     if r.returncode != 0:
         raise RuntimeError(f"{drv} rc={r.returncode}: {r.stderr[:300]}")
     return r.stdout.decode("latin-1").splitlines()
 
 
-def corpus() -> str:
+def corpus(argv) -> str:
     out = []
-    for seed in os.environ.get("PARSE_SEEDS", "31,32,33").split(","):
+    seeds = str(net_value(CFG, "parsediff", "seeds", argv=argv,
+                          env=("PARSE_SEEDS",), default="31,32,33"))
+    n = str(net_value(CFG, "parsediff", "per", argv=argv,
+                      env=("PARSE_N",), default="1200"))
+    for seed in seeds.split(","):
         out.append(subprocess.run(
             [sys.executable, os.path.join(HERE, "parsegen.py"),
-             "--seed", seed, "--n", os.environ.get("PARSE_N", "1200")],
+             "--seed", seed, "--n", n],
             capture_output=True, text=True, check=True).stdout)
     nfiles = 0
     for root, _, files in os.walk(TESTSDIR):
@@ -73,12 +100,13 @@ def corpus() -> str:
                 chunk = ("@" + f).encode().hex()
                 out.append(f"C {chunk} {data.hex()}\n")
                 nfiles += 1
-    print(f"语料：3 组生成 + {nfiles} 个官方文件")
+    print(f"语料：{len(seeds.split(','))} 组生成 + {nfiles} 个官方文件")
     return "".join(out)
 
 
-def main() -> int:
-    cases = corpus()
+def main(argv=None) -> int:
+    argv = init_config(sys.argv[1:] if argv is None else argv)
+    cases = corpus(argv)
     ref = run(REF, cases)
     our = run(OUR, cases)
     if len(ref) != len(our):

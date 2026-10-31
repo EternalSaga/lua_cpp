@@ -13,20 +13,43 @@ import os
 import subprocess
 import sys
 
+from testconfig import load_config, net_value, print_config, split_config_args
+
 HERE = os.path.dirname(os.path.abspath(__file__))
-REFDIR = open(os.path.join(HERE, "..", ".refdir")).read().strip()
+CFG = None
+REFDIR = None
 REFDRIVER = os.path.join(HERE, "refdriver")
-OURLIB = os.environ.get("OURDIR", os.path.join(HERE, "..", "..", "build"))
-OURDRIVER = os.path.join(OURLIB, "ourdriver")
+OURLIB = None
+OURDRIVER = None
 DATA = os.path.join(HERE, "..", "..", "tests", "diff", "data")
 SEED = "5EED1234"          # 对拍主 seed（双方共用）
-ALTSEED = "ABCD0001"        # 异 seed（漂移容许性检验）
+ALTSEED = "ABCD0001"       # 异 seed（漂移容许性检验）
 OPGEN = os.path.join(HERE, "opgen.py")
+TIMEOUT = 60
+
+
+def init_config(argv):
+    """参数进配置层；**seed 必须两侧共用**，所以它是"一次设定"而不是旋钮。"""
+    global CFG, REFDIR, OURLIB, OURDRIVER, SEED, ALTSEED, TIMEOUT
+    rest, opts = split_config_args(argv)
+    CFG = load_config(opts["path"], enabled=opts["enabled"])
+    if opts["print"]:
+        print_config(CFG)
+        raise SystemExit(0)
+    REFDIR = str(CFG.refdir())
+    OURLIB = str(CFG.path("paths.build"))
+    OURDRIVER = os.path.join(OURLIB, "ourdriver")
+    net = CFG.net("difftest")
+    SEED = str(net_value(CFG, "difftest", "seed", argv=rest, default=SEED))
+    ALTSEED = str(net_value(CFG, "difftest", "alt_seed", argv=rest,
+                            default=ALTSEED))
+    TIMEOUT = int(net.get("timeout_s", 60))
+    return rest
 
 
 def run_driver(driver: str, seed: str, log: str) -> str:
     p = subprocess.run([driver, seed], input=log, capture_output=True,
-                       text=True, timeout=60)
+                       text=True, timeout=TIMEOUT)
     if p.returncode != 0:
         raise RuntimeError(f"driver {driver} rc={p.returncode}: {p.stderr[:200]}")
     return p.stdout
@@ -78,10 +101,12 @@ def compare(mode: str, ref: str, our: str):
     return rk == ok and rv == ov
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    argv = init_config(sys.argv[1:] if argv is None else argv)
     os.makedirs(DATA, exist_ok=True)
     fails = 0
-    nlogs = int(os.environ.get("DIFF_NLOGS", "24"))
+    nlogs = int(net_value(CFG, "difftest", "nlogs", argv=argv,
+                          env=("DIFF_NLOGS",), default="24"))
     for i in range(nlogs):
         mode = "order" if i % 2 == 0 else "mixed"
         log = subprocess.run(

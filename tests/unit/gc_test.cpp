@@ -743,6 +743,79 @@ int main() {
     t->metatable = mt2;  // 绕过屏障裸写（模拟忘调 set_metatable 的代码）
     CHECK("T31e 负对照：裸写元表，自检必须响", f.c.check_invariant() > 0);
   }
+  {
+    // T31f: 哈希**值**的后向屏障（`t_set` 的新键路径，lua.gc.cppm:459）。
+    //
+    // **为什么这一格从 C++ 打、而不是补一条 Lua 语料**：bar4-inv/bar5-inv 在
+    // `--gc-stress` 下响不了——新建的白对象在存进表之前，至少有一个指令边界躺在
+    // "被扫的槽"里，压力档当场把它标了，屏障缺没缺观测不出差别（AGENTS §4.1 的
+    // 镜像：压力档既掩盖 bug，也造不出 bug）。**"响不了"是测出来的**（negctl 的
+    // 源码档与插桩档都报这两条变异无人抓到），**"为什么响不了"是推的**。
+    // 这里从收集器的产品入口 `t_set` 打进去——VM 执行 `t[k]=v` 调的就是它，与
+    // T31d 走 `set_metatable` 同一层级，不是绕过被测函数的裸写（AGENTS §5
+    // "从产品入口还是内部接口"那条判据）。
+    Fixture f;
+    auto* t = f.c.new_table(0);
+    f.c.add_root(t);
+    f.c.full_gc();
+    f.c.single_step();
+    f.c.single_step();  // t 黑
+    auto* fresh = f.c.new_table(0);
+    Value k;
+    set_int(&k, 999);  // 不在数组部分 ⇒ 走 newkey，459 那条屏障在这条路上
+    f.c.t_set(t, k, gcv(fresh));
+    CHECK("T31f 新键值走后向屏障 → 0 违规", f.c.check_invariant() == 0);
+    f.run_to_pause();
+    CHECK("T31f2 屏障让新键值活过一整轮", f.c.in_allgc(fresh));
+    // 负对照：绕过屏障裸写哈希槽 ⇒ 自检必须响。少了它，上面的"0 违规"可能只是
+    // check_invariant 看不见哈希值——那就是一条不可能失败的检查（AGENTS §1.3）。
+    f.c.full_gc();
+    f.c.single_step();
+    f.c.single_step();
+    auto* ghost = f.c.new_table(0);
+    bool wrote_val = false;
+    for (std::uint32_t i = 0; i < t->nsize; i++) {
+      if (t->node[i].value_empty()) continue;
+      t->node[i].value = gcv(ghost);  // 裸写：黑表指白值
+      wrote_val = true;
+      break;
+    }
+    CHECK("T31f3 负对照：裸写哈希值，自检必须响（网能响）",
+          wrote_val && f.c.check_invariant() > 0);
+  }
+  {
+    // T31g: 哈希**键**的后向屏障（`newkey`:1316，C 的 luaC_barrierback(t, key)）。
+    // 键与值不是同一条代码路——值屏障在 `t_set` 里、键屏障在 `newkey` 里，摘掉
+    // 任一条另一条照旧，所以必须各钉一格（否则"哈希屏障有网"是假的覆盖）。
+    Fixture f;
+    auto* t = f.c.new_table(0);
+    f.c.add_root(t);
+    f.c.full_gc();
+    f.c.single_step();
+    f.c.single_step();  // t 黑
+    auto* wk = f.c.new_table(0);  // 白键、非根
+    Value one;
+    set_int(&one, 1);  // 值不可回收 ⇒ 只有"键"这一条边在赌
+    f.c.t_set(t, gcv(wk), one);
+    CHECK("T31g 白键走后向屏障 → 0 违规", f.c.check_invariant() == 0);
+    f.run_to_pause();
+    CHECK("T31g2 屏障让白键活过一整轮", f.c.in_allgc(wk));
+    // 负对照：裸写白键 ⇒ 自检必须响（证明 visit_table_entries 真的看键，
+    // 不是只标值——T31f3 只覆盖了值那半边）。
+    f.c.full_gc();
+    f.c.single_step();
+    f.c.single_step();
+    auto* ghostk = f.c.new_table(0);
+    bool wrote_key = false;
+    for (std::uint32_t i = 0; i < t->nsize; i++) {
+      if (t->node[i].value_empty()) continue;
+      t->node[i].key = gcv(ghostk);  // 裸写白键
+      wrote_key = true;
+      break;
+    }
+    CHECK("T31g3 负对照：裸写白键，自检必须响（网看得见键）",
+          wrote_key && f.c.check_invariant() > 0);
+  }
 
   // T32: GC 参数的 8 位量化编码（lobject.c:62/89）。**读回的不是写进去的值**，
   // 所以"存原值返回原值"这种省事写法会直接错。下面每个期望值都取自参考实测，

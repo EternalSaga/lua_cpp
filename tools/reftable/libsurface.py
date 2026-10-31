@@ -17,6 +17,8 @@ import os
 import re
 import sys
 
+from testconfig import load_config, print_config, split_config_args
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 
@@ -112,8 +114,14 @@ def main() -> int:
     ap.add_argument("--ref", default="")
     ap.add_argument("--json", action="store_true",
                     help="给 gapcheck.py 用：{库: [缺的名字]} 的 JSON，不打印表")
-    a = ap.parse_args()
-    refdir = a.ref or open(os.path.join(ROOT, "tools", ".refdir")).read().strip()
+    argv, opts = split_config_args(sys.argv[1:])
+    cfg = load_config(opts["path"], enabled=opts["enabled"])
+    if opts["print"]:
+        print_config(cfg)
+        return 0
+    a = ap.parse_args(argv)
+    # --ref 仍在最上层；没给就走配置（配置的 refdir 空时再退回指针文件）
+    refdir = a.ref or str(cfg.refdir())
     srcdir = os.path.join(refdir, "src")
     if not os.path.isdir(srcdir):
         print(f"找不到参考源码 {srcdir}（先 bash tools/build_ref.sh）")

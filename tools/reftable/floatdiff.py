@@ -3,21 +3,44 @@
 
 引擎可换性证明面（ADR-0009）：本 fuzz 在 snprintf/strtod 后端下转绿后，
 M7 换 dragon4/fast_float 后端必须**原样重跑**通过——算法层零改动即安全。
+
+参数：`--seeds=7 --per=400`；也读 `[nets.floatdiff]`，旧变量 `FLOAT_SEED/FLOAT_N`
+仍生效（`FLOAT_SEED` 只取一个种子，与旧行为一致）。
 """
 import os
 import subprocess
 import sys
 
+from testconfig import load_config, net_value, print_config, split_config_args
+
 HERE = os.path.dirname(os.path.abspath(__file__))
-REFDIR = open(os.path.join(HERE, "..", ".refdir")).read().strip()
+CFG = None
 FLOATDRIVER = os.path.join(HERE, "floatdriver")
-OURFLOAT = os.path.join(
-    os.environ.get("OURDIR", os.path.join(HERE, "..", "..", "build")), "ourfloat")
+OURFLOAT = None
+TIMEOUT = 120
 
 
-def main() -> int:
-    n = os.environ.get("FLOAT_N", "400")
-    seed = os.environ.get("FLOAT_SEED", "7")
+def init_config(argv):
+    global CFG, OURFLOAT, TIMEOUT
+    rest, opts = split_config_args(argv)
+    CFG = load_config(opts["path"], enabled=opts["enabled"])
+    if opts["print"]:
+        print_config(CFG)
+        raise SystemExit(0)
+    OURFLOAT = os.path.join(str(CFG.path("paths.build")), "ourfloat")
+    TIMEOUT = int(net_value(CFG, "floatdiff", "timeout_s", argv=rest,
+                            default=120))
+    return rest
+
+
+def main(argv=None) -> int:
+    argv = init_config(sys.argv[1:] if argv is None else argv)
+    n = str(net_value(CFG, "floatdiff", "per", argv=argv, env=("FLOAT_N",),
+                      default="400"))
+    # 旧变量是单种子；配置里的 seeds 取第一个，语义不变（这张网本来就跑一颗）。
+    seeds = str(net_value(CFG, "floatdiff", "seeds", argv=argv,
+                          env=("FLOAT_SEED",), default="7"))
+    seed = str(seeds.split(",")[0]).split("-")[0]
     cases = subprocess.run(
         [sys.executable, os.path.join(HERE, "floatgen.py"),
          "--seed", seed, "--n", n],
@@ -26,7 +49,7 @@ def main() -> int:
     outs = []
     for drv in (FLOATDRIVER, OURFLOAT):
         p = subprocess.run([drv], input=inp, capture_output=True, text=True,
-                           timeout=120)
+                           timeout=TIMEOUT)
         if p.returncode != 0:
             print(f"driver {drv} rc={p.returncode}: {p.stderr[:200]}")
             return 1

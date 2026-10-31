@@ -6,16 +6,33 @@
   -k=倒数）；"n" 透传。
   find 输出：参考闭区间 (s,e) ↔ 方言半开 [s-1, e)——本侧 s+1 映回。
   u/b 输出为字符串/字节值，直接比。
+
+参数：`--seeds=5,17,23 --per=800`；也读 `[nets.strdiff]`，旧变量
+`STR_SEEDS/STR_N` 仍生效。
 """
 import os
 import subprocess
 import sys
 
+from testconfig import load_config, net_value, print_config, split_config_args
+
 HERE = os.path.dirname(os.path.abspath(__file__))
-REFDIR = open(os.path.join(HERE, "..", ".refdir")).read().strip()
+CFG = None
 STRDRIVER = os.path.join(HERE, "strdriver")
-OURSTR = os.path.join(
-    os.environ.get("OURDIR", os.path.join(HERE, "..", "..", "build")), "ourstr")
+OURSTR = None
+TIMEOUT = 120
+
+
+def init_config(argv):
+    global CFG, OURSTR, TIMEOUT
+    rest, opts = split_config_args(argv)
+    CFG = load_config(opts["path"], enabled=opts["enabled"])
+    if opts["print"]:
+        print_config(CFG)
+        raise SystemExit(0)
+    OURSTR = os.path.join(str(CFG.path("paths.build")), "ourstr")
+    TIMEOUT = int(net_value(CFG, "strdiff", "timeout_s", argv=rest, default=120))
+    return rest
 
 
 def shift(tok: str) -> str:
@@ -50,16 +67,20 @@ def from_dialect(out: str) -> str:
 
 def run(drv: str, inp: str) -> list[str]:
     r = subprocess.run([drv], input=inp, capture_output=True, text=True,
-                       timeout=120)
+                       timeout=TIMEOUT)
     if r.returncode != 0:
         raise RuntimeError(f"{drv} rc={r.returncode}: {r.stderr[:300]}")
     return r.stdout.splitlines()
 
 
-def main() -> int:
-    n = os.environ.get("STR_N", "800")
+def main(argv=None) -> int:
+    argv = init_config(sys.argv[1:] if argv is None else argv)
+    n = str(net_value(CFG, "strdiff", "per", argv=argv, env=("STR_N",),
+                      default="800"))
+    seeds = str(net_value(CFG, "strdiff", "seeds", argv=argv,
+                          env=("STR_SEEDS",), default="5,17,23"))
     fails = 0
-    for seed in os.environ.get("STR_SEEDS", "5,17,23").split(","):
+    for seed in seeds.split(","):
         cases = subprocess.run(
             [sys.executable, os.path.join(HERE, "strgen.py"),
              "--seed", seed, "--n", n],

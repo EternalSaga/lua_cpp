@@ -22,11 +22,26 @@ import subprocess
 import sys
 import tempfile
 
+from testconfig import load_config, print_config, split_config_args
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 VMGEN = os.path.join(HERE, "vmgen.py")
-BUILD = os.environ.get("LUACPP_BUILD", os.path.join(ROOT, "build"))
-VMDRIVER = os.path.join(BUILD, "vmdriver")
+CFG = None
+BUILD = None
+VMDRIVER = None
+
+
+def init_config(argv):
+    global CFG, BUILD, VMDRIVER
+    rest, opts = split_config_args(argv)
+    CFG = load_config(opts["path"], enabled=opts["enabled"])
+    if opts["print"]:
+        print_config(CFG)
+        raise SystemExit(0)
+    BUILD = str(CFG.path("paths.build"))
+    VMDRIVER = os.path.join(BUILD, "vmdriver")
+    return rest
 
 # 帽**必须相对基线算**，不能写死。写死的那版（64K…4M）在波 4 之后已经悄悄
 # 全部高于峰值用量：装配期（load::open + libs::open）现在占 ~24-28K，语料本身
@@ -42,7 +57,9 @@ def measure_baseline():
     with tempfile.NamedTemporaryFile("w", suffix=".lua", delete=False) as f:
         f.write("return 1\n")
         path = f.name
-    lo, hi = 1024, 8_000_000
+    lo = int(CFG.get("memcap.baseline_min", 1024))
+    hi = int(CFG.get("memcap.baseline_max", 8_000_000))
+    step = int(CFG.get("memcap.baseline_step", 512))
     # **判据是"跑出了 OK"，不是"没报 not enough memory"**：asan 构建下驱动可能
     # 超时（run() 返回 TIMEOUT），按后者算会把"超时"当成"跑通"，二分直接塌到
     # 1024，于是整轮帽都紧到什么都跑不了（实测 asan 档 2400 例只过 1 个）。
@@ -50,7 +67,7 @@ def measure_baseline():
         return run([VMDRIVER, f"--max-mem={cap}", path]).startswith("OK")
     if not fits(hi):
         raise SystemExit(f"基线量不出来：{hi} 都跑不通")
-    while lo + 512 < hi:
+    while lo + step < hi:
         mid = (lo + hi) // 2
         if fits(mid):
             hi = mid
@@ -62,11 +79,10 @@ def measure_baseline():
 
 def caps_from(base):
     """从"必挂"到"宽松"的梯子：一半在基线附近（逼出重试），几档在之上。"""
-    return sorted({
-        max(1024, base // 2), max(1024, base * 3 // 4), base,
-        base + 512, base + 2048, base + 8192, base + 32768,
-        base + 131072, base + 524288, base + 2_097_152,
-    }, reverse=True)
+    floor = int(CFG.get("memcap.baseline_min", 1024))
+    offsets = [int(x) for x in CFG.get("memcap.relax_offsets", [])]
+    return sorted({max(floor, base // 2), max(floor, base * 3 // 4), base,
+                   *(base + off for off in offsets)}, reverse=True)
 
 
 CAPS = None  # None = 用 caps_from(measure_baseline())
@@ -86,9 +102,10 @@ def tight_caps_from(base):
     **同一处腐化的第三次**（前两次：本文件写死的松帽、negctl 写死的紧帽）：
     库在长，锚在常量上的判据一定会失效，方向还不固定。
     """
-    return sorted({max(1024, base // 2), base * 3 // 4, base, base + 256,
-                   base + 512, base + 1024, base + 2048, base + 4096,
-                   base + 8192, base + 16384}, reverse=True)
+    floor = int(CFG.get("memcap.baseline_min", 1024))
+    offsets = [int(x) for x in CFG.get("memcap.tight_offsets", [])]
+    return sorted({max(floor, base // 2), base * 3 // 4, base,
+                   *(base + off for off in offsets)}, reverse=True)
 
 
 RETRY_RE = re.compile(r"^RETRY\t\d+", re.MULTILINE)
@@ -100,10 +117,12 @@ def strip_markers(s):
     return MARKER.sub("", s)
 
 
-def run(args, timeout=120):
+def run(args, timeout=None):
     # asan 构建上**必须关掉 LeakSanitizer**：LSan 在退出时的报告会把 stdout 整段
     # 吞掉（实测 `return 1` 加帽后 stdout 为空、rc=1），于是基线量不出来、
     # 所有用例都"没输出"。本张网要的是 UAF/越界（那些照样会报），不是泄漏。
+    if timeout is None:
+        timeout = int(CFG.get("memcap.timeout_s", 120)) if CFG else 120
     env = dict(os.environ)
     if "asan" in os.path.basename(os.path.dirname(VMDRIVER)):
         env["ASAN_OPTIONS"] = ",".join(
@@ -117,8 +136,9 @@ def run(args, timeout=120):
 
 
 def main():
-    args = sys.argv[1:]
-    seeds, per, caps = "1-4", 60, CAPS
+    args = init_config(sys.argv[1:])
+    seeds, per, caps = CFG.get("memcap.seeds", "1-4"), \
+        CFG.get("memcap.per", 60), CAPS
     negctl = "--negctl" in args
     tight = "--tight" in args
     loadstress = "--load-stress" in args
@@ -131,6 +151,10 @@ def main():
             per = int(a.split("=", 1)[1])
         elif a.startswith("--caps="):
             caps = [int(x) for x in a.split("=", 1)[1].split(",")]
+        elif a in ("--negctl", "--tight", "--load-stress"):
+            pass
+        else:
+            raise SystemExit(f"{a}：未知参数（值要用 = 连接，如 --per=60）")
     if caps is None:
         base = measure_baseline()
         caps = caps_from(base)

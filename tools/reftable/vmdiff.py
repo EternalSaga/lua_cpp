@@ -6,31 +6,55 @@ tostring）与本 VM（vmdriver，float_tostr/int_tostr 规范打印），逐字
 返回值/错误。错误位置：参考 1-based → 映射 -1 对齐本侧 0-based（方言，同
 codediff 机械映射）。COMPILE 两侧都拒即算一致（消息文本归 parsediff 管）。
 
-用法：vmdiff.py [--seeds 1-20] [--per 200] [--keep]
-环境：LUACPP_BUILD 指定 build 目录（默认 build）。
+用法：vmdiff.py [--seeds=1-20] [--per=200] [--keep]
+参数来自 testconfig.toml 的 `[nets.vmdiff]`（CLI 覆盖之）；`LUACPP_BUILD` 覆盖
+build 目录（默认 build）。`--seeds 1-20` 这种空格形式不会被解析。
 """
 import os
 import re
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+from testconfig import load_config, parse_seeds, print_config, split_config_args
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
-REFDIR = open(os.path.join(HERE, "..", ".refdir")).read().strip()
-# 参考侧必须用 **refrun**（锁 hash 种子），不能用官方 CLI：CLI 走 luaL_newstate
-# → luai_makeseed，每个进程随机化 G->seed，而 pairs 顺序（luaS_hash）和带洞表
-# #t（hash_search 的随机探测）都以它为上游——用 CLI 这些面根本不可复现。
-# 种子常量与本侧 Collector 默认值一致（src/gc/lua.gc.cppm）。
-os.environ.setdefault("LUA_SEED", "0x55aa1234")
-_REFRUN = os.path.join(REFDIR, "refrun")
-REFLUA = _REFRUN if os.path.exists(_REFRUN) else os.path.join(REFDIR, "src", "lua")
-BUILD = os.environ.get("LUACPP_BUILD", os.path.join(ROOT, "build"))
-VMDRIVER = os.path.join(BUILD, "vmdriver")
-# VMFLAGS：附加给 vmdriver 的参数（空格分隔）。GC 压力对拍就靠它：
-#   VMFLAGS=--gc-stress python3 tools/reftable/vmdiff.py --seeds 1-20
-# 同一份语料、同一个预言机，只换本侧的 GC 节奏——语料本身就是 GC 的测试用例。
-VMFLAGS = os.environ.get("VMFLAGS", "").split()
+REFDIR = None
+REFLUA = None
+BUILD = None
+VMDRIVER = None
+VMFLAGS = []
+CASE_TIMEOUT = 20
+CFG = None
+
+
+def init_config(argv):
+    global CFG, REFDIR, REFLUA, BUILD, VMDRIVER, VMFLAGS, CASE_TIMEOUT
+    rest, opts = split_config_args(argv)
+    CFG = load_config(opts["path"], enabled=opts["enabled"])
+    if opts["print"]:
+        print_config(CFG)
+        raise SystemExit(0)
+    REFDIR = str(CFG.refdir())
+    # 参考侧必须用 **refrun**（锁 hash 种子），不能用官方 CLI：CLI 走 luaL_newstate
+    # → luai_makeseed，每个进程随机化 G->seed，而 pairs 顺序（luaS_hash）和带洞表
+    # #t（hash_search 的随机探测）都以它为上游——用 CLI 这些面根本不可复现。
+    # 种子常量与本侧 Collector 默认值一致（src/gc/lua.gc.cppm）。
+    os.environ.setdefault("LUA_SEED", CFG.get("seed.hash", "0x55aa1234"))
+    _refrun = os.path.join(REFDIR, "refrun")
+    REFLUA = _refrun if os.path.exists(_refrun) else os.path.join(REFDIR, "src", "lua")
+    BUILD = str(CFG.path("paths.build"))
+    VMDRIVER = os.path.join(BUILD, "vmdriver")
+    # VMFLAGS：附加给 vmdriver 的参数（空格分隔）。GC 压力对拍就靠它：
+    #   VMFLAGS=--gc-stress python3 tools/reftable/vmdiff.py --seeds=1-20
+    # 同一份语料、同一个预言机，只换本侧的 GC 节奏——语料本身就是 GC 的测试用例。
+    VMFLAGS = os.environ.get("VMFLAGS", "").split()
+    CASE_TIMEOUT = int(CFG.net("vmdiff").get("timeout_s", 20))
+    return rest
+
+
 VMREF = os.path.join(HERE, "vmref.lua")
 VMGEN = os.path.join(HERE, "vmgen.py")
 
@@ -54,7 +78,8 @@ def strip_loc(msg):
 
 def run(cmd):
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=CASE_TIMEOUT)
         return p.stdout + p.stderr
     except subprocess.TimeoutExpired:
         return "TIMEOUT\n"
@@ -79,17 +104,26 @@ def norm(out, is_ref):
 
 
 def main():
-    seedspec = "1-20"
-    per = 200
-    keep = "--keep" in sys.argv
-    for a in sys.argv[1:]:
+    argv = init_config(sys.argv[1:])
+    net = CFG.net("vmdiff")
+    seedspec = net.get("seeds", "1-20")
+    per = int(net.get("per", 200))
+    workers = int(net.get("workers", 8) or 8)
+    keep = "--keep" in argv
+    for a in argv:
         if a.startswith("--seeds="):
             seedspec = a.split("=", 1)[1]
         elif a.startswith("--per="):
             per = int(a.split("=", 1)[1])
-    lo, _, hi = seedspec.partition("-")
-    lo = int(lo)
-    hi = int(hi or lo)
+        elif a.startswith("--workers="):
+            workers = int(a.split("=", 1)[1])
+        elif a == "--keep":
+            pass
+        else:
+            raise SystemExit(f"{a}：未知参数（提醒：值要用 = 连接，如 --per=200）")
+    if workers < 1:
+        raise SystemExit(f"workers 至少 1，实际 {workers}")
+    seeds = parse_seeds(seedspec)
 
     if not os.path.exists(VMDRIVER):
         print(f"缺 vmdriver: {VMDRIVER}（先 cmake --build {BUILD} --target vmdriver）")
@@ -101,34 +135,45 @@ def main():
     tmp = tempfile.mkdtemp(prefix="vmdiff_")
     total = ok = 0
     fails = []
-    for seed in range(lo, hi + 1):
+
+    def one_case(path: str):
+        """一个用例 = 两侧各起一个进程。**用例之间零共享**：一个用例一个进程、
+        一个进程一个 VM，所以并行不改任何可观测行为（实测 workers=1/8/16/24/32
+        下 4000 例通过数逐字相同）。"""
+        ref = norm(run([REFLUA, VMREF, path]), is_ref=True)
+        mine = norm(run([VMDRIVER, *VMFLAGS, path]), is_ref=False)
+        # 两侧都编译失败即算一致（编译消息文本归 parsediff/codediff 管，
+        # 且消息里嵌入的 "at line N" 也差 1，不值得在此逐字比）
+        same = ref == mine or (ref.startswith("COMPILE")
+                               and mine.startswith("COMPILE"))
+        return path, ref, mine, same
+
+    files = []
+    for seed in seeds:
         cdir = os.path.join(tmp, f"s{seed}")
         subprocess.run([sys.executable, VMGEN, "--seed", str(seed), "--n",
                         str(per), "--out", cdir], check=True)
-        files = sorted(os.listdir(cdir))
-        for fn in files:
-            path = os.path.join(cdir, fn)
-            ref = norm(run([REFLUA, VMREF, path]), is_ref=True)
-            mine = norm(run([VMDRIVER, *VMFLAGS, path]), is_ref=False)
-            total += 1
-            # 两侧都编译失败即算一致（编译消息文本归 parsediff/codediff 管，
-            # 且消息里嵌入的 "at line N" 也差 1，不值得在此逐字比）
-            if ref.startswith("COMPILE") and mine.startswith("COMPILE"):
-                ok += 1
-                continue
-            if ref == mine:
-                ok += 1
-            else:
-                fails.append((path, ref, mine))
+        files += [os.path.join(cdir, fn) for fn in sorted(os.listdir(cdir))]
 
-    print(f"语料：seed {lo}-{hi}，每 seed {per} 例")
+    if workers <= 1:
+        results = [one_case(p) for p in files]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            results = list(ex.map(one_case, files))
+    for path, ref, mine, same in results:
+        total += 1
+        if same:
+            ok += 1
+        else:
+            fails.append((path, ref, mine))
+
+    print(f"语料：seeds {seedspec}（{len(seeds)} 个），每 seed {per} 例，"
+          f"workers={workers}")
     print(f"通过 {ok}，差异 {len(fails)}")
     for path, ref, mine in fails[:12]:
         print(f"\n--- DIFF {path} ---")
         print("REF :", repr(ref[:400]))
         print("MINE:", repr(mine[:400]))
-        if not keep:
-            pass
     if keep:
         print(f"\n语料保留于 {tmp}")
     print("\n== vmdiff: 全部通过 ==" if not fails else f"\n== vmdiff: {len(fails)} 处差异 ==")

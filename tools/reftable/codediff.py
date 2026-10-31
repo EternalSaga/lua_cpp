@@ -22,14 +22,35 @@ import subprocess
 import sys
 import tempfile
 
+from testconfig import load_config, net_value, parse_seeds, print_config, split_config_args
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-REFDIR = open(os.path.join(ROOT, "tools", ".refdir")).read().strip()
-TESTSDIR = open(os.path.join(ROOT, "tools", ".testsdir")).read().strip()
-BUILD = os.environ.get("LUACPP_BUILD", "build")  # asan 对拍：LUACPP_BUILD=build-asan
-LUAC = os.path.join(REFDIR, "src", "luac")
-LUACPP = os.path.join(ROOT, BUILD, "luacpp")
-OURDUMP = os.path.join(ROOT, BUILD, "ourdump")
+CFG = None
+REFDIR = None
+TESTSDIR = None
+BUILD = None
+LUAC = None
+LUACPP = None
+OURDUMP = None
+TIMEOUT = 120
+
+
+def init_config(argv):
+    global CFG, REFDIR, TESTSDIR, BUILD, LUAC, LUACPP, OURDUMP, TIMEOUT
+    rest, opts = split_config_args(argv)
+    CFG = load_config(opts["path"], enabled=opts["enabled"])
+    if opts["print"]:
+        print_config(CFG)
+        raise SystemExit(0)
+    REFDIR = str(CFG.refdir())
+    TESTSDIR = str(CFG.testsdir())
+    BUILD = str(CFG.path("paths.build"))  # asan 对拍：LUACPP_BUILD=build-asan
+    LUAC = os.path.join(REFDIR, "src", "luac")
+    LUACPP = os.path.join(BUILD, "luacpp")
+    OURDUMP = os.path.join(BUILD, "ourdump")
+    TIMEOUT = int(net_value(CFG, "codediff", "timeout_s", argv=rest, default=120))
+    return rest
 
 PTR = re.compile(r"0x[0-9a-f]+")
 HDR = re.compile(r"^(\w+) <(.*):(-?\d+),(-?\d+)> \((\d+) instructions? at ")
@@ -84,7 +105,7 @@ def map_ref(text: str) -> str:
 
 
 def run(cmd, **kw):
-    return subprocess.run(cmd, capture_output=True, timeout=120, **kw)
+    return subprocess.run(cmd, capture_output=True, timeout=TIMEOUT, **kw)
 
 
 def collect_corpus(tmpdir: str, seeds, n):
@@ -122,9 +143,12 @@ def strict_variant(src: str, dst: str):
     open(dst, "wb").write(data)
 
 
-def main() -> int:
-    seeds = [int(x) for x in os.environ.get("CODE_SEEDS", "7,8").split(",")]
-    n = int(os.environ.get("CODE_N", "150"))
+def main(argv=None) -> int:
+    argv = init_config(sys.argv[1:] if argv is None else argv)
+    seeds = parse_seeds(str(net_value(CFG, "codediff", "seeds", argv=argv,
+                                      env=("CODE_SEEDS",), default="7,8")))
+    n = int(net_value(CFG, "codediff", "per", argv=argv, env=("CODE_N",),
+                      default="150"))
     bad = genfail = ok = 0
     tmpdir = tempfile.mkdtemp(prefix="codediff.")
     files = collect_corpus(tmpdir, seeds, n)

@@ -20,17 +20,50 @@ import resource
 import subprocess
 import sys
 
+from testconfig import load_config, net_value, print_config, split_config_args
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
-TESTDIR = open(os.path.join(ROOT, "tools", ".testsdir")).read().strip()
-REFDIR = open(os.path.join(ROOT, "tools", ".refdir")).read().strip()
-REFLUA = os.path.join(REFDIR, "src", "lua")
-BUILD = os.environ.get("LUACPP_BUILD", os.path.join(ROOT, "build"))
-VMDRIVER = os.path.join(BUILD, "vmdriver")
+CFG = None
+TESTDIR = REFDIR = REFLUA = BUILD = VMDRIVER = None
+MEM_MB = 2048
+TIMEOUT = 60
+REF_TIMEOUT = 90
+PROBE_TIMEOUT = 30
 
-# 子进程地址空间上限（MB）。**超时拦不住"超时窗口内吃几十 GB"**：heavy.lua
-# 实测能把整机跑到 OOM，90 秒超时对它毫无意义，必须限 RLIMIT_AS。
-MEM_MB = int(os.environ.get("TRIAGE_MEM_MB", "2048"))
+
+def init_config(argv):
+    """triage 的旋钮：内存帽与三档超时（本侧 / 参考侧 / 元数据探针）。
+
+    `MEM_MB` 是**本工具自己的护栏**，不是判据：撞上限的文件标成 MEM 而不是 FAIL
+    （`capped()`），所以调大它只会把"撞上限"变成"真的跑完"，不会把红改绿。
+    """
+    global CFG, TESTDIR, REFDIR, REFLUA, BUILD, VMDRIVER, MEM_MB
+    global TIMEOUT, REF_TIMEOUT, PROBE_TIMEOUT
+    rest, opts = split_config_args(argv)
+    CFG = load_config(opts["path"], enabled=opts["enabled"])
+    if opts["print"]:
+        print_config(CFG)
+        raise SystemExit(0)
+    TESTDIR = str(CFG.testsdir())
+    REFDIR = str(CFG.refdir())
+    REFLUA = os.path.join(REFDIR, "src", "lua")
+    BUILD = str(CFG.path("paths.build"))
+    VMDRIVER = os.path.join(BUILD, "vmdriver")
+    MEM_MB = int(net_value(CFG, "triage", "mem_mb", argv=rest,
+                           env=("TRIAGE_MEM_MB",), default=2048))
+    TIMEOUT = int(net_value(CFG, "triage", "timeout_s", argv=rest, default=60))
+    REF_TIMEOUT = int(net_value(CFG, "triage", "ref_timeout_s", argv=rest,
+                                default=90))
+    PROBE_TIMEOUT = int(net_value(CFG, "triage", "probe_timeout_s", argv=rest,
+                                  default=30))
+    return rest
+
+
+# 子进程地址空间上限（MB），值来自 [triage].mem_mb（见 init_config）。
+# **超时拦不住"超时窗口内吃几十 GB"**：heavy.lua 实测能把整机跑到 OOM，
+# 90 秒超时对它毫无意义，必须限 RLIMIT_AS。
+# 旧变量 TRIAGE_MEM_MB 仍生效，但优先级在配置之上（net_value 的 env 档）。
 
 # 官方套件里明知是内存/压力测试的文件：受限后必然报分配失败，单独标注，
 # 免得被误读成"参考实现跑不过"或本侧缺陷。
@@ -94,7 +127,7 @@ def std_names():
             f"io.write('{lib}.' .. tostring(k) .. '\\n') end end"
             for lib in LIBS))
     out = subprocess.run([REFLUA, "-e", script], capture_output=True,
-                         text=True, timeout=30).stdout
+                         text=True, timeout=PROBE_TIMEOUT).stdout
     names = {ln.strip() for ln in out.splitlines() if ln.strip()}
     top = {n for n in names if "." not in n}
     fields = {n for n in names if "." in n}
@@ -133,7 +166,7 @@ def triage_mine(path, have):
     """本 VM：第一个卡住的缺口（vmdriver --triage 探针）+ 静态"已具备/需要"距离。
     注：没 base 库时"跑多远"没有意义（都死在第一个 print），故距离用静态符号
     覆盖率度量；--triage 探针留作 base 库落地后的真实深度探针。"""
-    rc, out = run([VMDRIVER, "--triage", path], timeout=60)
+    rc, out = run([VMDRIVER, "--triage", path], timeout=TIMEOUT)
     if rc == -1:
         return "TIMEOUT", None, []
     if rc != 0 and capped(out):
@@ -155,11 +188,12 @@ def triage_mine(path, have):
 
 
 def main():
+    argv = init_config(sys.argv[1:])
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", help="逗号分隔的文件名（不带 .lua）")
     ap.add_argument("--no-ref", action="store_true", help="跳过参考侧基线")
     ap.add_argument("--json", action="store_true")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
 
     top, fields = std_names()
     files = sorted(f for f in os.listdir(TESTDIR) if f.endswith(".lua"))
@@ -170,7 +204,7 @@ def main():
     # 本侧已注册的全局（从二进制导出，不手维护清单防漂移）
     cand = "\n".join(sorted(top))
     p = subprocess.run([VMDRIVER, "--check-globals", "/dev/null"], input=cand,
-                       capture_output=True, text=True, timeout=30)
+                       capture_output=True, text=True, timeout=PROBE_TIMEOUT)
     have = {ln.strip() for ln in p.stdout.splitlines() if ln.strip()}
 
     rows, sym_files = [], collections.Counter()
@@ -207,7 +241,7 @@ def main():
             if base in HARNESS:
                 ref, ref_msg = "HARNESS", "它就是注入 harness 全局的总控"
             else:
-                rc, out = run([REFLUA, "-e", PRELUDE, path], timeout=90)
+                rc, out = run([REFLUA, "-e", PRELUDE, path], timeout=REF_TIMEOUT)
                 if rc == 0:
                     ref = "PASS"
                 elif rc == -1:

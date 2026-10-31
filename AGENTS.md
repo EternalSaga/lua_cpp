@@ -20,7 +20,8 @@
    "可观测"的范围由 ADR-0009 界定——它包含 `pairs` 顺序与带洞表的 `#t`。
 3. **每个正向断言都要配"机制缺席必挂"的负对照。** 一个不可能失败的检查比没有
    检查更糟：它造出假的信心。这条不是口号，见第五节。
-4. **提交门槛 = 常规 + asan 双构建全绿 + 八网 + 相关差分网 + 负对照。**
+4. **提交门槛 = `./test.sh full` 全绿 + `./test.sh negctl` 全绿。** 前者是常规 +
+   asan 双构建 + 八网 + 全部差分网（含 asan 档），后者是每条机制的"摘掉必挂"。
    少一项就别提交。提交完 `git push origin master`。
 
 标准库的定位（用户定的，别自作主张加戏）：**纯粹为了过测试写的薄壳**，实际部署
@@ -32,10 +33,25 @@
 
 ## 二、构建与验证
 
+**测试只有一个入口：`./test.sh`。** 以前"跑哪些测试"散在 `build.sh` 的内联行、
+本文件的表格和记忆里，三处不一致时没有任何东西会响——**新增一张网而没人跑它，
+与那张网不存在，在输出上一模一样**。现在网清单**从磁盘派生**
+（`tools/reftable/netcheck.py --nets`），没有手抄的名单可过期。
+
 ```bash
-./build.sh          # 常规 → build/
-./build.sh asan     # ASan+UBSan → build-asan/
+./test.sh check      # 完整性 + 资产预检（秒级，不建不跑）
+./test.sh quick      # check + 常规构建 + 八网 + 19 张差分网        ≈ 27s
+./test.sh full       # + asan 双构建 + 八网×2 + 差分网×2（asan 档）  ≈ 44s
+./test.sh negctl     # 负对照两档（插桩档 + 源码变异档）             ≈ 18 分钟
+./test.sh selftest   # 入口自己的负对照：它必须能为正确的理由变红
 ```
+
+`./build.sh [asan]` 只构建 + 冒烟（`luacpp` / `m5_spike`），**不再内联跑八网**。
+
+`netcheck` 的四条判据（各有负对照，`netcheck.py --negctl` 验它们会响）：
+清单闭合（磁盘 ↔ 配置层，排除表被管着——往排除表塞一张真网会当场判红）、
+单测目标闭合（CMake 的 `*_tests` == 八网）、**资产预检（空语料判红**：实测
+`lexdiff` 在空 `TESTSDIR` 下全绿）、配置层自测复用不自造。
 
 **两个构建都是 `RelWithDebInfo`，命令行里带 `-DNDEBUG`，`assert` 被整个编掉。**
 所以：任何"用 assert 兜住"的检查在我们将要跑的两个构建里都等于不存在。需要
@@ -93,6 +109,47 @@ python3 tools/reftable/vmdiff.py --seeds=1-20 --per=200      # 参数必须用 =
 VMFLAGS="--gc-stress --inv-check=8" python3 tools/reftable/vmdiff.py --seeds=1-20 --per=200
 LUACPP_BUILD=build-asan python3 tools/reftable/vmdiff.py --seeds=1-20 --per=200
 ```
+
+### 二·补：测试参数在 `testconfig.toml`，但**判据不在**
+
+`tools/reftable/testconfig.toml` 是"跑多少 / 跑多久 / 在哪跑 / 用哪些探针"的单一清单，
+优先级 **CLI `--k=v` > 环境变量 > TOML > `testconfig.py` 的 DEFAULTS**。文件可删
+（删了退回 DEFAULTS，与外部化之前逐字同），`LUACPP_TESTCONFIG=off` 连读都不读。
+自测：`python3 tools/reftable/testconfig_selftest.py`（含 5 条负对照，`--negctl` 验它们会响）。
+
+**两条不许越的线**：
+
+- **判据不可配**。expected、索引映射、变异锚点、ASan 报告形状、错误文案一律在代码里。
+  把判据做成 config，等于给"把红改绿"开一个后门（§1.3）。
+- **推导值不落盘**。内存帽基线与梯子必须每次现量，config 里只放算法边界——
+  写死的梯子已经腐化过三次（§4），方向还不固定。
+
+并行默认值**保真**：libdiff 家族 `workers=1`，因为 `SLOW` 判据的阈值按串行定，
+开并行会把争抢报成"本侧变慢"（而且是判红的红）。vmdiff 是唯一默认并行的网
+（它没有墙钟类判据）。开过并行的网要连带重定 `budget_s`。
+
+### 二·补二：negctl 有两种跑法，**结论必须一致**
+
+```bash
+python3 tools/reftable/negctl.py                      # 源码变异档：改码→增量重建→探针
+python3 tools/reftable/negctl_instrument.py --all     # 插桩（默认带 --verify）
+cmake … -DCMAKE_CXX_FLAGS=-DLUACPP_NEGCTL && ninja -C <dir>
+python3 tools/reftable/negctl.py --instrumented=<dir> # 插桩档：换环境变量，不重建
+python3 tools/reftable/negctl_instr_ab.py --only=…    # A/B：两档逐条判定必须一致
+```
+
+实测：negctl 全量 42.8 分钟里**约 100% 是增量重建**（183 条 × 13.8s）。插桩把 183 次
+编译收敛成 1 次构建 + 每条 1.04s 跑探针；模板做不了的形状留在源码档（13.3s/条）。
+
+**插桩档的四道判据，每道各抓过一类别人抓不到的**（详见 ADR-0014）：逐文件编译
+（**必须隔离**，否则依赖模块的坏 BMI 会误杀本站点）、合验、**八网行为**、
+**插桩构建编译**。最后那道不能省：常规构建把 `MUT(id)` 折叠成 `false`、**根本不引用
+枚举**，所以"id 表缺项"在它眼里完全正常——**只验"功能关掉时一切正常"，等于没验这个
+功能存在过。**
+
+RAII 守卫声明（`NoYieldGuard nog{vm};` 这类）**不许包进 `{}`**：作用域缩到语句末、
+守卫提前析构，编译得过、八网可能也过（V133f 是靠行为判据才抓到的）。生成器对
+"块内含声明"一律拒绝。
 
 `vmdriver` 的开关：`--gc-stress`（每个指令边界推进一步 GC，等价官方 tracegc）、
 `--inv-check[=N]`（三色不变式自检，**必须和 `--gc-stress` 成对**，单独开是空转：
