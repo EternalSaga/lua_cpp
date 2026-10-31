@@ -2237,6 +2237,42 @@ def patches_of(m):
     return [(m["file"], m["old"], m["new"])]
 
 
+# ---------------------------------------------------------------- 按需构建
+# 为什么要挑目标（实测，改 src/vm/lua.vm.cppm 之后）：
+#   asan 全量 20.9s，其中 `tools/reftable/vmdriver.cpp` 7.0s、
+#   `tests/unit/vm_test.cpp` 8.9s —— **两个普通 TU 占 76%**；模块本体只 1.0s，
+#   下游模块（lua.libs / lua.load，已并行）1.4s，15 个链接 0.2s。
+#   只建 vmdriver 是 9.0s（2.3×）。
+# 顺带记一条**否掉的方案**，别下次又试一遍：把 modules 依赖图从"连环珠"压平
+# 不解决问题——模块链总共只占 2.3s，而且第 3、4 层本来就是 2 宽、ninja 已经在
+# 并行它们。真正花钱的是**扇出**：普通 TU 间接 import 被改的模块，BMI 一变就
+# 重编。要治它得做接口/实现分离（module partition，让改函数体不动 BMI），
+# 那是另一个量级的改造，且与 AGENTS §6"模块宁粗勿细"要对表。
+PROBE_TARGETS = {
+    "vmdriver", "vm_tests", "gc_tests", "lex_tests", "str_tests", "num_tests",
+    "parse_tests", "dump_tests", "code_tests", "vmrun", "luacpp", "ourdriver",
+    "ourtok", "ourparse", "ourdump", "ourstr", "ourfloat", "m5_spike",
+}
+
+
+def targets_for(wanted, tmp):
+    """这批探针真正要跑的可执行文件；返回 None = 认不出探针，**回落到全量**。
+    宁可慢，不可漏建：漏建一个目标 = 探针跑的是上一轮变异留下的旧二进制，
+    那比慢更糟（它会把"没抓到"记成结论）。"""
+    out = set()
+    for name, cmd, _ in probes(tmp):
+        if name not in wanted:
+            continue
+        if cmd is None or cmd[0] == "caps":
+            out.add("vmdriver")     # 语料类网与内存帽档都跑 build/vmdriver
+            continue
+        exe = os.path.basename(cmd[0])
+        if exe not in PROBE_TARGETS:
+            return None
+        out.add(exe)
+    return sorted(out) or None
+
+
 def apply_mut(m, root):
     for rel, old, new in patches_of(m):
         path = os.path.join(root, rel)
@@ -2253,6 +2289,9 @@ def main():
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--seeds", default="1-3")
     ap.add_argument("--per", default="80")
+    # 逃生阀 + A/B 用：默认按需建（只建探针要跑的目标）。加这个就退回"每条变异
+    # 全量重建"，两条路径的结果必须一致——不一致说明 targets_for 认漏了目标。
+    ap.add_argument("--full-build", action="store_true")
     a = ap.parse_args()
 
     # --only 支持逗号分隔多条（以前写成整串子串匹配，`--only=a,b` 静默筛空，
@@ -2287,6 +2326,18 @@ def main():
     if rc != 0 or "ok" not in out:
         sys.exit(f"参考侧跑不起来（{reflua} 退出 {rc}）：{out.strip()[:200]}\n"
                  f"重建：bash tools/build_ref.sh && bash tools/fetch_tests.sh")
+
+    # **按需构建的目标表必须核。** 它写错一个名字（或新增可执行目标后忘了补），
+    # 后果不是慢就是假结论：ninja 报"unknown target" ⇒ 那条变异记成 build_fail
+    # （假对照，判红，还算响）；更糟的是若哪天探针跑的 exe 不在这张表里而表又被
+    # 放宽，就会跑上一轮变异留下的旧二进制，把"没抓到"写成结论。所以在预检里
+    # 就要它全部存在（与"参考侧必须能跑"同一类：先确认工具自己站在地上）。
+    ghost = [t for t in sorted(PROBE_TARGETS)
+             if not os.path.exists(os.path.join(ASAN, t))]
+    if ghost:
+        sys.exit(f"PROBE_TARGETS 里这些目标在 {ASAN} 下不存在：{ghost}\n"
+                 f"要么名字写错，要么 CMakeLists 里删了目标要跟着删表项；"
+                 f"要么 asan 构建没建全（./build.sh asan）")
 
     # **开工前给所有会被改写的文件拍一张权威快照，并检查有没有上一轮的残留。**
     # 第六批现场：某条变异没还原，下一条把"带着上一条变异"的内容当成原始文件存
@@ -2385,10 +2436,22 @@ def main():
         for m in muts:
             plist = patches_of(m)
             rels = [rel for rel, _, _ in plist]
-            print(f"\n=== 变异 {m['name']}：{m['claim']}")
+            # `wanted` 必须在**建之前**算：它同时决定"建哪些目标"。
+            wanted = set(m.get("probes", [])) | set(m.get("blind", []))
+            if not wanted:
+                # 登记为 uncatchable 的变异（没有任何探针可挂）：不 apply、不建、不跑。
+                # 这与旧行为**逐字等价**——旧版建完也一条探针都不跑，而汇总里
+                # `if m.get("uncatchable")` 排在 build_fail 检查之前，连"它编不过"
+                # 都是吞掉的。锚点失配另有预检兜底（对所有变异核，含这一类）。
+                print(f"\n=== 变异 {m['name']}：整条已登记压不到，不建不跑")
+                results[m["name"]] = {}
+                continue
+            tgts = None if a.full_build else targets_for(wanted, tmp)
+            print(f"\n=== 变异 {m['name']}：{m['claim']}"
+                  + (f"\n  只建：{' '.join(tgts)}" if tgts else "\n  建全部（探针认不全）"))
             try:
                 apply_mut(m, ROOT)
-                r = subprocess.run(["ninja", "-C", ASAN, "-j8"],
+                r = subprocess.run(["ninja", "-C", ASAN, "-j8"] + (tgts or []),
                                    capture_output=True, text=True, timeout=3600)
                 if r.returncode != 0:
                     errs = [l for l in r.stdout.split("\n") if "error:" in l]
@@ -2403,7 +2466,6 @@ def main():
                     continue
                 touched[m["name"]] = rels
                 caught = {}
-                wanted = set(m.get("probes", [])) | set(m.get("blind", []))
                 for name, cmd, _ in probes(tmp):
                     if name not in wanted:
                         continue
@@ -2476,13 +2538,25 @@ def main():
                 for rel in rels:      # 认权威快照，不认"我以为的原始内容"
                     open(os.path.join(ROOT, rel), "w",
                          encoding="utf-8").write(snapshot[rel])
-                subprocess.run(["ninja", "-C", ASAN, "-j8"],
-                               capture_output=True, timeout=3600)
+                # 这里**不再重建**（原来每条变异收尾都全量建一次）。按需建之后，
+                # 下一条变异会自己把它要的目标建出来，而 ninja 按 mtime 判定：
+                # 还原写回文件 ⇒ 时间戳变 ⇒ 依赖它的目标必然重编，不会拿旧二进制。
+                # 收尾统一建一次全量（见下面的 finally），树的可执行文件才回到干净态。
     except KeyboardInterrupt:
         print("\n中断——正在恢复源码…")
         for rel, text in snapshot.items():
             open(os.path.join(ROOT, rel), "w", encoding="utf-8").write(text)
         raise
+    finally:
+        # 本轮只建了探针要用的目标 ⇒ 离开循环时必须把整棵树补全，否则下一个
+        # 用 build-asan/ 的人（包括 memcap.py、手工复现）会看到上一轮变异留下的
+        # 旧可执行文件。走 finally 是为了中断时也补。失败只打印不抛：它不该
+        # 掩盖本轮的盲区结论（那比一棵没建干净的树更值得看）。
+        rb = subprocess.run(["ninja", "-C", ASAN, "-j8"],
+                            capture_output=True, timeout=3600)
+        if rb.returncode != 0:
+            print("!! 收尾的全量重建失败（build-asan/ 可能还留着变异的产物）：\n"
+                  + (rb.stdout or b"").decode(errors="replace")[-600:])
 
     # **收尾自查**：跑完必须一个字节都不差。本工具的全部价值是"没有检查会白过"，
     # 所以它自己改过的东西没还原干净时，绝不能报"全部有网响应"。

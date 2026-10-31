@@ -41,6 +41,12 @@
 所以：任何"用 assert 兜住"的检查在我们将要跑的两个构建里都等于不存在。需要
 真的会响的检查，就走返回值 + 显式 abort（`Collector::check_invariant` 是范例）。
 
+**构建时间花在扇出，不在模块链**（实测：改 `src/vm/lua.vm.cppm` ⇒ asan 全量 20.9s，
+其中 `tools/reftable/vmdriver.cpp` 7.0s + `tests/unit/vm_test.cpp` 8.9s 占 76%，模块
+本体只 1.0s）。所以"把 modules 依赖图压平"不解决问题（整条链值 2.3s，中间层已在
+并行）；要快就**只建要跑的目标**：`ninja -C build-asan vmdriver` 9.0s。深层解是
+module partition 的接口/实现分离，未做，见 PLAN 的"negctl 提速"段。
+
 八网（`./build/<name>`，`LUACPP_BUILD=build-asan` 换 asan 侧）：
 
 | 网 | 覆盖 |
@@ -185,13 +191,19 @@ CLI 走 `luaL_newstate → luai_makeseed`，**每进程随机**。它恰好是�
 ## 五、负对照：怎么算做过
 
 `tools/reftable/negctl.py` 是编排器：逐个把机制摘掉（源码级变异）→ 增量重建
-**asan** → 跑一组探针 → **每个都必须失败**，没人抓到的就是盲区。
+**asan**（只建这批探针要跑的目标，见 §2）→ 跑一组探针 → **每个都必须失败**，
+没人抓到的就是盲区。
 
 ```bash
 python3 tools/reftable/negctl.py --list
 python3 tools/reftable/negctl.py --only=metatable-barrier
 python3 tools/reftable/negctl.py            # 全跑，慢：每个变异一次重建
+python3 tools/reftable/negctl.py --full-build   # 退回每条全量重建：A/B 用
 ```
+
+**按需建的正确性判据是"两条路径结论逐字一致"**，不是"跑完了"。新增探针时若它跑的
+可执行文件不在 `PROBE_TARGETS` 里，`targets_for` 会**回落全量**（宁可慢，不可让探针
+跑上一轮变异留下的旧二进制）；表里写一个不存在的目标则由预检当场拦下。
 
 它已经抓到过三类东西，都记在 PLAN 里，别重新踩：
 
@@ -225,6 +237,9 @@ python3 tools/reftable/negctl.py            # 全跑，慢：每个变异一次�
 一个 `ninja -C build-asan` 会和它的重建抢同一棵树，结果是**上一条变异的产物出现在
 下一条变异的结果里**（实测：`hook-call-no-frame-top-protect` 的探针输出里带着前一条
 `skip=1` 变异的文案，看起来像"反向断言失败"）。要并行就给它一份独立的树。
+**要停它就前台停**：后台跑（`&` / `nohup`）时 SIGINT 被非交互 bash 设成 SIG_IGN，
+叫不动；SIGTERM 能杀但不走 `finally` ⇒ 树里留一条变异，得先确认那段 diff 里有
+`NEGCTL` 标记再 `git checkout -- src`，然后手工全量重建。
 
 **探针"抓到了"不等于"按登记的道理抓到了"**（同批）：那条变异登记为盲区，negctl 报
 "没变瞎"，第一眼像机制被别的格子抓了；手工复现（常规 + asan 各一遍）才发现是污染。
