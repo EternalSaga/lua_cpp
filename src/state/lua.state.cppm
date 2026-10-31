@@ -568,6 +568,14 @@ struct VM {
   obj::Table* metatable_of(const Value& o) {
     switch (tt::novariant(o.tt)) {
       case tt::TTABLE: return obj::gco2t(gc_value(&o))->metatable;
+      case tt::TUSERDATA:
+        // **全 userdata 用的是对象自带的元表，不是按类型共享的那张**
+        // （ltm.c:77 `luaT_gettmbyobj` 与 lapi.c:815 `lua_getmetatable` 两处同规）。
+        // 漏掉这一格的话它会掉进下面的 default，去读"按类型"的 `mt[TUSERDATA]`
+        // ——那是字符串共享元表的机制。后果不是崩，是**安静地错**：
+        // `getmetatable(io.open(...))` 交回 nil、`f:read()` 找不到 `__index`，
+        // 而 `debug.setmetatable(ud, mt)` 会给**所有** userdata 装上同一张元表。
+        return obj::gco2u(gc_value(&o))->metatable;
       case tt::TSTRING: return mt[tt::TSTRING];  // 字符串共享元表
       default: return mt[tt::novariant(o.tt)];
     }
