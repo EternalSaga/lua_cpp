@@ -4559,6 +4559,39 @@ int main() {
               is_i(run(f, "return (\"a\\206\\177\"):len()"), 0, 3));
   }
 
+  // ---------- 参数报错里的类型名（luaL_typeerror，lauxlib.c:197） ----------
+  // 两条规则同源不同规，必须分开钉：`__name` 与"light userdata"都只作用于
+  // luaL_typeerror 这一条路，而 `type()` 走 luaL_typename，**两条都没有**。
+  // 判据来源是参考的实测行为（errors.lua 的 "named objects (field '__name')" 块
+  // 在 M8 会打这里），不是从本侧实现推的（AGENTS §8）。
+  CHECK("V136a __name 进参数报错文案，且只在它是字符串时进",
+        has_err(run(f, R"lua(
+          local named = setmetatable({}, {__name = "Foo"})
+          return string.rep(named)
+        )lua"), "(string expected, got Foo)") &&
+            // **反面对照**：没有 __name 必须回到 "table"。少了这一格，断言就退化成
+            // "文案里出现了 Foo 以外的东西也算过"，甚至"一律拒绝"也过。
+            has_err(run(f, "return string.rep({})"),
+                    "(string expected, got table)") &&
+            // __name 不是字符串 → 忽略（参考判 ttisstring，不是"存在就用"）
+            has_err(run(f, R"lua(
+              return string.rep(setmetatable({}, {__name = 42}))
+            )lua"), "(string expected, got table)"));
+  CHECK("V136b 轻 userdata：参数报错说 light userdata，type() 仍说 userdata",
+        has_err(run(f, R"lua(
+          local x = 1
+          local cl = function () return x end
+          return debug.setuservalue(debug.upvalueid(cl, 0), {})
+        )lua"), "(userdata expected, got light userdata)") &&
+            is_s(run(f, R"lua(
+          local x = 1
+          local cl = function () return x end
+          return type(debug.upvalueid(cl, 0))
+        )lua"), 0, "userdata") &&
+            // 反面对照："light" 这个词不许漏到别的类型上
+            has_err(run(f, "return debug.setuservalue(3, {})"),
+                    "(userdata expected, got number)"));
+
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);
   return g_passed == g_total ? 0 : 1;
 }

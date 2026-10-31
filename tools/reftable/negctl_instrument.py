@@ -335,6 +335,24 @@ def continues_into_else(src: str, end: int) -> bool:
     # 用正则而不是切片：还要排掉 `elsewhere` 这类同前缀标识符。
 
 
+def has_top_level_comma(text: str) -> bool:
+    """有没有**不在任何括号里**的逗号。
+
+    `return a, b;` 是返回两个值；写成 `(a, b)` 就成了逗号表达式（只返回 b）。
+    这类错编译得过——实测正是靠"能编过但行为变了"这条缝隙溜过去的。
+    """
+    t = strip_literals(text)
+    depth = 0
+    for ch in t:
+        if ch in OPENERS:
+            depth += 1
+        elif ch in CLOSERS:
+            depth -= 1
+        elif ch == "," and depth == 0:
+            return True
+    return False
+
+
 def split_decl_or_return(code: str):
     """把单条语句拆成 (要逐字保留的前缀, 表达式)，只认两种形状。
 
@@ -349,9 +367,20 @@ def split_decl_or_return(code: str):
         return None
     body = s[:-1].rstrip()
     def _expr(x: str):
-        # **表达式里不许有 `;`**：`nullptr; (void)code_name` 是两条语句，塞进三元
-        # 臂里编不过。实测 `argerr-from-codesite` 就是这么生成出非法代码的。
-        return None if ";" in x else x.strip()
+        """筛掉"看着像表达式、其实不是"的东西。三条都是实测踩过的。
+
+        三元两臂要求**各自是一个表达式**，而下面三种都不是：
+          * `a; b`        两条语句（`argerr-from-codesite`）
+          * `{x, y, z}`   花括号初始化列表（`cap-position-plus1`：`return {true, …};`
+                          ⇒ 生成 `({…})`，那是 GNU 语句表达式，报
+                          "no viable conversion from returned value of type 'int'"）
+          * `a, b`        多返回值，塞进 `(a, b)` 就变成逗号表达式，**语义变了**
+                          （编译得过，所以只有值比对/单测能抓）
+        """
+        e = x.strip()
+        if ";" in e or e.startswith("{") or has_top_level_comma(e):
+            return None
+        return e
 
     m = re.match(r"^return[ \t]+(.*)$", body, re.S)
     if m:
@@ -634,6 +663,43 @@ def compile_instrumented() -> tuple[bool, str]:
     return True, ""
 
 
+def bisect_bad_sites(rel: str, here: list, reset_to) -> tuple[list, list]:
+    """二分找出哪些站点编不过，返回 (好, 坏)。
+
+    为什么不是逐个试：一条一条试要 N 次编译。实测 `lua.libs.impl.cpp` 有 82 条
+    站点、单次 3.6s ⇒ 逐个 5 分钟；而**坏站点通常只有一两条**，二分只要
+    O(k·log N) 次（≈14 次，50 秒）。`lua.vm.cppm` 单次 14s，差距是 8 分钟 vs 3 分钟。
+    **这是"让编译器当裁判"能不能日常跑得起的前提**——跑不起，人就会绕开它去
+    手推形状，而手推就是打地鼠（实测：同一个 `minimize` 我补了三次守卫，
+    每次都在修上一版漏掉的形状）。
+    """
+    def ok(subset) -> bool:
+        reset_to([d[0] for d in subset])
+        return compile_ok(rel)
+
+    good, bad = [], []
+    # 先测全集：调用方已经知道它坏，所以省一次
+    stack = [list(here)]
+    while stack:
+        cur = stack.pop()
+        if not cur:
+            continue
+        if not cur or (len(cur) < len(here) and ok(cur)):
+            good.extend(cur)
+            continue
+        if len(cur) == 1:
+            bad.append(cur[0])
+            continue
+        mid = len(cur) // 2
+        stack.append(cur[:mid])
+        stack.append(cur[mid:])
+    # "单条都好、合起来坏"⇒ 相互作用：整文件撤下，绝不保留一部分
+    if not bad:
+        return [], list(here)
+    rest = [d for d in here if d not in bad]
+    return (rest, bad) if ok(rest) else ([], list(here))
+
+
 def verify_files(rels: list[str], done: list, skipped: list):
     """编译器是裁判：我的正则只做快速过滤，**最终由它说这条插桩合不合法**。
 
@@ -672,14 +738,10 @@ def verify_files(rels: list[str], done: list, skipped: list):
         if compile_ok(rel):
             survivors.extend(here)
             continue
-        print(f"  ✗ {rel} 整体编不过 ⇒ 逐条定位（{len(here)} 条）")
-        good = []
-        for d in here:
-            reset_to([d[0]])
-            if compile_ok(rel):
-                good.append(d)
-            else:
-                skipped.append((d[0], f"{rel}: 编译器拒绝（形状超出模板能力）"))
+        print(f"  ✗ {rel} 整体编不过 ⇒ 二分定位（{len(here)} 条）")
+        good, refused = bisect_bad_sites(rel, here, reset_to)
+        for d in refused:
+            skipped.append((d[0], f"{rel}: 编译器拒绝（形状超出模板能力）"))
         reset_to([g[0] for g in good])
         if not good:
             print(f"  · {rel}: 单条也全被拒，本文件 0 存活")
@@ -802,10 +864,20 @@ def minimize(old: str, new: str):
     sfx = "\n" + sfx if sfx else ""
     core_o = "\n".join(o_ln[lo:hi_o])
     core_n = "\n".join(n_ln[lo:hi_n])
-    # **不加"剥离必须配平"的守卫**：`pfx`/`sfx` 是原样重发的，所以整段区域的
-    # 括号平衡与剥离无关。曾经加过这条守卫，结果把好剥离也挡了（`case X: {` 这行
-    # 净开一个 `{`，剥掉它正是 T1c 需要的形状）。真正的兜底放在
-    # `build_replacement` 里：**最小化做不了就退回整段**。
+    # **核心必须落在"语句位置"上**：所有模板产出的都是**语句**（`if (…) stmt;` /
+    # `HEAD = MUT ? …;` / `if (…) {` …），所以剥离后的核心必须处在一个语句边界，
+    # 否则会生成 `const bool next_digit = if (…) {…}` 这种垃圾。
+    # 实测（master 带来的 `format-quote-always-3digits`）：锚点是
+    #   `const bool next_digit =` + `k + 1 < s.size() && …;`
+    # 而两侧**都**有第一行 ⇒ 被当成公共前缀剥掉，剩下的表达式恰好看上去"能包"，
+    # 于是 T2/T3b **"成功"生成了非法代码**——比失败更糟，因为它不报错。
+    # 判据：前缀以 `;`/`{`/`}`/`:` 收尾（空也算），核心以 `;`/`}`/`{` 收尾。
+    pfx_last = next((l for l in reversed(pfx.split("\n")) if l.strip()), "")
+    if pfx_last and pfx_last.rstrip()[-1] not in ";{}:":
+        return "", old, new, ""
+    core_tail = (core_o if core_o.strip() else core_n).rstrip()
+    if core_tail and core_tail[-1] not in ";}{":
+        return "", old, new, ""
     return pfx, core_o, core_n, sfx
 
 
@@ -1135,6 +1207,10 @@ def selftest() -> int:
     p3, co3, cn3, sf3 = minimize("x = 1;\n", "x = 1;\n")
     want("两侧全同 ⇒ 核心两边都空（由 build_replacement 报等价变异）",
          (co3.strip(), cn3.strip()), ("", ""))
+    _p, _co, _cn, _sf = minimize(
+        "const bool d =\n  k + 1 < n;", "const bool d =\n  true;")
+    want("前缀断在 `=` 上 ⇒ 不剥（否则生成 `= if(…)`）",
+         (_p, _co.split("\n")[0]), ("", "const bool d ="))
 
     # T5：只换表达式。三条实测形状 + 两条必须**不**误判的（比较运算符）。
     want("T5 声明换初始化式",
@@ -1158,6 +1234,12 @@ def selftest() -> int:
     want("T5 拒绝 constexpr（运行期开关不是常量表达式）", _r, None)
     want("T5 拒收含 `;` 的『表达式』（那是两条语句）",
          split_decl_or_return("const char* k = nullptr; (void)x;"), None)
+    want("T5 拒收花括号初始化列表",
+         split_decl_or_return("return {true, i - init, 0};"), None)
+    want("T5 拒收多返回值（顶层逗号）",
+         split_decl_or_return("return a, b;"), None)
+    want("T5 不把参数里的逗号当多返回值",
+         split_decl_or_return("return f(a, b);"), ("return ", "f(a, b)"))
     _src2 = "  if (const int* p = f(); p != 0) {\n"
     _r2, _w2 = build_replacement(
         "k_y", "  if (const int* p = f(); p != 0) {",

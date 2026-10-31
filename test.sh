@@ -25,6 +25,12 @@ cd "$(dirname "$0")"
 
 PY=${PYTHON:-python3}
 JOBS=${JOBS:-$(nproc 2>/dev/null || echo 8)}
+# **每一步的墙钟上限**（默认 10 分钟）。它的职责是**抓挂死**，不是限速：
+# 今天有一次生成器在二分定位里打转 42 分钟没人发现——判据再对，跑不完就等于没有。
+# 阈值必须高于合法最坏情况，否则它会把"慢"报成"坏"：
+#   quick/full 单步最慢 <1 分钟 ⇒ 600s 是极安全的挂死探测
+#   negctl 单步 legitimately ~8 分钟 ⇒ 那一档单独放宽（见下）
+STEP_TIMEOUT=${STEP_TIMEOUT:-600}
 UNIT_NETS="gc_tests str_tests num_tests lex_tests parse_tests dump_tests code_tests vm_tests"
 FAILS=()
 STEP_LINES=()
@@ -40,7 +46,14 @@ step() {
   local t0 t1 rc dt
   printf '· %s … ' "$name"
   t0=$(date +%s.%N)
-  "$@" >/tmp/opencode/testsh.log 2>&1; rc=$?
+  # `timeout` 只能包**可执行文件**，包 shell 函数会 rc=127（"command not found"）。
+  # 实测就是这么把 build 步搞成 127 的。函数自己内部用 timeout（见 build_dir）；
+  # 外部命令才在这里包。
+  if declare -F "$1" >/dev/null 2>&1; then
+    "$@" >/tmp/opencode/testsh.log 2>&1; rc=$?
+  else
+    timeout "$STEP_TIMEOUT" "$@" >/tmp/opencode/testsh.log 2>&1; rc=$?
+  fi
   t1=$(date +%s.%N)
   dt=$(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.1f", b-a}')
   if [ "$rc" = 0 ]; then
@@ -49,7 +62,12 @@ step() {
   else
     STEP_LINES+=("$(printf '%-32s %7ss  rc=%s' "$name" "$dt" "$rc")")
     FAILS+=("$name")
-    bad "$name (${dt}s, rc=$rc)"
+    if [ "$rc" = 124 ]; then
+      # 超时和"断言红"是**两种**诊断，不能混报：一个是挂死/太慢，一个是判据不通过。
+      bad "$name (${dt}s) **超时（>${STEP_TIMEOUT}s，HANG）**"
+    else
+      bad "$name (${dt}s, rc=$rc)"
+    fi
     sed 's/^/      /' /tmp/opencode/testsh.log | tail -25
   fi
   return 0
@@ -70,9 +88,10 @@ summary() {
 build_dir() {  # $1 = build | build-asan
   local d="$1" extra=()
   [ "$d" = build-asan ] && extra=(-DLUACPP_SANITIZERS=ON)
-  cmake -S . -B "$d" -G Ninja -DCMAKE_CXX_COMPILER=clang++ \
+  timeout "$STEP_TIMEOUT" cmake -S . -B "$d" -G Ninja \
+        -DCMAKE_CXX_COMPILER=clang++ \
         -DCMAKE_BUILD_TYPE=RelWithDebInfo "${extra[@]}" >/dev/null
-  cmake --build "$d" -j"$JOBS"
+  timeout "$STEP_TIMEOUT" cmake --build "$d" -j"$JOBS"
 }
 
 # 网清单：从磁盘派生，**不在这里手抄**。拿不到清单就拒绝——宁可什么都不跑，
@@ -124,6 +143,9 @@ case "$MODE" in
     done
     ;;
   negctl)
+    # negctl 的单步合法耗时是分钟级（源码档 ~8 分钟），所以这一档单独放宽；
+    # 放宽的是**挂死探测的阈值**，不是判据。
+    STEP_TIMEOUT=${STEP_TIMEOUT:-1800}
     say "负对照：插桩档 + 源码变异档（缺一档就不是全量）"
     step "插桩生成器" $PY tools/reftable/negctl_instrument.py --all
     step "插桩构建" env CC=clang++ cmake -S . -B /tmp/opencode/bneg -G Ninja \
@@ -153,6 +175,17 @@ case "$MODE" in
     summary >/dev/null 2>&1; rc=$?
     if [ "$rc" -eq 0 ]; then bad "有失败步却退出 0"; exit 1; fi
     ok "两步都进 FAILS，summary 退出 $rc（非 0）"
+    FAILS=(); STEP_LINES=()
+    # **超时判据自己的负对照**：超时必须报成 124/HANG，不能混成普通失败——
+    # 两者是不同诊断（挂死 vs 判据不通过）。
+    _saved="$STEP_TIMEOUT"
+    STEP_TIMEOUT=1
+    step "故意超时" sleep 5
+    STEP_TIMEOUT="$_saved"
+    if ! echo "${STEP_LINES[-1]}" | grep -q "rc=124"; then
+      bad "超时没被记成 124：${STEP_LINES[-1]}"; exit 1
+    fi
+    ok "超时被记成 rc=124"
     FAILS=(); STEP_LINES=()
     step "故意成功" true
     summary >/dev/null 2>&1; rc=$?

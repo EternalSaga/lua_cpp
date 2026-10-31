@@ -59,7 +59,7 @@ inline void check_type(VM& vm, const Value& v, std::uint8_t want, int arg,
   if (present && tt::novariant(v.tt) == want) return;
   argerr(vm, arg,
          std::string(VM::typename_of(want)) + " expected, got " +
-             got_text(v.tt, present));
+             got_text(vm, v, present));
 }
 /// luaL_checkinteger（lauxlib.c）的对应物。参考这条路是
 /// `lua_tointegerx` → `tointeger`（lvm.h:62，**含串强转**）→
@@ -82,7 +82,7 @@ inline std::int64_t check_int(VM& vm, const Value& v,
   double ignored = 0;
   if (present && lua::vm::to_number_coerce(&v, &ignored))
     argerr(vm, arg, "number has no integer representation");
-  argerr(vm, arg, "number expected, got " + got_text(v.tt, present));
+  argerr(vm, arg, "number expected, got " + got_text(vm, v, present));
 }
 /// luaL_checkinteger 的"按槽位 + 缺席即 no value"版（check_int 只管值）
 inline std::int64_t check_int_at(VM& vm, int base, int narg, int k) {
@@ -157,7 +157,7 @@ inline int c_rawlen(VM& vm, int base, int narg) {
   else if (tt::novariant(v.tt) == tt::TSTRING)
     n = static_cast<std::int64_t>(obj::gco2ts(gc_value(&v))->len());
   else
-    argerr(vm, 1, "table or string expected, got " + got_text(v.tt, narg >= 1));
+    argerr(vm, 1, "table or string expected, got " + got_text(vm, v, narg >= 1));
   set_int(&vm.s(base), n);
   return 1;
 }
@@ -216,7 +216,7 @@ inline int c_setmetatable(VM& vm, int base, int narg) {
   check_type(vm, arg_at(vm, base, narg, 1), tt::TTABLE, 1, narg >= 1);
   const Value mtv = arg_at(vm, base, narg, 2);
   if (narg < 2 || (!is_nil(&mtv) && tt::novariant(mtv.tt) != tt::TTABLE))
-    argerr(vm, 2, "nil or table expected, got " + got_text(mtv.tt, narg >= 2));
+    argerr(vm, 2, "nil or table expected, got " + got_text(vm, mtv, narg >= 2));
   obj::Table* t = obj::gco2t(gc_value(&vm.s(base)));
   // 保护元表：已有元表上带 __metatable 字段就不许换（luaL_getmetafield 查
   // 的是**旧**元表，所以要先判空）
@@ -557,7 +557,7 @@ using str::posrelat0;
 
 inline void check_str(VM& vm, const Value& v, int arg, bool present = true) {
   if (present && is_string(&v)) return;
-  argerr(vm, arg, "string expected, got " + got_text(v.tt, present));
+  argerr(vm, arg, "string expected, got " + got_text(vm, v, present));
 }
 /// 需要**稳定字节指针**的场合用这个：数字情形先 intern 成真串。
 inline std::string_view to_str_keep(VM& vm, const Value& v,
@@ -573,7 +573,7 @@ inline std::string_view to_str_keep(VM& vm, const Value& v,
     vm.push(out);  // 栈是根：串不能被人收掉
     return obj::gco2ts(gc_value(&out))->view();
   }
-  argerr(vm, arg, "string expected, got " + got_text(v.tt, present));
+  argerr(vm, arg, "string expected, got " + got_text(vm, v, present));
 }
 /// **按槽位**取字符串实参（luaL_checklstring 的对应物）：缺席报
 /// "string expected, got no value"，且绝不读 base+narg 之上的槽。
@@ -757,7 +757,7 @@ inline std::string arg_str(VM& vm, const Value& v, int arg,
                            bool present = true) {
   if (is_string(&v)) return std::string(obj::gco2ts(gc_value(&v))->view());
   if (is_number(&v)) return num_as_text(v);
-  argerr(vm, arg, "string expected, got " + got_text(v.tt, present));
+  argerr(vm, arg, "string expected, got " + got_text(vm, v, present));
 }
 
 /// 按槽位的 luaL_checklstring（拥有副本版），缺席 ⇒ "string expected, got no value"
@@ -785,7 +785,7 @@ inline Value str_arg_value(VM& vm, const Value& v, int arg,
     set_str(vm, &out, t);
     return out;
   }
-  argerr(vm, arg, "string expected, got " + got_text(v.tt, present));
+  argerr(vm, arg, "string expected, got " + got_text(vm, v, present));
 }
 
 /// 按槽位的 str_arg_value（缺席 ⇒ "string expected, got no value"）
@@ -3662,7 +3662,7 @@ inline double pk_num(VM& vm, int base, int narg, int k) {
   const Value v = arg_at(vm, base, narg, k);
   double d = 0;
   if (vm::to_number_coerce(&v, &d)) return d;
-  argerr(vm, k, "number expected, got " + got_text(v.tt, true));
+  argerr(vm, k, "number expected, got " + got_text(vm, v, true));
 }
 inline std::string pk_str(VM& vm, int base, int narg, int k) {
   return strlib::arg_str(vm, arg_at(vm, base, narg, k), k, /*present=*/true);
@@ -4401,7 +4401,7 @@ inline int c_setmetatable(VM& vm, int base, int narg) {
   // 显式传 nil 才是"摘掉元表"。用 arg_at 把缺席读成 nil 就漏掉了这一档
   // （实测 `debug.setmetatable({})` 参考报 "nil or table expected, got no value"）。
   if (!present || (kind != tt::TNIL && kind != tt::TTABLE))
-    argerr(vm, 2, "nil or table expected, got " + got_text(mtv.tt, present));
+    argerr(vm, 2, "nil or table expected, got " + got_text(vm, mtv, present));
   // **先拷 obj**：CFn 契约里 base 既是结果槽也是第一个实参槽
   const Value obj = vm.s(base);
   obj::Table* m = kind == tt::TTABLE ? obj::gco2t(gc_value(&mtv)) : nullptr;
