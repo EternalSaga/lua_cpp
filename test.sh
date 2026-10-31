@@ -143,9 +143,12 @@ case "$MODE" in
     done
     ;;
   negctl)
-    # negctl 的单步合法耗时是分钟级（源码档 ~8 分钟），所以这一档单独放宽；
-    # 放宽的是**挂死探测的阈值**，不是判据。
-    STEP_TIMEOUT=${STEP_TIMEOUT:-1800}
+    # negctl 的单步合法耗时是分钟级（源码档 43 条 × 逐条增量重建 ≈ 10 分钟），
+    # 所以这一档单独放宽；放宽的是**挂死探测的阈值**，不是判据。
+    # **不能写 `${STEP_TIMEOUT:-1800}`**：第 33 行已经把它设成 600 了，`:-` 永远
+    # 不生效——波 8 实测源码档就这么被 600s 砍在 43 条变异的中途，报 HANG。
+    # 要临时收紧用 `NEGCTL_STEP_TIMEOUT=… ./test.sh negctl`。
+    STEP_TIMEOUT=${NEGCTL_STEP_TIMEOUT:-1800}
     say "负对照：插桩档 + 源码变异档（缺一档就不是全量）"
     step "插桩生成器" $PY tools/reftable/negctl_instrument.py --all
     step "插桩构建" env CC=clang++ cmake -S . -B /tmp/opencode/bneg -G Ninja \
@@ -157,7 +160,13 @@ case "$MODE" in
     # 插桩态的源码里锚点已被生成器替换 ⇒ 源码变异档必须回到干净树才跑得了。
     step "还原 src/" git checkout -- src/
     step "negctl [源码档]" $PY tools/reftable/negctl.py ${EXTRA[@]+"${EXTRA[@]}"}
-    step "收尾全量重建" cmake --build build -j"$JOBS"
+    # **两档都要重建**：源码变异档是拿 `build-asan/` 做增量重建的，`还原 src/`
+    # 只还原源码、不还原二进制 ⇒ 收尾若不重建 asan，下一次直接跑网（或跑
+    # `negctl --instrumented` 的预检）会拿到**最后一条变异的产物**。波 8 现场：
+    # gc_tests 在 check_invariant 里 SEGV、vm_tests 355/356、lex_tests 27/28，
+    # 看起来像"探针坏了"，其实是二进制还停在变异态。
+    step "收尾全量重建（build）" cmake --build build -j"$JOBS"
+    step "收尾全量重建（build-asan）" cmake --build build-asan -j"$JOBS"
     ;;
   selftest)
     # **test.sh 自己的负对照。** 一个不会变红的测试入口比没有入口更糟：它造出

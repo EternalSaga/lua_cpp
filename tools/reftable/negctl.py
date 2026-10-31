@@ -3028,6 +3028,36 @@ def main():
         print(f"提示：这些探针没有任何变异挂它（新增机制时记得补变异）："
               f"{sorted(all_probes - used)}")
 
+    results, touched = {}, {}
+    # build_fail：变异编不过（不是"抓到了"）；partial：某条探针漏了但别的抓到了
+    build_fail, partial = {}, []
+    # flaky_mut：判为"漏"但复跑不一致的变异。**不能记盲区**——那会把一个
+    # 不存在的问题写进台账，比漏一条盲区严重得多。
+    flaky_mut = {}
+    # 插桩档：能运行期激活的变异名（来自生成的 id 表），以及本档跑不了的
+    instr_ids, not_instr = set(), []
+    # **插桩档的构建目录必须在预检之前切过来**（波 8 现场）：预检是
+    # `probes(tmp)` 拼出来就直接跑的，而 `probes` 用的是全局 `ASAN`。此前
+    # `set_asan(a.instrumented)` 写在预检**后面**，于是预检跑的是默认
+    # `build-asan/`——那一份在上一次 `test.sh negctl` 的源码档之后**留着最后
+    # 一条变异的产物**（实测 gc_tests 在 check_invariant 里 SEGV、vm_tests
+    # 355/356、lex_tests 27/28）⇒ 5 个探针被误判成"干净构建上就在响"，
+    # 整档直接退出 1。**工具的次序错了，报出来的却是"探针坏了"。**
+    if a.instrumented:
+        set_asan(a.instrumented)
+        drv = os.path.join(ASAN, "vmdriver")
+        if not os.path.exists(drv):
+            print(f"插桩档缺 {drv}（先 cmake … -DCMAKE_CXX_FLAGS=-DLUACPP_NEGCTL"
+                  f" && ninja）")
+            return 2
+        # 探针必须**真的跑在插桩构建上**：LUACPP_BUILD 是 nets 找 vmdriver 的入口，
+        # 不覆盖它就会拿干净的 build-asan/ 去跑，`LUACPP_MUT` 无人读取 ⇒
+        # 所有变异都表现为"没生效" ⇒ 183 条全判盲区（响，但响的是错的因）。
+        os.environ["LUACPP_BUILD"] = ASAN
+        instr_ids = instrumented_ids()
+        print(f"=== 插桩档：{len(instr_ids)} 条变异可运行期激活 "
+              f"（构建 {ASAN}）===")
+
     # **预检：干净构建上每个窄探针都必须安静。** 少了这一步，一条"无论如何都
     # 失败"的探针会让挂在它上面的每个变异都看起来被抓到——那正是本工具立身的
     # 理由（不可能失败的检查比没有检查更糟），却也正是它自己最容易犯的错。
@@ -3052,28 +3082,6 @@ def main():
         print(f"{blind0} 个探针在干净构建上就失败——先修探针，再谈负对照")
         return 1
 
-    results, touched = {}, {}
-    # build_fail：变异编不过（不是"抓到了"）；partial：某条探针漏了但别的抓到了
-    build_fail, partial = {}, []
-    # flaky_mut：判为"漏"但复跑不一致的变异。**不能记盲区**——那会把一个
-    # 不存在的问题写进台账，比漏一条盲区严重得多。
-    flaky_mut = {}
-    # 插桩档：能运行期激活的变异名（来自生成的 id 表），以及本档跑不了的
-    instr_ids, not_instr = set(), []
-    if a.instrumented:
-        set_asan(a.instrumented)
-        drv = os.path.join(ASAN, "vmdriver")
-        if not os.path.exists(drv):
-            print(f"插桩档缺 {drv}（先 cmake … -DCMAKE_CXX_FLAGS=-DLUACPP_NEGCTL"
-                  f" && ninja）")
-            return 2
-        # 探针必须**真的跑在插桩构建上**：LUACPP_BUILD 是 nets 找 vmdriver 的入口，
-        # 不覆盖它就会拿干净的 build-asan/ 去跑，`LUACPP_MUT` 无人读取 ⇒
-        # 所有变异都表现为"没生效" ⇒ 183 条全判盲区（响，但响的是错的因）。
-        os.environ["LUACPP_BUILD"] = ASAN
-        instr_ids = instrumented_ids()
-        print(f"=== 插桩档：{len(instr_ids)} 条变异可运行期激活 "
-              f"（构建 {ASAN}）===")
     try:
         for m in muts:
             plist = patches_of(m)
@@ -3255,12 +3263,18 @@ def main():
                       f"如预期变瞎 ✓（说明那张网确实依赖这个顺序）")
             continue
         if not r:
-            # 两种"没有结果"：整条变异登记为压不到（probes 为空，压根不跑），
-            # 与构建失败/中断（真出事）。**两者必须分开报**——后者混进前者
-            # 就等于把"没跑"伪装成"跑过且认了"。
+            # 三种"没有结果"，必须分开报：
+            #   * 整条登记为压不到（probes 为空，压根不跑）；
+            #   * **本档没插桩**（模板表达不了）——它由源码通道负责，不是盲区；
+            #   * 构建失败/中断（真出事）。
+            # 把第二种混进第三种，本档就会**永远红**（43 条 × 每条算一处盲区），
+            # 而它其实是正常的分工；把第三种混进第二种，就等于把"没跑"伪装成
+            # "跑过且认了"（那是更糟的方向）。
             if m.get("uncatchable"):
                 print(f"  {m['name']:22s} 整条已登记压不到（不跑）："
                       f"{m['uncatchable']}")
+            elif m["name"] in not_instr:
+                print(f"  {m['name']:22s} 本档未插桩 ⇒ 跳过（源码通道负责）")
             else:
                 print(f"  {m['name']:22s} 未跑成（构建失败/中断？）")
                 blind += 1
@@ -3290,14 +3304,13 @@ def main():
             print(f"  {m['name']:22s} 全部探针响应 ✓")
     print("==========================================")
     if not_instr:
-        # **未插桩的变异必须点名，且不能报"每个机制都有网响应"**。
-        # 混过去的方式很自然：它们不进 `results` ⇒ 汇总循环里 `if not r` 走
-        # "未跑成"分支，看着像响；但如果哪天有人把那条分支放宽，就变成空跑。
-        # 所以这里显式数出来并单独判。
-        print(f"!! {len(not_instr)} 条变异**未插桩**，本档一条都没跑它们："
-              f"{sorted(not_instr)[:8]}{' …' if len(not_instr) > 8 else ''}")
-        print("   ⇒ 它们要走源码变异通道（不带 --instrumented）补跑，"
-              "两档结论合起来才是全量")
+        # **未插桩的变异必须点名**（否则"本档跳过了 43 条"这件事会被读成
+        # "它们都通过了"）——但它们**不是盲区**：模板表达不了的形状由源码通道
+        # 跑，两档结论合起来才是全量。所以这里只点名、不计数、不判红。
+        # 判红的是 `blind`（构建失败 / 无人抓到 / 判定不可复现）。
+        print(f"!! {len(not_instr)} 条变异本档**未插桩**（模板表达不了，"
+              f"由源码通道负责）：")
+        print(f"   {sorted(not_instr)[:10]}{' …' if len(not_instr) > 10 else ''}")
     if a.emit_verdicts:
         # 给父进程/A/B 门的机器可读出口。**必须在 `partial` 打印之前写**，
         # 否则中途任何 print 异常会让判定丢失，父进程只能看到"子进程没交卷"。
