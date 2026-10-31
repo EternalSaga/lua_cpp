@@ -310,6 +310,13 @@ kind = "exe"
 target = "lex_tests"
 
 [[negctl.probes]]
+name = "os-plain"
+kind = "net"
+net = "osdiff"
+seeds = "1-1"
+per = 0
+
+[[negctl.probes]]
 name = "base-plain"
 kind = "net"
 net = "basediff"

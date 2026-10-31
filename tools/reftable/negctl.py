@@ -2692,6 +2692,67 @@ MUTATIONS = [
               "官方 errors.lua 的 named objects 块整块依赖它（M8 判据）",
         probes=["vm_tests"],
     ),
+    # ---- M6 第七批：os 库（loslib.c）----
+    dict(
+        name="os-date-no-utc",
+        file="src/lib/lua.libs.impl.cpp",
+        old="    utc = true;",
+        new="    utc = false;  // NEGCTL: `!` 前缀不退 UTC",
+        claim="os.date 的 `!` 前缀 = 用 gmtime_r（UTC）。摘掉之后 `!%Y-%m-%d` 与"
+              "不带 `!` 报同一个本地时间——只有 osdiff 的 `!*t` / `!%…` 那几格看得见。",
+        probes=["os-plain"],
+    ),
+    dict(
+        name="os-date-unchecked-format",
+        file="src/lib/lua.libs.impl.cpp",
+        old="""    const std::size_t n = match_option(fmt.data() + i, fmt.size() - i);
+    if (n == 0) {""",
+        new="""    const std::size_t n = match_option(fmt.data() + i, fmt.size() - i);
+    if (false && n == 0) {  // NEGCTL: 不校验格式符""",
+        claim="参考**先校验**每个 `%X` 是否在 LUA_STRFTIMEOPTIONS 里，不在就抛"
+              "`invalid conversion specifier '%X'`。不校验的话非法格式被原样丢给"
+              "strftime（回显或吞掉），差异只在错误路径上。",
+        probes=["os-plain"],
+    ),
+    dict(
+        name="os-time-no-writeback",
+        file="src/lib/lua.libs.impl.cpp",
+        old="    set_all_fields(vm, tab, ts);",
+        new="    // NEGCTL: 不把 mktime 规范化后的字段写回表",
+        claim="os.time(t) 会把 mktime 归一化的结果**写回那张表**（month=13 ⇒ 次年"
+              "1 月）。不写回的话返回值仍然对、`t.month` 仍是 13——只有看字段的"
+              "那一格能抓。",
+        probes=["os-plain"],
+    ),
+    dict(
+        name="os-difftime-args-swapped",
+        file="src/lib/lua.libs.impl.cpp",
+        old="  set_flt(&vm.s(base), static_cast<double>(std::difftime(t1, t2)));",
+        new="  set_flt(&vm.s(base), static_cast<double>(std::difftime(t2, t1)));"
+            "  // NEGCTL: 参数顺序反了",
+        claim="os.difftime(t2, t1) 返回 t2 - t1（**第一个参数减第二个**）。弄反之后"
+              "正负号翻，非对称用例（100,40 与 -5,5）都能抓。",
+        probes=["os-plain"],
+    ),
+    dict(
+        name="os-time-hour-default-zero",
+        file="src/lib/lua.libs.impl.cpp",
+        old='    ts.tm_hour = get_field_int(vm, tab, "hour", 12, 0);',
+        new='    ts.tm_hour = get_field_int(vm, tab, "hour", 0, 0);  // NEGCTL: 默认 12 点写成 0',
+        claim="os.time 的 hour **默认是 12**（loslib.c:390 的 getfield(…,12,0)），"
+              "而 min/sec 默认 0。写成 0 之后只给 year/month/day 的那几格差 12 小时。",
+        probes=["os-plain"],
+    ),
+    dict(
+        name="os-remove-drops-fname",
+        file="src/lib/lua.libs.impl.cpp",
+        old="  return file_result(vm, base, std::remove(name.c_str()) == 0, name.c_str());",
+        new="  return file_result(vm, base, std::remove(name.c_str()) == 0, nullptr);"
+            "  // NEGCTL: 消息里不带文件名",
+        claim="luaL_fileresult 在带 fname 时把消息拼成 `\"<fname>: <msg>\"`。"
+              "os.remove 传 fname、os.rename 传 NULL——这一格正好把两者的差别钉住。",
+        probes=["os-plain"],
+    ),
 ]
 
 

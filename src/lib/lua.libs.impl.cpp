@@ -10,12 +10,15 @@
 // event，走 luaL_getmetafield）。tostring/print 本批先给**无元方法**版本，
 // 差一条 __tostring 记在下面 open() 的注释里，不留隐蔽缺口。
 module;
+#include <clocale>
 #include <cmath>
 #include <cfloat>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <initializer_list>
 #include <limits>
 #include <string>
@@ -23,6 +26,12 @@ module;
 #include <optional>
 #include <span>
 #include <vector>
+// loslib.c 在 LUA_USE_POSIX 下走的是 gmtime_r / localtime_r / mkstemp，
+// 以及 execl 状态的 WIFEXITED/WEXITSTATUS。**必须照那条分支**：ISO C 的
+// gmtime/localtime 返回静态缓冲区，而 os.date 会同时要 UTC 与本地两种
+// （`!` 前缀），共用一块静态缓冲会互相覆盖。
+#include <sys/wait.h>
+#include <unistd.h>
 
 module lua.libs;
 
@@ -5107,14 +5116,436 @@ inline int c_dofile(VM& vm, int base, int narg) {
   return n;
 }
 
+// ============================================================
+// os 库（loslib.c）—— M6 第七批
+// ============================================================
+//
+// 定位：照 PLAN §4 的"薄壳"，但**语义规格不许将就**。这个库的坑集中在三处，
+// 都是"看不出错、只有逐字节比才露"的：
+//   ① `os.date` 的格式校验：参考**先校验**每个 `%X` 是否在 LUA_STRFTIMEOPTIONS
+//      里，不在就报 `invalid conversion specifier '%X'`。直接把它丢给 strftime
+//      的话非法格式会**原样回显**，而参考是抛错。
+//   ② `os.time(t)` 会把**规范化后的字段写回那张表**（mktime 会把 13 月变成明年
+//      1 月这类），而且 `isdst` 只在 tm_isdst >= 0 时写。漏了写回，`t.month`
+//      在调用后还是 13。
+//   ③ `os.execute` 的返回值是**三态**：成功 `true, "exit", 0`；失败 `nil,
+//      "exit"|"signal", code`；连 shell 都没有时 `nil, msg, errno`。
+namespace oslib {
+
+using strlib::opt_str_at;
+
+// 本侧没有全局的 truthy/boolean 判定（lua.libs 里此前没人需要），照参考的
+// l_isfalse 就地写两条：**只有 nil 与 false 为假**，0 和 "" 都是真。
+inline bool is_false_v(const Value* v) {
+  return v->tt == tt::VNIL || v->tt == tt::VFALSE;
+}
+inline bool truthy(const Value* v) { return !is_false_v(v); }
+inline bool is_boolean_v(const Value* v) {
+  return v->tt == tt::VFALSE || v->tt == tt::VTRUE;
+}
+
+/// luaL_fileresult（lauxlib.c:249）。三个细节照抄，都是实测过的：
+/// ① `errno` 要在**调任何 Lua API 之前**取（那些调用会改它）；
+/// ② `en == 0` 时消息是 `"(no extra info)"`，不是空串；
+/// ③ 带 fname 时是 `"<fname>: <msg>"`，不带时只有 msg。
+inline int file_result(VM& vm, int base, bool ok, const char* fname) {
+  const int en = errno;
+  if (ok) {
+    set_bool(&vm.s(base), true);
+    return 1;
+  }
+  set_nil(&vm.s(base));
+  const char* msg = (en != 0) ? std::strerror(en) : "(no extra info)";
+  std::string text;
+  if (fname != nullptr) {
+    text = fname;
+    text += ": ";
+    text += msg;
+  } else {
+    text = msg;
+  }
+  Value v;
+  set_str(vm, &v, text);
+  vm.s(base + 1) = v;
+  set_int(&vm.s(base + 2), en);
+  return 3;
+}
+
+/// l_inspectstat 的 POSIX 分支（lauxlib.c:270）。
+inline void inspect_stat(int& stat, const char*& what) {
+  if (WIFEXITED(stat)) {
+    stat = WEXITSTATUS(stat);
+  } else if (WIFSIGNALED(stat)) {
+    stat = WTERMSIG(stat);
+    what = "signal";
+  }
+}
+
+/// luaL_execresult（lauxlib.c:291）。
+inline int exec_result(VM& vm, int base, int stat) {
+  if (stat != 0 && errno != 0) return file_result(vm, base, false, nullptr);
+  const char* what = "exit";
+  inspect_stat(stat, what);
+  if (what[0] == 'e' && stat == 0) {
+    set_bool(&vm.s(base), true);
+  } else {
+    set_nil(&vm.s(base));  // luaL_pushfail 就是 push nil
+  }
+  Value v;
+  set_str(vm, &v, what);
+  vm.s(base + 1) = v;
+  set_int(&vm.s(base + 2), stat);
+  return 3;
+}
+
+// ---------- 日期表字段（setfield / setboolfield / getfield） ----------
+
+inline const Value* field_of(VM& vm, obj::Table* t, std::string_view key) {
+  Value k;
+  set_str(vm, &k, key);
+  return vm.gc_.t_get(t, k);
+}
+
+inline void set_field_int(VM& vm, obj::Table* t, std::string_view key,
+                          std::int64_t v, int delta) {
+  Value k, val;
+  set_str(vm, &k, key);
+  set_int(&val, v + delta);
+  vm.gc_.t_set(t, k, val);
+}
+
+inline void set_field_bool(VM& vm, obj::Table* t, std::string_view key,
+                           bool v) {
+  Value k, val;
+  set_str(vm, &k, key);
+  set_bool(&val, v);
+  vm.gc_.t_set(t, k, val);
+}
+
+/// setallfields（loslib.c:230）：**偏移量是承重的**——year+1900、month+1、
+/// yday+1、wday+1，其余 +0。
+inline void set_all_fields(VM& vm, obj::Table* t, const std::tm& stm) {
+  set_field_int(vm, t, "year", stm.tm_year, 1900);
+  set_field_int(vm, t, "month", stm.tm_mon, 1);
+  set_field_int(vm, t, "day", stm.tm_mday, 0);
+  set_field_int(vm, t, "hour", stm.tm_hour, 0);
+  set_field_int(vm, t, "min", stm.tm_min, 0);
+  set_field_int(vm, t, "sec", stm.tm_sec, 0);
+  set_field_int(vm, t, "yday", stm.tm_yday, 1);
+  set_field_int(vm, t, "wday", stm.tm_wday, 1);
+  // isdst 只在 tm_isdst >= 0 时写（-1 = 未知）
+  if (stm.tm_isdst >= 0) set_field_bool(vm, t, "isdst", stm.tm_isdst != 0);
+}
+
+/// getfield（loslib.c:252）。三档：整数就减 delta；非 nil 的非整数报
+/// "field '%s' is not an integer"；缺席且默认值为负报
+/// "field '%s' missing in date table"。
+inline int get_field_int(VM& vm, obj::Table* t, std::string_view key, int deflt,
+                         int delta) {
+  const Value* p = field_of(vm, t, key);
+  const bool absent = (p == nullptr) || is_nil(p);
+  // **必须用 lua_tointegerx 的语义**（luaV_tointeger + F2Ieq），不能只看 tag：
+  // 浮点只要**精确**等于某个整数就转（`1e18` 转得动 ⇒ 后面报 out-of-bound，
+  // 而按 tag 判会错报 "is not an integer"），数字串也转。
+  // 实测差异就出在 `os.time{year=1e18}` 这一格。
+  std::int64_t res = 0;
+  if (!absent && lua::vm::to_integer_coerce(vm, p, &res, lua::vm::kF2Ieq)) {
+    // 越界检查照参考（loslib.c:268）：delta 加回去不能溢出 int
+    if (!(res >= 0 ? res - delta <= std::numeric_limits<int>::max()
+                   : std::numeric_limits<int>::min() + delta <= res)) {
+      std::string m = "field '";
+      m += key;
+      m += "' is out-of-bound";
+      vm.error(m);
+    }
+    return static_cast<int>(res - delta);
+  }
+  if (!absent) {
+    std::string m = "field '";
+    m += key;
+    m += "' is not an integer";
+    vm.error(m);
+  }
+  if (deflt < 0) {
+    std::string m = "field '";
+    m += key;
+    m += "' missing in date table";
+    vm.error(m);
+  }
+  return deflt;
+}
+
+/// getboolfield（loslib.c:245）：缺席/假 → false；真 → true。
+inline bool get_bool_field(VM& vm, obj::Table* t, std::string_view key) {
+  const Value* p = field_of(vm, t, key);
+  return p != nullptr && !is_nil(p) && truthy(p);
+}
+
+// ---------- os.date 的格式校验（checkoption） ----------
+
+// LUA_STRFTIMEOPTIONS 的 C99 分支（loslib.c:41）。**"||" 是长度分界**：
+// 它的左边全是 1 字符选项，右边全是 2 字符选项。抄错这个分界，`%Ec` 会被
+// 当成 `%E` + `c` 放行（而参考认 `%Ec`），`%Ez` 则会被误放行。
+constexpr const char* kStrftimeOptions =
+    "aAbBcCdDeFgGhHIjmMnprRStTuUVwWxXyYzZ%"
+    "||"
+    "EcECExEXEyEY"
+    "OdOeOHOIOmOMOSOuOUOVOwOWOy";
+
+/// checkoption（loslib.c:279）：返回匹配到的长度；不匹配返回 0。
+inline std::size_t match_option(const char* conv, std::size_t convlen) {
+  std::size_t oplen = 1;
+  for (const char* option = kStrftimeOptions; *option != '\0';
+       option += oplen) {
+    if (*option == '|') {  // 下一段：选项变长
+      oplen++;
+      continue;            // 注意：分界符本身不参与比较
+    }
+    if (oplen <= convlen && std::memcmp(conv, option, oplen) == 0)
+      return oplen;
+  }
+  return 0;
+}
+
+// ---------- 十一个函数 ----------
+
+inline int c_clock(VM& vm, int base, int) {
+  set_flt(&vm.s(base), static_cast<double>(std::clock()) /
+                        static_cast<double>(CLOCKS_PER_SEC));
+  return 1;
+}
+
+/// l_checktime（loslib.c:291）：取整再验 `(time_t)t == t`。
+inline std::time_t check_time_at(VM& vm, int base, int narg, int k) {
+  const std::int64_t t = check_int_at(vm, base, narg, k);
+  if (static_cast<std::time_t>(t) != t)
+    argerr(vm, k, "time out-of-bounds");
+  return static_cast<std::time_t>(t);
+}
+
+inline int c_difftime(VM& vm, int base, int narg) {
+  const std::time_t t1 = check_time_at(vm, base, narg, 1);
+  const std::time_t t2 = check_time_at(vm, base, narg, 2);
+  set_flt(&vm.s(base), static_cast<double>(std::difftime(t1, t2)));
+  return 1;
+}
+
+inline int c_getenv(VM& vm, int base, int narg) {
+  const std::string name = opt_str_at(vm, base, narg, 1, "");
+  const char* v = std::getenv(name.c_str());
+  if (v == nullptr) set_nil(&vm.s(base));
+  else set_str(vm, &vm.s(base), v);
+  return 1;
+}
+
+inline int c_remove(VM& vm, int base, int narg) {
+  const std::string name = opt_str_at(vm, base, narg, 1, "");
+  errno = 0;
+  return file_result(vm, base, std::remove(name.c_str()) == 0, name.c_str());
+}
+
+inline int c_rename(VM& vm, int base, int narg) {
+  const std::string from = opt_str_at(vm, base, narg, 1, "");
+  const std::string to = opt_str_at(vm, base, narg, 2, "");
+  errno = 0;
+  // 参考只把 fromname 带进消息（`luaL_fileresult(L, …, NULL)`），
+  // 所以失败消息是 `strerror` 而非 `from: strerror`。
+  return file_result(vm, base, std::rename(from.c_str(), to.c_str()) == 0,
+                     nullptr);
+}
+
+inline int c_tmpname(VM& vm, int base, int) {
+  char buff[32];
+  std::strcpy(buff, "/tmp/lua_XXXXXX");
+  const int fd = mkstemp(buff);
+  if (fd != -1) close(fd);
+  if (fd == -1) vm.error("unable to generate a unique filename");
+  set_str(vm, &vm.s(base), buff);
+  return 1;
+}
+
+inline int c_execute(VM& vm, int base, int narg) {
+  // optstring 的"缺席"是 nullptr，与"显式传 nil"同义（参考 luaL_optstring）
+  const bool have = narg >= 1 && !is_nil(&vm.s(base));
+  if (!have) {
+    errno = 0;
+    const int stat = std::system(nullptr);
+    set_bool(&vm.s(base), stat != 0);
+    return 1;
+  }
+  const std::string cmd = opt_str_at(vm, base, narg, 1, "");
+  errno = 0;
+  const int stat = std::system(cmd.c_str());
+  return exec_result(vm, base, stat);
+}
+
+inline int c_exit(VM& vm, int base, int narg) {
+  int status;
+  if (narg >= 1 && is_boolean_v(&vm.s(base)))
+    status = truthy(&vm.s(base)) ? EXIT_SUCCESS : EXIT_FAILURE;
+  else
+    status = static_cast<int>(opt_int_at(vm, base, narg, 1, EXIT_SUCCESS));
+  // 参考的第二个参数是 lua_close：本侧没有"从库函数里关掉整个 VM"的入口，
+  // 而 exit() 之后进程就没了，close 只影响析构顺序的可观察面（__gc 是否会
+  // 跑）。这条缺口登记在 open() 的注释里，不假装支持。
+  if (narg >= 2 && truthy(&vm.s(base + 1))) {
+    // 照参考语义：先关 VM（跑 __gc），再退出。本侧只能做到"退出"。
+  }
+  std::exit(status);
+  return 0;  // 不可达
+}
+
+inline int c_setlocale(VM& vm, int base, int narg) {
+  static const int cat[] = {LC_ALL,      LC_COLLATE, LC_CTYPE,
+                            LC_MONETARY, LC_NUMERIC, LC_TIME};
+  static const char* const catnames[] = {"all",    "collate", "ctype",
+                                         "monetary", "numeric", "time",
+                                         nullptr};
+  const bool have = narg >= 1 && !is_nil(&vm.s(base));
+  const char* loc = nullptr;
+  std::string locbuf;
+  if (have) {
+    locbuf = opt_str_at(vm, base, narg, 1, "");
+    loc = locbuf.c_str();
+  }
+  // luaL_checkoption(arg 2, 默认 "all")：不匹配就报 invalid option
+  std::string want = (narg >= 2 && !is_nil(&vm.s(base + 1)))
+                         ? opt_str_at(vm, base, narg, 2, "all")
+                         : std::string("all");
+  int op = -1;
+  for (int i = 0; catnames[i] != nullptr; i++)
+    if (want == catnames[i]) { op = i; break; }
+  if (op < 0) {
+    std::string m = "invalid option '";
+    m += want;
+    m += "'";
+    argerr(vm, 2, m.c_str());
+  }
+  const char* r = std::setlocale(cat[op], loc);
+  if (r == nullptr) set_nil(&vm.s(base));
+  else set_str(vm, &vm.s(base), r);
+  return 1;
+}
+
+inline int c_date(VM& vm, int base, int narg) {
+  // luaL_optlstring 的默认值是 "%c"
+  std::string fmt = (narg >= 1 && !is_nil(&vm.s(base)))
+                        ? opt_str_at(vm, base, narg, 1, "%c")
+                        : std::string("%c");
+  const std::time_t t = (narg >= 2 && !is_nil(&vm.s(base + 1)))
+                            ? check_time_at(vm, base, narg, 2)
+                            : std::time(nullptr);
+  bool utc = false;
+  if (!fmt.empty() && fmt[0] == '!') {
+    utc = true;
+    fmt.erase(0, 1);
+  }
+  std::tm tmr{};
+  std::tm* stm = utc ? ::gmtime_r(&t, &tmr) : ::localtime_r(&t, &tmr);
+  if (stm == nullptr)
+    vm.error("date result cannot be represented in this installation");
+  if (fmt == "*t") {
+    obj::Table* tt = vm.gc_.new_table(0, 9);
+    vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(tt));
+    set_all_fields(vm, tt, *stm);
+    set_gc(&vm.s(base), reinterpret_cast<GCObject*>(tt));
+    vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(tt));
+    return 1;
+  }
+  std::string out;
+  std::size_t i = 0;
+  while (i < fmt.size()) {
+    if (fmt[i] != '%') {
+      out.push_back(fmt[i++]);
+      continue;
+    }
+    i++;  // 跳过 '%'
+    // **越界即非法**：参考 checkoption 的循环条件是 `oplen <= convlen`，
+    // 所以末尾孤零零一个 '%' 也会报 invalid conversion specifier '%'
+    const std::size_t n = match_option(fmt.data() + i, fmt.size() - i);
+    if (n == 0) {
+      std::string bad = fmt.substr(i, std::min<std::size_t>(2, fmt.size() - i));
+      std::string m = "invalid conversion specifier '%";
+      m += bad;
+      m += "'";
+      argerr(vm, 1, m.c_str());
+    }
+    char cc[4] = {'%', '\0', '\0', '\0'};
+    std::memcpy(cc + 1, fmt.data() + i, n);
+    cc[n + 1] = '\0';
+    i += n;
+    char buff[250];
+    const std::size_t len = std::strftime(buff, sizeof(buff), cc, stm);
+    out.append(buff, len);
+  }
+  set_str(vm, &vm.s(base), out);
+  return 1;
+}
+
+inline int c_time(VM& vm, int base, int narg) {
+  std::time_t t;
+  const bool have = narg >= 1 && !is_nil(&vm.s(base));
+  if (!have) {
+    t = std::time(nullptr);
+  } else {
+    const Value& tv = vm.s(base);
+    if (!is_table(&tv)) argerr(vm, 1, "table expected");
+    obj::Table* tab = obj::gco2t(gc_value(&tv));
+    std::tm ts{};
+    ts.tm_year = get_field_int(vm, tab, "year", -1, 1900);
+    ts.tm_mon = get_field_int(vm, tab, "month", -1, 1);
+    ts.tm_mday = get_field_int(vm, tab, "day", -1, 0);
+    ts.tm_hour = get_field_int(vm, tab, "hour", 12, 0);
+    ts.tm_min = get_field_int(vm, tab, "min", 0, 0);
+    ts.tm_sec = get_field_int(vm, tab, "sec", 0, 0);
+    ts.tm_isdst = get_bool_field(vm, tab, "isdst") ? 1 : 0;
+    t = std::mktime(&ts);
+    // **写回规范化后的字段**（loslib.c:398）：漏了它，`t.month = 13` 调用后
+    // 仍是 13，而参考会变成次年的 1。
+    set_all_fields(vm, tab, ts);
+  }
+  if (t != static_cast<std::time_t>(static_cast<std::int64_t>(t)) ||
+      t == static_cast<std::time_t>(-1))
+    vm.error("time result cannot be represented in this installation");
+  set_int(&vm.s(base), static_cast<std::int64_t>(t));
+  return 1;
+}
+
+}  // namespace oslib
+
+/// luaopen_os（loslib.c:428）。字段顺序照参考的 syslib 表。
+inline void open_os(VM& vm) {
+  using namespace oslib;
+  obj::Table* lib = vm.gc_.new_table(0, 11);
+  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(lib));
+  set_field(vm, lib, "clock", &c_clock);
+  set_field(vm, lib, "date", &c_date);
+  set_field(vm, lib, "difftime", &c_difftime);
+  set_field(vm, lib, "execute", &c_execute);
+  set_field(vm, lib, "exit", &c_exit);
+  set_field(vm, lib, "getenv", &c_getenv);
+  set_field(vm, lib, "remove", &c_remove);
+  set_field(vm, lib, "rename", &c_rename);
+  set_field(vm, lib, "setlocale", &c_setlocale);
+  set_field(vm, lib, "time", &c_time);
+  set_field(vm, lib, "tmpname", &c_tmpname);
+  Value gk, gv;
+  vm.set_str(&gk, "os");
+  set_gc(&gv, reinterpret_cast<GCObject*>(lib));
+  vm.gc_.t_set(vm.globals, gk, gv);
+  vm.gc_.t_set(vm.loaded, gk, gv);
+  vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(lib));
+}
+
 void open(VM& vm) {
   open_base(vm);
   // 顺序照参考的 luaL_openlibs：_G、coroutine（base 里 requiref）、package、
-  // table、io、os、string、math、utf8、debug。缺 io/os 两档，其余已接上，
+  // table、io、os、string、math、utf8、debug。缺 io 一档，其余已接上，
   // 所以 loaded 的哈希插入历史与参考**不完全同**（pairs(loaded) 的顺序因此不
   // 保证一致；namediff 早就因此不放别名用例）。
   open_package(vm);
   open_table(vm);
+  open_os(vm);      // M6 第七批：os 库（11 个，含 os.date 的格式校验）
   open_string(vm);  // M6 第四批：string 库（含第五批的匹配器与 pack 三件套）
   open_math(vm);    // M6 第六批：math 库（+ 本侧自己的随机数引擎，见 AGENTS §7）
   open_utf8(vm);    // M6 波 5：utf8 库（标量版，SIMD 属 M7）
