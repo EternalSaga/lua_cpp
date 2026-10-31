@@ -4355,6 +4355,208 @@ int main() {
               is_s(run(f, "local f1 = load(\"return return\") return tostring(f1)"), 0, "nil") &&
               is_i(run(f, "local n = select('#', loadfile(\"/tmp/opencode/vmw3_nope.lua\")) return n"),
                    0, 2));
+
+    // ================= M6 波 5：utf8 库 + string.pack 三件套 =================
+    // 期望值的来源分两类，都标在每条后面：**[参考]** = 跑参考实测后按映射换算
+    // （映射：正数位置 −1、0 与负数不变；见 DIALECT §2 的 utf8 行）；
+    // **[方言独有]** = 参考压根没有对应程序（那条位置在参考里是参数错），
+    // 依据是 DIALECT §2 的 quirk ①"参考 posrelatI 的 pos==0→1 特例在方言里
+    // 自然消失，0 即首字符"。差分网只能比"两侧都有的程序"，所以第二类必须在这儿钉。
+
+    // V135a 位置 0 是本方言的"首字节"，而参考的 0 是"位置小于 1"的参数错。
+    CHECK("V135a utf8 位置 0 = 首字节 [方言独有]",
+          is_i(run(f, "return utf8.len(\"abc\", 0)"), 0, 3) &&
+              is_i(run(f, "return utf8.len(\"abc\", 0, 0)"), 0, 1) &&
+              is_i(run(f, "return utf8.codepoint(\"abc\", 0)"), 0, 97) &&
+              is_i(run(f, "return utf8.offset(\"abc\", 1, 0)"), 0, 0) &&
+              // 参考对照：同一件事在参考里要写 1（[参考]）
+              is_i(run(f, "return utf8.len(\"abc\", 1)"), 0, 2) &&
+              is_s(run(f, "local ok, e = pcall(utf8.len, \"abc\", -99) return e"), 0,
+                   "bad argument #2 to 'utf8.len' (initial position out of bounds)"));
+
+    // V135b utf8.offset 的第二参 n 是**第几个字符**（计数），不随方言平移；
+    // 第三参 i 才是位置。参考实测：offset("abc",1)=1、(0)=1、(2)=2、(-1)=3、
+    // (4)=4（越界一格仍返回"尾后位置"，不是 nil）、(-4)=nil。
+    CHECK("V135b utf8.offset：n 不平移、i 平移、越界一格返回尾后 [参考]",
+          is_i(run(f, "return utf8.offset(\"abc\", 1)"), 0, 0) &&
+              is_i(run(f, "return utf8.offset(\"abc\", 0)"), 0, 0) &&
+              is_i(run(f, "return utf8.offset(\"abc\", 2)"), 0, 1) &&
+              is_i(run(f, "return utf8.offset(\"abc\", -1)"), 0, 2) &&
+              is_i(run(f, "return utf8.offset(\"abc\", 4)"), 0, 3) &&
+              is_n(run(f, "return utf8.offset(\"abc\", -4)"), 0) &&
+              // 多字节：(起,止) 是**闭**区间，两端各比参考少一（参考 2,3 / 4,7）
+              is_i(run(f, "return utf8.offset(\"a\\206\\177\\240\\166\\167\\186\", 2)"), 0, 1) &&
+              is_i(run(f, "local a, b = utf8.offset(\"a\\206\\177\\240\\166\\167\\186\", 2) return b"),
+                   0, 2) &&
+              is_i(run(f, "local a, b = utf8.offset(\"a\\206\\177\\240\\166\\167\\186\", 3) return a + b"),
+                   0, 9) &&  // 参考 4+7=11 ⇒ 本侧 3+6
+              is_i(run(f, "local a, b = utf8.offset(\"a\\206\\177\\240\\166\\167\\186\", 0, 4) return a"),
+                   0, 3));
+
+    // V135c utf8.char 的编码表 = 参考的 luaO_utf8esc（lobject.c）。
+    // **这条是修 bug 的回归**：上一版首字节掩码写成低位（0xFF >> (8-n)），
+    // utf8.char(0x80) 造出 "\003\128"。参考实测：C280 / E0A080 / F48FBFBF /
+    // FDBFBFBFBFBF（6 字节）。
+    // 期望值写成 **C++ 八进制原始字节**（\302 = 0xC2）：`is_s` 收的是
+    // string_view，从 const char* 构造会按 strlen 截断 ⇒ 含 NUL 的期望值写不进
+    // 第三个参数，那种比较得挪到 Lua 侧（见 V135j）。而 `"\194\128"` 这种
+    // "看起来像 Lua 十进制转义"的写法在 C++ 里是八进制 \1 + 文本 "94"，
+    // 第一版就是这么写错的——它不会编译失败，只会永远不相等。
+    CHECK("V135c utf8.char 的 UTF-8 编码表（首字节掩码）[参考]",
+          is_s(run(f, "return utf8.char(0x80)"), 0, "\302\200") &&
+              is_s(run(f, "return utf8.char(0x7F)"), 0, "\177") &&
+              is_s(run(f, "return utf8.char(0x800)"), 0, "\340\240\200") &&
+              is_s(run(f, "return utf8.char(0x10FFFF)"), 0, "\364\217\277\277") &&
+              is_s(run(f, "return utf8.char(0x7FFFFFFF)"), 0,
+                   "\375\277\277\277\277\277") &&
+              // 上界是 MAXUTF(0x7FFFFFFF) 而**不是** MAXUNICODE ⇒ 代理对与
+              // 0x110000 都合法（参考实测 ED A0 80 / F4 90 80 80）
+              is_s(run(f, "return utf8.char(0xD800)"), 0, "\355\240\200") &&
+              is_s(run(f, "return utf8.char(0x110000)"), 0, "\364\220\200\200") &&
+              is_s(run(f, "return utf8.char()"), 0, "") &&
+              is_s(run(f, "local ok, e = pcall(utf8.char, 0x80000000) return e"), 0,
+                   "bad argument #1 to 'utf8.char' (value out of range)"));
+
+    // V135d utf8.codepoint 的区间是**闭**的且含 j。
+    // **这条也是修 bug 的回归**：上一版把开区间右端写成 j0（参考的 pose 还是
+    // 1-based，照抄就吞掉最后一个字符）。参考实测 codepoint("ab",1,2) = 97,98。
+    CHECK("V135d utf8.codepoint 闭区间含右端 [参考]",
+          is_i(run(f, "return select('#', utf8.codepoint(\"ab\", 0, 1))"), 0, 2) &&
+              is_i(run(f, "return utf8.codepoint(\"ab\", 0, 1)"), 1, 98) &&
+              is_i(run(f, "return select('#', utf8.codepoint(\"ab\", 0, 0))"), 0, 1) &&
+              is_i(run(f, "return select('#', utf8.codepoint(\"ab\", 1, 0))"), 0, 0) &&
+              // j 的默认是**换算后的 i**（参考 `luaL_optinteger(L, 3, posi)`）
+              is_i(run(f, "return select('#', utf8.codepoint(\"abc\", 0))"), 0, 1) &&
+              // F4 90 80 80 = U+110000（**超出 MAXUNICODE**，strict 拒、lax 收）
+              is_i(run(f, "return utf8.codepoint(\"\\244\\144\\128\\128\", 0, 3, true)"), 0,
+                   0x110000) &&
+              is_s(run(f, "local ok, e = pcall(utf8.codepoint, \"\\244\\144\\128\\128\") return e"),
+                   0, "invalid UTF-8 code"));
+
+    // V135e utf8.codes：让出的是 0-based 起点；**初值是 −1**（参考 0），
+    // 且迭代器读的是**控制变量**（官方 utf8.lua:140 就手工调它）。
+    // 参考实测：初值 0、f("ab",0)=1,97、f("ab",1)=2,98、f("ab",2)= 0 个值。
+    // 注意 `select(2, utf8.codes(...))` 里的 2 是**方言的 0-based 第三个值**
+    // （参考要写 3）——这条本身就是 AGENTS §6"跨侧语料别用跟着索引基变的形状"
+    // 的一个实例，这里因为只跑本侧所以直接写方言档。
+    CHECK("V135e utf8.codes 的初值 −1 与手工调迭代器 [参考]",
+          is_i(run(f, "return select(2, utf8.codes(\"ab\"))"), 0, -1) &&
+              is_i(run(f, "local f1 = utf8.codes(\"ab\") local p = f1(\"ab\", -1) return p"), 0, 0) &&
+              is_i(run(f, "local f1 = utf8.codes(\"ab\") local p, c = f1(\"ab\", -1) return c"),
+                   0, 97) &&
+              is_i(run(f, "local f1 = utf8.codes(\"ab\") local p = f1(\"ab\", 0) return p"), 0, 1) &&
+              is_i(run(f, "local f1 = utf8.codes(\"ab\") return select('#', f1(\"ab\", 1))"),
+                   0, 0) &&
+              is_s(run(f, "local s = \"\" for p, c in utf8.codes(\"a\\206\\177\") do "
+                          "s = s .. p .. \":\" .. c .. \",\" end return s"),
+                   0, "0:97,1:945,"));  // "aα"：α = CE B1 = U+03B1 = 945
+
+    // V135f strict/lax 的分界：代理对与 >MAXUNICODE 在 strict 下是"位置失败"，
+    // 而**失败位置是 0-based**（参考交回 1）。lax 收下来。
+    CHECK("V135f utf8.len 的失败位置 0-based + lax 档 [参考]",
+          is_s(run(f, "local a, b = utf8.len(\"\\237\\160\\128\") return tostring(a)"), 0, "nil") &&
+              is_i(run(f, "local a, b = utf8.len(\"\\237\\160\\128\") return b"), 0, 0) &&
+              is_i(run(f, "return utf8.len(\"\\237\\160\\128\", 0, -1, true)"), 0, 1) &&
+              is_i(run(f, "return utf8.len(\"abc\\227def\") == nil and 1 or 0"), 0, 1) &&
+              is_i(run(f, "local a, b = utf8.len(\"abc\\227def\") return b"), 0, 3));
+
+    // V135g string.unpack 的"下一位置"= **已消费字节数**（DIALECT §2 明写
+    // "0-based 偏移"）。参考实测：unpack("i4",pack("i4",7)) = 7,5 ⇒ 本侧 7,4；
+    // unpack("i4i4",…) = 1,2,9 ⇒ 本侧 1,2,8；unpack("c2","abcd",3) = "cd",5
+    // ⇒ 本侧 unpack("c2","abcd",2) = "cd",4。
+    CHECK("V135g string.unpack 的下一位置是 0-based 偏移 [参考]",
+          is_i(run(f, "return string.unpack(\"i4\", string.pack(\"i4\", 7))"), 0, 7) &&
+              is_i(run(f, "local a, p = string.unpack(\"i4\", string.pack(\"i4\", 7)) return p"),
+                   0, 4) &&
+              is_i(run(f, "local a, b, p = string.unpack(\"i4i4\", string.pack(\"i4i4\", 1, 2)) return p"),
+                   0, 8) &&
+              is_s(run(f, "local s, p = string.unpack(\"c2\", \"abcd\", 2) return s .. \":\" .. p"),
+                   0, "cd:4") &&
+              is_i(run(f, "local v, p = string.unpack(\"i16\", string.pack(\"i16\", math.mininteger)) return p"),
+                   0, 16) &&
+              is_i(run(f, "return string.unpack(\"i16\", string.pack(\"i16\", math.mininteger))"),
+                   0, INT64_C(-9223372036854775807) - 1));
+
+    // V135h 参考的 str_pack 在进循环前压了一枚 nil 标记（lstrlib.c:1624），
+    // 它落在 narg+1 ⇒ "少给实参"读到的是那枚 nil，文案是 **got nil**；
+    // 而 fmt（#1）在标记之前，缺席仍是 "got no value"。两条都是实测。
+    CHECK("V135h pack 的 nil 标记：缺实参报 got nil，缺 fmt 报 no value [参考]",
+          is_s(run(f, "local ok, e = pcall(string.pack, \"i4\") return e"), 0,
+               "bad argument #2 to 'string.pack' (number expected, got nil)") &&
+              is_s(run(f, "local ok, e = pcall(string.pack, \"i4i4\", 1) return e"), 0,
+                   "bad argument #3 to 'string.pack' (number expected, got nil)") &&
+              is_s(run(f, "local ok, e = pcall(string.pack) return e"), 0,
+                   "bad argument #1 to 'string.pack' (string expected, got no value)"));
+
+    // V135i 两处"参考自己的坑"，都是实测：
+    //   ① getnumlimit 的文案用 `%d` 吃 size_t ⇒ 只报低 32 位（-1486618625）；
+    //   ② MAX_SIZE 是 LUA_MAXINTEGER(2^63−1) 而不是 ~(size_t)0 ⇒ 数字在
+    //      18 位停住，且 packsize 的"结果太大"边界在 10 个 c922337203685477580。
+    CHECK("V135i packsize 的 %d 截断与 MAX_SIZE = 2^63−1 [参考]",
+          is_s(run(f, "local ok, e = pcall(string.packsize, \"i999999999999999999\") return e"),
+               0, "integral size (-1486618625) out of limits [1,16]") &&
+              is_i(run(f, "return string.packsize(string.rep(\"c922337203685477580\", 10))"),
+                   0, 9223372036854775800LL) &&
+              is_s(run(f, "local ok, e = pcall(string.packsize, "
+                          "string.rep(\"c922337203685477580\", 11)) return e"), 0,
+                   "bad argument #1 to 'string.packsize' (format result too large)"));
+
+    // V135j 端序与符号扩展：'>' 反着写、i16 的负数填 0xFF（packint 的 neg 支）。
+    // 参考实测：pack(">i4",1) = 00 00 00 01、#pack("i16",-1) = 16 全 FF。
+    // 含 NUL 的期望值**只能在 Lua 侧比**（is_s 的 string_view 会在第一个 NUL
+    // 处截断，见 V135c 的注释），所以这里断言的是"等于这串字节"这个布尔。
+    CHECK("V135j pack 的端序与 16 字节符号扩展 [参考]",
+          truthy(run(f, "return string.pack(\">i4\", 1) == \"\\000\\000\\000\\001\" and "
+                        "string.pack(\"i4\", 1) == \"\\001\\000\\000\\000\" and "
+                        "string.pack(\"I8\", 1) == \"\\001\\000\\000\\000\\000\\000\\000\\000\""),
+                 0, true) &&
+              is_i(run(f, "return #string.pack(\"i16\", -1)"), 0, 16) &&
+              is_s(run(f, "return string.pack(\"i16\", -1)"), 0,
+                   std::string(16, '\xff')) &&
+              // **浮点的端序是另一处实现**（copy_with_endian 逐字节倒拷，
+              // 而整数走 pack_int 自己的 islittle 分支）：只测整数就会给
+              // "端序"这件事一个假信心 —— negctl 的 pack-endian-always-native
+              // 第一版就是只被 packdiff 抓到、被这条单测漏掉。
+              // 参考实测：pack(">f",1.0) = 3F 80 00 00、pack("<f",1.0) = 00 00 80 3F、
+              // pack(">d",1.0) 首字节 3F 且长 8。
+              truthy(run(f, "return string.pack(\">f\", 1.0) == \"\\063\\128\\000\\000\" and "
+                            "string.pack(\"<f\", 1.0) == \"\\000\\000\\128\\063\" and "
+                            "string.pack(\">d\", 1.0) ~= string.pack(\"<d\", 1.0) and "
+                            "#string.pack(\">d\", 1.0) == 8 and "
+                            "string.pack(\"n\", 1.0) == string.pack(\"<d\", 1.0)"),
+                     0, true) &&
+              truthy(run(f, "return string.unpack(\">f\", string.pack(\">f\", -2.5)) == -2.5 and "
+                            "string.unpack(\">d\", string.pack(\">d\", -2.5)) == -2.5"),
+                     0, true) &&
+              is_i(run(f, "return string.unpack(\"i16\", string.rep(\"\\255\", 16))"), 0, -1) &&
+              is_i(run(f, "local v, p = string.unpack(\"i16\", string.rep(\"\\255\", 16)) return p"),
+                   0, 16) &&
+              is_s(run(f, "local ok, e = pcall(string.unpack, \"i9\", "
+                          "\"\\001\\000\\000\\000\\000\\000\\000\\000\\128\") return e"), 0,
+                   "9-byte integer does not fit into Lua Integer"));
+
+    // V135k 注册面：utf8 六个字段（含 charpattern 的**逐字节**内容——参考那个
+    // 模式串里有真 NUL 与六个十六进制转义，写成字面量极易错），以及 string
+    // 表里多了 pack/packsize/unpack。
+    CHECK("V135k utf8 注册面与 charpattern 逐字节 [参考]",
+          // **排序后**断言集合：pairs(utf8) 是哈希序而不是插入序，而本侧各库表的
+          // 顺序与参考本就不同（长程计划 §7 债-10），所以这里判"有哪些字段"，
+          // 不判"以什么顺序被看到"。填表用 `o[n]` + `n = n + 1`（方言的 0-based
+          // 数组），不是 `o[#o+1]`——后者是参考系写法，在本侧会跳过 0 号槽。
+          is_s(run(f, "local o, n = {}, 0 for k in pairs(utf8) do o[n] = k n = n + 1 end "
+                      "table.sort(o) return table.concat(o, \",\")"), 0,
+               "char,charpattern,codepoint,codes,len,offset") &&
+              is_s(run(f, "local o, n = {}, 0 for k in pairs(string) do o[n] = k n = n + 1 end "
+                          "table.sort(o) return table.concat(o, \",\")"), 0,
+                   "byte,char,dump,find,format,gmatch,gsub,len,lower,match,pack,"
+                   "packsize,rep,reverse,sub,unpack,upper") &&
+              // charpattern = "[\0-\x7F\xC2-\xFD][\x80-\xBF]*"，14 字节逐个钉
+              is_s(run(f, "local o = \"\" for i = 0, #utf8.charpattern - 1 do "
+                          "o = o .. utf8.charpattern:byte(i) .. \" \" end return o"), 0,
+                   "91 0 45 127 194 45 253 93 91 128 45 191 93 42 ") &&
+              truthy(run(f, "return require(\"utf8\") == utf8"), 0, true) &&
+              // 字符串元表的 __index 让方法形式也可用（"abc":len() 那一族）
+              is_i(run(f, "return (\"a\\206\\177\"):len()"), 0, 3));
   }
 
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);

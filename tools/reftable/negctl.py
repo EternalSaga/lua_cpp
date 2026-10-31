@@ -179,6 +179,13 @@ def probes(tmp):
         # 只在 asan + 压力档响：常规构建里那块内存没人管，值又全对。
         ("msgh-lightc", [drv, "--gc-stress", "--inv-check=8",
                          os.path.join(tmp, "msgh_lightc.lua")], "fail"),
+        # ---- M6 波 5：utf8 库（第十四张网）+ pack 三件套（第十五张网）----
+        # 只挂常规档：这两张网测的是**字节与位置**，GC 时机不参与（库函数不跨代
+        # 持有活对象），挂压力档只会让每条变异多跑 20 秒而不多抓一样东西。
+        # 上一批 mathdiff 那条教训在这里同样成立：没有哪条机制是"只有压力档才
+        # 抓得到"，挂上去就是空挂。
+        ("utf8-plain", None, "fail"),
+        ("pack-plain", None, "fail"),
     ]
 
 
@@ -2468,6 +2475,185 @@ MUTATIONS = [
               "load 也跳 BOM 就变成加载成功——md-bom-in-load 那格专打它",
         probes=["base-plain", "vm_tests"],
     ),
+
+    # ================= M6 波 5：utf8 库 + string.pack 三件套 =================
+    # 这一批的机制几乎全是"差一格 / 差一个掩码位"级别的语义，**不会崩、不会报错，
+    # 只是安静地给出另一个数**——正是 AGENTS §1.3 说的"一个不可能失败的检查比
+    # 没有检查更糟"要防的形状。所以每条变异都必须被 utf8-plain / pack-plain 抓住。
+    dict(
+        name="utf8-push-code-first-byte-mask",
+        file="src/lib/lua.libs.cppm",
+        old="  out.push_back(static_cast<char>((~mfb << 1) | x));  // 首字节",
+        new="  out.push_back(static_cast<char>((mfb << 1) | x));  // NEGCTL: 丢了 ~",
+        claim="luaO_utf8esc 的首字节 = (~mfb << 1) | x，即"
+              "\"高 n 位全 1\"的掩码。丢掉取反 ⇒ utf8.char(0x80) 造出 "
+              "\"\\x02\\x80\" 而不是 \"\\xC2\\x80\"（实测），"
+              "所有两字节以上的字符全废；而 utf8.char(code) 的**长度**不变，"
+              "所以只比长度的检查抓不到它",
+        probes=["utf8-plain", "vm_tests"],
+    ),
+    dict(
+        name="utf8-codepoint-drops-last-char",
+        file="src/lib/lua.libs.cppm",
+        old="  const char* const se = s.data() + j0 + 1;",
+        new="  const char* const se = s.data() + j0;  // NEGCTL: 照抄参考的 s + pose",
+        claim="utf8.codepoint 的区间是**闭**的：j0 是 0-based 闭右端 ⇒ 开区间右端"
+              "要 +1。参考写 `se = s + pose` 是因为它的 pose 还是 1-based。"
+              "照抄那个表达式就吞掉最后一个字符（codepoint(\"ab\",0,1) 只回 97），"
+              "而 utf8.len 用的是另一条循环条件（posi <= posj），**不受影响** ⇒ "
+              "两个函数会互相矛盾，len 说 2 个字符、codepoint 只给 1 个码位",
+        probes=["utf8-plain", "vm_tests"],
+    ),
+    dict(
+        name="utf8-codes-cursor-no-bump",
+        file="src/lib/lua.libs.cppm",
+        old="  std::uint64_t i = static_cast<std::uint64_t>(ctl) + 1;",
+        new="  std::uint64_t i = static_cast<std::uint64_t>(ctl);  // NEGCTL: 不 +1",
+        claim="迭代器把\"上一轮让出的位置\"当下一轮的**下标**用。参考让出 1-based "
+              "起点，那个数当 0-based 下标正好落在本字符之后的字节上；本侧让出 "
+              "0-based 起点，直接当 0-based 下标就**停在原地**（while iscontp 一步"
+              "都不走）⇒ utf8.codes(\"abc\") 无限让出同一个码位（官方 utf8.lua 的 "
+              "for 循环死循环）。这一条是\"位置平移必须同时改让出值与消费它的"
+              "内部游标\"的实例",
+        probes=["utf8-plain"],
+    ),
+    dict(
+        name="utf8-strict-check-dropped",
+        file="src/lib/lua.libs.cppm",
+        old="  if (strict && (res > kMaxUnicode || (0xD800u <= res && res <= 0xDFFFu)))",
+        new="  if (false && (res > kMaxUnicode || (0xD800u <= res && res <= 0xDFFFu)))  // NEGCTL",
+        claim="strict（= 参考的 !lax）额外拒两样：> MAXUNICODE(0x10FFFF) 与代理对 "
+              "U+D800..U+DFFF。摘掉 ⇒ utf8.len(\"\\xED\\xA0\\x80\") 从 (nil, 0) "
+              "变成 1、utf8.codepoint(\"\\xF4\\x90\\x80\\x80\") 从报错变成 "
+              "0x110000，而**lax 档本来就该收这两个** ⇒ 两档塌成一档，"
+              "lax 参数彻底失效（utf8.codes(s, true) 与 (s) 变得同形）",
+        probes=["utf8-plain", "vm_tests"],
+    ),
+    dict(
+        name="utf8-offset-notfound-returns-position",
+        file="src/lib/lua.libs.cppm",
+        old="  if (n != 0) {  // 没找到第 n 个字符",
+        new="  if (false) {  // NEGCTL: 没找到也照样把游标交回去",
+        claim="utf8.offset 找不到第 n 个字符时交回 **fail（nil）**，参考是 "
+              "`if (n != 0) { luaL_pushfail(L); return 1; }`。摘掉 ⇒ "
+              "utf8.offset(\"abc\", 5) 从 nil 变成 3、(-4) 从 nil 变成 0，"
+              "而官方 utf8.lua:37-38 断言的正是 `not utf8.offset(\"alo\", 5)`。"
+              "上一版这里用\"是否走到边界\"反推\"没找到\"，实测 offset(S,-9) 判错"
+              "（见本函数注释），所以 n 的计数本身是承重的",
+        probes=["utf8-plain"],
+    ),
+    dict(
+        name="utf8-posrelat-sentinel-zero",
+        file="src/lib/lua.libs.cppm",
+        old="  if (static_cast<std::uint64_t>(-(pos + 1)) >= len) return -1;  // 0-pos > len",
+        new="  if (static_cast<std::uint64_t>(-(pos + 1)) >= len) return 0;  // NEGCTL: 照抄参考的 0",
+        claim="u_posrelat 越界负数在参考里返回 **0**，靠调用点的 `1 <= posi` 失败；"
+              "本侧整体减一 ⇒ 那个哨兵必须是 **−1**，靠 `i0 >= 0` 失败。照抄 0 ⇒ "
+              "越界负数被当成\"首字节\"，utf8.len(s, -99) 从参数错变成静默返回一个"
+              "数（AGENTS §1.3 最坏的那类失败：不报错，只是安静差一格）。"
+              "**映射不是单值的：连哨兵也要跟着映射**",
+        probes=["utf8-plain", "vm_tests"],
+    ),
+    dict(
+        name="utf8-charpattern-upper-bound",
+        file="src/lib/lua.libs.cppm",
+        old="  p.append(\"\\xC2-\\xFD][\");",
+        new="  p.append(\"\\xC2-\\xF4][\");  // NEGCTL: 首字节上界收到 4 字节档",
+        claim="UTF8PATT 的首字节集合是 [\\0-\\x7F\\xC2-\\xFD]，上界 **0xFD** 而不是 "
+              "0xF4：它要能匹配\"非法但按长度算是一整个字符\"的序列，让 utf8 的"
+              "标量版与将来的 SIMD 版共用同一个模式。收到 0xF4 ⇒ "
+              "string.gsub(\"\\xF5\\x80\\x80\\x80\", utf8.charpattern, \".\") 的"
+              "命中数变了，而 charpattern 是**导出到 Lua 侧的常量**（官方 "
+              "utf8.lua:24 拿它拼 justone）",
+        probes=["utf8-plain", "vm_tests"],
+    ),
+    dict(
+        name="pack-missing-arg-says-no-value",
+        file="src/lib/lua.libs.cppm",
+        old="inline std::int64_t pk_int(VM& vm, int base, int narg, int k) {",
+        new="inline std::int64_t pk_int(VM& vm, int base, int narg, int k) {\n"
+            "  if (k > narg) argerr(vm, k, \"number expected, got no value\");  // NEGCTL",
+        claim="参考的 str_pack 在进循环**之前**压了一枚 nil（lstrlib.c:1624 "
+              "\"mark to separate arguments from string buffer\"），它落在 narg+1 ⇒ "
+              "少给实参读到的是那枚 nil，文案是 \"got nil\"。本侧没有那个标记，"
+              "靠\"永远当它存在\"的读法复现。改回\"缺席就是 no value\" ⇒ "
+              "string.pack(\"i4\") 的报错文案差一个词（实测参考：got nil）。"
+              "**这是\"参考的实现细节泄漏成了可观测行为\"的一格**",
+        probes=["pack-plain", "vm_tests"],
+    ),
+    dict(
+        name="unpack-next-position-ref-frame",
+        file="src/lib/lua.libs.cppm",
+        old="  emit_int(vm, base + n, pos);",
+        new="  emit_int(vm, base + n, pos + 1);  // NEGCTL: 交回参考的 1-based",
+        claim="string.unpack 的\"下一位置\"是方言面（DIALECT §2：0-based 偏移 = "
+              "已消费字节数）。交回 pos+1 就变回参考系 ⇒ 连续解包 "
+              "`local a, p = string.unpack(\"i4\", s) string.unpack(\"i4\", s, p)` "
+              "会**跳过一个字节**（本侧 p 已经是下一个字节的下标）。"
+              "这一格也是转换器\"位置出现在实参位就要平移\"的运行时依据",
+        probes=["pack-plain", "vm_tests"],
+    ),
+    dict(
+        name="packint-no-sign-extension",
+        file="src/lib/lua.libs.cppm",
+        old="  if (neg && size > kSzInt) {",
+        new="  if (false && neg) {  // NEGCTL: 多出来的字节不填 0xFF",
+        claim="packint 的 neg 参数：size > sizeof(lua_Integer) 时负数要把高位字节"
+              "填成 0xFF（符号扩展），否则 string.pack(\"i16\", -1) 只有前 8 字节"
+              "是 FF、后 8 字节是 00 ⇒ 再 unpack 回来就不是 -1。"
+              "8 字节以内的负数**不受影响**（溢出检查那一支已经保证装得下），"
+              "所以这一格只有 i9…i16 够得着",
+        probes=["pack-plain", "vm_tests"],
+    ),
+    dict(
+        name="unpackint-skips-overflow-check",
+        file="src/lib/lua.libs.cppm",
+        old="      if (static_cast<unsigned char>(str[islittle ? i : size - 1 - i]) != mask)",
+        new="      if (false)",
+        claim="unpackint 在 size > 8 时必须**查多读的那些字节**是不是纯符号扩展，"
+              "否则报 \"N-byte integer does not fit into Lua Integer\"。摘掉 ⇒ "
+              "string.unpack(\"i9\", \"\\1\\0…\\x80\") 从报错变成静默给出一个"
+              "截断过的整数（参考实测报 \"9-byte integer does not fit…\"）。"
+              "少报一个错 = 把数据损坏藏进成功路径",
+        probes=["pack-plain", "vm_tests"],
+    ),
+    dict(
+        name="pack-endian-always-native",
+        file="src/lib/lua.libs.cppm",
+        old="  if (islittle) {",
+        new="  if (true) {  // NEGCTL: 端序标志整个忽略，永远按 native 拷",
+        claim="copywithendian 在 islittle != native 时要**倒着拷**。恒真 ⇒ "
+              "string.pack(\">i4\", 1) 与 string.pack(\"i4\", 1) 变成同一串字节，"
+              "'>' 与 '<' 两档全废（参考实测 \">i4\" 是 00 00 00 01）。"
+              "pack_int 的端序是另一处实现（它自己按 islittle 逐字节写），"
+              "所以这条变异只打 float/double/zstr 那几支——**同一件事有两处实现"
+              "就要有两处判据**（AGENTS §8\"改一处漏一处\"的同族）",
+        probes=["pack-plain", "vm_tests"],
+    ),
+    dict(
+        name="packsize-maxsize-is-size-t-max",
+        file="src/lib/lua.libs.cppm",
+        old="inline constexpr std::size_t kMaxSize = 0x7FFFFFFFFFFFFFFFull;",
+        new="inline constexpr std::size_t kMaxSize = ~std::size_t{0};  // NEGCTL",
+        claim="MAX_SIZE（llimits.h:59）在 64 位平台是 **LUA_MAXINTEGER(2^63−1)**，"
+              "不是 ~(size_t)0。它决定 getnum 在哪一位停住不吃数字 ⇒ "
+              "string.packsize(\"i999999999999999999\") 的文案里那个数会差一整轮"
+              "（参考实测 -1486618625，用 ~0 算是 -2074054201），"
+              "而 packsize 的\"format result too large\"边界从 11 个选项变成 21 个",
+        probes=["pack-plain", "vm_tests"],
+    ),
+    dict(
+        name="packsize-size-not-truncated-to-int",
+        file="src/lib/lua.libs.cppm",
+        old="    const auto shown = static_cast<std::int32_t>(static_cast<std::uint32_t>(sz));",
+        new="    const auto shown = static_cast<std::int64_t>(sz);  // NEGCTL: 按值打印",
+        claim="参考那句是 `luaL_error(..., \"integral size (%d) out of limits "
+              "[1,%d]\", sz, MAXINTSIZE)` 而 sz 是 size_t ⇒ **%d 只吃低 32 位**"
+              "（x86-64 vararg 约定）。这是参考自己的格式串事故，但它是可观测"
+              "行为，照抄（AGENTS §1.2）。按值打印 ⇒ 越界宽度那条文案从 "
+              "\"(-1486618625)\" 变成 \"(999999999999999999)\"",
+        probes=["pack-plain", "vm_tests"],
+    ),
 ]
 
 
@@ -2748,6 +2934,10 @@ def main():
                             net, seeds, per = "tablediff.py", "1-2", "200"
                             if name == "table-stress":
                                 env["VMFLAGS"] = "--gc-stress --inv-check=8"
+                        elif name == "utf8-plain":
+                            net, seeds, per = "utf8diff.py", "1-2", "300"
+                        elif name == "pack-plain":
+                            net, seeds, per = "packdiff.py", "1-2", "300"
                         cmd = [sys.executable, os.path.join(HERE, net),
                                f"--seeds={seeds}", f"--per={per}"]
                         rc, out = run(cmd, env=env)

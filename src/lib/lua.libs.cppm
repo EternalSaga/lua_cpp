@@ -15,6 +15,7 @@ module;
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <string>
@@ -806,6 +807,14 @@ inline void emit_int(VM& vm, int slot, std::int64_t n) {
   set_int(&vm.s(slot), n);
   if (vm.top() < slot + 1) vm.top() = slot + 1;
 }
+/// lua_pushnumber 的对应物：**永远是浮点**（不像 mathlib 的 push_numint 那样
+/// "能整进整数就压整数"）。string.unpack 的 'f'/'d'/'n' 用的就是它，
+/// 所以 `string.unpack("d", string.pack("d", 3))` 拿到的是 3.0 而不是 3。
+inline void emit_num(VM& vm, int slot, double d) {
+  vm.ensure(slot + 1);
+  set_flt(&vm.s(slot), d);
+  if (vm.top() < slot + 1) vm.top() = slot + 1;
+}
 /// 捕获值 → 槽位：位置捕获是**整数**（0-based 偏移，站点 #718 已在
 /// one_capture 里换算过），其余是子串。
 inline void emit_str_or_int(VM& vm, int slot, const str::CapVal& c,
@@ -1552,6 +1561,14 @@ inline int c_format(VM& vm, int base, int narg) {
 
 }  // namespace fmtlib
 
+// 波 5：pack 三件套的**定义**在文件末尾的 packlib（它要用 strlib 的 check 族，
+// 而 C++ 的命名空间只能向后引用），这里先声明，下面的注册处才够得到。
+namespace packlib {
+inline int c_pack(VM& vm, int base, int narg);
+inline int c_packsize(VM& vm, int base, int narg);
+inline int c_unpack(VM& vm, int base, int narg);
+}  // namespace packlib
+
 inline void open_string(VM& vm) {
   obj::Table* lib = vm.gc_.new_table(0, 12);
   vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(lib));
@@ -1578,6 +1595,10 @@ inline void open_string(VM& vm) {
   // 波 3：参考的 strlib 表里 dump 排在 find 之前，本表整体与参考不同序
   // （长程计划 §7 债-10），先挂在末尾不动既有格。
   reg("dump", &strlib::c_dump);
+  // 波 5：二进制打包三件套。同样挂末尾（参考把它们排在 upper 之后、表尾）。
+  reg("pack", &packlib::c_pack);
+  reg("packsize", &packlib::c_packsize);
+  reg("unpack", &packlib::c_unpack);
   Value gk, gv;
   vm.set_str(&gk, "string");
   set_gc(&gv, reinterpret_cast<GCObject*>(lib));
@@ -3158,7 +3179,756 @@ inline int c_load(VM& vm, int base, int narg);
 inline int c_loadfile(VM& vm, int base, int narg);
 inline int c_dofile(VM& vm, int base, int narg);
 
-/// luaopen_base：全局函数 + `_G` + `_VERSION`。
+// ============================================================
+// utf8 库（lutf8lib.c 的标量移植；M6 波 5）
+//
+// **标量版是刻意的**（AGENTS §"M6 开工前的定位" + 债-5）：SIMD（simdutf）属 M7
+// 的性能项，不是正确性项。换实现时这一段的判据（utf8diff）不许动。
+//
+// 方言位置（DIALECT §2 的 utf8 行）：**所有位置 0-based**，映射规则与 strdiff
+// 同一条——正数 p → p-1，**0 与负数不变**（参考的 -k 是"倒数第 k 字节"，本侧同义）。
+// 区间**保持闭**（与 sub/byte 同族；find 的半开区间是刻意例外，不扩散到 utf8）。
+// 于是 utf8.offset 返回的 (起, 止) 仍是闭区间，只是两端各减一；codes 让出的字节
+// 位置、len 失败时让出的位置同理各减一。
+// ============================================================
+namespace utf8lib {
+
+// emit/取参那族工具住在 strlib（根纪律，见文件头），这里只借名字。
+using strlib::arg_str_at;
+using strlib::emit_str;
+using strlib::str_arg_value_at;
+using strlib::str_at;
+
+inline constexpr std::uint32_t kMaxUnicode = 0x0010FFFFu;
+inline constexpr std::uint32_t kMaxUtf = 0x7FFFFFFFu;
+inline constexpr std::string_view kInvalid = "invalid UTF-8 code";
+
+/// UTF8PATT = "[\0-\x7F\xC2-\xFD][\x80-\xBF]*"。**逐字节 push** 而不是写一个字面量：
+/// 里面既有真 NUL，又有六个十六进制转义（C++ 的 \x 会一路吃到下一个非十六进制字符）。
+inline std::string char_pattern() {
+  std::string p;
+  p.push_back('[');
+  p.push_back('\0');
+  p.append("-\x7F");
+  p.append("\xC2-\xFD][");
+  p.append("\x80-\xBF");
+  p.append("]*");
+  return p;
+}
+
+inline bool is_cont(unsigned char c) { return (c & 0xC0) == 0x80; }
+
+/// u_posrelat 的方言版（参考 lutf8lib.c:38）。参考返回**1-based 位置**再统一
+/// 减一；本侧直接给 0-based 索引。越界的负数返回 -1，让调用点的界检查去报错
+/// （参考是返回 0 让 `1 <= posi` 失败，同一件事）。
+inline std::int64_t posrelat(std::int64_t pos, std::size_t len) {
+  if (pos >= 0) return pos;
+  if (static_cast<std::uint64_t>(-(pos + 1)) >= len) return -1;  // 0-pos > len
+  return static_cast<std::int64_t>(len) + pos;
+}
+
+/// utf8_decode（lutf8lib.c:52）：返回下一字节的地址，非法序列返回 nullptr。
+/// limits[] 存"该长度序列的最小值"以拒**过长编码**；首项 ~0 让"非 ASCII 且无
+/// 续字节"（count==0）直接失败。strict（= 参考的 !lax）额外拒 >MAXUNICODE 与代理对。
+inline const char* decode(const char* s, std::uint32_t* val, bool strict) {
+  static constexpr std::uint32_t limits[] = {
+      ~std::uint32_t{0}, 0x80u, 0x800u, 0x10000u, 0x200000u, 0x4000000u};
+  const unsigned char c0 = *reinterpret_cast<const unsigned char*>(s);
+  std::uint32_t res = 0;
+  unsigned c = c0;
+  int count = 0;
+  if (c < 0x80)
+    res = c;
+  else if (c >= 0xFE)
+    return nullptr;  // 需要六个以上续字节
+  else {
+    for (; c & 0x40; c <<= 1) {
+      const unsigned cc = static_cast<unsigned char>(s[++count]);
+      if (!is_cont(static_cast<unsigned char>(cc))) return nullptr;
+      res = (res << 6) | (cc & 0x3F);
+    }
+    res |= static_cast<std::uint32_t>(c & 0x7F) << (count * 5);
+    if (res > kMaxUtf || res < limits[count]) return nullptr;
+  }
+  if (strict && (res > kMaxUnicode || (0xD800u <= res && res <= 0xDFFFu)))
+    return nullptr;
+  if (val != nullptr) *val = res;
+  return s + 1 + count;
+}
+
+/// utf8.char(n1, n2, ...)：每个实参 ≤ MAXUTF（**不是** MAXUNICODE ⇒ 代理对与
+/// 0x110000 都合法，实测 `utf8.char(0xD800)` 与 `utf8.char(0x110000)` 都不报错），
+/// 编码用参考的 `lua_pushfstring("%U")` 那套（最多 6 字节）。
+inline void push_code(std::string& out, std::uint32_t code) {
+  if (code < 0x80) {  // ASCII?
+    out.push_back(static_cast<char>(code));
+    return;
+  }
+  // **逐字照抄 luaO_utf8esc（lobject.c）**：`mfb` 每轮右移一位，退出条件是
+  // "剩下的位塞得进首字节"。上一版写成 `while (v > 0x3F)`（阈值不随轮次收缩）
+  // 且首字节用 `0xFF >> (8-n)`（那是**低位**掩码，要的是高位掩码），两处都错：
+  // 实测 `utf8.char(0x80)` 造出 "\x03\x80" 而不是 "\xC2\x80"。
+  std::string cont;  // 续字节，从最低 6 位往上进（输出时要倒过来）
+  std::uint32_t x = code;
+  std::uint32_t mfb = 0x3f;  // 首字节还能装下的最大值
+  do {
+    cont.push_back(static_cast<char>(0x80 | (x & 0x3f)));
+    x >>= 6;
+    mfb >>= 1;
+  } while (x > mfb);
+  out.push_back(static_cast<char>((~mfb << 1) | x));  // 首字节
+  for (std::size_t i = cont.size(); i-- > 0;) out.push_back(cont[i]);
+}
+
+inline int c_char(VM& vm, int base, int narg) {
+  std::string out;
+  for (int i = 1; i <= narg; i++) {
+    const std::int64_t code = check_int_at(vm, base, narg, i);
+    if (static_cast<std::uint64_t>(code) > kMaxUtf)
+      argerr(vm, i, "value out of range");
+    push_code(out, static_cast<std::uint32_t>(code));
+  }
+  emit_str(vm, base, out);
+  return 1;
+}
+
+/// utf8.len(s [,i [,j [,lax]]]) → 字符数，或 (nil, 出错位置)。
+inline int c_len(VM& vm, int base, int narg) {
+  const std::string s = arg_str_at(vm, base, narg, 1);
+  const std::size_t len = s.size();
+  const std::int64_t i0 = posrelat(opt_int_at(vm, base, narg, 2, 0), len);
+  const std::int64_t j0 = posrelat(opt_int_at(vm, base, narg, 3, -1), len);
+  const bool lax = narg >= 4 && !is_nil(&vm.s(base + 3)) && !is_false(&vm.s(base + 3));
+  if (!(i0 >= 0 && i0 <= static_cast<std::int64_t>(len)))
+    argerr(vm, 2, "initial position out of bounds");
+  if (!(j0 < static_cast<std::int64_t>(len)))
+    argerr(vm, 3, "final position out of bounds");
+  std::int64_t pos = i0;
+  std::int64_t n = 0;
+  while (pos <= j0) {
+    std::uint32_t ignored = 0;
+    const char* next = decode(s.data() + pos, &ignored, !lax);
+    if (next == nullptr) {
+      // 失败：(nil, 位置)。位置是**方言 0-based**（参考交回 posi+1，实测 1）
+      vm.ensure(base + 2);
+      if (vm.top() < base + 2) vm.top() = base + 2;
+      set_nil(&vm.s(base));
+      set_int(&vm.s(base + 1), pos);
+      return 2;
+    }
+    pos = next - s.data();
+    n++;
+  }
+  vm.ensure(base);
+  if (vm.top() < base + 1) vm.top() = base + 1;
+  set_int(&vm.s(base), n);
+  return 1;
+}
+
+/// utf8.codepoint(s [,i [,j [,lax]]]) → 区间内每个字符的码位（**闭区间**）。
+inline int c_codepoint(VM& vm, int base, int narg) {
+  const std::string s = arg_str_at(vm, base, narg, 1);
+  const std::size_t len = s.size();
+  const std::int64_t i0 = posrelat(opt_int_at(vm, base, narg, 2, 0), len);
+  // j 的默认是**换算后的 i**（参考 `luaL_optinteger(L, 3, posi)`），不是 -1
+  const std::int64_t j0 =
+      narg >= 3 ? posrelat(check_int_at(vm, base, narg, 3), len) : i0;
+  const bool lax = narg >= 4 && !is_nil(&vm.s(base + 3)) && !is_false(&vm.s(base + 3));
+  if (!(i0 >= 0)) argerr(vm, 2, "out of bounds");
+  if (!(j0 < static_cast<std::int64_t>(len))) argerr(vm, 3, "out of bounds");
+  if (i0 > j0) return 0;  // 空区间：**零个值**（不是 nil）
+  if (j0 - i0 >= 2147483647) vm.error("string slice too long", 1);
+  std::vector<std::int64_t> codes;
+  const char* p = s.data() + i0;
+  // j0 是 0-based **闭**区间右端 ⇒ 开区间右端要 +1。参考写 `se = s + pose`
+  // 是因为它的 pose 还是 1-based（`for (s += posi - 1; s < se;)`）——照抄那个
+  // 表达式会**吞掉最后一个字符**（实测 utf8.codepoint("ab", 0, 1) 只回一个码位）。
+  const char* const se = s.data() + j0 + 1;
+  while (p < se) {
+    std::uint32_t code = 0;
+    const char* next = decode(p, &code, !lax);
+    if (next == nullptr) vm.error(std::string(kInvalid), 1);
+    codes.push_back(static_cast<std::int64_t>(code));
+    p = next;
+  }
+  vm.ensure(base + static_cast<int>(codes.size()));
+  for (std::size_t i = 0; i < codes.size(); i++) set_int(&vm.s(base + static_cast<int>(i)), codes[i]);
+  if (vm.top() < base + static_cast<int>(codes.size()))
+    vm.top() = base + static_cast<int>(codes.size());
+  return static_cast<int>(codes.size());
+}
+
+/// utf8.offset(s, n [,i]) → (起, 止) 两个**闭区间**位置（方言 0-based），
+/// 找不到返回 nil。n==0 是"找 i 所在字符的起点"。
+/// 与参考 byteoffset **逐行同构**：n 的计数直接跟着走。第一版想改用"是否走到
+/// 边界"反推"没找到"，实测 `offset(S, -9)` 就判错（参考交回 fail）。
+inline int c_offset(VM& vm, int base, int narg) {
+  const std::string s = arg_str_at(vm, base, narg, 1);
+  const std::size_t len = s.size();
+  std::int64_t n = check_int_at(vm, base, narg, 2);
+  const std::int64_t dflt = (n >= 0) ? 0 : static_cast<std::int64_t>(len);
+  std::int64_t pos = posrelat(opt_int_at(vm, base, narg, 3, dflt), len);
+  if (!(pos >= 0 && pos <= static_cast<std::int64_t>(len)))
+    argerr(vm, 3, "position out of bounds");
+  const char* const d = s.data();
+  if (n == 0) {
+    while (pos > 0 && is_cont(static_cast<unsigned char>(d[pos]))) pos--;
+  } else if (is_cont(static_cast<unsigned char>(d[pos]))) {
+    vm.error("initial position is a continuation byte", 1);
+  } else if (n < 0) {
+    while (n < 0 && pos > 0) {
+      do { pos--; } while (pos > 0 && is_cont(static_cast<unsigned char>(d[pos])));
+      n++;
+    }
+  } else {
+    n--;  // 第一个字符不移动
+    while (n > 0 && pos < static_cast<std::int64_t>(len)) {
+      do { pos++; } while (is_cont(static_cast<unsigned char>(d[pos])));
+      n--;
+    }
+  }
+  if (n != 0) {  // 没找到第 n 个字符
+    set_nil(&vm.s(base));
+    if (vm.top() < base + 1) vm.top() = base + 1;
+    return 1;
+  }
+  // 返回 (起, 止)：参考是 posi+1 两次（1-based 闭区间），方言各减一 ⇒ posi 与
+  // "最后一个续字节的位置"。单字节字符两者相同。
+  std::int64_t last = pos;
+  if ((static_cast<unsigned char>(d[last]) & 0x80) != 0) {
+    if (is_cont(static_cast<unsigned char>(d[last])))
+      vm.error("initial position is a continuation byte", 1);
+    while (last + 1 <= static_cast<std::int64_t>(len) &&
+           is_cont(static_cast<unsigned char>(d[last + 1])))
+      last++;
+  }
+  vm.ensure(base + 2);
+  if (vm.top() < base + 2) vm.top() = base + 2;
+  set_int(&vm.s(base), pos);
+  set_int(&vm.s(base + 1), last);
+  return 2;
+}
+
+/// utf8.codes 的迭代器（参考 iter_aux + iter_auxstrict/iter_auxlax）。
+/// **状态是第一个实参（串）、游标是第二个实参（控制变量）**，与参考一致——官方
+/// utf8.lua:140 就是手工调它：`local f = utf8.codes("") assert(f("", 2) == nil)`。
+/// 游标的方言换算值得说一句：参考让出的是"本字符的 1-based 起点"，下一轮把它
+/// **当 0-based 下标**用（靠 `while iscontp` 跳过剩下的续字节）。于是
+/// 参考的"让出值"与"下轮读的下标"是同一个数；本侧让出的是 0-based 起点，
+/// 直接当下标用会**停在原地无限循环**，必须 +1 再走。换算写成
+/// `下标 = 控制变量 + 1`，初值就是 −1（= 参考的 0 减一，与"位置一律 −1"自洽）。
+template <bool strict>
+inline int c_codes_aux(VM& vm, int base, int narg) {
+  const std::string_view s = strlib::str_at(vm, base, narg, 1);
+  const std::size_t len = s.size();
+  // 参考 `lua_tointeger(L, 2)`：不是整数就当 0（**不报错**，数字串会转），再转
+  // unsigned 让负数变成"大于任何长度"的大数（参考那句注释 "also handles
+  // original 'n' being negative"）。用 unsigned 加一，避开 maxinteger 的有符号溢出。
+  std::int64_t ctl = 0;
+  if (narg >= 2)
+    lua::vm::to_integer_coerce(vm, &vm.s(base + 1), &ctl, lua::vm::kF2Ieq);
+  std::uint64_t i = static_cast<std::uint64_t>(ctl) + 1;
+  if (i < len) {
+    while (is_cont(static_cast<unsigned char>(s[static_cast<std::size_t>(i)]))) i++;
+  }
+  if (i >= len) return 0;  // 没有更多码位（也接住了"控制变量是负数"）
+  std::uint32_t code = 0;
+  const char* next = decode(s.data() + i, &code, strict);
+  if (next == nullptr || is_cont(static_cast<unsigned char>(*next)))
+    vm.error(std::string(kInvalid), 1);
+  vm.ensure(base + 2);
+  if (vm.top() < base + 2) vm.top() = base + 2;
+  set_int(&vm.s(base), static_cast<std::int64_t>(i));  // 本字符的 0-based 起点
+  set_int(&vm.s(base + 1), static_cast<std::int64_t>(code));
+  return 2;
+}
+
+/// utf8.codes(s [,lax])（iter_codes）：返回 <迭代器, 串, 初值 −1>。
+inline int c_codes(VM& vm, int base, int narg) {
+  const Value s = str_arg_value_at(vm, base, narg, 1);
+  const bool lax =
+      narg >= 2 && !is_nil(&vm.s(base + 1)) && !is_false(&vm.s(base + 1));
+  const std::string_view sv = obj::gco2ts(gc_value(&s))->view();
+  // 参考 iter_codes：先 checkstring(1) 再查首字节，且那是**参数错**（带 #1）。
+  // 顺序要紧：`utf8.codes(3, 5)` 要先过 checkstring 把数字转成串。
+  if (!sv.empty() && is_cont(static_cast<unsigned char>(sv[0])))
+    argerr(vm, 1, std::string(kInvalid));
+  vm.ensure(base + 3);
+  if (vm.top() < base + 3) vm.top() = base + 3;
+  // 与参考同：**轻量 C 函数**（不是闭包），strict/lax 是两个不同的函数指针
+  state::set_cfunction(&vm.s(base),
+                       lax ? &c_codes_aux<false> : &c_codes_aux<true>);
+  vm.s(base + 1) = s;
+  set_int(&vm.s(base + 2), -1);  // 方言初值（参考是 0）
+  return 3;
+}
+
+}  // namespace utf8lib
+
+// ============================================================
+// string.pack / string.unpack / string.packsize（lstrlib.c:1406-1830 的移植）
+//
+// 字节序/对齐/尺寸全部照参考的表（'i'/'I' 的默认是 sizeof(int)=4，'j'/'J' 是
+// sizeof(lua_Integer)=8，'T'/'s' 是 sizeof(size_t)=8，'n' 是 sizeof(lua_Number)=8）。
+// 唯一的方言面是 **string.unpack 的第三个实参与它返回的"下一位置"**：
+// DIALECT §2 定成 0-based 偏移（= 已消费字节数，与 find 的半开区间同构），
+// 也就是参考的两个位置各减一；参考的 `posrelatI(...)-1` 那步"0 当 1"的特例
+// 在方言里自然消失（0 就是首字节）。
+// ============================================================
+namespace packlib {
+
+// 同 utf8lib：emit/取参那族工具住在 strlib，这里只借名字。
+using strlib::arg_str_at;
+using strlib::emit_int;
+using strlib::emit_num;
+using strlib::emit_str;
+
+enum class Kind : std::uint8_t {
+  Int, Uint, Float, Number, Double, Char, String, Zstr, Padding, PaddAlign, Noop
+};
+
+inline constexpr std::size_t kMaxIntSize = 16;  // MAXINTSIZE
+/// MAX_SIZE（llimits.h:59）：**不是** `~(size_t)0`，而是
+/// `sizeof(size_t) < sizeof(lua_Integer) ? MAX_SIZET : cast_sizet(LUA_MAXINTEGER)`
+/// ⇒ 64 位平台上是 **2^63 − 1**。它决定 `getnum` 在哪一位停住不吃数字，
+/// 抄错就会让 "integral size (N)" 里的 N 差一整轮（实测
+/// `string.packsize("i999999999999999999")` 参考报 -1486618625，
+/// 用 `~0` 算出来是 -2074054201）。
+inline constexpr std::size_t kMaxSize = 0x7FFFFFFFFFFFFFFFull;
+
+struct Header {
+  VM* vm;
+  bool islittle;
+  std::uint32_t maxalign;
+};
+
+inline bool is_digit(char c) { return '0' <= c && c <= '9'; }
+
+/// getnum：可选的十进制宽度（没有数字就取默认值）。溢出上限照参考
+/// （`a <= (MAX_SIZE-9)/10`，实际到不了）。
+inline std::size_t get_num(const char** fmt, std::size_t df) {
+  if (!is_digit(**fmt)) return df;
+  std::size_t a = 0;
+  do {
+    a = a * 10 + static_cast<std::size_t>((*(*fmt)++) - '0');
+  } while (is_digit(**fmt) && a <= (kMaxSize - 9) / 10);
+  return a;
+}
+
+/// getnumlimit：越界报 "integral size (N) out of limits [1,16]"。
+/// **N 是"截到 32 位有符号"的那个数**，不是 sz 本身：参考那句是
+/// `luaL_error(h->L, "integral size (%d) out of limits [1,%d]", sz, MAXINTSIZE)`
+/// 而 `sz` 是 `size_t` —— `%d` 只吃低 32 位（x86-64 的 vararg 约定），于是
+/// `string.packsize("i1i18446744073709551614")` 在参考里报
+/// "integral size (-1717986919) ..."（0x1999999999999999 的低 32 位）。
+/// 这是参考自己的格式串事故，但它是**可观测行为**，照抄（AGENTS §1.2）。
+inline std::uint32_t get_num_limit(Header& h, const char** fmt, std::size_t df) {
+  const std::size_t sz = get_num(fmt, df);
+  if (sz - 1u >= kMaxIntSize) {
+    const auto shown = static_cast<std::int32_t>(static_cast<std::uint32_t>(sz));
+    h.vm->error("integral size (" + std::to_string(shown) +
+                ") out of limits [1," + std::to_string(kMaxIntSize) + "]", 1);
+  }
+  return static_cast<std::uint32_t>(sz);
+}
+
+inline void init_header(VM& vm, Header& h) {
+  h.vm = &vm;
+  h.islittle = true;  // nativeendian：本仓只支持小端目标（与参考同判据的取值）
+  h.maxalign = 1;
+}
+
+/// getoption：读下一个选项，填尺寸。
+inline Kind get_option(Header& h, const char** fmt, std::size_t* size) {
+  struct AlignProbe {
+    char c;
+    union {
+      std::max_align_t u;
+    } u2;
+  };
+  const char opt = *((*fmt)++);
+  *size = 0;
+  switch (opt) {
+    case 'b': *size = sizeof(char); return Kind::Int;
+    case 'B': *size = sizeof(char); return Kind::Uint;
+    case 'h': *size = sizeof(short); return Kind::Int;
+    case 'H': *size = sizeof(short); return Kind::Uint;
+    case 'l': *size = sizeof(long); return Kind::Int;
+    case 'L': *size = sizeof(long); return Kind::Uint;
+    case 'j': *size = sizeof(std::int64_t); return Kind::Int;
+    case 'J': *size = sizeof(std::int64_t); return Kind::Uint;
+    case 'T': *size = sizeof(std::size_t); return Kind::Uint;
+    case 'f': *size = sizeof(float); return Kind::Float;
+    case 'n': *size = sizeof(double); return Kind::Number;
+    case 'd': *size = sizeof(double); return Kind::Double;
+    case 'i': *size = get_num_limit(h, fmt, sizeof(int)); return Kind::Int;
+    case 'I': *size = get_num_limit(h, fmt, sizeof(int)); return Kind::Uint;
+    case 's': *size = get_num_limit(h, fmt, sizeof(std::size_t)); return Kind::String;
+    case 'c':
+      *size = get_num(fmt, ~std::size_t{0});
+      if (*size == ~std::size_t{0})
+        h.vm->error("missing size for format option 'c'", 1);
+      return Kind::Char;
+    case 'z': return Kind::Zstr;
+    case 'x': *size = 1; return Kind::Padding;
+    case 'X': return Kind::PaddAlign;
+    case ' ': break;
+    case '<': h.islittle = true; break;
+    case '>': h.islittle = false; break;
+    case '=': h.islittle = true; break;
+    case '!': h.maxalign = get_num_limit(h, fmt, offsetof(AlignProbe, u2.u)); break;
+    default: h.vm->error(std::string("invalid format option '") + opt + "'", 1);
+  }
+  return Kind::Noop;
+}
+
+/// getdetails：选项 + 对齐到边界需要补几字节。
+inline Kind get_details(Header& h, std::size_t totalsize, const char** fmt,
+                        std::size_t* psize, std::uint32_t* ntoalign) {
+  const Kind opt = get_option(h, fmt, psize);
+  std::size_t align = *psize;  // 通常对齐就是尺寸
+  if (opt == Kind::PaddAlign) {  // 'X' 的对齐来自下一个选项
+    if (**fmt == '\0' || get_option(h, fmt, &align) == Kind::Char || align == 0)
+      argerr(*h.vm, 1, "invalid next option for option 'X'");
+  }
+  if (align <= 1 || opt == Kind::Char) {
+    *ntoalign = 0;
+  } else {
+    if (align > h.maxalign) align = h.maxalign;
+    if ((align & (align - 1)) != 0) {  // 不是 2 的幂
+      *ntoalign = 0;
+      argerr(*h.vm, 1, "format asks for alignment not power of 2");
+    }
+    const std::uint32_t szmoda =
+        static_cast<std::uint32_t>(totalsize & (align - 1));
+    *ntoalign = static_cast<std::uint32_t>((align - szmoda) & (align - 1));
+  }
+  return opt;
+}
+
+inline constexpr std::uint32_t kNb = 8;         // NB = CHAR_BIT
+inline constexpr std::uint32_t kSzInt = 8;      // SZINT = sizeof(lua_Integer)
+
+/// packint（lstrlib.c:1583）：把 n 的低 size 字节按端序接进 out。
+/// `neg && size > SZINT` 那支是**符号扩展**：要 16 字节的负数，多出来的高位
+/// 字节必须填 0xFF（不填就成了"负数打包成正数"）。
+inline void pack_int(std::string& out, std::uint64_t n, bool islittle,
+                     std::uint32_t size, bool neg) {
+  const std::size_t at = out.size();
+  out.append(size, '\0');
+  char* buff = out.data() + at;
+  buff[islittle ? 0 : size - 1] = static_cast<char>(n & 0xFF);
+  for (std::uint32_t i = 1; i < size; i++) {
+    n >>= kNb;
+    buff[islittle ? i : size - 1 - i] = static_cast<char>(n & 0xFF);
+  }
+  if (neg && size > kSzInt) {
+    for (std::uint32_t i = kSzInt; i < size; i++)
+      buff[islittle ? i : size - 1 - i] = static_cast<char>(0xFF);
+  }
+}
+
+/// copywithendian（:1600）：本侧 native 是小端，所以 islittle 为真时直接 memcpy。
+inline void copy_with_endian(char* dest, const char* src, std::uint32_t size,
+                             bool islittle) {
+  if (islittle) {
+    std::memcpy(dest, src, size);
+    return;
+  }
+  dest += size - 1;
+  while (size-- != 0) *(dest--) = *(src++);
+}
+
+/// 把 T 的表示按端序接进 out（Kfloat/Knumber/Kdouble 三处同构，只差 T）。
+template <class T>
+inline void append_number(std::string& out, T v, bool islittle) {
+  const std::size_t at = out.size();
+  out.append(sizeof(T), '\0');
+  copy_with_endian(out.data() + at, reinterpret_cast<const char*>(&v),
+                   static_cast<std::uint32_t>(sizeof(T)), islittle);
+}
+
+/// 参考的 str_pack 在进循环**之前**压了一枚 nil（lstrlib.c:1624 那句
+/// "mark to separate arguments from string buffer"，给 luaL_buffinit/addvalue
+/// 用的），它正好落在索引 **narg + 1**。于是"少给实参"在参考里读到的是那枚
+/// nil，报错文案是 "got nil" 而不是 "got no value"（实测
+/// `string.pack("i4")` → "bad argument #2 to 'string.pack' (number expected,
+/// got nil)"）。本侧没有那个标记，就用"永远当它存在"的读法复现同一句话——
+/// 而且**永远到不了 narg+2**：先撞上 narg+1 的 nil 就报错了。
+inline std::int64_t pk_int(VM& vm, int base, int narg, int k) {
+  return check_int(vm, arg_at(vm, base, narg, k), k, /*present=*/true);
+}
+inline double pk_num(VM& vm, int base, int narg, int k) {
+  const Value v = arg_at(vm, base, narg, k);
+  double d = 0;
+  if (vm::to_number_coerce(&v, &d)) return d;
+  argerr(vm, k, "number expected, got " + got_text(v.tt, true));
+}
+inline std::string pk_str(VM& vm, int base, int narg, int k) {
+  return strlib::arg_str(vm, arg_at(vm, base, narg, k), k, /*present=*/true);
+}
+
+/// str_pack（lstrlib.c:1617）。实参编号照参考：fmt 是 #1，第 k 个选项吃 #(k+1)。
+inline int c_pack(VM& vm, int base, int narg) {
+  const std::string fmt = arg_str_at(vm, base, narg, 1);
+  Header h;
+  init_header(vm, h);
+  std::string out;
+  std::size_t totalsize = 0;
+  const char* f = fmt.data();
+  int arg = 1;
+  while (*f != '\0') {
+    std::size_t size = 0;
+    std::uint32_t ntoalign = 0;
+    const Kind opt = get_details(h, totalsize, &f, &size, &ntoalign);
+    if (!(size + ntoalign <= kMaxSize - totalsize))
+      argerr(vm, arg, "result too long");  // 注意：报的是**递增前**的编号
+    totalsize += ntoalign + size;
+    out.append(ntoalign, '\0');  // LUAL_PACKPADBYTE = 0x00
+    arg++;
+    switch (opt) {
+      case Kind::Int: {
+        const std::int64_t n = pk_int(vm, base, narg, arg);
+        if (size < kSzInt) {
+          const std::int64_t lim =
+              static_cast<std::int64_t>(1) << ((size * kNb) - 1);
+          if (!(-lim <= n && n < lim)) argerr(vm, arg, "integer overflow");
+        }
+        pack_int(out, static_cast<std::uint64_t>(n), h.islittle,
+                 static_cast<std::uint32_t>(size), n < 0);
+        break;
+      }
+      case Kind::Uint: {
+        const std::int64_t n = pk_int(vm, base, narg, arg);
+        if (size < kSzInt) {
+          const std::uint64_t u = static_cast<std::uint64_t>(n);
+          if (!(u < (std::uint64_t{1} << (size * kNb))))
+            argerr(vm, arg, "unsigned overflow");
+        }
+        pack_int(out, static_cast<std::uint64_t>(n), h.islittle,
+                 static_cast<std::uint32_t>(size), false);
+        break;
+      }
+      case Kind::Float:
+        append_number(out, static_cast<float>(pk_num(vm, base, narg, arg)),
+                      h.islittle);
+        break;
+      case Kind::Number:
+      case Kind::Double:
+        append_number(out, pk_num(vm, base, narg, arg), h.islittle);
+        break;
+      case Kind::Char: {
+        const std::string s = pk_str(vm, base, narg, arg);
+        if (!(s.size() <= size))
+          argerr(vm, arg, "string longer than given size");
+        out += s;
+        out.append(size - s.size(), '\0');
+        break;
+      }
+      case Kind::String: {
+        const std::string s = pk_str(vm, base, narg, arg);
+        if (!(size >= sizeof(std::uint64_t) ||
+              s.size() < (std::uint64_t{1} << (size * kNb))))
+          argerr(vm, arg, "string length does not fit in given size");
+        pack_int(out, static_cast<std::uint64_t>(s.size()), h.islittle,
+                 static_cast<std::uint32_t>(size), false);
+        out += s;
+        totalsize += s.size();
+        break;
+      }
+      case Kind::Zstr: {
+        const std::string s = pk_str(vm, base, narg, arg);
+        // 参考查的是 strlen(s) == len，即"串里不许有 NUL"
+        if (std::strlen(s.c_str()) != s.size())
+          argerr(vm, arg, "string contains zeros");
+        out += s;
+        out.push_back('\0');
+        totalsize += s.size() + 1;
+        break;
+      }
+      case Kind::Padding:
+        out.push_back('\0');
+        [[fallthrough]];  // 参考的 FALLTHROUGH：padding 也走下面那条 arg--
+      case Kind::PaddAlign:
+      case Kind::Noop:
+        arg--;  // 这些选项**不吃实参**，把刚才的递增撤回来
+        break;
+    }
+  }
+  emit_str(vm, base, out);
+  return 1;
+}
+
+/// str_packsize（lstrlib.c:1724）：定长格式的字节数；变长格式报错。
+inline int c_packsize(VM& vm, int base, int narg) {
+  const std::string fmt = arg_str_at(vm, base, narg, 1);
+  Header h;
+  init_header(vm, h);
+  std::size_t totalsize = 0;
+  const char* f = fmt.data();
+  while (*f != '\0') {
+    std::size_t size = 0;
+    std::uint32_t ntoalign = 0;
+    const Kind opt = get_details(h, totalsize, &f, &size, &ntoalign);
+    if (opt == Kind::String || opt == Kind::Zstr)
+      argerr(vm, 1, "variable-length format");
+    size += ntoalign;
+    if (!(totalsize <= kMaxSize - size))
+      argerr(vm, 1, "format result too large");
+    totalsize += size;
+  }
+  emit_int(vm, base, static_cast<std::int64_t>(totalsize));
+  return 1;
+}
+
+/// unpackint（lstrlib.c:1757）：size 与 SZINT 不等时有两套补偿——
+/// 小了做**符号扩展**，大了要**查多读的那些字节**是不是纯符号扩展，否则报
+/// "N-byte integer does not fit into Lua Integer"。
+inline std::int64_t unpack_int(VM& vm, const char* str, bool islittle,
+                               std::uint32_t size, bool issigned) {
+  std::uint64_t res = 0;
+  const std::uint32_t limit = (size <= kSzInt) ? size : static_cast<std::uint32_t>(kSzInt);
+  for (std::uint32_t i = limit; i-- > 0;) {
+    res <<= kNb;
+    res |= static_cast<unsigned char>(str[islittle ? i : size - 1 - i]);
+  }
+  if (size < kSzInt) {
+    if (issigned) {  // 符号扩展：把第 size*8-1 位往上传
+      const std::uint64_t mask = std::uint64_t{1} << ((size * kNb) - 1);
+      res = (res ^ mask) - mask;
+    }
+  } else if (size > kSzInt) {
+    const int mask = (!issigned || static_cast<std::int64_t>(res) >= 0) ? 0 : 0xFF;
+    for (std::uint32_t i = limit; i < size; i++) {
+      if (static_cast<unsigned char>(str[islittle ? i : size - 1 - i]) != mask)
+        vm.error(std::to_string(size) +
+                     "-byte integer does not fit into Lua Integer",
+                 /*skip=*/1);
+    }
+  }
+  return static_cast<std::int64_t>(res);
+}
+
+/// str_unpack（lstrlib.c:1778）。**唯一的方言面**是第三个实参与它返回的
+/// "下一位置"：两边都是 0-based 偏移（= 已消费字节数），各比参考少一。
+/// 参考那句 `posrelatI(..., ld) - 1` 换算完就是本侧的 `str::posrelat0`，
+/// 而末尾的 `pos + 1` 直接不写。
+inline int c_unpack(VM& vm, int base, int narg) {
+  const std::string fmt = arg_str_at(vm, base, narg, 1);
+  const std::string data = arg_str_at(vm, base, narg, 2);
+  const std::size_t ld = data.size();
+  std::int64_t pos =
+      str::posrelat0(opt_int_at(vm, base, narg, 3, 0), ld);
+  int n = 0;  // 已产出的结果个数
+  if (!(pos <= static_cast<std::int64_t>(ld)))
+    argerr(vm, 3, "initial position out of string");
+  Header h;
+  init_header(vm, h);
+  const char* f = fmt.data();
+  while (*f != '\0') {
+    std::size_t size = 0;
+    std::uint32_t ntoalign = 0;
+    const Kind opt = get_details(h, static_cast<std::size_t>(pos), &f, &size,
+                                 &ntoalign);
+    if (!(ntoalign + size <= ld - static_cast<std::size_t>(pos)))
+      argerr(vm, 2, "data string too short");
+    pos += static_cast<std::int64_t>(ntoalign);  // 跳过对齐填充
+    // 参考 luaL_checkstack(L, 2, "too many results")：本侧栈上限与参考的
+    // MAXSTACK 本来就差一截（既有偏差），这里只保证报同一句话。
+    if (n + 2 > state::kMaxStack - base) vm.error("too many results", 1);
+    n++;
+    const char* p = data.data() + pos;
+    switch (opt) {
+      case Kind::Int:
+      case Kind::Uint:
+        emit_int(vm, base + n - 1,
+                 unpack_int(vm, p, h.islittle, static_cast<std::uint32_t>(size),
+                            opt == Kind::Int));
+        break;
+      case Kind::Float: {
+        float v = 0;
+        copy_with_endian(reinterpret_cast<char*>(&v), p, sizeof(float),
+                         h.islittle);
+        emit_num(vm, base + n - 1, static_cast<double>(v));
+        break;
+      }
+      case Kind::Number: {
+        double v = 0;
+        copy_with_endian(reinterpret_cast<char*>(&v), p, sizeof(double),
+                         h.islittle);
+        emit_num(vm, base + n - 1, v);
+        break;
+      }
+      case Kind::Double: {
+        double v = 0;
+        copy_with_endian(reinterpret_cast<char*>(&v), p, sizeof(double),
+                         h.islittle);
+        emit_num(vm, base + n - 1, v);
+        break;
+      }
+      case Kind::Char:
+        emit_str(vm, base + n - 1,
+                 std::string_view(p, static_cast<std::size_t>(size)));
+        break;
+      case Kind::String: {
+        const std::uint64_t len = static_cast<std::uint64_t>(
+            unpack_int(vm, p, h.islittle, static_cast<std::uint32_t>(size),
+                       /*issigned=*/false));
+        if (!(len <= ld - static_cast<std::size_t>(pos) - size))
+          argerr(vm, 2, "data string too short");
+        emit_str(vm, base + n - 1,
+                 std::string_view(p + size, static_cast<std::size_t>(len)));
+        pos += static_cast<std::int64_t>(len);  // 跳过串本身
+        break;
+      }
+      case Kind::Zstr: {
+        const std::size_t len = std::strlen(p);
+        if (!(static_cast<std::size_t>(pos) + len < ld))
+          argerr(vm, 2, "unfinished string for format 'z'");
+        emit_str(vm, base + n - 1, std::string_view(p, len));
+        pos += static_cast<std::int64_t>(len) + 1;  // 跳过串与结尾的 '\0'
+        break;
+      }
+      case Kind::Padding:
+      case Kind::PaddAlign:
+      case Kind::Noop:
+        n--;  // 这些不产出值
+        break;
+    }
+    pos += static_cast<std::int64_t>(size);
+  }
+  // 参考 `lua_pushinteger(L, pos + 1)`；方言的"下一位置"就是 pos（0-based）
+  emit_int(vm, base + n, pos);
+  return n + 1;
+}
+
+}  // namespace packlib
+
+/// luaopen_utf8（lutf8lib.c:288）。**字段顺序照参考的 funcs 表**：
+/// offset, codepoint, char, len, codes, charpattern。参考那张表里
+/// `{"charpattern", NULL}` 是个占位（luaL_setfuncs 给它塞 `false`），随后
+/// luaopen_utf8 再 setfield 覆盖成真串——覆盖**不挪哈希位置**，所以 pairs(utf8)
+/// 的顺序里 charpattern 仍排在 codes 之后。本侧直接按那个顺序建表。
+inline void open_utf8(VM& vm) {
+  obj::Table* lib = vm.gc_.new_table(0, 6);
+  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(lib));
+  set_field(vm, lib, "offset", &utf8lib::c_offset);
+  set_field(vm, lib, "codepoint", &utf8lib::c_codepoint);
+  set_field(vm, lib, "char", &utf8lib::c_char);
+  set_field(vm, lib, "len", &utf8lib::c_len);
+  set_field(vm, lib, "codes", &utf8lib::c_codes);
+  {
+    Value key, v;
+    set_str(vm, &key, "charpattern");
+    set_str(vm, &v, utf8lib::char_pattern());
+    vm.gc_.t_set(lib, key, v);
+    vm.gc_.stress_only_point();
+  }
+  set_lib_global(vm, "utf8", lib);
+  vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(lib));
+}
+
+
 /// TODO(M6 后段)：① yield 穿过 __pairs / xpcall 的 msgh——要往 CallInfo 上挂
 /// 续延（参考是 lua_callk/lua_pcallk + 续延），本侧 C 函数目前会让 yield 直接
 /// 解退过它们；② msgh 自身报错要纳入保护；④ tonumber / warn /
@@ -4345,8 +5115,9 @@ inline void open(VM& vm) {
   // 保证一致；namediff 早就因此不放别名用例）。
   open_package(vm);
   open_table(vm);
-  open_string(vm);  // M6 第四批：string 库（含第五批的匹配器）
+  open_string(vm);  // M6 第四批：string 库（含第五批的匹配器与 pack 三件套）
   open_math(vm);    // M6 第六批：math 库（+ 本侧自己的随机数引擎，见 AGENTS §7）
+  open_utf8(vm);    // M6 波 5：utf8 库（标量版，SIMD 属 M7）
   open_debug(vm);   // M6 波 2a：debug 的内省面 13 个（sethook/gethook 在波 2c）
 }
 
