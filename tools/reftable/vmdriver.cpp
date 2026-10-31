@@ -80,16 +80,31 @@ int main(int argc, char** argv) {
   bool load_gc_stress = false;  // --load-gc-stress：加载期安全点强制推进一步
   bool gen = false;             // --gc-gen：全程跑在分代模式下（M5b-3 起的第九网）
   bool inv_check = false;
+  bool m8 = false;      // --m8：官方套件对拍档（不打印 chunk 的返回值）
   std::size_t max_mem = 0;  // --max-mem=N：内存上限，压紧急 GC 重试路径
   unsigned inv_stride = 1;
+  // `-e <代码>`：与 refrun/官方 lua 同形的**前置 chunk**（M8 对拍拿它注入 harness
+  // 全局 `_soft`/`_port`/`arg`）。为什么不能改成"往测试文件前面拼一段文本"：
+  // `global` 声明是**逐 chunk** 的（实测 `lua -e 'global foo' -e 'global bar;
+  // bar = foo'` 报 variable 'foo' not declared），拼进去等于给一个本来非严格的
+  // chunk 换了严格模式，两侧行为分叉；而独立 chunk 又不动测试文件的行号——
+  // 行号一漂，测试里那些 `":14:"` 期望值就全废了。
+  std::vector<std::string> prelude;
   int argi = 1;
-  for (; argi < argc && argv[argi][0] == '-' && argv[argi][1] == '-'; ++argi) {
+  for (; argi < argc; ++argi) {
+    if (std::strcmp(argv[argi], "-e") == 0) {
+      if (argi + 1 >= argc) return 2;
+      prelude.emplace_back(argv[++argi]);
+      continue;
+    }
+    if (argv[argi][0] != '-' || argv[argi][1] != '-') break;
     if (std::strcmp(argv[argi], "--triage") == 0) triage = true;
     else if (std::strcmp(argv[argi], "--check-globals") == 0) check_globals = true;
     else if (std::strcmp(argv[argi], "--gc-stress") == 0) gc_stress = true;
     else if (std::strcmp(argv[argi], "--load-gc-stress") == 0)
       load_gc_stress = true;
     else if (std::strcmp(argv[argi], "--gc-gen") == 0) gen = true;
+    else if (std::strcmp(argv[argi], "--m8") == 0) m8 = true;
     else if (std::strcmp(argv[argi], "--inv-check") == 0) inv_check = true;
     else if (std::strncmp(argv[argi], "--inv-check=", 10) == 0) {
       inv_check = true;
@@ -233,6 +248,36 @@ int main(int argc, char** argv) {
     if (collector.retry_count() != 0)
       std::fprintf(stderr, "RETRY\t%zu\n", collector.retry_count());
   };
+  // ---- 前置 chunk（-e）----
+  // 与文件 chunk 同一套错误呈现（ERR\t 打 stdout），因为 M8 的判据就是
+  // "两侧各自的 stdout + 首行错误消息"逐字节比。前置 chunk 出错就直接退出：
+  // 它装的是 harness 全局，它都跑不起来，测试文件跑下去也没有意义。
+  for (const std::string& code : prelude) {
+    ast::Arena pa;
+    parse::Parser::Options po;
+    po.default_strict = false;
+    parse::Parser pp(code, "=cmdline", pa, po);
+    auto pc = pp.parse_chunk();
+    if (!pc) {
+      std::printf("COMPILE\t%s\n", pc.error().body.c_str());
+      return 0;
+    }
+    const int pf = load::load_main(vm, pp.take_proto());
+    auto pr = vm.try_call(pf, 0, 0);
+    if (!pr) {
+      const Value& e = vm.s(static_cast<int>(pr.error().value.raw()));
+      std::fputs("ERR\t", stdout);
+      if (is_string(&e)) {
+        std::string_view s = vm.string_view_of(e);
+        std::fwrite(s.data(), 1, s.size(), stdout);
+      } else {
+        std::fputs("<non-string err>", stdout);
+      }
+      std::fputc('\n', stdout);
+      emit_oom();
+      return 0;
+    }
+  }
   int func = 0;
   try {
     func = load::load_main(vm, p.take_proto());
@@ -265,11 +310,16 @@ int main(int argc, char** argv) {
     emit_oom();
     return 0;
   }
-  for (int i = func; i < vm.top(); i++) {
-    std::fputs("OK\t", stdout);
-    print_canonical(vm, vm.s(i));
-    std::fputc('\n', stdout);
-  }
+  // chunk 的返回值是**驱动协议**，不是程序的输出：官方 lua 与 refrun 都不打印它。
+  // M8 的判据是"两侧输出逐字节比"，所以 --m8 档把它关掉（测试文件的返回值只有
+  // all.lua 那种总控会用，单文件对拍里它是纯噪声——实测 events.lua 返回 12、
+  // calls.lua 返回 deep，两侧一边有一边没有）。
+  if (!m8)
+    for (int i = func; i < vm.top(); i++) {
+      std::fputs("OK\t", stdout);
+      print_canonical(vm, vm.s(i));
+      std::fputc('\n', stdout);
+    }
   emit_gaps();
   emit_oom();
   return 0;

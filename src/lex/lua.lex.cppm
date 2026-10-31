@@ -84,6 +84,9 @@ struct Token {
                           //  与参考 luaX_next 后读 ls.linenumber 一致）
   std::size_t offset = 0;  // token 首字符的字节偏移（AST Span 用；
                            //  TK_EOS = 源码长度）
+  std::size_t end = 0;     // **半开的尾偏移**（= 首字符 + token 长度）。
+                           //  AST 的 Span.end 用它：转换器要在原文上做定点
+                           //  替换，端点含进空白/注释就会吃掉它们（M8 波 7）。
   std::string text;       // TK_NAME 词素 / TK_STRING 解码字节
   std::int64_t i = 0;     // TK_INT
   double n = 0;           // TK_FLT
@@ -116,12 +119,24 @@ class Lexer {
     nextchar();  // current = 首字符（f_parser 的 zgetc 语义；BOM 不在此层）
   }
 
+  /// **当前游标字符 cur_ 的字节偏移**。nextchar 的不变式是
+  /// `cur_ == src[pos_ - 1]`（读一个、进一个），所以 cur_ 的偏移是 pos_-1；
+  /// 到源码末尾时 nextchar 不再前进（cur_ = kEoz），偏移就是 pos_。
+  /// token 的尾偏移（半开）= **第一个不属于它的字符的偏移** = cur_off()。
+  /// （别写成 pos_：llex 返回时 cur_ 已经是 token 之后的那个字符，pos_ 比它
+  /// 又大一 ⇒ 会把 token 后面那个字符算进节点。实测 `t ` 的 span 成了 [30,32)。）
+  std::size_t cur_off() const { return cur_ == kEoz ? pos_ : pos_ - 1; }
+
   /// luaX_next：返回下一个 token；出错 unexpected（此后不可恢复续读，
   /// 与参考 longjmp 语义一致）。
   std::expected<Token, SyntaxError> next_token() {
     last_line_ = line_;  // luaX_next: lastline = linenumber
     auto t = llex();
-    if (t) { t->line = line_; t->offset = tok_start_; }
+    if (t) {
+      t->line = line_;
+      t->offset = tok_start_;
+      t->end = cur_off();
+    }
     return t;
   }
 
@@ -139,6 +154,11 @@ class Lexer {
     if (!t) return std::unexpected(std::move(t.error()));
     t->line = line_;
     t->offset = tok_start_;
+    // **token 尾偏移**（半开）。llex 的每条返回路径都恰好消费到 token 的最后一
+    // 个字符（pos_ 已越过它），所以这里直接取 pos_。AST 的 Span.end 用它，
+    // 而不是"下一个 token 的首字符"——后者会把 token 之间的空白/注释算进节点，
+    // M8 的转换器要在原文上做定点替换，端点不精确就会吃掉注释。
+    t->end = cur_off();
     t_ = std::move(*t);
     return {};
   }
@@ -151,6 +171,7 @@ class Lexer {
     if (!t) return std::unexpected(std::move(t.error()));
     t->line = line_;
     t->offset = tok_start_;
+    t->end = cur_off();
     look_ = std::move(*t);
     has_look_ = true;
     return look_.kind;

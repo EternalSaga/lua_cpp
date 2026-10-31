@@ -21,6 +21,34 @@ cc -O2 -std=c11 -Wall -Wextra -Isrc "$ROOT/tools/reftable/refrun.c" src/liblua.a
    -lm -lpthread -o "$BUILD/refrun"
 [ -x "$BUILD/refrun" ] || { echo "refrun 未产出" >&2; exit 1; }
 
+# refdbg：**测试版**参考解释器（ltests.c 的 T 库 + 断言全开，见 tools/reftable/refdbg.c）。
+# 官方机制是 -DLUA_USER_H='"ltests.h"'：lua.h:149 会把它 include 进每一个编译单元。
+# 单独一个对象目录——$BUILD/src 里那些 .o 是**不带** ltests.h 编出来的（liblua.a
+# 与 CLI 都用它们），混用会得到"一半断言一半没断言"的怪物。
+TESTS_DIR="$(cat "$ROOT/tools/.testsdir" 2>/dev/null || true)"
+if [ -n "$TESTS_DIR" ] && [ -f "$TESTS_DIR/ltests/ltests.c" ]; then
+  mkdir -p "$BUILD/dbgobj"
+  dbgcflags=(-O1 -g -std=c11 -Wall -Wextra -Isrc
+             -I"$TESTS_DIR/ltests" -DLUA_USER_H='"ltests.h"')
+  # lua.c / luac.c 不进：它们各自带 main，且 main 由 refdbg.c 提供
+  srcs=("$ROOT/tools/reftable/refdbg.c" "$TESTS_DIR/ltests/ltests.c")
+  for f in src/*.c; do
+    case "$(basename "$f")" in lua.c|luac.c|onelua.c) continue ;; esac
+    srcs+=("$f")
+  done
+  # -lm -lpthread：与 liblua.a 的常规链接一致
+  # shellcheck disable=SC2086
+  cc "${dbgcflags[@]}" "${srcs[@]}" -lm -lpthread -o "$BUILD/refdbg"
+  [ -x "$BUILD/refdbg" ] || { echo "refdbg 未产出" >&2; exit 1; }
+  # 自检：T 没装上就等于白编（ltests.c 整个文件包在 #if defined(LUA_DEBUG) 里，
+  # 少了 LUA_USER_H 它会编成**空文件**而链接期才炸——所以这里必须跑一次）。
+  "$BUILD/refdbg" -e 'assert(T and T.totalmem and T.totalbytes, "T 没装上")' \
+    || { echo "refdbg 自检失败：T 不可用" >&2; exit 1; }
+  echo "测试版参考解释器：$BUILD/refdbg"
+else
+  echo "提示：没找到 $TESTS_DIR/ltests/ltests.c，跳过 refdbg（先跑 tools/fetch_tests.sh）" >&2
+fi
+
 echo "$BUILD" > "$ROOT/tools/.refdir"
 echo "参考构建完成：$BUILD/src/liblua.a"
 "$BUILD/src/lua" -v

@@ -172,6 +172,7 @@ class Parser {
   Options opts_;
   std::string chunkname_;
   std::set<std::string> undeclared_;
+  std::uint32_t prev_end_ = 0;  // 见 last_end()
   std::unique_ptr<Proto> main_proto_;
   std::deque<FuncState> funcs_;
   std::deque<BlockCnt> blocks_;
@@ -209,7 +210,15 @@ class Parser {
   std::uint32_t end_off() const {
     return static_cast<std::uint32_t>(lx_.t().offset);
   }
-  std::expected<void, SyntaxError> advance() { return lx_.advance(); }
+  /// **上一个已消费 token 的尾偏移**（半开）= 正在收尾的节点的真实末尾。
+  /// 与 end_off()（= 下一个 token 的首字符，即"当前 lookahead"）成对：
+  /// 节点的 start 用后者、end 用前者。用 end_off() 当 end 会把 token 之间的
+  /// 空白与注释算进节点，M8 的转换器据此替换就会吃掉注释。
+  std::uint32_t last_end() const { return prev_end_; }
+  std::expected<void, SyntaxError> advance() {
+    prev_end_ = static_cast<std::uint32_t>(lx_.t().end);
+    return lx_.advance();
+  }
   std::expected<bool, SyntaxError> testnext(int c) {
     if (t() == c) {
       LUA_TRYV(advance());
@@ -730,7 +739,10 @@ class Parser {
     auto* p = ar_.make<T>();
     p->kind = k;
     p->span.start = start;
-    p->span.end = end_off();
+    // 单 token 节点在**还没消费它**的时候就被创建（如 simpleexp 里的字符串字面量
+    // 走 node(StrE, end_off())），此时 last_end() 还是上一个 token 的末尾 ⇒ 取
+    // max 兜住"空区间"。真正的末尾由随后的 `span.end = last_end()` 覆盖。
+    p->span.end = last_end() > start ? last_end() : start;
     return p;
   }
 
@@ -746,7 +758,7 @@ class Parser {
       auto* u = node<ast::UnE>(Kind::Un, start);
       u->op = ast_unop(*uop);
       u->e = v.node;
-      u->span.end = end_off();
+      u->span.end = last_end();
       v.node = u;
     } else {
       LUA_TRYV(simpleexp(v));
@@ -764,7 +776,7 @@ class Parser {
       b->op = aop;
       b->l = v.node;
       b->r = v2.node;
-      b->span.end = end_off();
+      b->span.end = last_end();
       v.node = b;
       op = getbinopr(t());
     }
@@ -781,7 +793,7 @@ class Parser {
         auto* e = node<ast::FltE>(Kind::Flt, start);
         e->v = lx_.t().n;
         LUA_TRYV(advance());
-        e->span.end = end_off();
+        e->span.end = last_end();
         v.node = e;
         return {};
       }
@@ -791,7 +803,7 @@ class Parser {
         auto* e = node<ast::IntE>(Kind::Int, start);
         e->v = lx_.t().i;
         LUA_TRYV(advance());
-        e->span.end = end_off();
+        e->span.end = last_end();
         v.node = e;
         return {};
       }
@@ -801,7 +813,7 @@ class Parser {
         auto* e = node<ast::StrE>(Kind::Str, start);
         e->v = sv;
         LUA_TRYV(advance());
-        e->span.end = end_off();
+        e->span.end = last_end();
         v.node = e;
         return {};
       }
@@ -834,8 +846,11 @@ class Parser {
       case '{':
         return constructor(v);
       case lex::TK_FUNCTION: {
+        // start 用 subexpr 在**消费 function 之前**捕获的偏移：FuncE 的 span 必须
+        // 从 `function` 关键字开始，否则 `return <片段>` 重解析不出来（span 自证
+        // 的第一版就是在这儿抓到"span 从 '(' 开始"的）。
         LUA_TRYV(advance());
-        return body(v, false, static_cast<int>(line()), end_off());
+        return body(v, false, static_cast<int>(line()), start);
       }
       default:
         return suffixedexp(v);
@@ -853,7 +868,7 @@ class Parser {
         code::luaK_dischargevars(cur(), v.d);
         auto* p = node<ast::ParenE>(Kind::Paren, start);
         p->e = v.node;
-        p->span.end = end_off();
+        p->span.end = last_end();
         v.node = p;
         return {};
       }
@@ -864,7 +879,7 @@ class Parser {
         LUA_TRYV(buildvar(name, v.d));
         auto* n = node<ast::NameE>(Kind::Name, start);
         n->name = ar_.dup(name);
-        n->span.end = end_off();
+        n->span.end = last_end();
         v.node = n;
         return {};
       }
@@ -879,16 +894,21 @@ class Parser {
     ExpDesc key;
     code::luaK_exp2anyregup(fs, v.d);
     LUA_TRYV(advance());  // 点或冒号
+    // 名字 token 的起点**必须在消费它之前**捕获：早先写的是 str_checkname() 之后
+    // 再 end_off()，那已经是下一个 token ⇒ span 变成 [尾,尾) 空区间（span 自证
+    // 抓到 3184 处）。A.b 的键存成 StrE（它就是字符串 "b"，与 A["b"] 同义），
+    // 但它的**源码文本是个 name** ⇒ 自证器对 StrE 接受 str|name 两种形状。
+    const std::uint32_t ks = end_off();
     LUA_TRY(name, str_checkname());
     codestring(key, name);
     code::luaK_indexed(fs, v.d, key);
-    auto* k = node<ast::StrE>(Kind::Str, end_off());
+    auto* k = node<ast::StrE>(Kind::Str, ks);
     k->v = ar_.dup(name);
-    k->span.end = end_off();
+    k->span.end = last_end();
     auto* x = node<ast::IndexE>(Kind::Index, start);
     x->obj = v.node;
     x->key = k;
-    x->span.end = end_off();
+    x->span.end = last_end();
     v.node = x;
     return name;
   }
@@ -918,7 +938,7 @@ class Parser {
           auto* x = node<ast::IndexE>(Kind::Index, start);
           x->obj = v.node;
           x->key = key.node;
-          x->span.end = end_off();
+          x->span.end = last_end();
           v.node = x;
           break;
         }
@@ -982,7 +1002,7 @@ class Parser {
         auto* s = node<ast::StrE>(Kind::Str, end_off());
         s->v = sv;
         LUA_TRYV(advance());
-        s->span.end = end_off();
+        s->span.end = last_end();
         call->args.push(ar_, s);
         break;
       }
@@ -1001,7 +1021,7 @@ class Parser {
              code::luaK_code_abc(fs, proto::OP_CALL, base, nparams + 1, 2));
     code::luaK_fixline(fs, static_cast<int>(ln));
     fs.freereg = static_cast<std::uint8_t>(base + 1);
-    call->span.end = end_off();
+    call->span.end = last_end();
     return {};
   }
 
@@ -1079,7 +1099,7 @@ class Parser {
       codestring(key, name);
       auto* k = node<ast::StrE>(Kind::Str, ks);
       k->v = ar_.dup(name);
-      k->span.end = end_off();
+      k->span.end = last_end();
       knode = k;
     } else {
       Ex ke;
@@ -1142,7 +1162,7 @@ class Parser {
     LUA_TRYV(check_match('}', '{', ln));
     lastlistfield(cc);
     code::luaK_settablesize(fs, pc, v.d.u.info, cc.na, cc.nh);
-    cc.tab->span.end = end_off();
+    cc.tab->span.end = last_end();
     v.node = cc.tab;
     return {};
   }
@@ -1169,7 +1189,7 @@ class Parser {
     LUA_TRYV(check_match(lex::TK_END, lex::TK_FUNCTION, ln));
     codeclosure(e.d);
     LUA_TRYV(close_func());
-    fn->span.end = end_off();
+    fn->span.end = last_end();
     e.node = fn;
     return {};
   }
@@ -1231,7 +1251,7 @@ class Parser {
       if (s) blk->stats.push(ar_, s);
       if (is_return) break;
     }
-    blk->span.end = end_off();
+    blk->span.end = last_end();
     return blk;
   }
   bool block_follow(bool withuntil) {
@@ -1261,7 +1281,7 @@ class Parser {
     LUA_TRYV(check_match(lex::TK_END, lex::TK_DO, ln));
     auto* s = node<ast::DoStmt>(Kind::Do, start);
     s->body = b;
-    s->span.end = end_off();
+    s->span.end = last_end();
     return s;
   }
 
@@ -1297,7 +1317,7 @@ class Parser {
     }
     LUA_TRYV(check_match(lex::TK_END, lex::TK_IF, ln));
     code::luaK_patchtohere(cur(), escapelist);
-    s->span.end = end_off();
+    s->span.end = last_end();
     return s;
   }
 
@@ -1318,7 +1338,7 @@ class Parser {
     auto* s = node<ast::WhileStmt>(Kind::While, start);
     s->cond = cnode;
     s->body = b;
-    s->span.end = end_off();
+    s->span.end = last_end();
     return s;
   }
 
@@ -1349,7 +1369,7 @@ class Parser {
     auto* s = node<ast::RepeatStmt>(Kind::Repeat, start);
     s->body = b;
     s->cond = cnode;
-    s->span.end = end_off();
+    s->span.end = last_end();
     return s;
   }
 
@@ -1402,7 +1422,7 @@ class Parser {
     }
     LUA_TRYV(check_match(lex::TK_END, lex::TK_FOR, ln));
     LUA_TRYV(leave_block());
-    s->span.end = end_off();
+    s->span.end = last_end();
     return s;
   }
   std::expected<Expr*, SyntaxError> exp1() {  // expr + exp2nextreg
@@ -1512,7 +1532,7 @@ class Parser {
     }
     code::luaK_ret(fs, first, nret);
     LUA_TRYV(testnext(';'));
-    s->span.end = end_off();
+    s->span.end = last_end();
     return s;
   }
 
@@ -1523,7 +1543,7 @@ class Parser {
     newgotoentry(name, ln);
     auto* s = node<ast::GotoStmt>(Kind::Goto, start);
     s->name = ar_.dup(name);
-    s->span.end = end_off();
+    s->span.end = last_end();
     return s;
   }
 
@@ -1540,7 +1560,7 @@ class Parser {
     LUA_TRYV(advance());
     newgotoentry("break", ln);
     auto* s = node<ast::BreakStmt>(Kind::Break, start);
-    s->span.end = end_off();
+    s->span.end = last_end();
     return s;
   }
 
@@ -1554,7 +1574,7 @@ class Parser {
     create_label(name, ln, block_follow(false));
     auto* s = node<ast::LabelStmt>(Kind::Label, start);
     s->name = ar_.dup(name);
-    s->span.end = end_off();
+    s->span.end = last_end();
     return s;
   }
 
@@ -1627,14 +1647,14 @@ class Parser {
       auto* s = node<ast::AssignStmt>(Kind::Assign, start);
       s->targets = targets;
       s->exprs = exprs;
-      s->span.end = end_off();
+      s->span.end = last_end();
       return s;
     }
     if (lh.d.k != ExpKind::VCALL) return serr("syntax error");
     proto::set_c(fs.f->code[lh.d.u.info], 1);  // 调用语句丢弃结果
     auto* s = node<ast::ExprStmt>(Kind::ExprStmt, start);
     s->e = lh.node;
-    s->span.end = end_off();
+    s->span.end = last_end();
     return s;
   }
   std::expected<void, SyntaxError> restassign(LHSAssign& lh, int nvars,
@@ -1701,8 +1721,12 @@ class Parser {
     const std::uint32_t start = end_off();
     FuncState& fs = cur();
     LUA_TRYV(advance());  // skip 'local'
+    // `function` 关键字的偏移：LocalFuncStmt 的 span 从 `local` 起（start），
+    // 它的 FuncE 从 `function` 起（fnstart）。两者都不许落在名字上——
+    // 转换器要能"整条语句替换"和"整个函数体替换"。
+    const std::uint32_t fnstart = end_off();
     LUA_TRY(isfn, testnext(lex::TK_FUNCTION));
-    if (isfn) return localfunc();
+    if (isfn) return localfunc(start, fnstart);
     int toclose = -1;
     auto* s = node<ast::LocalStmt>(Kind::Local, start);
     int nvars = 0;
@@ -1751,24 +1775,24 @@ class Parser {
       LUA_TRYV(adjust_localvars(nvars));
     }
     checktoclose(toclose);
-    s->span.end = end_off();
+    s->span.end = last_end();
     return s;
   }
 
-  std::expected<Stmt*, SyntaxError> localfunc() {
-    const std::uint32_t start = end_off();
+  std::expected<Stmt*, SyntaxError> localfunc(std::uint32_t start,
+                                              std::uint32_t fnstart) {
     FuncState& fs = cur();
     LUA_TRY(name, str_checkname());
     const int fvar = fs.nactvar;
     new_localvar(name);
     LUA_TRYV(adjust_localvars(1));  // 先入 scope（可递归）
     Ex b;
-    LUA_TRYV(body(b, false, static_cast<int>(line()), start));
+    LUA_TRYV(body(b, false, static_cast<int>(line()), fnstart));
     if (auto* lv = localdebuginfo(fs, fvar)) lv->startpc = fs.pc;
     auto* s = node<ast::LocalFuncStmt>(Kind::LocalFunc, start);
     s->name = ar_.dup(name);
     s->fn = static_cast<FuncE*>(b.node);
-    s->span.end = end_off();
+    s->span.end = last_end();
     return s;
   }
 
@@ -1784,7 +1808,7 @@ class Parser {
     {
       auto* n = node<ast::NameE>(Kind::Name, start);
       n->name = ar_.dup(name);
-      n->span.end = end_off();
+      n->span.end = last_end();
       v.node = n;
     }
     path.push(ar_, ar_.dup(name));
@@ -1812,7 +1836,7 @@ class Parser {
     s->ismethod = ismethod;
     s->method = ismethod ? ar_.dup(method) : std::string_view{};
     s->fn = static_cast<FuncE*>(b.node);
-    s->span.end = end_off();
+    s->span.end = last_end();
     return s;
   }
 
@@ -1890,7 +1914,7 @@ class Parser {
       auto* s = node<ast::GlobalFuncStmt>(Kind::GlobalFunc, start);
       s->name = ar_.dup(fname);
       s->fn = static_cast<FuncE*>(b.node);
-      s->span.end = end_off();
+      s->span.end = last_end();
       return s;
     }
     LUA_TRY(defkind, getglobalattr());
@@ -1900,11 +1924,11 @@ class Parser {
       new_varkind("", defkind, true);
       fs.nactvar++;
       s->collective = true;
-      s->span.end = end_off();
+      s->span.end = last_end();
       return s;
     }
     LUA_TRYV(globalnames(defkind, s));
-    s->span.end = end_off();
+    s->span.end = last_end();
     return s;
   }
 

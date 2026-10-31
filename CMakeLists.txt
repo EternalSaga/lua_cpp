@@ -80,6 +80,9 @@ target_link_libraries(ourtok PRIVATE lua_core)
 # 语法差分本侧驱动（tools/reftable/parsediff.py 调用）
 add_executable(ourparse tools/reftable/ourparse.cpp)
 target_link_libraries(ourparse PRIVATE lua_core)
+# M8 波 7：方言转换器的输入（AST + 每个节点的字节 span）
+add_executable(astdump tools/m8/astdump.cpp)
+target_link_libraries(astdump PRIVATE lua_core)
 
 # 字节码互斥/往返检查驱动（tools/reftable/dumpdiff.py 调用）
 add_executable(ourdump tools/reftable/ourdump.cpp)
