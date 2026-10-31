@@ -3,7 +3,10 @@
 // 参考侧用真实 tostring；本侧用 float_tostr/int_tostr（floatdiff 已证
 // 与参考 %.14g/%d 逐字节一致）。只支持核心语言（无 stdlib）。
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <new>
+#include <sys/resource.h>
 #include <fstream>
 #include <iostream>
 #include <print>
@@ -27,6 +30,36 @@ import lua.proto;
 using namespace lua;
 using state::VM;
 using state::kMultRet;
+
+// ---- 宿主侧分配失败的**统一口径**（只属于测试驱动，不属于产品） ----
+//
+// 参考里"分不出内存"走 luaD_throw 报 `not enough memory`；本侧的对应物是
+// `operator new` 抛 bad_alloc，由 run_c 的边界把它转成 Lua 错误。但 ASan 对
+// "超过它支持的最大尺寸（1 TiB）"的请求**直接 abort**，连 bad_alloc 都不抛
+// （clang 22 实测 `allocator_may_return_null=1` 也不管用），于是
+// `string.rep("a", 1<<62)` 在常规档报 not enough memory、在 asan 档打印一段
+// ASan 报告并 exit(1)——**两档判据不同**，而 asan 档是 negctl 的主场。
+//
+// 所以在驱动里把"单次分配超过上限"显式落成 bad_alloc，上限取
+// `min(RLIMIT_AS, 1 TiB)`：
+//   * 1 TiB 是 ASan 支持的最大单次分配 ⇒ 两档同判据；
+//   * 有 RLIMIT_AS 时用更小的那个（那条限制本来就是"分不出内存"的判据）。
+// 这不改变"真失败"的语义：低于上限的分配仍然真去要，真失败照样抛 bad_alloc。
+// 产品（luacpp）**不带**这段：它要的是宿主分配器的原样行为。
+static constexpr std::size_t kDriverMaxAlloc = std::size_t{1} << 40;  // 1 TiB
+
+void* operator new(std::size_t n) {
+  struct rlimit rl {};
+  if (::getrlimit(RLIMIT_AS, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
+      n > static_cast<std::size_t>(rl.rlim_cur))
+    throw std::bad_alloc();
+  if (n > kDriverMaxAlloc) throw std::bad_alloc();
+  void* p = std::malloc(n);
+  if (p == nullptr) throw std::bad_alloc();
+  return p;
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 // ---- 测试 C 函数（参考侧用同名 stdlib，语义对齐） ----
 static int c_setmt(VM& vm, int base, int) {

@@ -229,6 +229,16 @@ def pinned(side: Side) -> list:
     for n in (1, 9, 10, 11, 12):
         big = f"string.rep({lit('c922337203685477580')}, {n})"
         out.append(f'case("P", function() F("c", string.packsize({big})) end)')
+    # **真去分配**的那几格（pack 侧、不是 packsize）：上界判据挡住了
+    # packsize，但 pack 的路径是先算 total 再建缓冲 ⇒ 落到分配失败。
+    # 参考报 `not enough memory`（**没有位置前缀**，与 luaL_error 那一族不同：
+    # 它走的是 luaD_throw 的 memerrmsg）。本侧曾经在这里 abort
+    # （`std::bad_alloc` 穿出 C 函数边界），所以这几格是"分配失败必须变成
+    # Lua 错误"这条机制的判据，别删。
+    for f in ("c922337203685477580", "c9223372036854775807",
+              "c" + "9" * 18, "c4611686018427387904"):
+        out.append(f'case("P", function() F({lit(f)}, string.pack({lit(f)}, "")) end)')
+        out.append(f'case("P", function() F({lit(f)}, string.pack({lit(f)}, "a")) end)')
     return out
 
 

@@ -24,6 +24,8 @@ module;
 #include <string>
 #include <string_view>
 #include <optional>
+#include <new>
+#include <stdexcept>
 #include <span>
 #include <vector>
 // loslib.c 在 LUA_USE_POSIX 下走的是 gmtime_r / localtime_r / mkstemp，
@@ -647,16 +649,49 @@ inline int c_rep(VM& vm, int base, int narg) {
   std::string_view sep;
   if (narg >= 3)
     sep = to_str_keep(vm, vm.s(base + 2), 3);
-  if (n <= 0) {
+  // **上界判据照参考逐字**（lstrlib.c str_rep）：
+  //   if (n <= 0 || (len | lsep) == 0)  → ""
+  //   else if (len > MAX_SIZE - lsep ||
+  //            (lua_Integer)(len + lsep) > (lua_Integer)MAX_SIZE / n)
+  //        → "resulting string too large"
+  //   totallen = n * (len + lsep) - lsep
+  //
+  // 这条以前写成 `n > (SIZE_MAX - l) / (l + sl)`，两处都不对（实测
+  // `string.rep('a', maxinteger, ',')` 直接抛穿 `std::length_error` ⇒ abort）：
+  // ① `MAX_SIZE` 不是 `SIZE_MAX`，而是 **（size_t 不比 lua_Integer 宽时）MAX_INTEGER**
+  //    ——即 2^63-1；
+  // ② 除法要**用 n 去除 MAX_SIZE**，不是反过来。l=1、sl=1、n=2^63-1 时参考算出
+  //    `2 > MAX_SIZE/n == 1` ⇒ 报错，而旧式 `n > (SIZE_MAX-1)/2` 恰好等号放行。
+  // 于是 `reserve(l*n)` 里的乘法溢出成一个合法的巨大值，`std::string` 抛
+  // `length_error`；那是 C++ 异常，穿过 C 函数边界就是 `std::terminate`。
+  const std::size_t l = s.size(), sl = sep.size();
+  if (n <= 0 || (l | sl) == 0) {
     set_str(vm, &vm.s(base), "");
     return 1;
   }
-  const std::size_t l = s.size(), sl = sep.size();
-  constexpr std::size_t kMaxSize = ~static_cast<std::size_t>(0);
-  if (static_cast<std::size_t>(n) > (kMaxSize - l) / (l + sl))
+  constexpr std::int64_t kMaxSize =
+      std::numeric_limits<std::int64_t>::max();  // MAX_SIZE（64 位口径）
+  if (l > static_cast<std::size_t>(kMaxSize) - sl ||
+      static_cast<std::int64_t>(l + sl) > kMaxSize / n)
+    vm.error("resulting string too large", /*skip=*/1);
+  const std::size_t total =
+      static_cast<std::size_t>(n) * (l + sl) - sl;  // 上面的判据保证不溢出
+  // **第二条判据不在 str_rep 里，在 luaL 的缓冲区增长上**（lauxlib.c:556
+  // `newbuffsize`）：`if (sz >= MAX_SIZE - B->n) → "resulting string too large"`。
+  // 新缓冲的 B->n == 0，所以这里就是 `total >= MAX_SIZE`。
+  // 实测它承重：`rep("a", maxinteger)` 走这一条（消息是 too large），
+  // 而 `rep("a", maxinteger - 1)` 走**分配失败**（消息是 not enough memory）——
+  // 两格差一，消息不同。
+  if (total >= static_cast<std::size_t>(kMaxSize))
     vm.error("resulting string too large", /*skip=*/1);
   std::string r;
-  r.reserve(l * static_cast<std::size_t>(n));
+  // **先按 total 一次性留够**：不 reserve 的话下面的循环要跑 n 次（`rep("a", 1<<41)`
+  // 那是 2 万亿次 append，asan 档实测直接卡死），而 reserve 让分配失败在**第一次**
+  // 就发生——参考的 `luaL_buffinitsize(buf, totallen)` 也是同一个次序。
+  // 分配异常**不在这里接**：`run_c` 的边界统一把 bad_alloc/length_error 转成
+  // memerrmsg（无位置前缀，与参考的 luaD_throw 同形）。rep/pack/concat/gsub
+  // 全都靠那一处，逐个库函数接会漏。
+  r.reserve(total);
   for (std::int64_t i = 0; i < n; i++) {
     if (i > 0) r.append(sep);
     r.append(s);

@@ -748,6 +748,37 @@ FORMAT: list[tuple[str, str]] = [
 ]
 
 
+# ===================== string.rep 的上界（波 8：修 abort 时补的）=====================
+# 这条以前**没有任何网**，于是进程 abort 也全绿：`string.rep('a', math.maxinteger, ',')`
+# 把 `std::length_error` 抛穿 C 函数边界 ⇒ `std::terminate`。成因是上界判据写错，
+# 而错法只在"恰好等号"那一格露出来（旧式 `n > (SIZE_MAX - l) / (l + sl)` 放行了
+# l=1、sl=1、n=MAXINTEGER）。
+#
+# 参考的判据有**两道**，来自两个不同的地方，文案相同但**触发条件差一**：
+#   ① str_rep 自己的 `(len + lsep) > MAX_SIZE / n`；
+#   ② luaL 缓冲区增长（lauxlib.c newbuffsize）的 `sz >= MAX_SIZE - B->n`，
+#      新缓冲 B->n == 0 ⇒ `total >= MAX_SIZE`。
+# 所以下面按"哪一道挡的"分格点名生成：
+#   rep-max      ②（total == MAX_SIZE）
+#   rep-max-sep  ①（(1+1) > MAX_SIZE/n == 1）
+#   rep-max-sep3 ①且**会回绕**（3*(MAXINT) 溢出 64 位）——摘掉 ① 之后 total 变成
+#                一个"合法"的小值，落到分配失败 ⇒ 消息变 not enough memory，抓得住
+#   rep-half     两条判据的**等号边界**：MAX_SIZE/(1<<62) == 1，`>` 放行、`>=` 报错
+#   rep-max-1    两道都不挡 ⇒ 真去分配 8EB ⇒ not enough memory（原先 abort 的那格）
+STRREP: list[tuple[str, str]] = [
+    ("rep-max", 'string.rep("a", math.maxinteger)'),
+    ("rep-max-sep", 'string.rep("a", math.maxinteger, "b")'),
+    ("rep-max-sep3", 'string.rep("aa", math.maxinteger, "b")'),
+    ("rep-half", 'string.rep("a", 1 << 62)'),
+    ("rep-max-1", 'string.rep("a", math.maxinteger - 1)'),
+    ("rep-min", 'string.rep("a", math.mininteger)'),
+    ("rep-0", 'string.rep("a", 0)'),
+    ("rep-empty-sep", 'string.rep("", 10, ".")'),
+    ("rep-nul", '#string.rep("a", 5, string.char(0))'),
+    ("rep-str-n", 'string.rep("a", "3")'),
+]
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--seed", type=int, default=1)
@@ -762,7 +793,8 @@ def main() -> None:
     write_fixtures(dirpath)
     prelude = PKG_PRELUDE.replace("@@DIR@@", dirpath + "/")
     body = prelude + LOAD_PRELUDE + "\n" + "\n".join(
-        emit(TONUMBER) + emit(WARN) + emit(PKG) + emit(FORMAT) + emit(LOAD))
+        emit(TONUMBER) + emit(WARN) + emit(PKG) + emit(FORMAT) + emit(LOAD)
+        + emit(STRREP))
     with open(a.out, "w", encoding="utf-8") as f:
         f.write(DRIVER.replace("@@CASES@@", body))
 

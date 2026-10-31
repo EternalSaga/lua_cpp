@@ -20,6 +20,8 @@ module;
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <span>
 #include <string>
 #include <string_view>
@@ -745,19 +747,38 @@ inline void precall(VM& vm, int func, int nresults, int nccmt0 = 0) {
   }
 }
 
+/// C 函数体里**宿主侧**分配失败（`std::string`/`std::vector` 的普通堆，与
+/// Collector 无关）的收口。参考里这类失败都走 Lua 分配器 ⇒ `luaD_throw` 报
+/// `memerrmsg`（**没有位置前缀**）。本侧如果让它穿出去，就是 `std::terminate`
+/// ——`string.pack("c" .. math.maxinteger, "")` 实测直接 abort（rc=-6），
+/// 参考只是 `false not enough memory`。
+/// 放在 run_c 这一层而不是逐个库函数：**每个薄壳都在算大小**（rep 的
+/// total、pack 的 c 尺寸、concat、gsub 的缓冲），一处漏接就是一次 abort，
+/// 而"漏了哪个"没法靠人眼守住。
+[[noreturn]] inline void raise_no_memory(VM& vm) {
+  if (vm.gc_.has_memerrmsg()) vm.raise_value(vm.gc_.memerrmsg());
+  vm.error("not enough memory");
+}
+
 inline void run_c(VM& vm) {
   CallInfo& ci = vm.cis().back();
   const int base = ci.func + 1;
   const int narg = vm.top() - base;
-  int n;
-  if (ci.cont != nullptr) {  // 被 yield 穿过的保护帧：跑续延而非原函数
-    const CCont k = ci.cont;
-    const bool err = ci.cont_err;
-    vm.disarm_cont(ci);  // poscall 即将弹本帧，先清（避免悬标记）
-    ci.cont_err = false;
-    n = k(vm, base, narg, err);
-  } else {
-    n = ci.cf(vm, base, narg);
+  int n = 0;
+  try {
+    if (ci.cont != nullptr) {  // 被 yield 穿过的保护帧：跑续延而非原函数
+      const CCont k = ci.cont;
+      const bool err = ci.cont_err;
+      vm.disarm_cont(ci);  // poscall 即将弹本帧，先清（避免悬标记）
+      ci.cont_err = false;
+      n = k(vm, base, narg, err);
+    } else {
+      n = ci.cf(vm, base, narg);
+    }
+  } catch (const std::bad_alloc&) {
+    raise_no_memory(vm);
+  } catch (const std::length_error&) {
+    raise_no_memory(vm);
   }
   // **RET 钩子的射程**（波 2c）：参考的 C 函数把结果**压**在实参之上
   // （precallC 不抬 L->top ⇒ 返回时 top = 参数区之上 n 个），而本侧的 CFn

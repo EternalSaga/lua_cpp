@@ -298,6 +298,9 @@ python3 tools/reftable/negctl.py --full-build   # 退回每条全量重建：A/B
 一个 `ninja -C build-asan` 会和它的重建抢同一棵树，结果是**上一条变异的产物出现在
 下一条变异的结果里**（实测：`hook-call-no-frame-top-protect` 的探针输出里带着前一条
 `skip=1` 变异的文案，看起来像"反向断言失败"）。要并行就给它一份独立的树。
+**跑之前先提交**：`还原 src/` 的"启动快照"是 git 里的版本，**未提交的 src 改动会被
+整文件覆盖掉**（波 8 现场：改好 `string.rep` 与 `run_c` 后直接跑 negctl，跑完发现
+`git diff src/` 全空，两处修改都没了）。tools/ 不受影响——只有 src/ 被覆盖。
 **要停它就前台停**：后台跑（`&` / `nohup`）时 SIGINT 被非交互 bash 设成 SIG_IGN，
 叫不动；SIGTERM 能杀但不走 `finally` ⇒ 树里留一条变异，得先确认那段 diff 里有
 `NEGCTL` 标记再 `git checkout -- src`，然后手工全量重建。

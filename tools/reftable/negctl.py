@@ -2753,6 +2753,64 @@ MUTATIONS = [
               "os.remove 传 fname、os.rename 传 NULL——这一格正好把两者的差别钉住。",
         probes=["os-plain"],
     ),
+    # ---- 波 8：string.rep 的上界（修 abort 时补的）----
+    # 判据有两道（见 basegen 的 STRREP 注释），所以**一条机制一条变异**：
+    # ① str_rep 自己的 `(len+lsep) > MAX_SIZE / n`（防乘法回绕）
+    # ② luaL 缓冲区增长的 `total >= MAX_SIZE`（`rep("a", maxinteger)` 走这条）
+    dict(
+        name="str-rep-no-buffer-limit",
+        file="src/lib/lua.libs.impl.cpp",
+        old="""  if (total >= static_cast<std::size_t>(kMaxSize))
+    vm.error("resulting string too large", /*skip=*/1);""",
+        new="""  // NEGCTL: 去掉 luaL 缓冲区那道上界（rep("a", maxinteger) 于是变成
+  // 分配 8EB ⇒ not enough memory，而参考是 resulting string too large）""",
+        claim="`rep(\"a\", maxinteger)` 的 total 恰好等于 MAX_SIZE，参考在缓冲区增长那一步"
+              "报 resulting string too large（不是分配失败）。摘掉之后消息变成"
+              " not enough memory——两格差一，只有点名生成的那一格分得出。",
+        probes=["base-plain"],
+    ),
+    dict(
+        name="str-rep-ge",
+        file="src/lib/lua.libs.impl.cpp",
+        old="      static_cast<std::int64_t>(l + sl) > kMaxSize / n)",
+        new="      static_cast<std::int64_t>(l + sl) >= kMaxSize / n)  // NEGCTL: > 改 >=",
+        claim="上界判据是**严格大于**：`rep(\"a\", 1 << 62)` 时 MAX_SIZE/n == 1、"
+              "l+sl == 1，参考放行（随后分配失败 ⇒ not enough memory）；写成 >= 就"
+              "提前报 too large。这一格是两条判据的等号边界。",
+        probes=["base-plain"],
+    ),
+    dict(
+        name="str-rep-no-wrap-guard",
+        file="src/lib/lua.libs.impl.cpp",
+        old="  if (l > static_cast<std::size_t>(kMaxSize) - sl ||\n"
+            "      static_cast<std::int64_t>(l + sl) > kMaxSize / n)",
+        new="  if (false && (l > static_cast<std::size_t>(kMaxSize) - sl ||\n"
+            "      static_cast<std::int64_t>(l + sl) > kMaxSize / n))  // NEGCTL",
+        claim="第一道判据的**观测面只有回绕那一格**：l+sl == 2 时 `total` 不溢出，"
+              "第二道照样报 too large（等价变异）；要 `rep(\"aa\", maxinteger, \"b\")`"
+              " 这种 l+sl == 3 的形状才会把 3*MAXINT 回绕成 2^63-4，于是漏到"
+              " not enough memory。",
+        probes=["base-plain"],
+    ),
+    # ---- 波 8：宿主侧分配失败必须变成 Lua 错误（不是 abort）----
+    dict(
+        name="run-c-no-oom-catch",
+        file="src/vm/lua.vm.cppm",
+        old="""  } catch (const std::bad_alloc&) {
+    raise_no_memory(vm);
+  } catch (const std::length_error&) {
+    raise_no_memory(vm);
+  }""",
+        new="""  } catch (const std::bad_alloc&) {
+    throw;  // NEGCTL: 让 C++ 异常穿出 C 函数边界
+  } catch (const std::length_error&) {
+    throw;  // NEGCTL
+  }""",
+        claim="薄壳里的 std::string/std::vector 分配失败（rep 的 total、pack 的 c 尺寸…）"
+              "在参考里走 luaD_throw 报 memerrmsg。本侧若让它穿出去就是 std::terminate，"
+              "进程 abort（实测 rc=-6）。判据是两只探针：base 的 rep 与 pack 的 c。",
+        probes=["base-plain", "pack-plain"],
+    ),
 ]
 
 
