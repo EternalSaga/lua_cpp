@@ -442,9 +442,28 @@ inline void raise_top(VM& vm) {
       vm.top() < vm.cis().back().top)
     vm.top() = vm.cis().back().top;
 }
+// ---------- 元方法调用的让出资格 ----------
+/// ltm.c:113/129 的判据：**元方法只在 Lua 代码触发时才能让出**
+/// （`isLuacode(ci) = isLua(ci) && !CIST_HOOKED`）。Lua 帧触发的元方法
+/// yield 之后由 `finish_op` 补做被中断的指令；C 函数触发的（table.sort 的
+/// 比较器、string.gsub 的替换函数、`tostring` 的 __tostring……）走
+/// `callnoyield`，yield 得到 "attempt to yield across a C-call boundary"。
+/// **这不是可选的细节**：coroutine.lua 的 "yields inside metamethods" 整段
+/// 与 errors.lua:401 的 "yield across" 分别钉住两侧。
+inline bool tm_yieldable(VM& vm) {
+  if (vm.cis().empty()) return false;
+  const CallInfo& ci = vm.cis().back();
+  return !ci.is_c && !ci.hooked;
+}
+/// 元方法调用（给 ltm 内部那些直接拿 func/narg 的调用点用）。
+inline int tm_call(VM& vm, int func, int narg, int nres) {
+  if (tm_yieldable(vm)) return vm.callk(func, narg, nres);
+  return vm.call(func, narg, nres);
+}
+
 inline std::uint8_t call_tmres(VM& vm, const Value* f, const Value* p1,
-                               const Value* p2, int res) {
-  raise_top(vm);
+                               const Value* p2, int res, bool raise = true) {
+  if (raise) raise_top(vm);
   const Value fv = *f, a = *p1, b = *p2;  // 先拷贝：ensure 可能重分配栈
   const int func = vm.top();
   vm.ensure(func + 3);
@@ -452,7 +471,7 @@ inline std::uint8_t call_tmres(VM& vm, const Value* f, const Value* p1,
   vm.s(func + 1) = a;
   vm.s(func + 2) = b;
   vm.top() = func + 3;
-  vm.call(func, 2, 1);
+  tm_call(vm, func, 2, 1);
   vm.s(res) = vm.s(func);
   vm.top() = func;
   return vm.s(res).tt;
@@ -468,7 +487,7 @@ inline void call_tm(VM& vm, const Value* f, const Value* p1, const Value* p2,
   vm.s(func + 2) = b;
   vm.s(func + 3) = c;
   vm.top() = func + 4;
-  vm.call(func, 3, 0);
+  tm_call(vm, func, 3, 0);
   vm.top() = func;
 }
 
@@ -510,7 +529,9 @@ inline void call_close(VM& vm, int obj_slot, const Value* err) {
   vm.s(func + 1) = obj;
   if (err != nullptr) vm.s(func + 2) = errv;
   vm.top() = func + nargs + 1;
-  vm.call(func, nargs, 0);
+  // lfunc.c:107 callclosemethod：yy=1（`luaD_closeprotected`/OP_CLOSE/OP_RETURN
+  // 都传 1）⇒ __close 里可以 yield，重入由 close_level / cont 那套机制收尾。
+  vm.callk(func, nargs, 0);
   vm.top() = func;
 }
 /// luaF_close 的 tbc 部分：跑 tbclist 中槽 >= level 的所有 <close> 的
@@ -542,11 +563,11 @@ inline int closeprotected(VM& vm, int boundary, int err_slot) {
 
 /// 返回结果 tag；无元方法返回 -1（luaT_callbinTM）
 inline int callbin_tm(VM& vm, const Value* p1, const Value* p2, int res,
-                      int event) {
+                      int event, bool raise = true) {
   const Value* tm = gettmbyobj(vm, p1, event);
   if (tm == nullptr) tm = gettmbyobj(vm, p2, event);
   if (tm == nullptr) return -1;
-  return call_tmres(vm, tm, p1, p2, res);
+  return call_tmres(vm, tm, p1, p2, res, raise);
 }
 
 /// 二元算术/位运算回退（luaT_trybinTM）
@@ -612,7 +633,10 @@ inline bool callorderi_tm(VM& vm, const Value* p1, std::int64_t v2, int flip,
 inline void tryconcat_tm(VM& vm) {
   const int top = vm.top();
   const int p1 = top - 2;
-  if (callbin_tm(vm, &vm.s(p1), &vm.s(p1 + 1), p1, TmConcat) < 0)
+  // **不 raise_top**：concat 的 yield 之后 `finish_op` 要按"结果槽 − 起始槽"
+  // 反推还剩几个操作数（参考 luaV_finishOp 的 OP_CONCAT 分支就是这么算的），
+  // 抬顶会把结果槽推到 ci->top，那个差就没了。
+  if (callbin_tm(vm, &vm.s(p1), &vm.s(p1 + 1), p1, TmConcat, false) < 0)
     concaterror(vm, &vm.s(p1), &vm.s(p1 + 1));
   // **还原 top**：call_tmres 的约定是"结果写 res，top 回到抬顶后的位置"，
   // 而 luaV_concat 这一族调用方是拿 top 做算术的（`top -= 1` 把两个操作数

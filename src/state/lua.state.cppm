@@ -213,6 +213,10 @@ struct CallInfo {
   int ret_ra = 0;   // 被推迟的 RETURN：结果落点槽
   int ret_n = -1;   // >= 0：关完要补做 poscall；-1：关完继续执行下一条指令
   int ret_np1 = 0;  // RETURN 的 nparams1；func 右移**必须在关闭之后**做
+  /// yield 打断的是**哪条指令**（参考 `ci->u.l.savedpc - 1`）。resume 后
+  /// `execute` 先用 `finish_op` 把它补完（参考 `luaV_finishOp`）——否则
+  /// 元方法交回的值没人搬到结果寄存器，条件跳也漏掉。`-1` = 没有被打断。
+  int yield_pc = -1;
   /// 被 yield 穿过的保护调用续延（参考 ci->u.c.k + CIST_YPCALL）。
   /// **非空即"本帧待收尾"**：它的 C++ try/catch 帧已随 yield 解退，保护点
   /// 从此由 CI 链上的数据承担（execute 的错误展开据此 findpcall 收口）。
@@ -651,29 +655,10 @@ struct VM {
     ~CCallGuard() { --v.c_calls; }
   };
 
-  /// 调 func 槽的函数（实参在 func+1..func+narg）：结果落 func..，
-  /// 返回结果数。C 函数/宿主再入用（C++ 递归，c_calls 限深）。
-  ///
-  /// **已知偏差（第八批实测，改它要一批，不是补两行）**：本函数是参考
-  /// `lua_call` 的对应物，而参考的 `lua_call` 是**不可让出的 C 边界**
-  /// （`luaD_callnoyield` 给 nCcalls 高 16 位置位 ⇒ `yieldable(co)` 从此为假），
-  /// 只有带续延的 `lua_callk`/`lua_pcallk` 才可让出。本侧这里只加了 `CCallGuard`
-  /// （限深），**没有同时进不可让出区** ⇒ 库函数回调 Lua 时 yield 会安静地穿过：
-  /// `table.sort` 的比较器、`table.concat`/`table.unpack` 的 `__index`、
-  /// `table.insert` 的 `__newindex`、`string.gsub` 的替换函数，参考一律报
-  /// "attempt to yield across a C-call boundary"，本侧 resume 返回 true 加
-  /// 元方法的返回值（五个实测形状记在 PLAN 第八批那段）。
-  /// 机制是现成的（下面的 `NoYieldGuard`，M5b-3 为 `__gc` 建的），但判据要挂在
-  /// 本函数上，而本函数是**所有**库回调的入口 ⇒ 必须同时证明 `pcall`/`xpcall`/
-  /// `coroutine.resume` 那三条**该让出**的路径没被误伤（M5c-2 刚做完"yield 可跨
-  /// pcall"）。排期与理由见 docs/长程计划-M6收尾与M8.md §7 债-2。
-  int call(int func, int narg, int nresults) {
-    CCallGuard guard{*this};
-    return call_fn(*this, func, narg, nresults);
-  }
   /// **不可 yield 区**（参考 luaD_callnoyield 给 nCcalls 高 16 位置位）。
-  /// 目前只有 `__gc` 用。RAII：`__gc` 里报错展开也必须把计数还原，
-  /// 否则整个线程从此再也 yield 不了。
+  /// RAII：报错展开也必须把计数还原，否则整个线程从此再也 yield 不了。
+  /// 判据面：`coroutine.isyieldable()` 与 "attempt to yield across a C-call
+  /// boundary"（`c_yield` 读同一个计数）。
   struct NoYieldGuard {
     Thread& t;
     explicit NoYieldGuard(VM& vm) : t(vm.cur->thread) { ++t.n_noyield; }
@@ -681,6 +666,24 @@ struct VM {
     NoYieldGuard& operator=(const NoYieldGuard&) = delete;
     ~NoYieldGuard() { --t.n_noyield; }
   };
+
+  /// `lua_call` 的对应物：**不可让出的 C 边界**。5.5 起 `luaD_call` 自己就传
+  /// `nyci`（ldo.c:777-787），所以库函数回调 Lua 时 yield 一律报
+  /// "attempt to yield across a C-call boundary"（table.sort 的比较器、
+  /// string.gsub 的替换函数、各元方法……）。**要允许 yield 的调用点用
+  /// `callk`**，并且必须已经在所属 CI 上挂好续延——否则 resume 回来时
+  /// `run_c` 只能把 C 函数从头再跑一遍（详见 CallInfo::cont）。
+  int call(int func, int narg, int nresults) {
+    CCallGuard guard{*this};
+    NoYieldGuard nog{*this};
+    return call_fn(*this, func, narg, nresults);
+  }
+  /// `lua_callk` / `lua_resume` 那一类**可让出**的调用（参考 `ccall(..., nny=0)`）。
+  /// 调用者负责在 CI 上 arm 续延（`arm_cont`），或者本身就是 resume 的入口。
+  int callk(int func, int narg, int nresults) {
+    CCallGuard guard{*this};
+    return call_fn(*this, func, narg, nresults);
+  }
   /// 保护调用（宪法 4 的转换点之一）：Raise → Expected::error。
   /// = luaD_pcall 边界：错误展开时先跑本范围内 <close> 的 __close
   /// （closeprotected_fn，lua.ltm），__close 再报错则换错误续关。
@@ -696,7 +699,10 @@ struct VM {
     // 紧接着还要继续用钩子，就是靠它）。
     const bool old_allowhook = cur->thread.allowhook;
     try {
-      call(func, narg, nresults);
+      // **可让出**：参考 lua_pcallk/lua_xpcallk 的保护点不置 nny，yield 从
+      // 这里穿过去由 `CallInfo::cont` 收尾（M5c-2 的机制）。`__gc` 那条路
+      // 自带 NoYieldGuard，所以这里放宽不会让 `__gc` 里能 yield。
+      callk(func, narg, nresults);
       return {};
     } catch (const Raise& r) {
       // yield 穿过本保护点：不转错误、不跑 closeprotected，原样上抛给
@@ -721,7 +727,16 @@ struct VM {
         eslot = static_cast<int>(r2.err_value.raw());
       }
       if (self != nullptr) self->close_level = -1;
-      return std::unexpected(Error{SlotIndex{eslot}, r.reason});
+      // **把 top 收回到函数槽**（参考 luaD_pcall 的 `luaD_seterrorobj(status,
+      // oldtop)`，oldtop = savestack(func)）。不收回的后果（实测 so2）：
+      // 栈溢出被 pcall 吃掉后，top 还停在 kMaxStack 附近，紧接着 xpcall 调
+      // msgh（call1 从「当前 top」往上搭）又撞一次 "stack overflow"，而这次
+      // 没有任何保护点 ⇒ 整个 chunk 被打死（errors.lua 的 stack overflow 段）。
+      const Value err = s(eslot);
+      ensure(func + 1);
+      s(func) = err;
+      top() = func + 1;  // 错误对象就在 func，top = func+1
+      return std::unexpected(Error{SlotIndex{func}, r.reason});
     }
   }
 };

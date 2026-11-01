@@ -2040,6 +2040,29 @@ class Trans:
                 self.flag("flag-line-in-string", n,
                           "串里有 `:行号:` 形状且行号为 0，未改")
 
+    def check_line_args(self):
+        """**实参位置上的期望行号**：官方套件的两个助手
+        `lineerror(s, l, w)` / `stxlineerror(s, l, w)`（errors.lua:424/520）。
+
+        `l` 是参考坐标的行号，方言 0-based 要减一；`false`（"期望消息里没有
+        行号"那格）与非整数字面量不动。只认**解析到本文件局部声明**的同名
+        函数——这是个套件约定，不是语言机制，别让全局同名函数也被改。"""
+        for n in self.walk():
+            if n["k"] != "call" or n.get("m") is not None:
+                continue
+            fn = n["fn"]
+            if fn.get("k") != "name" or \
+                    fn.get("v") not in ("lineerror", "stxlineerror"):
+                continue
+            if self.declid(fn) is None:
+                continue
+            a = self.args(n)
+            if len(a) < 2 or a[1].get("k") != "int":
+                continue
+            v = a[1].get("v")
+            if isinstance(v, int) and v > 0:
+                self.edit(a[1], str(v - 1), "test-line-arg")
+
     # ---------- 主流程 ----------
     def run(self):
         self.collect_decls()
@@ -2075,6 +2098,7 @@ class Trans:
         self.shift_pos_var_inits()
         self.emit()
         self.check_strings()
+        self.check_line_args()
         return self.apply()
 
     def apply(self):

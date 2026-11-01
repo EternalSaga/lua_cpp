@@ -488,6 +488,67 @@ print("OK")
 """
 
 
+TM_YIELD = """-- **元方法里能 yield**：Lua 代码触发的元方法可让出（参考 ltm.c:113/129 的
+-- `isLuacode(ci)` 判据），resume 之后由 `finish_op`（luaV_finishOp）把被打断的
+-- 指令补完。三件事一起钉：
+--   ① 元方法交回的值要落到结果寄存器（__add / __index / __concat）；
+--   ② 比较类要按结果决定跳转（__lt 的 if 分支）；
+--   ③ **C 函数触发的元方法/回调不可让出**（table.insert 的 __newindex、
+--      table.sort 的比较器）——参考走 callnoyield，报 "attempt to yield
+--      across a C-call boundary"（errors.lua:401 与 coroutine.lua 两侧各钉一半）。
+local function fail (tag, v)
+  io.stderr:write("tm-yield " .. tag .. ": " .. tostring(v))
+  os.exit(1)
+end
+
+local co = coroutine.wrap(function ()
+  local a = setmetatable({}, {__add = function ()
+    coroutine.yield("add")
+    return 42
+  end})
+  return a + 1
+end)
+if co() ~= "add" then fail("add-tag") end
+if co() ~= 42 then fail("add-result") end
+
+local lt = setmetatable({}, {__lt = function () coroutine.yield("lt"); return true end})
+local co2 = coroutine.wrap(function ()
+  if lt < 1 then return "yes" else return "no" end
+end)
+if co2() ~= "lt" then fail("lt-tag") end
+if co2() ~= "yes" then fail("lt-branch") end
+
+-- 注意 `"a" .. cc .. "b"` 是**右结合**，luaV_concat 一次处理三个值：
+-- 元方法收的是 (cc, "b")，返回 "X" ⇒ "aX"（参考实测）。
+local cc = setmetatable({}, {__concat = function ()
+  coroutine.yield("cat")
+  return "X"
+end})
+local co3 = coroutine.wrap(function () return "a" .. cc .. "b" end)
+if co3() ~= "cat" then fail("concat-tag") end
+if co3() ~= "aX" then fail("concat-result", co3()) end
+
+local idxt = setmetatable({}, {__index = function ()
+  coroutine.yield("idx")
+  return 7
+end})
+local co4 = coroutine.wrap(function () return idxt.k end)
+if co4() ~= "idx" then fail("index-tag") end
+if co4() ~= 7 then fail("index-result") end
+
+local nt = setmetatable({}, {__newindex = function () coroutine.yield() end})
+local co5 = coroutine.create(function () table.insert(nt, 99) end)
+local ok, msg = coroutine.resume(co5)
+if ok or not string.find(msg, "yield across", 0, true) then fail("c-tm", msg) end
+
+local co6 = coroutine.create(function () table.sort({1, 2, 3}, coroutine.yield) end)
+local ok6, msg6 = coroutine.resume(co6)
+if ok6 or not string.find(msg6, "yield across", 0, true) then fail("sort", msg6) end
+
+print("OK")
+"""
+
+
 BAR4 = """local t = {}
 t[1] = "x"
 local function put(o, v) o.k = v end
@@ -1985,6 +2046,66 @@ MUTATIONS = [
         claim="目的地末端上限在方言里是 maxinteger−1（参考 maxinteger）。多留一格"
               "会让 `move({}, 0, maxI-1, 1)` 通过检查后跑 maxI 次",
         probes=["move-overflow"],
+    ),
+    # ============ 元方法里的 yield（M8 波 18）============
+    dict(
+        name="call-not-noyield",
+        file="src/state/lua.state.cppm",
+        old="    NoYieldGuard nog{*this};\n    return call_fn(*this, func, narg, nresults);",
+        new="    return call_fn(*this, func, narg, nresults);  // NEGCTL: 不进不可让出区",
+        claim="`lua_call` 是不可让出的 C 边界（5.5 的 luaD_call 传 nyci）："
+              "table.sort 的比较器 / gsub 的替换函数 yield 必须报 \"yield across\"",
+        probes=["tm-yield"],
+    ),
+    dict(
+        name="tm-call-always-yieldable",
+        file="src/ltm/lua.ltm.cppm",
+        old="  return !ci.is_c && !ci.hooked;",
+        new="  return true;  // NEGCTL: 不管触发者是谁都让出",
+        claim="元方法只在 **Lua 代码**触发时可让出（ltm.c 的 isLuacode）；"
+              "C 函数触发的（table.insert 的 __newindex）必须不可让出",
+        probes=["tm-yield"],
+    ),
+    dict(
+        name="finishop-missing-mmbin-store",
+        file="src/vm/lua.vm.cppm",
+        old="""      const int res = ci.base + proto::get_a(ci.p->src->code[k - 1]);
+      vm.s(res) = vm.s(vm.top() - 1);
+      vm.top() -= 1;
+      return;""",
+        new="""      const int res = ci.base + proto::get_a(ci.p->src->code[k - 1]);
+      (void)res;  // NEGCTL: 元方法结果不落寄存器
+      return;""",
+        claim="yield 打断的算术指令要在 resume 后把元方法结果搬进结果寄存器"
+              "（参考 luaV_finishOp 的 OP_MMBIN 分支）",
+        probes=["tm-yield"],
+    ),
+    dict(
+        name="finishop-missing-condjump",
+        file="src/vm/lua.vm.cppm",
+        old="      if (res != static_cast<bool>(proto::get_k(inst))) ci.pc++;",
+        new="      (void)res;  // NEGCTL: 比较结果不决定跳转",
+        claim="yield 打断的比较指令要在 resume 后按结果跳过/不跳过 JMP"
+              "（参考 luaV_finishOp 的 LT/LE/EQ 分支）",
+        probes=["tm-yield"],
+    ),
+    dict(
+        name="finishop-missing-concat-store",
+        file="src/vm/lua.vm.cppm",
+        old="      vm.s(res - 2) = vm.s(res);  // 元方法结果摆到左操作数位",
+        new="      // NEGCTL: 元方法结果不搬到左操作数位",
+        claim="yield 打断的拼接要把元方法结果摆回左操作数位再继续拼"
+              "（参考 luaV_finishOp 的 OP_CONCAT 分支）",
+        probes=["tm-yield"],
+    ),
+    dict(
+        name="yield-pc-not-recorded",
+        file="src/vm/lua.vm.cppm",
+        old="      if (r.reason == DeoptReason::Yield) ci.yield_pc = static_cast<int>(k);",
+        new="      // NEGCTL: 不记被打断的指令下标",
+        claim="yield 时要把被打断的指令下标记在 CI 上（参考 savedpc-1），"
+              "否则 resume 后没法补 finish_op",
+        probes=["tm-yield"],
     ),
     # ============ 可 yield 的 C 函数（M8 波 17）============
     dict(
@@ -3589,7 +3710,8 @@ def main():
                       ("upval_unwind.lua", UPVAL_UNWIND),
                       ("upval_unlink.lua", UPVAL_UNLINK),
                       ("longstr_dedup.lua", LONGSTR_DEDUP),
-                      ("pairs_yield.lua", PAIRS_YIELD)):
+                      ("pairs_yield.lua", PAIRS_YIELD),
+                      ("tm_yield.lua", TM_YIELD)):
         open(os.path.join(tmp, name), "w").write(src)
 
     # **变异里写的探针名必须真的存在。** 写错一个字母 ⇒ `wanted` 匹配不到任何

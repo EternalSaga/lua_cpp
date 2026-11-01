@@ -2449,6 +2449,43 @@ lua.cli    解释器主程序
 >
 > 负对照：`pairs-no-continuation` + 探针 `pairs-yield`（钉"`__pairs` 只被调
 > 一次"和三个值，重跑会打出 `calls=2`）。
+>
+> **M8 波 18（2026-11-02）：让出资格与被打断的指令 —— `coroutine` 转绿（18/34）**
+>
+> 这一批把"yield 到底能不能穿过 C 边界"从一条粗规则拆成了参考的三条，
+> `coroutine.lua` 从 184 一路推到 OK（同时把 `errors` 推过栈溢出段）：
+> * **`lua_call` 是不可让出的**（5.5 的 `luaD_call` 传 `nyci`，`lua_callk`
+>   带续延才让出）。`VM::call` 补 `NoYieldGuard`，另开 `VM::callk` 给
+>   pcall/xpcall/resume/dofile/带续延的元方法。`table.sort` 的比较器、
+>   `string.gsub` 的替换函数因此第一次真的报 "attempt to yield across a
+>   C-call boundary"（errors.lua:401）。
+> * **元方法只在 Lua 代码触发时能让出**（ltm.c:113/129 的 `isLuacode(ci)`）。
+>   `tm_call` 按当前 CI 分流；`__close` 走 `callk`（`callclosemethod` 的 yy=1）。
+> * **resume 要补完被打断的指令**（`luaV_finishOp`）。yield 时把指令下标记在
+>   `CallInfo::yield_pc`（参考 `savedpc-1`），`execute` 回到本帧先 `finish_op`：
+>   MMBIN 族搬结果、GET 族搬结果、比较族按结果跳、CONCAT 族把元方法结果摆回
+>   左操作数位再续拼。拼接收尾要求结果槽可反推剩余个数，所以 `tryconcat_tm`
+>   **不能 raise_top**。
+> * `error(msg, level)` 的 `level` 是**帧层级**，本侧此前当布尔用、恒取 1
+>   （errors.lua:472-475 的 XX=0..3 四格）。改成 `pos_prefix(level)`。
+> * `try_call` 出错后要把 top 收回到函数槽（参考 `luaD_pcall` 的
+>   `seterrorobj(status, oldtop)`）：不收的话栈溢出被吃掉后 top 还在
+>   kMaxStack 附近，xpcall 调 msgh 又撞一次且没有保护点（errors.lua 的
+>   "stack overflow" 段）。
+> * `xpcall` 的栈布局改成参考的 `<f | msgh | f | args>`（msgh 留在 base+1），
+>   并挂 yield 续延；下移盖掉 msgh 的老写法让续延根本没法实现（coroutine.lua:357）。
+> * `coroutine.close` 三处：`__close` 自己报错要用新错误**继续关剩下的**
+>   （`luaD_closeprotected` 的 for(;;)）；`__close` 里关自己（`CoClose`）不是
+>   新错误（`luaD_throwbaselevel`），外层按内层落定的状态收尾；一次 close 消费掉
+>   "错死"状态（`resetCI` 把 status 写回 OK），所以第二次 close 返回 true。
+> * 转换器：`lineerror(s, l, w)` / `stxlineerror` 的**期望行号实参**要减一
+>   （套件约定，只认解析到本文件局部声明的同名函数；`false` 那格不动）。
+>
+> 负对照：`call-not-noyield`、`tm-call-always-yieldable`、
+> `finishop-missing-mmbin-store`、`finishop-missing-condjump`、
+> `finishop-missing-concat-store`、`yield-pc-not-recorded`；探针 `tm-yield`
+> （六格：add 结果 / lt 分支 / concat / index 四格可让出 + table.insert 的
+> __newindex 与 table.sort 比较器两格必须报错）。
 
 > **三条流程级教训（都花了时间，都机制化了）**：
 > ① **"通过"必须是可失败的**。第一轮差分报"6 个文件通过"，实测其中 5 个是

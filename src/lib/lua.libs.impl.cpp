@@ -308,7 +308,11 @@ inline bool call_metafield(VM& vm, const Value& o, std::string_view name,
   state::CallInfo* self = k != nullptr ? &vm.cis().back() : nullptr;
   if (k != nullptr) vm.arm_cont(*self, k);
   try {
-    vm.call(func, 1, nres);
+    // 带续延 ⇒ 可让出（参考 lua_callk）；否则是不可让出的 lua_call。
+    if (k != nullptr)
+      vm.callk(func, 1, nres);
+    else
+      vm.call(func, 1, nres);
   } catch (const Raise& e) {
     if (k != nullptr && !raw_unwind(e.reason)) vm.disarm_cont(*self);
     throw;
@@ -540,33 +544,22 @@ inline int c_print(VM& vm, int base, int narg) {
 }
 
 // ---------- xpcall ----------
-/// xpcall(f, msgh, ...)（luaB_xpcall）：出错时把错误值交给 msgh，返回
-/// (false, msgh 的返回值)；成功时和 pcall 一样在结果前插 true。
-/// 两处已知简化（记在 open() 的 TODO）：
-///   * **yield 不穿 xpcall**：参考用 lua_pcallk + finishpcall 续延做到，本侧
-///     需要往 CallInfo 上挂续延并把 msgh 一起存进去，随 M6 后段补；
-///   * msgh 自己报错会直接抛出（参考把它也纳入保护，返回 false + 新错误）。
-inline int c_xpcall(VM& vm, int base, int narg) {
-  const Value msgh = arg_at(vm, base, narg, 2);
-  check_type(vm, msgh, tt::TFUNCTION, 2, narg >= 2);
-  // 参考用 lua_rotate 排 <f, msgh, true, f, args>；本侧把实参整体下移一格盖掉
-  // msgh（已拷走），凑成 vm.call 要的 <f, args...> 连续布局。
-  const int nargs = narg - 2;
-  // **锚住 msgh**：下面这行把实参整体下移，会**盖掉 base+1**（msgh 原来所在的
-  // 槽），于是它此后只活在 C++ 局部里；而 `try_call` 里被保护函数一分配就会
-  // 推进 GC。实测：`--gc-stress` + asan 下 `xpcall(f, msgh)`（f 报错）→ msgh 被
-  // 收掉 → 之后 call1(msgh, e) 读已释放内存。**这是 M6 第一批就埋下的根遗漏**，
-  // 第七批加"msgh 返回 nil"那格语料才踩到（值比对看不见它，判据是 asan）。
-  const ScopedAnchor keep_msgh(vm.gc_, msgh);
-  for (int i = 0; i < nargs; i++) vm.s(base + 1 + i) = vm.s(base + 2 + i);
-  state::CallInfo* self = &vm.cis().back();
-  auto r = vm.try_call(base, nargs, state::kMultRet, self);
-  if (!r) {
-    const Value e = vm.s(static_cast<int>(r.error().value.raw()));
-    // msgh 返回 nil 也要换成 "<no error object>"：参考在 luaG_errormsg 里
-    // **先跑 msgh 再判 nil**，一处覆盖两种情形；本侧的 msgh 在这里，所以补一次
-    // （实测 `xpcall(function() error("boom") end, function() return nil end)`
-    // 参考给的是那句串，不是 nil）。
+/// xpcall 的收尾（参考 finishpcall，lbaselib.c:470 的 luaB_xpcall 走
+/// `lua_pcallk(... finishpcall)`）。
+///
+/// 栈布局是**参考的 lua_rotate 形状**：`<f | msgh | f | args...>` ——
+/// `msgh` 留在 base+1 不动，被保护的调用放在 base+2。为什么不能像以前那样
+/// 把实参下移盖掉 msgh：yield 之后本帧的 C++ 栈已经解退，续延只剩 CI 上的
+/// 函数指针，`msgh` 必须**还能从栈上找到**（参考把它当 errfunc 索引存在帧里，
+/// 同一个理由）。以前下移之后 msgh 只活在 C++ 局部里 ⇒ 续延根本没法实现。
+inline int c_xpcall_finish(VM& vm, int base, const Value& msgh, bool err) {
+  const int func = base + 2;
+  if (err) {
+    // 错误对象在 base（`close_at_boundary` 的约定：续延的结果位）。
+    const Value e = vm.s(base);
+    // msgh 在 base+1；call1 会从当前 top 往上搭，可能正好盖掉它——先拷再锚
+    // （与 c_xpcall 主路径同一条理由：msgh 这个轻/真闭包不能只活在 C++ 栈上）。
+    const ScopedAnchor keep(vm.gc_, msgh);
     Value handled = call1(vm, msgh, e);
     if (is_nil(&handled)) handled = vm.no_error_object();
     vm.ensure(base + 2);
@@ -574,8 +567,64 @@ inline int c_xpcall(VM& vm, int base, int narg) {
     vm.s(base + 1) = handled;
     return 2;
   }
-  // 成功路径与 pcall 完全相同（插 ok 位），直接复用 VM 侧那份收尾
+  // 成功：结果在 [base+2, top)，先压回 base 再按 pcall 的规矩插 ok 位
+  const int n = vm.top() - func;
+  for (int i = 0; i < n; i++) vm.s(base + i) = vm.s(func + i);
+  vm.top() = base + n;
   return lua::vm::base::c_pcall_cont(vm, base, 0, false);
+}
+
+/// 被 yield 打断后的续延。yield 时 msgh 仍在 base+1，所以直接从栈上取。
+inline int c_xpcall_cont(VM& vm, int base, int, bool err) {
+  return c_xpcall_finish(vm, base, vm.s(base + 1), err);
+}
+
+/// xpcall(f, msgh, ...)（luaB_xpcall）：出错时把错误值交给 msgh，返回
+/// (false, msgh 的返回值)；成功时和 pcall 一样在结果前插 true。
+/// 已知简化：msgh 自己报错会直接抛出（参考把它也纳入保护，返回 false +
+/// 新错误；errors.lua 的 "error in error handling" 段需要它，见 PLAN 债）。
+inline int c_xpcall(VM& vm, int base, int narg) {
+  const Value msgh = arg_at(vm, base, narg, 2);
+  check_type(vm, msgh, tt::TFUNCTION, 2, narg >= 2);
+  const int nargs = narg - 2;
+  // **锚住 msgh**：它住在 base+1，本帧的 tbc/嵌套调用都可能推进 GC；续延那条
+  // 路也依赖它还在（参考 errfunc 就是一个栈索引，GC 自然会标）。
+  const ScopedAnchor keep_msgh(vm.gc_, msgh);
+  const int func = base + 2;
+  vm.ensure(base + 3 + nargs);
+  // arg i 从 base+2+i 搬到 base+3+i（**从高往低**拷，避免自己盖自己），
+  // 再把 f 放在 base+2。注意别用 `std::copy` 的 memmove 语义——这里要的正是
+  // 反向遍历。
+  for (int i = nargs - 1; i >= 0; i--) vm.s(func + 1 + i) = vm.s(base + 2 + i);
+  vm.s(func) = vm.s(base);
+  state::CallInfo* self = &vm.cis().back();
+  try {
+    auto r = vm.try_call(func, nargs, state::kMultRet, self);
+    if (!r) {
+      const Value e = vm.s(static_cast<int>(r.error().value.raw()));
+      // msgh 返回 nil 也要换成 "<no error object>"：参考在 luaG_errormsg 里
+      // **先跑 msgh 再判 nil**，一处覆盖两种情形；本侧的 msgh 在这里，所以补一次
+      // （实测 `xpcall(function() error("boom") end, function() return nil end)`
+      // 参考给的是那句串，不是 nil）。
+      Value handled = call1(vm, msgh, e);
+      if (is_nil(&handled)) handled = vm.no_error_object();
+      vm.ensure(base + 2);
+      set_bool(&vm.s(base), false);
+      vm.s(base + 1) = handled;
+      return 2;
+    }
+  } catch (const Raise& e) {
+    // yield 穿过 xpcall：本帧的 C++ 栈就要解退了，保护点交给 CI 上的续延
+    // （参考 lua_pcallk 的 finishpcall）。**不接管这一条**的后果（实测
+    // coroutine.lua:367）：resume 回到本帧时 run_c 只看到 cont == nullptr，
+    // 于是把 c_xpcall **从头再跑一遍**——此时栈槽已被复用，第二个实参
+    // 变成了 table，报 "function expected, got table"。
+    if (!raw_unwind(e.reason)) throw;
+    self->cont_err = false;
+    vm.arm_cont(*self, &c_xpcall_cont);
+    throw;
+  }
+  return c_xpcall_finish(vm, base, msgh, false);
 }
 
 // ============================================================
@@ -5137,6 +5186,10 @@ inline int c_load(VM& vm, int base, int narg) {
       vm.ensure(fs + 1);
       vm.s(fs) = a0;
       vm.top() = fs + 1;
+      // reader 是**不可让出**的（参考 generic_reader 用 lua_call，且
+      // luaD_protectedparser 全程 incnny）。try_call 现在是可让出的
+      // （pcall 那条路要用），所以这里自己补回不可让出区。
+      state::VM::NoYieldGuard nog{vm};
       auto r = vm.try_call(fs, 0, 1);
       if (!r) {  // reader 里报的错 = load 的失败（实测：错误值原样，可以是表）
         const Value e = vm.s(static_cast<int>(r.error().value.raw()));
@@ -5226,7 +5279,8 @@ inline int c_dofile(VM& vm, int base, int narg) {
   if (slot < 0) vm.error_plain(err);  // lua_error：不是 (nil, msg)，是抛
   state::CallInfo* self = &vm.cis().back();
   try {
-    vm.call(base + 1, 0, state::kMultRet);  // 结果落在 [base+1, top)
+    // 可让出：调用者马上 arm 续延（参考 lua_callk + dofilecont）
+    vm.callk(base + 1, 0, state::kMultRet);  // 结果落在 [base+1, top)
   } catch (const Raise& e) {
     // 只有 yield 能让 dofile 在调用中途恢复（参考 lua_callk + dofilecont）。
     // 错误展开**不能**挂续延：那会把一条正在解退的帧记成"保护帧"。

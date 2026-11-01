@@ -384,6 +384,12 @@ per = 0
 vmflags = ["--gc-gen"]
 
 [[negctl.probes]]
+name = "tm-yield"
+kind = "driver"
+corpus = "tm_yield.lua"
+note = "元方法里的 yield：Lua 触发可让出并补完指令，C 触发必须报 yield across"
+
+[[negctl.probes]]
 name = "pairs-yield"
 kind = "driver"
 corpus = "pairs_yield.lua"

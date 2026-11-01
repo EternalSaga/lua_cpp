@@ -1773,6 +1773,63 @@ inline void close_at_boundary(VM& vm, CallInfo& ci) {
   ci.cont_err = true;
 }
 
+/// luaV_finishOp（lvm.c）：resume 之后把**被打断的那条指令**补完。
+///
+/// 为什么必须有：Lua 帧里 yield 出去的元方法，返回值没人搬（`call_tmres` 的
+/// C++ 帧随 yield 解退），比较类也没人跳。只有"结果要落寄存器 / 要决定跳转"
+/// 的那几族需要补；普通 CALL 由 poscall 收尾，所以列不进表。
+inline void finish_op(VM& vm, CallInfo& ci, std::size_t k) {
+  const Instruction inst = ci.p->src->code[k];
+  const int ra = ci.base + proto::get_a(inst);
+  switch (proto::get_op(inst)) {
+    case P::OP_MMBIN:
+    case P::OP_MMBINI:
+    case P::OP_MMBINK: {
+      // 结果寄存器在**前一条**（OP_ADD 那族）的 A 域；元方法结果在栈顶。
+      const int res = ci.base + proto::get_a(ci.p->src->code[k - 1]);
+      vm.s(res) = vm.s(vm.top() - 1);
+      vm.top() -= 1;
+      return;
+    }
+    case P::OP_UNM:
+    case P::OP_BNOT:
+    case P::OP_LEN:
+    case P::OP_GETTABUP:
+    case P::OP_GETTABLE:
+    case P::OP_GETI:
+    case P::OP_GETFIELD:
+    case P::OP_SELF:
+      vm.s(ra) = vm.s(vm.top() - 1);
+      vm.top() -= 1;
+      return;
+    case P::OP_LT:
+    case P::OP_LE:
+    case P::OP_LTI:
+    case P::OP_LEI:
+    case P::OP_GTI:
+    case P::OP_GEI:
+    case P::OP_EQ: {
+      // 参考 `int res = !l_isfalse(s2v(L->top - 1));`：nil 也是假。
+      const bool res = !is_false(&vm.s(vm.top() - 1));
+      vm.top() -= 1;
+      if (res != static_cast<bool>(proto::get_k(inst))) ci.pc++;
+      return;
+    }
+    case P::OP_CONCAT: {
+      // 结果槽 = 被打断时那个操作数窗口的顶（tryconcat_tm **没有抬顶**），
+      // 于是剩余操作数个数 = 结果槽 − 起始槽 − 1（参考 luaV_finishOp）。
+      const int res = vm.top() - 1;
+      const int total = res - 1 - (ci.base + proto::get_a(inst));
+      vm.s(res - 2) = vm.s(res);  // 元方法结果摆到左操作数位
+      vm.top() = res - 1;
+      concat(vm, total);  // 继续拼剩下的（还可能再 yield）
+      return;
+    }
+    default:
+      return;  // 其余（CALL 等）由 poscall / 既有续延收尾
+  }
+}
+
 inline void execute(VM& vm, std::size_t entry) {
   while (vm.cis().size() > entry) {
     // GC 压力模式（M5b-2a）：每个循环头强制推进一步。循环头是"上一条指令已
@@ -1907,6 +1964,22 @@ inline void execute(VM& vm, std::size_t entry) {
     // 钩子的逐指令入口（参考 lvm.c:1191 的 vmfetch）。trace_exec 可能推 CI、
     // 跑 Lua 代码、报错，所以它必须在 try 里；它把 ci.pc 前移一位（钩子里
     // getinfo 要看到"正在执行"的那条），所以取指用返回的下标，之后再落 pc。
+    // resume 回到本帧：先把上次被打断的指令补完（参考 unroll → luaV_finishOp）。
+    // 不补的后果：元方法交回的值留在栈顶没人搬，比较类也不跳 —— coroutine.lua
+    // 的 "yields inside metamethods" 整段。
+    if (ci.yield_pc >= 0) {
+      const int yk = ci.yield_pc;
+      ci.yield_pc = -1;
+      try {
+        finish_op(vm, ci, static_cast<std::size_t>(yk));
+      } catch (const Raise& r) {
+        if (r.reason == DeoptReason::Yield) ci.yield_pc = yk;  // 又让出：下次再补
+        if (raw_unwind(r.reason)) throw;
+        vm.pending() = state::PendingErr{static_cast<int>(r.err_value.raw()),
+                                       r.reason};
+      }
+      continue;
+    }
     std::size_t k = ci.pc;
     try {
       if (ci.trap) k = hook::trace_exec(vm, ci);
@@ -1914,6 +1987,9 @@ inline void execute(VM& vm, std::size_t entry) {
       ci.pc = static_cast<std::uint32_t>(k + 1);
       step(vm, ci, i);
     } catch (const Raise& r) {
+      // 记住被打断的指令（参考 savedpc-1）：元方法 yield 出去时，本帧的
+      // C++ 栈解退，resume 后靠这个下标补做 finish_op。
+      if (r.reason == DeoptReason::Yield) ci.yield_pc = static_cast<int>(k);
       if (raw_unwind(r.reason)) throw;  // 协程 yield：原样上抛
       vm.pending() = state::PendingErr{static_cast<int>(r.err_value.raw()),
                                      r.reason};
@@ -2136,7 +2212,12 @@ inline int c_error(VM& vm, int base, int narg) {
     else if (is_float(&lv))
       level = static_cast<std::int64_t>(lv.payload.n);
   }
-  if (is_string(&v) && level > 0) vm.error(std::string(vm.string_view_of(v)), 1);
+  // **level 是帧层级，不是布尔**（参考 luaB_error → luaL_where(L, level)：
+  // level 1 = 调用 error 的那一帧，2 = 它的调用者……）。本侧此前把 level 当
+  // 布尔用、恒取 1 ⇒ `error('a', 3)` 报的是 error 语句自己那一行。
+  // errors.lua:472-475 的 XX=0..3 四格钉的就是这条（期望分别是 false/1/2/3）。
+  if (is_string(&v) && level > 0)
+    vm.error(std::string(vm.string_view_of(v)), static_cast<int>(level));
   vm.raise_value(v);
 }
 
@@ -2332,7 +2413,10 @@ inline std::pair<Kind, int> resume_into(VM& vm, Coroutine* c,
       vm.top() = 0;
       vm.push(c->body);
       for (const auto& a : args) vm.push(a);
-      vm.call(0, static_cast<int>(args.size()), kMultRet);
+      // 协程本体**可让出**（参考 lua_resume → ccall(..., nny=0)）。`call`
+      // 现在自带 NoYieldGuard，这里必须用 callk，否则协程里第一次 yield 就报
+      // "attempt to yield across a C-call boundary"。
+      vm.callk(0, static_cast<int>(args.size()), kMultRet);
     } else {  // 从 yield 续：实参作 yield 的返回值，收尾 yield 调用再续跑
       VM::CCallGuard g{vm};  // 续跑是嵌套 C 级入口（参考 lua_resume 的 nCcalls++）
       vm.top() = c->yield_base;
@@ -2452,13 +2536,32 @@ inline int c_close(VM& vm, int base, int narg) {
   vm.pending().reset();
   c->thread.n_cont = 0;  // 续延随帧一起作废
   bool failed = was_errored;
-  const Value close_err = errval;
-  try {
-    // 错死的协程按参考把原错误透传给 __close（2 参形式）；其余正常关闭（1 参）
-    M::close_tbc(vm, 0, was_errored ? &close_err : nullptr);
-  } catch (const Raise& r) {
-    failed = true;
-    errval = vm.s(static_cast<int>(r.err_value.raw()));
+  // **关到一个不剩为止**（参考 luaE_resetthread → luaD_closeprotected 的
+  // `for (;;)`）：`__close` 自己报错时，用它作**新的**错误对象继续关剩下的，
+  // 直到某个 __close 正常返回。`close_tbc` 是"先弹出再调用"，所以报错时
+  // 剩下的清单还在，循环天然可续。
+  // 静默吞掉这个循环的后果（实测 coroutine.lua:228）：两个 <close>，内层报
+  // 111、外层应当收到 111 再报 200 ⇒ 最终错误是 200；只关一层就返回 111。
+  for (;;) {
+    try {
+      // 错死的协程按参考把原错误透传给 __close（2 参形式）；其余正常关闭（1 参）
+      M::close_tbc(vm, 0, failed ? &errval : nullptr);
+      break;
+    } catch (const Raise& r) {
+      // **`CoClose` 不是新错误**：`__close` 里 `coroutine.close(co)` 关自己时，
+      // 参考走 lua_closethread → luaD_throwbaselevel，直接跳到本协程的 base
+      // level——外层这次 close 的 closeprotected 被整个跳过。内层 c_close 已经
+      // 把 status/errored/err 落定，外层只按它收尾。
+      // 当错误处理的后果（实测 cc1）：`errval` 从槽 0 取到的是栈底的 __close
+      // **函数本身**，于是 main 拿到 `(false, <function>)`，而参考是 `true`。
+      if (r.reason == DeoptReason::CoClose) {
+        failed = c->errored;
+        errval = c->err;
+        break;
+      }
+      failed = true;
+      errval = vm.s(static_cast<int>(r.err_value.raw()));
+    }
   }
   // 协程已死：栈、上值、tbc、续延全部作废
   vm.cis().clear();
@@ -2474,6 +2577,13 @@ inline int c_close(VM& vm, int base, int narg) {
   if (self) throw Raise{SlotIndex{0}, DeoptReason::CoClose};  // 不返回
 
   vm.cur = caller;
+  // **一次 close 消费掉"错死"状态**：参考 lua_closethread → luaE_resetthread
+  // → resetCI 把 `L->status = LUA_OK` 写回去了。所以错死的协程第一次 close
+  // 返回 `(false, 原错误)`，**第二次开始返回 `(true)`**（coroutine.lua:196
+  // 的 "after closing, no more errors" 专测这一格）。本侧此前把 errored 留着
+  // 不清，第二次 close 还是 `(false, 100)`。
+  c->errored = false;
+  c->err = Value{};
   vm.ensure(base + 2);
   if (failed) {
     set_bool(&vm.s(base), false);
