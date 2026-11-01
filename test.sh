@@ -152,7 +152,7 @@ negctl_fan_trees() {
   local i pids=() fails=() rc=0
   for i in $(seq 1 "$n"); do
     ( exec env NEGCTL_ROOT="$NEGCTL_TREES/w$i" timeout "$STEP_TIMEOUT" \
-        "$@" --chunk="$i/$n" --jobs=2 ) \
+        "$@" --chunk="$i/$n" --jobs=3 ) \
       >"/tmp/opencode/negctl.$label.$i.log" 2>&1 &
     pids+=($!)
   done
@@ -167,16 +167,25 @@ negctl_fan_trees() {
   return $rc
 }
 
+# **并行分片的前提：工作区 == HEAD**。worktree 来自 HEAD，未提交的改动在分片里
+# 根本不存在——那样跑出来的"全绿"验的不是你手上的代码。这条要在生成器**之前**
+# 查（生成器会把 src 改成插桩态，之后再查必然误报）。
+negctl_require_clean() {
+  local d
+  d=$(git status --porcelain -- src test.sh tools/reftable/negctl.py 2>/dev/null)
+  if [ -n "$d" ]; then
+    echo "工作树有未提交改动 ⇒ 分片会用 HEAD 的代码，结论对不上："
+    echo "$d" | sed 's/^/  /'
+    echo "先提交，或 NEGCTL_WORKERS=1 走单树。"
+    return 3
+  fi
+}
+
 # 建 N 棵树并各自 cmake configure + 并行构建。
 # **脏树拒绝开工**：worktree 来自 HEAD，未提交的改动在分片里不存在——那样
 # 跑出来的"全绿"验的不是你手上的代码。要本地试就跑 NEGCTL_WORKERS=1。
 negctl_prepare_trees() {
   local n="$1" i d pids=()
-  if [ -n "$(git status --porcelain -- src test.sh tools/reftable/negctl.py 2>/dev/null)" ]; then
-    echo "工作树有未提交改动（src/test.sh/negctl.py）⇒ 分片会用 HEAD 的代码，结论对不上。"
-    echo "先提交，或 NEGCTL_WORKERS=1 走单树。"
-    return 3
-  fi
   git worktree prune
   rm -rf "$NEGCTL_TREES"; mkdir -p "$NEGCTL_TREES"
   for i in $(seq 1 "$n"); do
@@ -191,6 +200,16 @@ negctl_prepare_trees() {
     pids+=($!)
   done
   for p in "${pids[@]}"; do wait "$p" || return 1; done
+}
+
+# 等后台的工作树准备（见 negctl 分支里的重叠）。失败时把它的日志尾巴打出来。
+negctl_wait_prep() {
+  [ -n "${NEGCTL_PREP_PID:-}" ] || { echo "没有在跑的工作树准备"; return 1; }
+  wait "$NEGCTL_PREP_PID" || {
+    echo "工作树准备失败，日志尾部："
+    tail -20 /tmp/opencode/prep.log | sed 's/^/    /'
+    return 1
+  }
 }
 
 negctl_cleanup_trees() {
@@ -240,18 +259,23 @@ case "$MODE" in
     # `NEGCTL_STEP_TIMEOUT=… ./test.sh negctl`。
     STEP_TIMEOUT=${NEGCTL_STEP_TIMEOUT:-600}
     say "负对照：插桩档 + 源码变异档（缺一档就不是全量）"
-    # **先 configure、再生成**：生成器拿整树构建当裁决（一次 ninja 就够），
-    # 逐文件编译裁决只留给"整树失败"的隔离场景。实测 207s → ~50s。
+    if [ "${NEGCTL_WORKERS:-5}" -gt 1 ]; then
+      step "工作树预检（并行分片要求工作区 == HEAD）" negctl_require_clean
+      if [ ${#FAILS[@]} -gt 0 ]; then summary; exit 1; fi
+    fi
+    step "插桩生成器" $PY tools/reftable/negctl_instrument.py --all
     step "插桩构建" env CC=clang++ cmake -S . -B /tmp/opencode/bneg -G Ninja \
           -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=RelWithDebInfo \
           -DLUACPP_SANITIZERS=ON -DCMAKE_CXX_FLAGS=-DLUACPP_NEGCTL
-    step "插桩生成器" $PY tools/reftable/negctl_instrument.py --all \
-          --build-dir=/tmp/opencode/bneg --jobs="$JOBS"
     step "插桩构建 ninja" cmake --build /tmp/opencode/bneg -j"$JOBS"
     if [ "${NEGCTL_WORKERS:-5}" -le 1 ]; then
       step "negctl [插桩档]" $PY tools/reftable/negctl.py \
             --instrumented=/tmp/opencode/bneg ${EXTRA[@]+"${EXTRA[@]}"}
     else
+      # **工作树准备与插桩档重叠**：两者互不依赖（worktree 来自 HEAD；插桩档
+      # 只读 /tmp/opencode/bneg）。串行时这一步白等 ~90s。
+      negctl_prepare_trees "${NEGCTL_WORKERS}" >/tmp/opencode/prep.log 2>&1 &
+      NEGCTL_PREP_PID=$!
       step "negctl [插桩档 ${NEGCTL_WORKERS} 路]" negctl_fan "${NEGCTL_WORKERS}" instr \
             $PY tools/reftable/negctl.py --instrumented=/tmp/opencode/bneg \
             ${EXTRA[@]+"${EXTRA[@]}"}
@@ -261,8 +285,8 @@ case "$MODE" in
     if [ "${NEGCTL_WORKERS:-5}" -le 1 ]; then
       step "negctl [源码档]" $PY tools/reftable/negctl.py ${EXTRA[@]+"${EXTRA[@]}"}
     else
-      step "源码档工作树（${NEGCTL_WORKERS} 棵 + asan 构建）" \
-            negctl_prepare_trees "${NEGCTL_WORKERS}"
+      step "源码档工作树（${NEGCTL_WORKERS} 棵 + asan 构建，与上一步重叠）" \
+            negctl_wait_prep
       step "negctl [源码档 ${NEGCTL_WORKERS} 路]" negctl_fan_trees \
             "${NEGCTL_WORKERS}" src $PY tools/reftable/negctl.py \
             ${EXTRA[@]+"${EXTRA[@]}"}
