@@ -1301,6 +1301,23 @@ def main() -> int:
             return 2
         names = set(cur)
 
+    # **开工前必须是一棵干净树**。上一版在"树里已经带着插桩"时什么也不做、
+    # 0.1 秒就退 0——看起来像"生成器跑过了"，实际是把插桩态的源码当成原始
+    # 源码（那次还把它提交了，于是并行分片的 worktree 里全是 MUT 标记，源码
+    # 档整档拒绝开工）。宁可当场炸：残留的修法是 `git checkout -- src/`。
+    if not a.dry_run:
+        dirty = []
+        for rel in sorted({r for _, r, _, _ in sites()}):
+            p = ROOT / rel
+            if p.exists() and "NEGCTL" in p.read_text(encoding="utf-8"):
+                dirty.append(rel)
+        if dirty:
+            print("这些源文件里已经有 NEGCTL 插桩标记（上一轮没还原，或被提交了）：")
+            for rel in dirty:
+                print(f"  {rel}")
+            print("先 `git checkout -- src/` 再跑生成器——插桩要从未改动的源码出发。")
+            return 2
+
     done, skipped = instrument(names, dry=a.dry_run)
     # **原子性收敛**：有变异只插上一半 ⇒ 撤掉它、重做一遍（把已写进去的半个也
     # 撤干净），否则 id 表里会留着"半个变异"。循环到没有新的被撤为止。
