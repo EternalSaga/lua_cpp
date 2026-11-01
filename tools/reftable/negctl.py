@@ -376,6 +376,24 @@ print("OK")
 """
 
 
+UPVAL_UNWIND = """-- 错误展开时必须**先关上值、再关 tbc**（参考 luaD_pcall →
+-- luaD_closeprotected → luaF_close，lfunc.c:230）。漏了上值这一半，闭包读到的
+-- 还是那个已被复用的栈槽：closure.lua:147 的 b('get') 实测返回 nil。
+local b
+local function f ()
+  local a = "xuxu"
+  b = function () return a end
+  error("boom")
+end
+pcall(f)
+if b() ~= "xuxu" then
+  io.stderr:write("upval-unwind: " .. tostring(b()))
+  os.exit(1)
+end
+print("OK")
+"""
+
+
 BAR4 = """local t = {}
 t[1] = "x"
 local function put(o, v) o.k = v end
@@ -1873,6 +1891,16 @@ MUTATIONS = [
         claim="目的地末端上限在方言里是 maxinteger−1（参考 maxinteger）。多留一格"
               "会让 `move({}, 0, maxI-1, 1)` 通过检查后跑 maxI 次",
         probes=["move-overflow"],
+    ),
+    # ============ 错误展开关了哪些东西（M8 波 15）============
+    dict(
+        name="pcall-unwind-keeps-upvals-open",
+        file="src/state/lua.state.cppm",
+        old="      close_upvals(func);\n      int eslot",
+        new="      // NEGCTL: 不关错误展开范围内的上值\n      int eslot",
+        claim="错误展开要关上值（参考 luaF_close 先 upval 后 tbc）；不关的话闭包"
+              "读到被复用的栈槽（closure.lua:147）",
+        probes=["upval-unwind"],
     ),
     # ============ 报错文案的身份来源 / 解析期属性（M8 波 14）============
     dict(
@@ -3439,7 +3467,8 @@ def main():
                       ("close_return_results.lua", CLOSE_RETURN_RESULTS),
                       ("err_names.lua", ERR_NAMES),
                       ("io_absent.lua", IO_ABSENT),
-                      ("global_close.lua", GLOBAL_CLOSE)):
+                      ("global_close.lua", GLOBAL_CLOSE),
+                      ("upval_unwind.lua", UPVAL_UNWIND)):
         open(os.path.join(tmp, name), "w").write(src)
 
     # **变异里写的探针名必须真的存在。** 写错一个字母 ⇒ `wanted` 匹配不到任何

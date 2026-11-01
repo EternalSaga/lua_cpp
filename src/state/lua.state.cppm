@@ -703,6 +703,11 @@ struct VM {
       // resume；调用方（pcall）负责把续延挂到自己 CI 上待收尾（M5c-2）。
       if (raw_unwind(r.reason)) throw;
       cur->thread.allowhook = old_allowhook;
+      // 参考 luaD_pcall → luaD_closeprotected → luaF_close：**先关上值，再关
+      // tbc**（lfunc.c:230）。漏了上值这一半，错误展开后闭包读到的还是那个
+      // 已经被复用的栈槽——closure.lua:147 的 `b('get')` 实测返回 nil，
+      // 参考是 'xuxu'（`pcall(f, 4)` 之后再用 b）。
+      close_upvals(func);
       int eslot = static_cast<int>(r.err_value.raw());
       if (self != nullptr) {
         self->close_level = func;  // 待关下界

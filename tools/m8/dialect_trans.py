@@ -71,7 +71,9 @@ DOT_POS = {
     "debug": {"getlocal": {1: "debug-pos"}, "setlocal": {1: "debug-pos"},
               "getupvalue": {1: "debug-pos"}, "setupvalue": {1: "debug-pos"},
               "upvalueid": {1: "debug-pos"},
-              "upvaluejoin": {1: "debug-pos", 2: "debug-pos"}},
+              # upvaluejoin(f1, n1, f2, n2)：第 2 个实参是**函数**，不是索引
+              # （写成 {1,2} 会把 foo2 减一成 `(foo2) - 1`，closure.lua:264）。
+              "upvaluejoin": {1: "debug-pos", 3: "debug-pos"}},
 }
 # 裸名（base 库）
 # `rawequal` **不在表里**：它比较的是值，不是键（files.lua:103 的

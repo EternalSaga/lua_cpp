@@ -384,6 +384,12 @@ per = 0
 vmflags = ["--gc-gen"]
 
 [[negctl.probes]]
+name = "upval-unwind"
+kind = "driver"
+corpus = "upval_unwind.lua"
+note = "错误展开先关上值：pcall 之后闭包还能读到原来的局部"
+
+[[negctl.probes]]
 name = "err-names"
 kind = "driver"
 corpus = "err_names.lua"

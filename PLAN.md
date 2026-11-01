@@ -2396,6 +2396,19 @@ lua.cli    解释器主程序
 > 必须报 "attempt to yield across a C-call boundary"，本侧安静穿过（§7 债-2：
 > `VM::call` 要进不可让出区，同时 pcall/xpcall/resume 三条**该让出**的路径
 > 要换成可让出变体）。那是"一批"的量级，不塞进文案批。
+>
+> **M8 波 15（2026-11-02 凌晨）：错误展开关上值 —— `closure` 转绿（15/34）**
+>
+> * `VM::try_call` 的 catch 只关了 tbc（`closeprotected_fn`），**没关上值**。
+>   参考的次序是 `luaD_pcall → luaD_closeprotected → luaF_close`，而
+>   `luaF_close`（lfunc.c:230）**先 `luaF_closeupval` 再遍历 tbc**。漏了这一半，
+>   错误展开后闭包指向的还是那个已被复用的栈槽：`pcall(f, 4)` 之后
+>   `b('get')` 返回 nil（参考 `'xuxu'`）。补上 `close_upvals(func)`。
+> * 转换器：`debug.upvaluejoin(f1, n1, f2, n2)` 的位置表写成 `{1, 2}`，把第 2
+>   个实参（**函数**）也当索引减一 ⇒ `((foo2) - 1)`（closure.lua:264）。
+>   改成 `{1, 3}`。
+>
+> 负对照：`pcall-unwind-keeps-upvals-open` + 探针 `upval-unwind`。
 
 > **三条流程级教训（都花了时间，都机制化了）**：
 > ① **"通过"必须是可失败的**。第一轮差分报"6 个文件通过"，实测其中 5 个是
