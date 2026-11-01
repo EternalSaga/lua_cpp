@@ -101,7 +101,7 @@ RULES = ["key-literal", "key-len", "key-wrap", "key-wrap-float",
          "key-to-data", "key-to-data-cond", "for-bounds",
          "select-index", "string-pos", "string-pos-end", "find-compare",
          "pos-param", "utf8-pos", "table-pos", "key-arg", "key-next",
-         "debug-pos", "line-in-string", "pos-to-count"]
+         "debug-pos", "line-in-string", "pos-to-count", "key-wrap-cond"]
 FLAGS = ["flag-unknown-pos", "flag-pos-quirk", "flag-min-key",
          "flag-line-in-string"]
 
@@ -1278,63 +1278,68 @@ class Trans:
             if d is not None and sh:
                 self.shapes.setdefault((d[0], d[2]), set()).add(sh)
 
-        for n in self.walk():
-            k = n["k"]
-            if k == "local":
-                for i, (name, _a) in enumerate(n.get("d", [])):
-                    d = self.resolve(name, n["e"])
-                    init = n["i"][i] if i < len(n.get("i", [])) else None
-                    add(d, self.shape_of(init))
-            elif k == "localfunc":
-                # 局部函数声明也是"值"，当键时不是整数（nextvar.lua:486 的
-                # `[checkerror] = 6` 因为它被当整数键减 1 而报 arithmetic）
-                add(self.resolve(n["v"], n["s"]), "other")
-            elif k == "assign":
-                for i, tgt in enumerate(n.get("t", [])):
-                    if tgt["k"] != "name":
+        # **迭代到不动点**：形参的形状来自调用点，而调用点常把另一个
+        # 形参原样传进来（bwcoercion.lua 的 `trymt(x, y, mtname)`）。单趟
+        # 只能看到"上游未知"，于是 `rawget(mt, mtname)` 被当整数键平移。
+        # 重复整趟收集直到稳定（集合语义，重复无副作用）。
+        for _ in range(3):
+            for n in self.walk():
+                k = n["k"]
+                if k == "local":
+                    for i, (name, _a) in enumerate(n.get("d", [])):
+                        d = self.resolve(name, n["e"])
+                        init = n["i"][i] if i < len(n.get("i", [])) else None
+                        add(d, self.shape_of(init))
+                elif k == "localfunc":
+                    # 局部函数声明也是"值"，当键时不是整数（nextvar.lua:486 的
+                    # `[checkerror] = 6` 因为它被当整数键减 1 而报 arithmetic）
+                    add(self.resolve(n["v"], n["s"]), "other")
+                elif k == "assign":
+                    for i, tgt in enumerate(n.get("t", [])):
+                        if tgt["k"] != "name":
+                            continue
+                        d = self.resolve(tgt["v"], tgt["s"])
+                        src = n["ex"][i] if i < len(n.get("ex", [])) else \
+                            (n["ex"][-1] if n.get("ex") else None)
+                        add(d, self.shape_of(src))
+            # 形参：看调用点传了什么。**方法调用的接收者不对应形参**——解析器只在
+            # 代码生成侧塞了隐式 self，`FuncBody::params` 里没有它（实测
+            # `function t:f(x,y)` 的 params 是 ['x','y']），所以 args() 的第 0 个
+            # （接收者）要跳过，否则每个形参都错位一格。
+            for n in self.walk():
+                if n["k"] != "call":
+                    continue
+                for fname, fnode in self.callees(n):
+                    if fnode is None:
                         continue
-                    d = self.resolve(tgt["v"], tgt["s"])
-                    src = n["ex"][i] if i < len(n.get("ex", [])) else \
-                        (n["ex"][-1] if n.get("ex") else None)
-                    add(d, self.shape_of(src))
-        # 形参：看调用点传了什么。**方法调用的接收者不对应形参**——解析器只在
-        # 代码生成侧塞了隐式 self，`FuncBody::params` 里没有它（实测
-        # `function t:f(x,y)` 的 params 是 ['x','y']），所以 args() 的第 0 个
-        # （接收者）要跳过，否则每个形参都错位一格。
-        for n in self.walk():
-            if n["k"] != "call":
-                continue
-            for fname, fnode in self.callees(n):
+                    body = fnode["body"]
+                    a = self.args(n)
+                    off = 1 if n.get("m") is not None else 0
+                    for i in range(off, len(a)):
+                        if i - off >= len(body.get("p", [])):
+                            continue
+                        pname = body["p"][i - off]
+                        b = body["b"]
+                        d = self.resolve(pname, b["s"])
+                        add(d, self.shape_of(a[i]))
+            # `string.gsub(s, p, fn)` 的替换函数：形参是**捕获串**（数据），不是表键。
+            # pm.lua:203 的 `setglobal(n,v) rawset(_G,n,v)` 被当整数键减一，
+            # 直接报 "attempt to sub a 'string' with a 'number'"。
+            for n in self.walk():
+                if n["k"] != "call" or n.get("m") is not None:
+                    continue
+                if not self.is_lib_call(n, "string", "gsub"):
+                    continue
+                a = self.args(n)
+                if len(a) < 3 or a[2].get("k") != "name":
+                    continue
+                fnode = self.funcs.get(a[2].get("v"))
                 if fnode is None:
                     continue
                 body = fnode["body"]
-                a = self.args(n)
-                off = 1 if n.get("m") is not None else 0
-                for i in range(off, len(a)):
-                    if i - off >= len(body.get("p", [])):
-                        continue
-                    pname = body["p"][i - off]
-                    b = body["b"]
-                    d = self.resolve(pname, b["s"])
-                    add(d, self.shape_of(a[i]))
-        # `string.gsub(s, p, fn)` 的替换函数：形参是**捕获串**（数据），不是表键。
-        # pm.lua:203 的 `setglobal(n,v) rawset(_G,n,v)` 被当整数键减一，
-        # 直接报 "attempt to sub a 'string' with a 'number'"。
-        for n in self.walk():
-            if n["k"] != "call" or n.get("m") is not None:
-                continue
-            if not self.is_lib_call(n, "string", "gsub"):
-                continue
-            a = self.args(n)
-            if len(a) < 3 or a[2].get("k") != "name":
-                continue
-            fnode = self.funcs.get(a[2].get("v"))
-            if fnode is None:
-                continue
-            body = fnode["body"]
-            for pname in body.get("p", []):
-                add(self.resolve(pname, body["b"]["s"]), "str")
-        self.collect_return_shapes()
+                for pname in body.get("p", []):
+                    add(self.resolve(pname, body["b"]["s"]), "str")
+            self.collect_return_shapes()
 
     def collect_return_shapes(self):
         """`local function f(...) ... return <表> end` ⇒ 调用 `f(...)` 的形状。
@@ -1740,6 +1745,11 @@ class Trans:
             # 但 resolve_pos 会把 `t[k] - 1` 的锚点解析到里面的 `t[k]`，于是值被
             # 多减一次——pm.lua:117 的 `t[#t] - 1` 实测变成 `(t[#t] - 1) - 1`。
             return
+        if k == "call" and self.is_next_call(n):
+            # `next(t, k)` 的**第一个返回值是方言键**（与 pairs 同族），键位置
+            # 里再 −1 就查不到：vararg.lua:117 的嵌套 `next(t, next(t, ...))`
+            # 会变成 `(next(...)) - 1` ⇒ "invalid key to 'next'"。
+            return
         if k == "name":
             if self.keyid(n) is not None:
                 return  # 键变量：值已平移
@@ -1792,11 +1802,29 @@ class Trans:
                 self.flag("flag-min-key", n,
                           "mininteger 当表键，方言无对应值（ADR-0012）")
                 return
+            if self.shape_of(n) is None and rule.startswith("key"):
+                # 形状未知的键（典型：`for _, k in pairs(keys)` 里的 k，keys 是
+                # 混合键表）：参考只平移**整数键**（ADR-0012），整值浮点键会被
+                # 规范化成整数键、字符串 "3" 却是另一个键。所以运行期按
+                # math.type 分派，不能用 math.tointeger（它把 "3" 转成 3，
+                # 会把字符串键也平移掉）。vararg.lua:237 的 `t[k]` 现场。
+                # 用 `_ENV.math` 而不是 `math`：严格档里模块可能没有
+                # `global math`（bwcoercion.lua 只声明 `global none`），
+                # 裸名会被判 "variable 'math' not declared"。
+                f = FRAG
+                self.edit(
+                    n,
+                    f"((_ENV.math.type({f}) == \"integer\" and ({f}) - 1) or "
+                    f"(_ENV.math.type({f}) == \"float\" and "
+                    f"_ENV.math.tointeger({f}) and "
+                    f"(_ENV.math.tointeger({f}) - 1)) or {f})",
+                    "key-wrap-cond")
+                return
             self.edit(n, f"(({FRAG}) - 1)", "key-wrap")
             return
         if k == "un" and n["op"] == "-" and \
                 rule in ("string-pos", "string-pos-end", "utf8-pos",
-                         "debug-pos"):
+                         "debug-pos", "select-index"):
             # 字符串/utf8/调试变量索引的**负值**原样：`-1` 是"最后一个"、
             # 调试索引里负数另有所指。`-#x` 这类表达式也不能包条件式
             # （tpack.lua:311 的 `unpack(..., -#x)`）。

@@ -384,6 +384,18 @@ per = 0
 vmflags = ["--gc-gen"]
 
 [[negctl.probes]]
+name = "tail-return-fill"
+kind = "driver"
+corpus = "tail_return_fill.lua"
+note = "尾调用复用帧时 nresults 是调用方期望值；少返回值必须补 nil"
+
+[[negctl.probes]]
+name = "close-return-results"
+kind = "driver"
+corpus = "close_return_results.lua"
+note = "带 <close> 的帧 return f()：结果窗口可越过 ci.top，关元方法不许盖掉"
+
+[[negctl.probes]]
 name = "tm-slot"
 kind = "driver"
 corpus = "tm_slot.lua"

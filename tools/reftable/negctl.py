@@ -255,6 +255,59 @@ print("OK")
 """
 
 
+TAIL_RETURN_FILL = """-- 尾调用**复用**调用者的帧，`nresults` 是"调用方要几个结果"（参考
+-- luaD_pretailcall 的 Lua 分支从不碰 ci->nresults）。改成 kMultRet 之后，
+-- poscall 走"全收"分支，少返回值时不再补 nil——调用方的槽里留着旧值。
+-- 先把槽填成数字，让"没补 nil"一定看得出来。
+local function take (...) return ... end
+local pad1, pad2, pad3 = take(11, 22, 33)
+
+local function t (n)
+  if n == 0 then return 1, 2 end
+  return t(n - 1)
+end
+local a, b, c = t(3)
+if not (a == 1 and b == 2 and c == nil) then
+  io.stderr:write("tail-return-fill: c=" .. tostring(c))
+  os.exit(1)
+end
+local d, e, f, g = t(1)
+if not (d == 1 and e == 2 and f == nil and g == nil) then
+  io.stderr:write("tail-return-fill: 4 vars")
+  os.exit(1)
+end
+print("OK")
+"""
+
+CLOSE_RETURN_RESULTS = """-- 带 <close> 的帧 `return f()`：多返回值的结果窗口可以**越过 ci.top**
+-- （参考允许 L->top 暂时高于帧顶）。关元方法必须从当前 top 往上推，不能把
+-- top 无条件压回 ci.top——否则 __close 的调用帧正好盖掉结果。实测症状：
+-- 返回 (1, 那个 __close 函数, false)。locals.lua:389 的现场。
+local X, Y
+local function f2c (f) return setmetatable({}, {__close = f}) end
+
+local function foo ()
+  local _ <close> = f2c(function () Y = 10 end)
+  assert(X == true and Y == nil)
+  return 1, 2, 3
+end
+
+local function bar ()
+  local _ <close> = f2c(function () X = false end)
+  X = true
+  do return foo() end
+end
+
+local a, b, c, d = bar()
+if not (a == 1 and b == 2 and c == 3 and d == nil and X == false and Y == 10) then
+  io.stderr:write("close-return-results: " .. tostring(a) .. "," ..
+                  tostring(b) .. "," .. tostring(c) .. "," .. tostring(d))
+  os.exit(1)
+end
+print("OK")
+"""
+
+
 BAR4 = """local t = {}
 t[1] = "x"
 local function put(o, v) o.k = v end
@@ -1753,6 +1806,32 @@ MUTATIONS = [
               "会让 `move({}, 0, maxI-1, 1)` 通过检查后跑 maxI 次",
         probes=["move-overflow"],
     ),
+    # ============ 调用帧的 nresults 与帧顶（M8 波 13）============
+    dict(
+        name="tailcall-nresults-multret",
+        file="src/vm/lua.vm.cppm",
+        old="""          ci.pc = 0;
+          // **不许改 nresults**：尾调用复用本帧""",
+        new="""          ci.pc = 0;
+          ci.nresults = kMultRet;  // NEGCTL: 改回"全收"
+          // **不许改 nresults**：尾调用复用本帧""",
+        claim="尾调用复用调用者的帧，nresults 必须保持调用方的期望值"
+              "（参考 luaD_pretailcall 的 Lua 分支不碰它）。改成 kMultRet ⇒ "
+              "少返回值不补 nil（vararg.lua:101 / locals.lua:389）",
+        probes=["tail-return-fill"],
+    ),
+    dict(
+        name="raise-top-lowers-to-frame-top",
+        file="src/ltm/lua.ltm.cppm",
+        old="""  if (!vm.cis().empty() && !vm.cis().back().is_c &&
+      vm.top() < vm.cis().back().top)
+    vm.top() = vm.cis().back().top;""",
+        new="""  if (!vm.cis().empty() && !vm.cis().back().is_c)  // NEGCTL: 无条件压回
+    vm.top() = vm.cis().back().top;""",
+        claim="raise_top 只能升不能降：多返回值的结果窗口可以暂时越过 ci.top，"
+              "压回去会让 __close 的调用帧盖掉结果（locals.lua:389 的现场）",
+        probes=["close-return-results"],
+    ),
     # ============ 元方法调用的结果槽 / 拼接的计数（M8 波 12）============
     dict(
         name="tm-order-result-before-raise",
@@ -3227,7 +3306,9 @@ def main():
                       ("table_scratch.lua", TABLE_SCRATCH),
                       ("move_overflow.lua", MOVE_OVERFLOW),
                       ("tm_slot.lua", TM_SLOT),
-                      ("concat_chain.lua", CONCAT_CHAIN)):
+                      ("concat_chain.lua", CONCAT_CHAIN),
+                      ("tail_return_fill.lua", TAIL_RETURN_FILL),
+                      ("close_return_results.lua", CLOSE_RETURN_RESULTS)):
         open(os.path.join(tmp, name), "w").write(src)
 
     # **变异里写的探针名必须真的存在。** 写错一个字母 ⇒ `wanted` 匹配不到任何

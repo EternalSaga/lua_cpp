@@ -2341,6 +2341,27 @@ lua.cli    解释器主程序
 > `tm-nil-is-false`（两处一起改，否则只改一处仍有别的路可走）/ 
 > `concat-tm-double-count`，探针 `tm-slot` 与 `concat-chain`（失败走
 > `os.exit(1)`，vmdriver 的 Lua 错误不改退出码）。
+>
+> **M8 波 13（2026-11-02 凌晨）：尾调用帧的两个记账 —— `vararg` 转绿（13/34）**
+>
+> * `OP_TAILCALL` 的 Lua 分支把复用的帧 `ci.nresults = kMultRet`。**这是错的**：
+>   `nresults` 是"调用方要几个结果"，参考 `luaD_pretailcall` 的 Lua 分支从头到
+>   尾不碰它。改成全收之后 `poscall` 不再补 nil，调用方的槽里留着上一个表达式的
+>   旧值——`local a,b,c = t(3)` 得 `1 2 1`（参考 `1 2 nil`）。这就是 `vararg`
+>   与 `locals:389` 的共同根因。
+> * `raise_top` 原先是**无条件**把 top 压回 `ci->top`。多返回值调用允许结果窗口
+>   暂时**越过**帧顶（`return f()` 的 result 就在 maxstacksize 之外），压回去
+>   之后 `__close` 的调用帧正好盖掉那些结果——实测带 `<close>` 的帧
+>   `return foo()` 返回 `(1, __close 函数, false)`。改成"只升不降"。
+> * 转换器三处：`next()` 的首返回值是**方言键**（键位置不许再 −1，vararg.lua:117
+>   的嵌套 `next(t, next(...))` 曾报 invalid key）；负数 `select` 索引原样
+>   （`select(-1,…)` 两侧同义）；键形状未知时用 `_ENV.math.type` 的**运行期**
+>   条件式（`t[k]` 的 k 来自混合键表，vararg.lua:237），并让形状收集**迭代到
+>   不动点**（形参常把另一个形参原样传进来，bwcoercion 的 `trymt(x,y,mtname)`
+>   单趟只看到"上游未知"，于是把字符串键当整数平移）。
+>
+> 负对照：`tailcall-nresults-multret` + 探针 `tail-return-fill`、
+> `raise-top-lowers-to-frame-top` + 探针 `close-return-results`。
 
 > **三条流程级教训（都花了时间，都机制化了）**：
 > ① **"通过"必须是可失败的**。第一轮差分报"6 个文件通过"，实测其中 5 个是

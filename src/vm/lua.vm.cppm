@@ -1502,7 +1502,12 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
           ci.top = func + 1 + fsize;
           ci.p = p;
           ci.pc = 0;
-          ci.nresults = kMultRet;
+          // **不许改 nresults**：尾调用复用本帧，`nresults` 是**调用方要几个
+          // 结果**（参考 luaD_pretailcall 的 Lua 分支从头到尾没碰 ci->nresults）。
+          // 改成 kMultRet 会让 poscall 走"全收"分支 ⇒ 少返回值时不再补 nil，
+          // 调用方的槽里留着上一个表达式的旧值（实测
+          // `local a,b,c = t(3)` 得 1 2 1，参考 1 2 nil；vararg.lua:101 与
+          // locals.lua:389 同一根因）。
           ci.is_c = false;
           ci.cf = nullptr;
           ci.nextraargs = 0;

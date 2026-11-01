@@ -426,7 +426,15 @@ inline std::string varinfo(VM& vm, const Value* o) {
 /// savestate 等价（lvm.c:1157）：元方法调用前把 top 抬到帧顶，push 才不
 /// 踩寄存器。C 帧的 top 已由 run_c 维护在参数之上，不动。
 inline void raise_top(VM& vm) {
-  if (!vm.cis().empty() && !vm.cis().back().is_c) vm.top() = vm.cis().back().top;
+  // **只升不降**。参考的 savestate 是"把 top 抬到 ci->top"，前提是此刻 top
+  // 不可能高于 ci->top；但多返回值调用会让结果**暂时越过 ci->top**（`return
+  // f()` 的 result 窗口就在 frame 的 maxstacksize 之外，luaD_precall 的
+  // `L->top = func + narg + 1` 允许它）。无条件赋值会把 top 压回 ci->top，
+  // 元方法调用就从那里往上写，正好盖掉那些结果——实测带 <close> 的帧
+  // `return foo()` 得 (1, __close 函数, false)：locals.lua:389 的现场。
+  if (!vm.cis().empty() && !vm.cis().back().is_c &&
+      vm.top() < vm.cis().back().top)
+    vm.top() = vm.cis().back().top;
 }
 inline std::uint8_t call_tmres(VM& vm, const Value* f, const Value* p1,
                                const Value* p2, int res) {
