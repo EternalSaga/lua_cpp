@@ -115,6 +115,94 @@ gate() {   # 资产/清单不齐就别跑：在那种树上跑网只会给出假
   fi
 }
 
+# ---------------- negctl 并行分片 ----------------
+# **分片不是"把测试拆开"**（那不减总墙钟，用户 2026-11-02 否过）：这里是
+# **并发**——插桩档共用同一份二进制、各分片只读语料；源码档每个分片一棵
+# `git worktree` + 自己的 `build-asan`（AGENTS：「要并行就给它一份独立的树」）。
+# 墙钟 = 单份耗时（不是 N 份相加），代价是 N 棵树各一次 asan 构建（实测
+# 一棵 43s / -j8，并行准备 ~90s）。
+NEGCTL_WORKERS=${NEGCTL_WORKERS:-3}
+NEGCTL_TREES=${NEGCTL_TREES:-/tmp/opencode/negctl-trees}
+
+# 并发跑 N 份 negctl，每份 `--chunk=i/N`。判据仍是**每个分片自己的退出码**：
+# 任何一个非 0，整档非 0——"都跑完了"不等于"都过了"。
+negctl_fan() {
+  local n="$1" label="$2"; shift 2
+  local i pids=() fails=() rc=0
+  for i in $(seq 1 "$n"); do
+    ( exec timeout "$STEP_TIMEOUT" "$@" --chunk="$i/$n" ) \
+      >"/tmp/opencode/negctl.$label.$i.log" 2>&1 &
+    pids+=($!)
+  done
+  for i in "${!pids[@]}"; do
+    wait "${pids[$i]}" || fails+=("$((i+1))")
+  done
+  for i in "${fails[@]}"; do
+    rc=1
+    echo "— 分片 $i/$n 失败，尾部："
+    tail -20 "/tmp/opencode/negctl.$label.$i.log" | sed 's/^/    /'
+  done
+  return $rc
+}
+
+# 源码档专用：每个分片把 ROOT 指到自己的树（NEGCTL_ROOT），构建目录跟着走。
+# `--jobs=2`：N 份各开 8 路会互相踩，2 路 × 3 份才是这台机器的甜点。
+negctl_fan_trees() {
+  local n="$1" label="$2"; shift 2
+  local i pids=() fails=() rc=0
+  for i in $(seq 1 "$n"); do
+    ( exec env NEGCTL_ROOT="$NEGCTL_TREES/w$i" timeout "$STEP_TIMEOUT" \
+        "$@" --chunk="$i/$n" --jobs=2 ) \
+      >"/tmp/opencode/negctl.$label.$i.log" 2>&1 &
+    pids+=($!)
+  done
+  for i in "${!pids[@]}"; do
+    wait "${pids[$i]}" || fails+=("$((i+1))")
+  done
+  for i in "${fails[@]}"; do
+    rc=1
+    echo "— 分片 $i/$n 失败，尾部："
+    tail -20 "/tmp/opencode/negctl.$label.$i.log" | sed 's/^/    /'
+  done
+  return $rc
+}
+
+# 建 N 棵树并各自 cmake configure + 并行构建。
+# **脏树拒绝开工**：worktree 来自 HEAD，未提交的改动在分片里不存在——那样
+# 跑出来的"全绿"验的不是你手上的代码。要本地试就跑 NEGCTL_WORKERS=1。
+negctl_prepare_trees() {
+  local n="$1" i d pids=()
+  if [ -n "$(git status --porcelain -- src test.sh tools/reftable/negctl.py 2>/dev/null)" ]; then
+    echo "工作树有未提交改动（src/test.sh/negctl.py）⇒ 分片会用 HEAD 的代码，结论对不上。"
+    echo "先提交，或 NEGCTL_WORKERS=1 走单树。"
+    return 3
+  fi
+  git worktree prune
+  rm -rf "$NEGCTL_TREES"; mkdir -p "$NEGCTL_TREES"
+  for i in $(seq 1 "$n"); do
+    d="$NEGCTL_TREES/w$i"
+    git worktree add --detach --force "$d" HEAD >/dev/null 2>&1 || return 1
+    cmake -S "$d" -B "$d/build-asan" -G Ninja \
+      -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+      -DLUACPP_SANITIZERS=ON >/dev/null 2>&1 || return 1
+  done
+  for i in $(seq 1 "$n"); do
+    ( cmake --build "$NEGCTL_TREES/w$i/build-asan" -j 2 >/dev/null 2>&1 ) &
+    pids+=($!)
+  done
+  for p in "${pids[@]}"; do wait "$p" || return 1; done
+}
+
+negctl_cleanup_trees() {
+  local i d
+  for i in $(seq 1 "${NEGCTL_WORKERS:-3}"); do
+    d="$NEGCTL_TREES/w$i"
+    [ -d "$d" ] && git worktree remove --force "$d" >/dev/null 2>&1
+  done
+  git worktree prune
+  rm -rf "$NEGCTL_TREES"
+}
+
 case "$MODE" in
   check)
     say "完整性 + 资产预检"
@@ -143,14 +231,13 @@ case "$MODE" in
     done
     ;;
   negctl)
-    # **10 分钟是硬上限**（用户 2026-11-02 定）：negctl 也用它，不再有 30 分钟
-    # 的豁免。历史背景：源码档曾因为"每条变异都全量重建"要 43 分钟，被 600s
-    # 砍成 HANG 之后这一档被放宽到 1800s；但"跳过已插桩变异 + 只建要跑的
-    # 目标"落地后实测已经降到 481s / 560s（插桩档 / 源码档）。
-    # 所以：**单步合法耗时再涨上去时，拆块（--only 切片）而不是抬阈值**——
-    # 阈值一旦贴着合法最坏情况（560 vs 600 只剩 7%），它就不再是挂死探测器，
-    # 而是随机把"慢"报成"坏"（第 27 行那条原则）。
-    # 要临时调整用 `NEGCTL_STEP_TIMEOUT=… ./test.sh negctl`。
+    # **10 分钟是硬上限**（用户 2026-11-02 定）：negctl 也用它，没有 30 分钟的
+    # 豁免。历史：源码档曾因为"每条变异都全量重建"要 43 分钟，被 600s 砍成
+    # HANG，那一档被放宽到 1800s；"跳过已插桩变异 + 只建要跑的目标"之后降到
+    # 481s / 560s。**切片顺序跑不减总墙钟**（用户明确否过那条路），所以现在
+    # 分片是**并发**的，且源码档每片一棵独立树——墙钟真的除以 N。
+    # 单步阈值仍是挂死探测（600s），不是限速器；要临时调整用
+    # `NEGCTL_STEP_TIMEOUT=… ./test.sh negctl`。
     STEP_TIMEOUT=${NEGCTL_STEP_TIMEOUT:-600}
     say "负对照：插桩档 + 源码变异档（缺一档就不是全量）"
     step "插桩生成器" $PY tools/reftable/negctl_instrument.py --all
@@ -158,18 +245,26 @@ case "$MODE" in
           -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=RelWithDebInfo \
           -DLUACPP_SANITIZERS=ON -DCMAKE_CXX_FLAGS=-DLUACPP_NEGCTL
     step "插桩构建 ninja" cmake --build /tmp/opencode/bneg -j"$JOBS"
-    step "negctl [插桩档]" $PY tools/reftable/negctl.py \
-          --instrumented=/tmp/opencode/bneg ${EXTRA[@]+"${EXTRA[@]}"}
+    if [ "${NEGCTL_WORKERS:-3}" -le 1 ]; then
+      step "negctl [插桩档]" $PY tools/reftable/negctl.py \
+            --instrumented=/tmp/opencode/bneg ${EXTRA[@]+"${EXTRA[@]}"}
+    else
+      step "negctl [插桩档 ${NEGCTL_WORKERS} 路]" negctl_fan "${NEGCTL_WORKERS}" instr \
+            $PY tools/reftable/negctl.py --instrumented=/tmp/opencode/bneg \
+            ${EXTRA[@]+"${EXTRA[@]}"}
+    fi
     # 插桩态的源码里锚点已被生成器替换 ⇒ 源码变异档必须回到干净树才跑得了。
     step "还原 src/" git checkout -- src/
-    # 源码档切 3 块：单条要增量重建，整档合法耗时 ~9 分钟，贴着 600s 的挂死
-    # 上限（用户定的硬规矩）。切块后每步 ~3 分钟，阈值才真的是探测器。
-    step "negctl [源码档 1/3]" $PY tools/reftable/negctl.py \
-          --chunk=1/3 ${EXTRA[@]+"${EXTRA[@]}"}
-    step "negctl [源码档 2/3]" $PY tools/reftable/negctl.py \
-          --chunk=2/3 ${EXTRA[@]+"${EXTRA[@]}"}
-    step "negctl [源码档 3/3]" $PY tools/reftable/negctl.py \
-          --chunk=3/3 ${EXTRA[@]+"${EXTRA[@]}"}
+    if [ "${NEGCTL_WORKERS:-3}" -le 1 ]; then
+      step "negctl [源码档]" $PY tools/reftable/negctl.py ${EXTRA[@]+"${EXTRA[@]}"}
+    else
+      step "源码档工作树（${NEGCTL_WORKERS} 棵 + asan 构建）" \
+            negctl_prepare_trees "${NEGCTL_WORKERS}"
+      step "negctl [源码档 ${NEGCTL_WORKERS} 路]" negctl_fan_trees \
+            "${NEGCTL_WORKERS}" src $PY tools/reftable/negctl.py \
+            ${EXTRA[@]+"${EXTRA[@]}"}
+      step "清理工作树" negctl_cleanup_trees
+    fi
     # **两档都要重建**：源码变异档是拿 `build-asan/` 做增量重建的，`还原 src/`
     # 只还原源码、不还原二进制 ⇒ 收尾若不重建 asan，下一次直接跑网（或跑
     # `negctl --instrumented` 的预检）会拿到**最后一条变异的产物**。波 8 现场：

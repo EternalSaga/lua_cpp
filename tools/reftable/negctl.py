@@ -44,7 +44,11 @@ import tempfile
 from testconfig import load_config, print_config, split_config_args
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(os.path.dirname(HERE))
+# `NEGCTL_ROOT`：让同一个工具在**另一棵树**上工作（并行分片用——每个分片一份
+# `git worktree` + 自己的 build-asan，见 AGENTS「要并行就给它一份独立的树」）。
+# 默认仍是本仓库。注意 `HERE`（工具代码/语料/参考资产）**永远取本仓库**，
+# 只有被变异、被编译的源码树跟着 ROOT 走。
+ROOT = os.environ.get("NEGCTL_ROOT") or os.path.dirname(os.path.dirname(HERE))
 CFG = None
 ASAN = None
 RUN_TIMEOUT = 1800
@@ -61,7 +65,10 @@ def init_config(argv):
     if opts["print"]:
         print_config(CFG)
         raise SystemExit(0)
-    ASAN = str(CFG.path("paths.build_asan"))
+    # 分片树里构建目录也跟着树走（否则 N 个分片会抢同一份 build-asan）。
+    ASAN = (os.path.join(ROOT, "build-asan")
+            if os.environ.get("NEGCTL_ROOT")
+            else str(CFG.path("paths.build_asan")))
     RUN_TIMEOUT = int(CFG.get("negctl.run_timeout_s", 1800))
     return rest
 
