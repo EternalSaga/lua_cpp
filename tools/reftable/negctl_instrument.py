@@ -1275,6 +1275,13 @@ def main() -> int:
     ap.add_argument("--verify", action=argparse.BooleanOptionalAction,
                     default=None,
                     help="生成后让编译器+八网+插桩构建裁决（--all 时默认开）")
+    # **整树构建当裁决**：一次 `ninja` 就够（test.sh 本来也要建这一步）。
+    # 逐文件编译裁决是"隔离坏站点"的手段，不是常态——它要按文件重置整棵树
+    # 再单独编译，实测 ~180s。整树通过时那 180s 纯属浪费。
+    ap.add_argument("--build-dir", default=None,
+                    help="已 configure 的插桩构建目录；给了就先整树构建，"
+                         "通过则跳过逐文件裁决")
+    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 8)
     a = ap.parse_args()
 
     if a.selftest:
@@ -1344,9 +1351,28 @@ def main() -> int:
     do_verify = a.verify if a.verify is not None else bool(a.all)
     if done and not a.dry_run and do_verify:
         rels = sorted({d[1] for d in done})
-        print(f"\n=== 编译器裁决：逐文件语法检查（{len(rels)} 个文件）===")
-        done, skipped = verify_files(rels, done, skipped)
-        print(f"验完：{len(done)} 处通过编译器，{len(skipped)} 处被撤下/跳过")
+        built_ok = False
+        if a.build_dir:
+            print(f"\n=== 整树构建裁决：{a.build_dir}（-j{a.jobs}）===")
+            try:
+                rb = subprocess.run(["ninja", "-C", a.build_dir, f"-j{a.jobs}"],
+                                    capture_output=True, text=True, timeout=3600)
+                built_ok = rb.returncode == 0
+                if built_ok:
+                    print(f"  ✓ 整树构建通过 ⇒ {len(done)} 处插桩全部合法"
+                          "（跳过逐文件裁决）")
+                else:
+                    errs = [l for l in (rb.stdout or "").split("\n")
+                            if "error:" in l][:5]
+                    print("  整树构建失败 ⇒ 退回逐文件裁决（隔离坏站点是必要的）")
+                    for e in errs:
+                        print("   " + e)
+            except subprocess.TimeoutExpired:
+                print("  整树构建超时 ⇒ 退回逐文件裁决")
+        if not built_ok:
+            print(f"\n=== 编译器裁决：逐文件语法检查（{len(rels)} 个文件）===")
+            done, skipped = verify_files(rels, done, skipped)
+            print(f"验完：{len(done)} 处通过编译器，{len(skipped)} 处被撤下/跳过")
 
     if not a.dry_run:
         ids = [(n, id_name(n)) for n in sorted(current_ids())]

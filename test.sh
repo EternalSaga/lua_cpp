@@ -240,10 +240,13 @@ case "$MODE" in
     # `NEGCTL_STEP_TIMEOUT=… ./test.sh negctl`。
     STEP_TIMEOUT=${NEGCTL_STEP_TIMEOUT:-600}
     say "负对照：插桩档 + 源码变异档（缺一档就不是全量）"
-    step "插桩生成器" $PY tools/reftable/negctl_instrument.py --all
+    # **先 configure、再生成**：生成器拿整树构建当裁决（一次 ninja 就够），
+    # 逐文件编译裁决只留给"整树失败"的隔离场景。实测 207s → ~50s。
     step "插桩构建" env CC=clang++ cmake -S . -B /tmp/opencode/bneg -G Ninja \
           -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=RelWithDebInfo \
           -DLUACPP_SANITIZERS=ON -DCMAKE_CXX_FLAGS=-DLUACPP_NEGCTL
+    step "插桩生成器" $PY tools/reftable/negctl_instrument.py --all \
+          --build-dir=/tmp/opencode/bneg --jobs="$JOBS"
     step "插桩构建 ninja" cmake --build /tmp/opencode/bneg -j"$JOBS"
     if [ "${NEGCTL_WORKERS:-5}" -le 1 ]; then
       step "negctl [插桩档]" $PY tools/reftable/negctl.py \
