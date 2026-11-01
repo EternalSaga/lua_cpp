@@ -89,9 +89,58 @@ struct Table : GCObject {
   // 判据见 Collector::mode_of 与 vm_tests 的 V127c。
 };
 
+/// UValue（lobject.h:482）：`union { TValue uv; LUAI_MAXALIGN; }`。
+/// 那个联合体是为了让**紧跟其后的 payload** 拿到最大对齐；本侧 `Value` 自带
+/// `alignas(16)`（ADR-0008 的 16B 值模型），glibc 的 `LUAI_MAXALIGN` 也是 16，
+/// 所以对齐由 Value 提供，联合体本身不必再放第二个成员。
+union UValue {
+  Value uv;
+};
+static_assert(sizeof(UValue) == sizeof(Value));
+static_assert(alignof(UValue) == 16, "payload 的对齐靠它，io 句柄里的 FILE* 要 8");
+
+/// Udata（lobject.h:492）：**全** userdata。轻 userdata 是裸指针、不带对象
+/// （`set_lightuserdata`），两者在 `typename_of` 里同名 "userdata"（参考的
+/// `luaT_typenames_` 把 LUA_TLIGHTUSERDATA 也写成 udatatypename）。
+///
+/// **为什么住在 obj、走 gc 的直接分发，而不是 `Collector::Ext` 钩子**：
+/// Ext 那组函数指针存在的唯一理由是"gc 认不得 state 的 struct"（依赖方向
+/// core←obj←gc←state，见 AGENTS §6），而 Udata 只认 `Table*` 与 `Value`——
+/// 它和 Table 同级。放 obj 里 ⇒ gc 像处理表一样处理它：少四处热路径间接，
+/// 且负对照的变异能直接打在 gc 的分发上（钩子里的机制摘不掉，只能摘钩子）。
+///
+/// 参考为 `nuvalue == 0` 单列一个**没有 gclist** 的 `Udata0`（省 8 字节，并靠
+/// `lua_assert(u->nuvalue > 0)` 保证不碰 gclist）。本侧只留一种布局，因为
+/// **gclist 正好落在 padding 里**（下面那条 static_assert 钉住）：metatable
+/// 之后就是 16 的对齐边界，所以 `udatamemoffset(0)` 与参考的
+/// `offsetof(Udata0, bindata)` 是同一个数，零 nuvalue 的 Udata 不因为它多付字节。
+struct Udata : GCObject {
+  std::uint16_t nuvalue = 0;   ///< uservalue 个数（lobject.h:494）
+  std::size_t len = 0;         ///< payload 字节数
+  Table* metatable = nullptr;  ///< 元表（`__gc`/`__index` 的来源）
+  GCObject* gclist = nullptr;  ///< 灰/弱名单链接；**nuvalue==0 时不许碰**
+  UValue uv[1];                ///< 柔性数组：实际 nuvalue 个
+};
+static_assert(offsetof(Udata, gclist) + sizeof(GCObject*) == offsetof(Udata, uv),
+              "gclist 必须在 padding 里，否则 nuvalue==0 的 Udata 比参考大 8B");
+
+/// udatamemoffset / sizeudata / getudatamem（lobject.h:521-529）。
+/// 参考的 `nuv == 0 ? offsetof(Udata0, bindata) : …` 两个分支在本布局下同值，
+/// 所以这里是一条公式；上面那条 static_assert 就是它成立的机器判据。
+inline constexpr std::size_t udatamemoffset(std::uint16_t nuv) {
+  return offsetof(Udata, uv) + sizeof(UValue) * nuv;
+}
+inline constexpr std::size_t sizeudata(std::uint16_t nuv, std::size_t nb) {
+  return udatamemoffset(nuv) + nb;
+}
+inline char* getudatamem(Udata* u) {
+  return reinterpret_cast<char*>(u) + udatamemoffset(u->nuvalue);
+}
+
 // GCObject ↔ 具体类型（C 的 obj2gco/gco2t 族）
 inline GCObject* obj2gco(GCObject* o) { return o; }
 inline TString* gco2ts(GCObject* o) { return static_cast<TString*>(o); }
 inline Table* gco2t(GCObject* o) { return static_cast<Table*>(o); }
+inline Udata* gco2u(GCObject* o) { return static_cast<Udata*>(o); }
 
 }  // namespace lua::obj

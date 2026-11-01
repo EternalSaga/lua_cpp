@@ -408,6 +408,52 @@ class Collector {
         checkfinalizer_fn_(*this, obj2gco(t), mt);
     }
   }
+  /// Udata 版（lapi.c:985-992 的 `case LUA_TUSERDATA`）：与表**同一条协议**——
+  /// 写字段、上前向屏障、再 checkfinalizer。参考把三段写在同一个 switch 的两个
+  /// 分支里，本侧照抄成两个重载；**少任何一段都是漏**：少屏障 ⇒ 黑 Udata 收白元表
+  /// （`__gc` 随元表一起消失），少 checkfinalizer ⇒ 句柄的 `__gc` 永远不跑（文件
+  /// 描述符泄漏，而 asan 看不见，因为 FILE* 指向的内存还活着）。
+  void set_metatable(obj::Udata* u, obj::Table* mt) {
+    u->metatable = mt;
+    if (mt != nullptr) {
+      barrier_gc(obj2gco(u), obj2gco(mt));
+      if (checkfinalizer_fn_ != nullptr)
+        checkfinalizer_fn_(*this, obj2gco(u), mt);
+    }
+  }
+
+  // ---------- Udata（luaS_newudata，lstring.c:286） ----------
+  /// 分配一个带 `nuvalue` 个 uservalue、payload 长 `len` 字节的全 userdata。
+  /// 参考的 `s > MAX_SIZE - udatamemoffset(nuv)` 上界检查在这里**不需要**：
+  /// 那条防的是 `sizeudata` 无符号回绕，而本侧分配失败走 `reallocate` 的
+  /// Raise 路径（宪法 4），回绕不了也 OOM 得下去。
+  obj::Udata* new_udata(std::size_t len, std::uint16_t nuvalue) {
+    auto* u = static_cast<obj::Udata*>(
+        new_object(tt::VUSERDATA, obj::sizeudata(nuvalue, len)));
+    // 裸分配不走成员初始化器（同 new_table 的注释）：每个字段都要显式写。
+    u->nuvalue = nuvalue;
+    u->len = len;
+    u->metatable = nullptr;
+    u->gclist = nullptr;
+    for (std::uint16_t i = 0; i < nuvalue; i++) set_nil(&u->uv[i].uv);
+    return u;
+  }
+  /// lua_getiuservalue：n 越界交回"没有"（参考交回 -1 让调用方推 nil）。
+  /// **n 是 0-based**（DIALECT §3 的索引族，与 getupvalue/getlocal 同规）。
+  const Value* get_uservalue(obj::Udata* u, std::uint32_t n) const {
+    if (n >= u->nuvalue) return nullptr;
+    return &u->uv[n].uv;
+  }
+  /// lua_setiuservalue（lapi.c:1004-1021）：写槽 + **后向屏障**。
+  /// 参考那句 `luaC_barrierback(L, gcvalue(o), s2v(L->top.p - 1))` 是承重的：
+  /// Udata 已经黑了（比如它挂在一张已标黑的表里）而新值是白对象，不重访就漏标。
+  /// 与 `t_set` 的哈希值屏障同族，所以判据也同族（负对照 uservalue-barrier）。
+  bool set_uservalue(obj::Udata* u, std::uint32_t n, const Value& v) {
+    if (n >= u->nuvalue) return false;
+    u->uv[n].uv = v;  // Value 是平凡可复制的（tt 一起搬，righttt 不变式跟着走）
+    barrier_back(obj2gco(u), &u->uv[n].uv);
+    return true;
+  }
 
   // 数组槽写入（0-based）+ 前向屏障
   void set_array(obj::Table* t, std::uint32_t i, const Value& v) {
@@ -1606,6 +1652,10 @@ class Collector {
       case tt::VLNGSTR:
         return static_cast<std::int64_t>(
             obj::size_strlng(obj::gco2ts(o)->u.lnglen));  // objsize:149
+      case tt::VUSERDATA: {  // objsize:130
+        auto* u = obj::gco2u(o);
+        return static_cast<std::int64_t>(obj::sizeudata(u->nuvalue, u->len));
+      }
       default:
         // 外部类型（闭包/上值/线程/proto）；没装钩子时按 0 记账——参考此处
         // lua_assert(0)，本侧靠 really_mark 的断言兜住未知类型
@@ -1646,8 +1696,21 @@ class Collector {
         ext_.traverse(*this, o);
         ext_.upval_open(o) ? set2gray(o) : set2black(o);
         break;
+      case tt::VUSERDATA: {
+        // lgc.c:356-364。**没有 uservalue 的 Udata 不需要变灰**：它唯一的引用是
+        // 元表，当场标掉就可以直接黑（这也是它没有 gclist 字段的原因，见
+        // obj::Udata）。有 uservalue 的必须入灰——uservalue 是一张 Value 数组，
+        // 遍历它要等 propagate，而"先标一半再定色"会漏。
+        auto* u = obj::gco2u(o);
+        if (u->nuvalue == 0) {
+          mark_object(obj::obj2gco(u->metatable));  // markobjectN：可为空
+          set2black(o);
+          break;
+        }
+        [[fallthrough]];  // 否则与表同路：入灰名单稍后遍历
+      }
       default:
-        // 表/闭包/线程/proto：入灰名单，稍后遍历
+        // 表/闭包/线程/proto/带 uservalue 的 Udata：入灰名单，稍后遍历
         assert(ext_.traverse != nullptr &&
                "M1a: unhandled collectable type in mark");
         link_gray(o);
@@ -1658,6 +1721,13 @@ class Collector {
   /// （开态恒灰不入链、闭态恒黑），Udata 的 nuvalue==0 分支也不入链。
   GCObject** gclist_ref(GCObject* o) {
     if (o->tt == tt::VTABLE) return &obj::gco2t(o)->gclist;
+    if (o->tt == tt::VUSERDATA) {
+      // getgclist:170 的 `lua_assert(u->nuvalue > 0)`。这里到不了 nuvalue==0 的
+      // Udata：它恒黑（really_mark 那条分支），而灰名单是唯一调这个函数的地方。
+      auto* u = obj::gco2u(o);
+      assert(u->nuvalue > 0 && "无 uservalue 的 Udata 不该进灰名单");
+      return &u->gclist;
+    }
     assert(ext_.gclist != nullptr && "M1a: gclist on unknown collectable type");
     return ext_.gclist(o);
   }
@@ -1706,6 +1776,8 @@ class Collector {
     int n;
     if (o->tt == tt::VTABLE) {
       n = traverse_table(obj::gco2t(o));
+    } else if (o->tt == tt::VUSERDATA) {
+      n = traverse_udata(obj::gco2u(o));
     } else {
       assert(ext_.traverse != nullptr);
       n = static_cast<int>(ext_.traverse(*this, o));
@@ -1742,6 +1814,17 @@ class Collector {
         break;
     }
     return 1 + 2 * static_cast<int>(t->nsize) + static_cast<int>(t->asize);
+  }
+  /// traverseudata（lgc.c:631）：元表 + 每个 uservalue，然后 `genlink` 按分代
+  /// 归位。返回值是"扫描的槽数"（1 + nuvalue），增量步长按它计费——**这个数进
+  /// 的是 GC 的工作量节奏，节奏影响回收时机，回收时机是可观测面**，所以不许
+  /// 顺手改成 0 或 1。判据：负对照 uservalue-traverse-work（把它摘掉后
+  /// `--gc-stress` 档的 weakdiff/vmdiff 必须响）。
+  int traverse_udata(obj::Udata* u) {
+    mark_object(obj::obj2gco(u->metatable));
+    for (std::uint16_t i = 0; i < u->nuvalue; i++) mark_value(&u->uv[i].uv);
+    genlink(obj2gco(u));
+    return 1 + static_cast<int>(u->nuvalue);
   }
   void traverse_strong_table(obj::Table* t) {
     visit_table_entries(t);
@@ -1976,6 +2059,14 @@ class Collector {
         auto* ts = obj::gco2ts(o);
         // 数据头后内联（LSTRREG），单块释放；外部串（LSTRMEM）经 falloc，M6
         reallocate(o, obj::size_strlng(ts->u.lnglen), 0);
+        return;
+      }
+      case tt::VUSERDATA: {
+        // freeobj:861。payload 与 uservalue 数组都在同一块里（getudatamem 是头后
+        // 内联），所以**一次释放**——谁要是在这里再 reallocate 一次 payload，
+        // 就是在 free 别人拥有的内存，而判据是 asan 不是值比对（AGENTS §4.2）。
+        auto* u = obj::gco2u(o);
+        reallocate(o, obj::sizeudata(u->nuvalue, u->len), 0);
         return;
       }
       default:
