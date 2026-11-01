@@ -847,7 +847,10 @@ local function foo ()
   getmetatable(xyz).__close = nil
 end
 local ok, msg = pcall(foo)
-if ok or not string.find(msg, "metamethod 'close'", 0, true) then
+-- 两条都必须是**这个**形状：既点名 metamethod 'close'（名字来自调用方那条
+-- OP_CLOSE），又必须是 "nil value"（元方法缺失 ⇒ 调 nil，而不是调对象）。
+if ok or not string.find(msg, "nil value", 0, true)
+   or not string.find(msg, "metamethod 'close'", 0, true) then
   io.stderr:write("tbc-nil-tm: " .. tostring(ok) .. "/" .. tostring(msg))
   os.exit(1)
 end
@@ -2556,13 +2559,31 @@ MUTATIONS = [
               "跳过，它的值被当垃圾收掉（gengc.lua:83-105 的 UAF）",
         probes=["close-upval"],
     ),
+    # **`source_only`**：这一条的插桩形态 `MUT(id) ? (*tm) : …` 编译得过、
+    # 但**行为不变**——实测 `LUACPP_MUT=close-metamethod-deref-null`（以及数字
+    # id 0xb/11）跑探针仍然 rc=0，而源码变异版稳定 SIGSEGV（139）。断点验证：
+    # 函数入口 g_active == 11，可 `*tm` 那条路径根本没执行（编译器的
+    # 未定义行为推理把不可达的 else 消掉了）。**插桩通道表达不了它**，就明确
+    # 交给源码通道——不然它会以"插桩档已覆盖"的名义两边都不跑（正是 §5 的
+    # 零工作量假绿）。生成器对 `source_only` 的变异不插桩、也不发 id。
     dict(
         name="close-metamethod-deref-null",
+        source_only=True,
         file="src/ltm/lua.ltm.cppm",
         old="  const Value tmv = tm != nullptr ? *tm : Value{};",
         new="  const Value tmv = *tm;  // NEGCTL: 元方法被删掉就解引用空指针",
         claim="__close 可以在注册之后被删掉（locals.lua:557-562）：参考把 nil "
               "原样当函数调，报 \"metamethod 'close'\"；解引用空指针是 SIGSEGV",
+        probes=["tbc-nil-tm"],
+    ),
+    dict(
+        name="close-metamethod-calls-object",
+        file="src/ltm/lua.ltm.cppm",
+        old="  const Value tmv = tm != nullptr ? *tm : Value{};",
+        new="  const Value tmv = tm != nullptr ? *tm : vm.s(obj_slot);",
+        claim="__close 缺失时要把 **nil** 当函数调（参考 callclosemethod 原样"
+              "压栈）：换成对象本身就会报 \"attempt to call a table value\"，"
+              "判据是消息里的 \"nil value\" 与 \"metamethod 'close'\" 同时成立",
         probes=["tbc-nil-tm"],
     ),
     dict(

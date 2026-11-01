@@ -907,8 +907,17 @@ def build_replacement(mut_id: str, old: str, new: str, src: str, at: int,
     return None, info
 
 def sites():
-    """(变异名, 文件, old, new) —— 一条变异可能有多个补丁点。"""
+    """(变异名, 文件, old, new) —— 一条变异可能有多个补丁点。
+
+    `source_only=True` 的变异**不进插桩通道**：它的变异形态（解引用空指针）
+    编译得过，但编译器按未定义行为推理把那条路径消掉了——实测激活 id 后行为
+    不变（探针仍 rc=0），而源码变异版稳定 SIGSEGV。让它留在插桩档里，等于
+    "两边都不跑"（源码档会按 `instrumented_ids()` 跳过它）。见
+    `negctl.MUTATIONS` 里那条的注释。
+    """
     for m in negctl.MUTATIONS:
+        if m.get("source_only"):
+            continue
         for rel, old, new in negctl.patches_of(m):
             yield m["name"], rel, old, new
 
