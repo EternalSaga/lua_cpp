@@ -804,6 +804,121 @@ print(\"OK\")
 """
 
 
+CLOSE_UPVAL = """-- 关态上值不能是灰的（luaF_closeupval 的 nw2black + luaC_barrier）。
+-- 形状取自 gengc.lua:83-105：老闭包所持的开态上值在"协程被回收"的那次
+-- sweep 里才被关闭，于是它带着开态的灰进入下一轮 —— 而 markold 只重扫
+-- **黑**的 OLD1 对象，它的值就再也没人标（asan：heap-use-after-free）。
+-- **上面两行 collectgarbage 是承重的**：先切分代、再跑一次完整回收，
+-- 进程才落在 gengc 的那种模式/相位上；少了它这格不触发（实测）。
+collectgarbage("generational")
+collectgarbage()
+do
+  local old = {10}
+  collectgarbage()
+  local co = coroutine.create(
+    function ()
+      local x = nil
+      local f = function () return x[0] end
+      x = coroutine.yield(f)
+      coroutine.yield()
+    end)
+  local _, f = coroutine.resume(co)
+  collectgarbage("step")
+  old[0] = {"hello"}
+  coroutine.resume(co, {123})
+  co = nil
+  collectgarbage("step")   -- 命中屏障：协程在这里被回收、上值被关闭
+  collectgarbage("step")   -- 再跑一轮：值必须还在
+  local v, w = f(), old[0] and old[0][0]
+  if v ~= 123 or w ~= "hello" then
+    io.stderr:write("close-upval: " .. tostring(v) .. "/" .. tostring(w))
+    os.exit(1)
+  end
+  print("OK")
+end
+"""
+
+TBC_NIL_TM = """-- `__close` 可以在注册之后被删掉/改坏（locals.lua:557-562、:574）。
+-- 参考的 callclosemethod 把元方法**原样**压栈再 luaD_call：nil 于是报
+-- \"attempt to call a nil value (metamethod 'close')\"（名字来自调用方那条
+-- OP_CLOSE/OP_RETURN，ldebug.c:644）。解引用空指针是 SIGSEGV。
+local function foo ()
+  local xyz <close> = setmetatable({}, {__close = print})
+  getmetatable(xyz).__close = nil
+end
+local ok, msg = pcall(foo)
+if ok or not string.find(msg, "metamethod 'close'", 0, true) then
+  io.stderr:write("tbc-nil-tm: " .. tostring(ok) .. "/" .. tostring(msg))
+  os.exit(1)
+end
+local function foo2 ()
+  local a <close> = setmetatable({}, {__close = print})
+  getmetatable(a).__close = 4
+end
+local ok2, msg2 = pcall(foo2)
+if ok2 or not string.find(msg2, "number value", 0, true) then
+  io.stderr:write("tbc-nil-tm2: " .. tostring(ok2) .. "/" .. tostring(msg2))
+  os.exit(1)
+end
+print("OK")
+"""
+
+CSTACK_COUNT = """-- 栈上限与错误额外区的可观测面：MAXSTACK = 1000000、STACKERRSPACE = 200
+-- （ldo.c:182），每帧 4 槽 ⇒ 250044。这个数同时钉住三件事：
+--   1) 被保护函数在栈上的起点（xpcall 布局里 base+2 那个 true 占位）；
+--   2) 每次调用要**在 top 之上**留 fsize 个槽（参考 checkstackp）；
+--   3) 错误处理完收回错误额外区（luaD_shrinkstack）。
+local count = 0
+local function loop (x, y, z)
+  count = count + 1
+  return 1 + loop(x, y, z)
+end
+local res, msg = xpcall(loop, loop)
+if msg ~= \"error in error handling\" then
+  io.stderr:write(\"cstack-count: msg \" .. tostring(msg))
+  os.exit(1)
+end
+if count ~= 250044 then
+  io.stderr:write(\"cstack-count: \" .. tostring(count) .. \" (want 250044)\")
+  os.exit(1)
+end
+print(\"OK\")
+"""
+
+WRAP_CLOSE = """-- coroutine.wrap 的协程错死时要先关它的 tbc 变量（lcorolib.c:135 的
+-- `lua_closethread(co, L)`）；`coroutine.resume` 不关。不关则 __close 永远
+-- 不跑，x 停在 false（locals.lua:1031-1051 的现场）。
+local function func2close (f) return setmetatable({}, {__close = f}) end
+local x, y = false, false
+local co = coroutine.wrap(function ()
+  local xv <close> = func2close(function () x = true end)
+  do
+    local yv <close> = func2close(function () y = true end)
+    coroutine.yield(100)
+  end
+  coroutine.yield(200)
+  error(23)
+end)
+local b = co()
+if b ~= 100 or x or y then
+  io.stderr:write("wrap-close: first " .. tostring(b))
+  os.exit(1)
+end
+b = co()
+if b ~= 200 or x or not y then
+  io.stderr:write("wrap-close: second " .. tostring(b))
+  os.exit(1)
+end
+local a, msg = pcall(co)
+if a or msg ~= 23 or not x or not y then
+  io.stderr:write("wrap-close: " .. tostring(a) .. "/" .. tostring(msg) ..
+                  "/" .. tostring(x) .. "/" .. tostring(y))
+  os.exit(1)
+end
+print("OK")
+"""
+
+
 BAR4 = """local t = {}
 t[1] = "x"
 local function put(o, v) o.k = v end
@@ -2385,23 +2500,76 @@ MUTATIONS = [
               "errors.lua:472-475 的 XX 四格钉着",
         probes=["error-level"],
     ),
+    # **`err-top-not-restored` 已退役（等价变异）**：它原本摘的是
+    # `luaD_pcall` 里 `top() = func + 1` 那一行。波 20 加了 `shrink_stack()`
+    # （错误额外区收回去）之后，那条摘法在 asan 与常规构建下都**观测不到**
+    # ——ERR_TOP 探针照样写 OK（实测，重跑一致）。所以改成摘真正的承重件：
+    # 见下面的 `stack-no-shrink`。top 那行保留（它是 luaD_pcall 的语义，
+    # 而且 shrink_stack 的 inuse 就是按 top 算的；少了它每线程会留 16MB 栈）。
     dict(
-        name="err-top-not-restored",
-        patches=[
-            ("src/state/lua.state.cppm",
-             """      const Value err = s(eslot);
-      ensure(func + 1);
-      s(func) = err;
-      top() = func + 1;  // 错误对象就在 func，top = func+1""",
-             "      // NEGCTL: 不收回 top"),
-            ("src/state/lua.state.cppm",
-             "      return std::unexpected(Error{SlotIndex{func}, r.reason});",
-             "      return std::unexpected(Error{SlotIndex{eslot}, r.reason});"),
-        ],
-        claim="错误被保护点吃掉后 top 要收回到函数槽（luaD_pcall 的 "
-              "seterrorobj(status, oldtop)）；不收的话栈溢出后 xpcall 调 msgh "
-              "会再撞一次且无保护点",
+        name="stack-no-shrink",
+        file="src/state/lua.state.cppm",
+        old="      shrink_stack();  // luaD_pcall：错误处理后收回错误额外区",
+        new="      // NEGCTL: 不收回错误额外区",
+        claim="错误处理完要把 ERRORSTACKSIZE 那片额外区收回去"
+              "（luaD_pcall → luaD_shrinkstack）；不收的话栈尺寸一直 "
+              "> MAXSTACK，下一次 xpcall 的 msgh 直接撞 errerr"
+              "（ERR_TOP 探针：pcall(深递归) 之后 xpcall 必须能跑通）",
         probes=["err-top"],
+    ),
+    dict(
+        name="precall-stack-check-ignores-args",
+        file="src/vm/lua.vm.cppm",
+        old="      vm.ensure(func + narg + fsize + 2);",
+        new="      vm.ensure(func + 1 + fsize + 1);  // NEGCTL: 少算实参",
+        claim="每次调用要在 **top 之上**再留 fsize 个槽（参考 checkstackp(fsize) "
+              "的 `stack_last - top <= fsize`）。少算实参 ⇒ 溢出层级差一格 "
+              "（cstack.lua 的 final count 250044 → 250045）",
+        probes=["cstack-count"],
+    ),
+    dict(
+        name="xpcall-called-at-result-slot",
+        file="src/lib/lua.libs.impl.cpp",
+        old="  const int func = base + 3;\n  vm.ensure(base + 4 + nargs);",
+        new="  const int func = base + 2;  // NEGCTL: 不预留 true 占位槽\n"
+            "  vm.ensure(base + 4 + nargs);",
+        claim="xpcall 的布局是参考 luaB_xpcall 的 rotate 结果：base+2 是"
+              "\"第一个结果\"的 true 占位，被保护函数从 base+3 起。少这一格 ⇒ "
+              "被保护递归整体下移一格，溢出层级差一格（final count 250045）",
+        probes=["cstack-count"],
+    ),
+    dict(
+        name="close-upval-stays-gray",
+        file="src/gc/lua.gc.cppm",
+        old="""    if (iswhite(uv)) return;  // 白/死上值不碰（参考同判据）
+    nw2black(uv);             // 闭态上值涂黑
+    if (v.is_collectable())
+      barrier_gc(uv, gc_value(&v));  // 白值重标（luaC_barrier）""",
+        new="""    if (iswhite(uv)) return;  // NEGCTL: 不涂黑、不上屏障
+    (void)uv; (void)v;""",
+        claim="关闭开态上值时要把灰涂黑并给值上屏障（luaF_closeupval 的 "
+              "`nw2black` + `luaC_barrier`）：灰的闭态上值下一轮 markold 会被 "
+              "跳过，它的值被当垃圾收掉（gengc.lua:83-105 的 UAF）",
+        probes=["close-upval"],
+    ),
+    dict(
+        name="close-metamethod-deref-null",
+        file="src/ltm/lua.ltm.cppm",
+        old="  const Value tmv = tm != nullptr ? *tm : Value{};",
+        new="  const Value tmv = *tm;  // NEGCTL: 元方法被删掉就解引用空指针",
+        claim="__close 可以在注册之后被删掉（locals.lua:557-562）：参考把 nil "
+              "原样当函数调，报 \"metamethod 'close'\"；解引用空指针是 SIGSEGV",
+        probes=["tbc-nil-tm"],
+    ),
+    dict(
+        name="wrap-errored-no-closethread",
+        file="src/vm/lua.vm.cppm",
+        old="    const Value e = reset_dead_thread(vm, c);",
+        new="    const Value e = vm.s(base);  // NEGCTL: 不跑 lua_closethread",
+        claim="coroutine.wrap 的协程错死时要先关它的 tbc 变量"
+              "（lcorolib.c:135 的 lua_closethread）；coroutine.resume 不关。"
+              "不关则 __close 永远不跑（locals.lua:1031-1051）",
+        probes=["wrap-close"],
     ),
     dict(
         name="xpcall-no-continuation",
@@ -4152,7 +4320,11 @@ def main():
                       ("err_chain.lua", ERR_CHAIN),
                       ("errerr.lua", ERRERR),
                       ("close_errfunc.lua", CLOSE_ERRFUNC),
-                      ("load_upvals.lua", LOAD_UPVALS)):
+                      ("load_upvals.lua", LOAD_UPVALS),
+                      ("close_upval.lua", CLOSE_UPVAL),
+                      ("tbc_nil_tm.lua", TBC_NIL_TM),
+                      ("wrap_close.lua", WRAP_CLOSE),
+                      ("cstack_count.lua", CSTACK_COUNT)):
         open(os.path.join(tmp, name), "w").write(src)
 
     # **变异里写的探针名必须真的存在。** 写错一个字母 ⇒ `wanted` 匹配不到任何

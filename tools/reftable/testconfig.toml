@@ -408,6 +408,30 @@ corpus = "load_upvals.lua"
 note = "binary chunk 的 upvalue 是闭态 nil，不是空指针"
 
 [[negctl.probes]]
+name = "cstack-count"
+kind = "driver"
+corpus = "cstack_count.lua"
+note = "MAXSTACK=1000000 + STACKERRSPACE=200、每帧 4 槽 ⇒ 250044：钉住 xpcall 占位槽与 checkstackp 的语义"
+
+[[negctl.probes]]
+name = "close-upval"
+kind = "driver"
+corpus = "close_upval.lua"
+note = "关开态上值要涂黑+上屏障：灰的闭态上值下一轮 markold 跳过、值被收掉"
+
+[[negctl.probes]]
+name = "tbc-nil-tm"
+kind = "driver"
+corpus = "tbc_nil_tm.lua"
+note = "__close 被删掉/改坏后要调 nil 报 metamethod 'close'，不能解引用空指针"
+
+[[negctl.probes]]
+name = "wrap-close"
+kind = "driver"
+corpus = "wrap_close.lua"
+note = "coroutine.wrap 的协程错死时先关 tbc（lua_closethread），resume 不关"
+
+[[negctl.probes]]
 name = "finalizer-step"
 kind = "driver"
 corpus = "finalizer_step.lua"

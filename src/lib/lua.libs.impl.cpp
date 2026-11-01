@@ -562,7 +562,7 @@ inline int c_print(VM& vm, int base, int narg) {
 /// 值拷贝本身不需要锚：`call1` 在**任何 GC 之前**就把它写进了 `s(func)`，
 /// 之后它就是栈上的活值（参考侧 msgh 是 errfunc 索引，同一个道理）。
 inline int c_xpcall_finish(VM& vm, int base, bool err) {
-  const int func = base + 2;
+  const int func = base + 3;  // 见 c_xpcall 的布局注释
   if (err) {
     // 错误对象在 base（`close_at_boundary` 的约定：续延的结果位）。
     // **msgh 已经跑过了**（raise 时由 `Thread::errfunc` 调），这里只摆结果。
@@ -601,12 +601,19 @@ inline int c_xpcall(VM& vm, int base, int narg) {
   // 被保护的调用从 base+2 起，永远不会盖到它。旧布局把实参下移盖掉 base+1，
   // 才需要「只活在 C++ 局部里 ⇒ 必须上锚」那条补丁；布局改掉之后补丁成了
   // 死机制，按 AGENTS §5「没有判据的机制不留」删掉（连带它的负对照）。
-  const int func = base + 2;
-  vm.ensure(base + 3 + nargs);
-  // arg i 从 base+2+i 搬到 base+3+i（**从高往低**拷，避免自己盖自己），
-  // 再把 f 放在 base+2。注意别用 `std::copy` 的 memmove 语义——这里要的正是
-  // 反向遍历。
+  // 布局照抄参考 luaB_xpcall 的 rotate 结果：
+  //   [F: xpcall][base+0: f][base+1: msgh][base+2: true 占位][base+3: f][args…]
+  // base+2 那个 `true` 在参考里是"第一个结果"的预置位（finishpcall 之后
+  // 被 ok 位取代），**它是可观测的**：被保护函数从 base+3 起（不是 base+2），
+  // 每帧 4 槽，于是栈溢出发生在哪个层级会差一格——cstack.lua 的
+  // `final count: 250044` 就是靠这个对齐的（本侧少这一格时实测 250045）。
+  const int func = base + 3;
+  vm.ensure(base + 4 + nargs);
+  // arg i 从 base+2+i 搬到 base+4+i（**从高往低**拷，避免自己盖自己），
+  // 再把 f 放在 base+3、占位放 base+2。注意别用 `std::copy` 的 memmove
+  // 语义——这里要的正是反向遍历。
   for (int i = nargs - 1; i >= 0; i--) vm.s(func + 1 + i) = vm.s(base + 2 + i);
+  set_bool(&vm.s(base + 2), true);
   vm.s(func) = vm.s(base);
   state::CallInfo* self = &vm.cis().back();
   try {

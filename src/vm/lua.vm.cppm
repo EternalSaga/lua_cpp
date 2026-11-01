@@ -710,7 +710,11 @@ inline void precall(VM& vm, int func, int nresults, int nccmt0 = 0) {
       const RProto* p = cl_value(&fv)->p;
       const int narg = vm.top() - func - 1;
       const int fsize = p->src->maxstacksize;
-      vm.ensure(func + 1 + fsize + 1);
+      // 参考 checkstackp(fsize) 的判据是**栈顶之上还要 fsize 个槽**
+      // （`stack_last - top <= fsize`），而 top 已经包含实参。以前这里写的
+      // `func + 1 + fsize + 1` 少算了实参个数 ⇒ 本侧在 top 更高两格的地方
+      // 才报溢出，栈溢出层级差一格（cstack.lua 的 final count 250045≠250044）。
+      vm.ensure(func + narg + fsize + 2);
       CallInfo ci;
       ci.func = func;
       ci.base = func + 1;
@@ -2521,8 +2525,56 @@ inline int c_resume(VM& vm, int base, int narg) {
   return 1 + n;
 }
 
-/// wrap 产物的实现（参考 luaB_auxwrap）：出错则把错误值加调用点位置后 raise。
-/// M5c-1 未做：出错时先关协程内 tbc 变量（lua_closethread），随 M5c-2。
+/// lua_closethread → luaE_resetthread（lstate.c:315）的"错死协程"那一半：
+/// 把 tbc 关到不剩、清 CI/上值/续延，最终错误值交回。
+///
+/// 参考的 **auxwrap 在协程错死时**会调它（lcorolib.c:135 的
+/// `if (stat != LUA_OK && stat != LUA_YIELD) lua_closethread(co, L)`）——
+/// 而 `coroutine.resume` 不会。所以"协程里 error 之后 <close> 还要跑"
+/// 这条**只对 wrap 成立**（locals.lua:1031-1051 的现场：pcall(co) 之后
+/// x 必须已经变 true）。漏了它，__close 永远不跑，且没有别的路径会补。
+inline Value reset_dead_thread(VM& vm, Coroutine* c) {
+  Value errval = c->err;
+  bool failed = c->errored;
+  // **cis()/top() 都是 `vm.cur` 的**：c_close 里先 `vm.cur = c` 再清。
+  // 不切的话这里清的是**调用者**（main）的 CI 链——实测直接把调用者清空。
+  Coroutine* caller = vm.cur;
+  vm.cur = c;
+  // 参考 resetCI：CI 链作废；errfunc/msgh 也是（见 c_close 的同一段注释）。
+  vm.cis().clear();
+  vm.pending().reset();
+  c->thread.errfunc = -1;
+  c->thread.msgh_depth = 0;
+  c->thread.n_cont = 0;
+  for (;;) {
+    try {
+      M::close_tbc(vm, 0, failed ? &errval : nullptr);
+      break;
+    } catch (const Raise& r) {
+      if (r.reason == DeoptReason::CoClose) {  // __close 里 close 了自己
+        failed = c->errored;
+        errval = c->err;
+        break;
+      }
+      failed = true;
+      errval = vm.s(static_cast<int>(r.err_value.raw()));
+    }
+  }
+  vm.cis().clear();
+  vm.tbclist().clear();
+  vm.openupvals().clear();
+  vm.pending().reset();
+  vm.top() = 0;
+  c->status = state::CoStatus::Dead;
+  c->started = true;
+  c->errored = false;  // resetCI 把 status 写回 OK
+  c->err = Value{};
+  vm.cur = caller;
+  return failed ? errval : Value{};
+}
+
+/// wrap 产物的实现（参考 luaB_auxwrap）：出错则先把协程内的 tbc 变量关掉
+/// （lua_closethread，见 reset_dead_thread），再给错误值加调用点位置后 raise。
 inline int c_wrap_call(VM& vm, int base, int narg) {
   Coroutine* c = state::co_value(&state::cl_value(&vm.s(base - 1))->upvalues[0]);
   if (auto e = resumable_err(c); !e.empty()) vm.error(std::string(e), 1);
@@ -2530,7 +2582,9 @@ inline int c_wrap_call(VM& vm, int base, int narg) {
   for (int i = 0; i < narg; i++) args.push_back(vm.s(base + i));
   const auto [kind, n] = resume_into(vm, c, args, base);
   if (kind == Kind::Errored) {
-    const Value e = vm.s(base);
+    // lua_closethread：**先关 tbc**——__close 自己报错时最终错误换成它的
+    // （参考 closeprotected 的 `for (;;)`，与 c_close 同一套）。
+    const Value e = reset_dead_thread(vm, c);
     if (is_string(&e))
       vm.error(std::string(vm.string_view_of(e)), /*skip=*/1);
     vm.raise_value(e);

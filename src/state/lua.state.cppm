@@ -155,14 +155,18 @@ inline void set_cfunction(Value* o, CFn f) {
 
 /// luaF_closeupval（level 及以上全部关闭）：值从栈槽拷贝——getter 由
 /// 调用方给出。返回关闭个数。
-template <class Getter>
-inline int do_close_upvals(std::vector<UpVal*>& open, int level, Getter&& get) {
+template <class Getter, class OnClose>
+inline int do_close_upvals(std::vector<UpVal*>& open, int level, Getter&& get,
+                           OnClose&& on_close) {
   int n = 0;
   while (!open.empty() && open.back()->p_slot >= level) {
     UpVal* uv = open.back();
     uv->value = get(uv->p_slot);
     uv->closed = true;
     open.pop_back();
+    // luaF_closeupval 的 GC 半边（见 Collector::close_upval）：**闭态上值
+    // 不能是灰的**，否则下一轮 markold 跳过它、它的值被当垃圾收掉。
+    on_close(uv, uv->value);
     ++n;
   }
   return n;
@@ -173,10 +177,12 @@ inline constexpr int kMultRet = -1;     // LUA_MULTRET
 /// （ldo.c:186-207）。以前写 1<<20（1048576），cstack.lua 的
 /// `final count: 250044` 直接对不上——那是 1000000 / 每帧槽数。
 inline constexpr int kMaxStack = 1000000;
-/// STACKERRSPACE = 2 * LUA_MINSTACK（ldo.c:195）：栈溢出时把栈扩到
-/// MAXSTACK + 这个数，**给错误处理（msgh/traceback）留空间**；在那片额外区里
-/// 还要更多就是 errerr（ldo.c:360-385）。
-inline constexpr int kErrStackSpace = 40;
+/// STACKERRSPACE（ldo.c:182）= **200**：栈溢出时把栈扩到 MAXSTACK + 这个数，
+/// **给错误处理（msgh/traceback）留空间**；在那片额外区里还要更多就是 errerr
+/// （ldo.c:360-385）。
+/// 这个数**直接进可观测面**：cstack.lua 的 `final count: 250044` 就是
+/// (MAXSTACK + 200) / 每帧 4 槽。以前按"2*LUA_MINSTACK"推成 40，计数差 39。
+inline constexpr int kErrStackSpace = 200;
 /// `CallInfo::old_errfunc` 的"没设过"哨兵（槽号 -1 是合法的"没有"）
 inline constexpr int kErrfuncUnset = -2;
 /// msgh 嵌套的两档上限（对应参考 luaE_checkcstack 的 200/220 两档，只是
@@ -798,8 +804,11 @@ struct VM {
   }
   /// luaF_closeupval：level 及以上全部关闭（值从栈槽拷贝）
   int close_upvals(int level) {
-    return do_close_upvals(cur->thread.openupvals, level,
-                           [this](int sl) { return s(sl); });
+    return do_close_upvals(
+        cur->thread.openupvals, level, [this](int sl) { return s(sl); },
+        [this](UpVal* uv, const Value& v) {
+          gc_.close_upval(reinterpret_cast<GCObject*>(uv), v);
+        });
   }
 
   // ---------- 调用（luaD_call / luaD_pcall 形态） ----------
@@ -1104,7 +1113,10 @@ inline void ext_destroy(gc::Collector& c, GCObject* o) {
       // VUPVAL 分支里那句"is_open 蕴含 owner 有效"才成立。
       Thread& th = co->thread;
       do_close_upvals(th.openupvals, 0,
-                      [&th](int sl) { return th.stack[sl]; });
+                      [&th](int sl) { return th.stack[sl]; },
+                      [&c](UpVal* uv, const Value& v) {
+                        c.close_upval(reinterpret_cast<GCObject*>(uv), v);
+                      });
       co->~Coroutine();
       break;
     }

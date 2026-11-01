@@ -2574,6 +2574,58 @@ lua.cli    解释器主程序
 >   分代下"老/被触碰的容器收新引用"的屏障某一格没覆盖。
 > * `gengc`：105 行，见上。
 
+> **M8 波 21（2026-11-02）：分代屏障的"闭态上值"、tbc 两格、cstack —— 全绿**
+>
+> 34 个文件里 25 个**可比**的全部逐字节通过（其余 9 个是 `[VACUOUS]` /
+> `[HARNESS]` / `[MEMLIMIT]`：ltests 门后两侧一起跳过、或参考侧输出 0 字节、
+> 或需要内存帽，都不是"失败"也不是"通过"）。
+>
+> * **`luaF_closeupval` 的 GC 半边**（lfunc.c:205-208）：开态上值被
+>   `reallymarkobject` 涂灰（lgc.c:349，它们不进灰名单）；如果这枚上值是在
+>   **线程死亡 / 帧退出**时才关闭的，灰会永久留下——下一轮 `markold` 只重扫
+>   OLD1 里的**黑**对象，它的值再也没人标。`Collector::close_upval` 补
+>   `nw2black` + `luaC_barrier`，两个 close 站点（`close_upvals` 与
+>   `ext_destroy` 的 VTHREAD）都走它。**这是 `gengc` 与 `locals` 共同的根**：
+>   gengc:83-105 的 asan 报告是 heap-use-after-free（`f()` 读已释放的表），
+>   locals 里同一族表现为"`<close>` 的元表被收掉"。
+> * **`__close` 可以在注册之后被删掉/改坏**（locals.lua:557-562 的
+>   `getmetatable(xyz).__close = nil`、:574 的 `= 4`）：参考 `callclosemethod`
+>   把元方法**原样压栈**再 `luaD_call`，所以 nil 走的是普通"attempt to call
+>   a nil value"路径、名字由**调用方那条 OP_CLOSE/OP_RETURN** 给出
+>   （ldebug.c:644 ⇒ `(metamethod 'close')`）。本侧此前直接 `*tm` ⇒ SIGSEGV。
+> * **`coroutine.wrap` 的协程错死时要跑 `lua_closethread`**（lcorolib.c:135 的
+>   `auxwrap`）；`coroutine.resume` **不跑**。差这一格 ⇒ 协程里 error 之后
+>   它的 `<close>` 永远不关（locals.lua:1031-1051 的 `x` 停在 false）。
+>   实现是 `reset_dead_thread`（与 `c_close` 同一套 `for(;;)` +
+>   closeprotected 语义），注意**先 `vm.cur = c`** 再清 CI 链——不然清的是
+>   调用者的。
+> * **`STACKERRSPACE = 200`**（ldo.c:182），不是 2*LUA_MINSTACK。这个数直接
+>   进可观测面：cstack.lua 的 `final count: 250044` = (MAXSTACK+200)/每帧 4 槽。
+>   以前推成 40 ⇒ 250005。
+> * **`checkstackp` 的语义是"top 之上还要 fsize 个槽"**：本侧 `precall` 里
+>   写的是 `ensure(func + 1 + fsize + 1)`，**没算实参个数** ⇒ 溢出层级差一格。
+>   改成 `func + narg + fsize + 2` 后 c1/c2 两个形状分别对到 250044 / 249996。
+> * **`xpcall` 的栈布局差一格**：参考 `luaB_xpcall` 的 rotate 结果是
+>   `[f][msgh][true 占位][f(copy)][args…]`，被保护函数从 **base+3** 起；本侧
+>   此前把它放在 base+2（少了那个 `true` 占位）。**它是可观测的**：被保护
+>   递归整体下移一格，4 槽一帧 ⇒ 溢出层级差一格（250045≠250044）。
+>   这个偏差直到 cstack 才暴露，是因为它对别的可观测面都不敏感。
+> * **负对照**：退役 `err-top-not-restored`（波 20 的 `shrink_stack()` 把
+>   那条摘法变成**等价变异**——实测摘掉 top 收回仍全绿），换成
+>   `stack-no-shrink`（摘掉 `shrink_stack()` ⇒ ERR_TOP 立刻红）。新增
+>   `close-upval-stays-gray` / `close-metamethod-deref-null` /
+>   `wrap-errored-no-closethread` / `precall-stack-check-ignores-args` /
+>   `xpcall-called-at-result-slot`，探针 `close-upval` / `tbc-nil-tm` /
+>   `wrap-close` / `cstack-count`。
+> * **取证方式**（值得复用）：`git worktree add` 一份独立树 + 自己的
+>   `build`/`build-asan`，在里面加 `getenv` 门控的打印随便重建；主树不动，
+>   也不会和 negctl 抢。gengc 那格就是靠 asan 的 `freed by` 栈直接指到
+>   `sweep_gen` 才定位的。
+> * 一个**教训**：`probe` 想复现 gengc 那格必须带
+>   `collectgarbage("generational") + collectgarbage()`——少了这两行，
+>   进程停在增量模式，同一个形状**不触发**（实测）。这类"前置状态"要在
+>   语料注释里写清楚，否则负对照会假绿。
+
 > **三条流程级教训（都花了时间，都机制化了）**：
 > ① **"通过"必须是可失败的**。第一轮差分报"6 个文件通过"，实测其中 5 个是
 > **0 字节对 0 字节**：`api.lua`/`code.lua`/`memerr.lua` 开头就

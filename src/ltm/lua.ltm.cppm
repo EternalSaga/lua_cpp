@@ -524,7 +524,14 @@ inline void register_tbc(VM& vm, int slot) {
 /// err=nullptr 正常关闭（1 参）；否则错误关闭（2 参，err 作第 2 参）。
 inline void call_close(VM& vm, int obj_slot, const Value* err) {
   const Value* tm = gettmbyobj(vm, &vm.s(obj_slot), TmClose);
-  const Value tmv = *tm, obj = vm.s(obj_slot);  // 先拷贝（ensure 可能搬栈）
+  // **元方法可能在注册之后被删掉/改坏**（locals.lua:557-562 的
+  // `getmetatable(xyz).__close = nil`、:574 的 `= 4`）：参考的
+  // callclosemethod 把 tm 原样压栈再 luaD_call，nil 于是报
+  // "attempt to call a nil value (metamethod 'close')"（名字由**调用方**那条
+  // OP_CLOSE/OP_RETURN 经 funcnamefromcode 给出，ldebug.c:644）。
+  // 这里也必须走同一条：默认 nil，不能解引用空指针。
+  const Value tmv = tm != nullptr ? *tm : Value{};
+  const Value obj = vm.s(obj_slot);  // 先拷贝（ensure 可能搬栈）
   const Value errv = err != nullptr ? *err : Value{};
   raise_top(vm);
   const int func = vm.top();

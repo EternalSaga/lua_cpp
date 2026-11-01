@@ -398,6 +398,23 @@ class Collector {
     if (v->is_collectable() && isblack(o) && iswhite(gc_value(v)))
       barrier_back_(o);
   }
+  /// luaF_closeupval 的 GC 半边（lfunc.c:205-208）：
+  /// `if (!iswhite(uv)) { nw2black(uv); luaC_barrier(uv, slot); }`
+  ///
+  /// **闭态上值不能是灰色**。开态上值在 reallymarkobject 里被涂灰
+  /// （lgc.c:349；它们不进灰名单，靠所属线程反复重扫）。如果这枚上值是在
+  /// **线程死亡 / 帧退出**的时候才被关闭的，那枚灰就永久留下了：下一轮
+  /// `markold` 只重扫 OLD1 里的**黑**对象（灰的假定"已在灰名单上"，而闭态
+  /// 上值永远不在任何名单里），于是它的值再也没人标。
+  /// 实测（gengc.lua:83-105，asan 确认 heap-use-after-free）：老闭包 f 持有
+  /// x，协程被回收时 x 在 sweep 里被关闭（灰），下一轮 `{123}` 被当垃圾收掉，
+  /// `f()` 读已释放的表。
+  void close_upval(GCObject* uv, const Value& v) {
+    if (iswhite(uv)) return;  // 白/死上值不碰（参考同判据）
+    nw2black(uv);             // 闭态上值涂黑
+    if (v.is_collectable())
+      barrier_gc(uv, gc_value(&v));  // 白值重标（luaC_barrier）
+  }
   /// 前向屏障的 GCObject* 形态：元表这种"字段不是 Value"的引用没有
   /// is_collectable 可问，直接按对象判色。
   void barrier_gc(GCObject* o, GCObject* v) {
