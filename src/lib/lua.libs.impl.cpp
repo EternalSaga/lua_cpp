@@ -329,14 +329,19 @@ inline bool call_metafield(VM& vm, const Value& o, std::string_view name,
 
 /// 上锚的 RAII：中途 Raise（OOM 展开）也不把对象永久钉在锚点表里。
 ///
-/// **只对带 collectable 位的值生效，这条判据是承重的**：轻 C 函数（`VLCF`）与
-/// 轻 userdata 的 payload 是**宿主指针**，不是 `GCObject*`（`set_cfunction` 刻意
-/// 不加 `ctb`）。无条件 `gc_value(&v)` 会把一段代码的地址当对象存进锚点表：
-/// 实测 `xpcall(f, tostring)`（msgh 是轻 C 函数）在 `--gc-stress` + asan 下
-/// 让锚点表钉出一个假对象，之后任何一次遍历该表都 SEGV（`link_list` 往空
-/// gclist 域写）。C 闭包没事——它是真对象；所以这个洞**只在"msgh 是轻 C 函数"
-/// 那一格**暴露，而此前所有语料的 msgh 都是 Lua 函数（判据是 asan，值比对
-/// 看不见：AGENTS §4.2）。轻 C 函数本来也不归收集器管，跳过锚是正确而非妥协。
+/// **只对带 collectable 位的值生效**：轻 C 函数（`VLCF`）与轻 userdata 的
+/// payload 是**宿主指针**，不是 `GCObject*`（`set_cfunction` 刻意不加 `ctb`）。
+/// 无条件 `gc_value(&v)` 会把一段代码的地址当对象钉进锚点表，之后遍历该表
+/// 就是在读假的 `GCObject` 头。
+///
+/// **这一条现在没有负对照，是登记过的例外**：唯一可能传进非 collectable 值的
+/// 站点只剩 `load_fail_value`（reader 里 `error(print)` 那种"错误对象是轻 C
+/// 函数"），而它锚住的窗口里没有任何分配/GC 步，假对象在下次遍历之前就被
+/// 摘掉了——因此摘掉这个判断在 asan 下也**观测不到**（实测）。原来的探针
+/// `msgh-lightc` 走的是 `xpcall` 的锚，那条路在波 18 改成"msgh 留在栈上、
+/// 不上锚"之后已经不存在了。判断本身保留：它是 `ScopedAnchor` 的前置条件，
+/// 将来谁在这个窗口里加一次分配，没有它就是一条静默的 UAF（AGENTS §5 的
+/// "等价变异"登记方式，不是"测过了"）。
 class ScopedAnchor {
  public:
   ScopedAnchor(gc::Collector& c, const Value& v)

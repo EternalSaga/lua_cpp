@@ -538,12 +538,6 @@ seeds = "1-2"
 per = 200
 
 [[negctl.probes]]
-name = "msgh-lightc"
-kind = "driver"
-corpus = "msgh_lightc.lua"
-flags = ["--gc-stress", "--inv-check=8"]
-
-[[negctl.probes]]
 name = "utf8-plain"
 kind = "net"
 net = "utf8diff"

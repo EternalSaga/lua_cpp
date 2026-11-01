@@ -141,21 +141,6 @@ def probes(tmp):
     return out
 
 
-MSGH_LIGHTC = """-- msgh 是**轻 C 函数**（tostring / string.upper）：它的 payload 是宿主代码
--- 指针，不是 GCObject*（set_cfunction 刻意不给它的 tt 加 collectable 位）。
--- ScopedAnchor 若无条件 gc_value(&v) 就会把一段**代码的地址**当对象钉进锚点表，
--- 之后任何一次遍历锚点表都 SEGV。两侧的输出/退出码完全一样 ⇒ 值比对看不见，
--- **判据是 asan**（AGENTS §4.2）。C 闭包当 msgh 不响，因为它是真对象——所以
--- 这一格只在"轻 C 函数"这个形状上暴露，而此前所有语料的 msgh 都是 Lua 函数。
-local ok, e = xpcall(function() error("boom") end, tostring)
-print("ok", ok, type(e))
-local ok2, e2 = xpcall(function() error("boom") end, string.upper)
-print("ok2", ok2, type(e2))
-local ok3, e3 = xpcall(function() error("boom") end, table.concat)
-print("ok3", ok3, type(e3))
-"""
-
-
 MOVE_OVERFLOW = """-- table.move 的**方言边界**：参考的合法起点是 1、末端上限 maxinteger；
 -- 方言起点 0、末端上限 maxinteger−1（ADR-0012 的键平移）。照抄参考常量会让
 -- `move({}, 0, maxI-1, 1)` 通过检查后跑 maxI 次（sort.lua:229 的期望是
@@ -1210,21 +1195,6 @@ MUTATIONS = [
     # 这一族的特色：**判据是文本，而文本的每一格都可能是"看起来合理但参考不是
     # 这么写的"**。所以变异全是"改回合理实现"那一类：false 代替 nil、1-based
     # 代替方言 0-based、按名字给 main 而不是按哨兵。
-    dict(
-        name="anchor-ignores-collectable-bit",
-        file="src/lib/lua.libs.impl.cpp",
-        old="      : c_(c), o_(v.is_collectable() ? gc_value(&v) : nullptr) {",
-        new="      : c_(c), o_(gc_value(&v)) {  // NEGCTL: 不看 collectable 位",
-        claim="轻 C 函数（VLCF）与轻 userdata 的 payload 是**宿主指针**，不是 GCObject*。"
-              "无条件取 gc_value 会把代码地址当对象 set_gc 进锚点表——而 set_gc 要读它的"
-              "对象头（读到的是函数序言的字节，于是锚点表里出现一个 tt=0x41 的假对象），"
-              "下一次遍历该表就 SEGV。实测 `xpcall(f, tostring)` 在 --gc-stress + asan 下"
-              "稳定复现，而**两侧输出逐字节相同** ⇒ 这条判据只能是 asan。"
-              "（本批由新网 dbgdiff 的 asan 档带出：HEAD 上同样崩，是波 7 埋下的洞）。"
-              "**探针只有 msgh-lightc 一条，是刻意的**：这是根集合的洞，值全对 ⇒ "
-              "vm_tests 结构上看不见（不是它弱），挂上去只会长期产出一条假的\"弱探针\"提示",
-        probes=["msgh-lightc"],
-    ),
     dict(
         name="debug-upvaluejoin-no-barrier",
         file="src/lib/lua.libs.impl.cpp",
@@ -4011,7 +3981,6 @@ def main():
                       ("bar5.lua", BAR5), ("load1.lua", LOAD1),
                       ("clo1.lua", CLO1), ("wrap1.lua", WRAP1),
                       ("sib.lua", sib_proto_src()),
-                      ("msgh_lightc.lua", MSGH_LIGHTC),
                       ("table_scratch.lua", TABLE_SCRATCH),
                       ("move_overflow.lua", MOVE_OVERFLOW),
                       ("tm_slot.lua", TM_SLOT),
