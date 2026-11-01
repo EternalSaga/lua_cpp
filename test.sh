@@ -236,6 +236,8 @@ case "$MODE" in
     say "常规构建";                     step "build (regular)" build_dir build
     say "八网（常规）"
     for t in $UNIT_NETS; do step "$t" "./build/$t"; done
+    # FFI 宿主验收（ADR-0015）：脚本自带断言，退出码即判据。
+    step "ffi_host" ./build/ffi_host
     say "差分网（常规，$N_NETS 张）"
     for n in $NETS; do step "$n" $PY "tools/reftable/$n.py"; done
     ;;
@@ -246,6 +248,7 @@ case "$MODE" in
     say "八网 × 两个构建"
     for d in build build-asan; do
       for t in $UNIT_NETS; do step "$d/$t" "./$d/$t"; done
+      step "$d/ffi_host" "./$d/ffi_host"
     done
     say "差分网 × 两个构建（$N_NETS 张 × 2）"
     for n in $NETS; do step "$n" $PY "tools/reftable/$n.py"; done

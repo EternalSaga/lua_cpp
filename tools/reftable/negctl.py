@@ -2929,6 +2929,21 @@ MUTATIONS = [
               "table.sort({}, 3) 都**不报错**（实测 F1/F2/F3）",
         probes=["table-plain", "vm_tests"],
     ),
+    # ---------------- M7 FFI ----------------
+    # 参数槽的类型检查是整个 FFI 的地基：少了它，"声明什么就只收什么"变成
+    # "按签名的布局重新解释 payload"——字符串的 payload 是个指针，直接当整数
+    # 读出来就是一个巨大的数，`pcall` 还会返回 true。**值比对型测试对此失明**
+    # （内存里确实有个数），所以探针必须是"这条调用必须失败"。
+    dict(
+        name="ffi-skip-arg-type-check",
+        file="src/ffi/lua.ffi.cppm",
+        old="    if (v.tt == tt::VNUMINT) return v.payload.i;",
+        new="    if (true) return v.payload.i;  // NEGCTL: 不查 tag，直接读 payload",
+        claim="extern 的实参必须**先验 tag 再读 payload**。摘掉之后 "
+              "`add(1, 'x')` 把字符串的 payload（一个指针）当整数读，"
+              "pcall 返回 true 且值是个巨大的数——类型检查静默失效。",
+        probes=["ffi-host"],
+    ),
     dict(
         name="table-sort-pivot-i",
         file="src/lib/lua.libs.impl.cpp",
@@ -4175,6 +4190,7 @@ PROBE_TARGETS = {
     "vmdriver", "vm_tests", "gc_tests", "lex_tests", "str_tests", "num_tests",
     "parse_tests", "dump_tests", "code_tests", "vmrun", "luacpp", "ourdriver",
     "ourtok", "ourparse", "ourdump", "ourstr", "ourfloat", "m5_spike",
+    "ffi_host",
 }
 
 

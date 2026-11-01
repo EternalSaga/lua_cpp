@@ -200,6 +200,14 @@ name = "vm_tests"
 kind = "exe"
 target = "vm_tests"
 
+# FFI 宿主验收（ADR-0015）：ffi_host 自己用 assert 验收类型检查/返回值落点/
+# 错误文案；变异后它必须退出非 0。**不能用 vmdriver**——vmdriver 不注册 extern，
+# 拿它跑这条探针等于测了个空。
+[[negctl.probes]]
+name = "ffi-host"
+kind = "exe"
+target = "ffi_host"
+
 [[negctl.probes]]
 name = "bar3-inv"
 kind = "driver"

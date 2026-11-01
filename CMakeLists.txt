@@ -34,6 +34,7 @@ target_sources(lua_core PUBLIC FILE_SET CXX_MODULES FILES
   src/vm/lua.vm.cppm
   src/load/lua.load.cppm
   src/lib/lua.libs.cppm
+  src/ffi/lua.ffi.cppm
 )
 
 # lua.libs 的实现（ADR-0013）：模块实现单元，按普通源文件登记。
@@ -47,6 +48,10 @@ target_link_libraries(luacpp PRIVATE lua_core)
 # M5 spike：宪法 3/4/5 共存验证（PLAN §4，先于 M1）
 add_executable(m5_spike spikes/m5/m5_spike.cpp)
 target_link_libraries(m5_spike PRIVATE lua_core)
+
+# M7 spike：FFI 的宿主侧验收（ADR-0015）。脚本自带断言，退出码即判据。
+add_executable(ffi_host spikes/m7/ffi_host.cpp)
+target_link_libraries(ffi_host PRIVATE lua_core)
 
 # 单元测试（自研最小 harness，无外部依赖，PLAN §5）
 add_executable(gc_tests tests/unit/gc_test.cpp)
