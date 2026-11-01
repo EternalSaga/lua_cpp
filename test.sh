@@ -171,12 +171,16 @@ negctl_fan_trees() {
 # 根本不存在——那样跑出来的"全绿"验的不是你手上的代码。这条要在生成器**之前**
 # 查（生成器会把 src 改成插桩态，之后再查必然误报）。
 negctl_require_clean() {
-  local d
+  local d m
   d=$(git status --porcelain -- src test.sh tools/reftable/negctl.py 2>/dev/null)
-  if [ -n "$d" ]; then
-    echo "工作树有未提交改动 ⇒ 分片会用 HEAD 的代码，结论对不上："
-    echo "$d" | sed 's/^/  /'
-    echo "先提交，或 NEGCTL_WORKERS=1 走单树。"
+  # **也要查插桩残留**：`git status` 干净不等于源码干净——插桩态的 src 被
+  # `git add -A` 提交过两次（都是我在生成器之后直接提交），那时 status 是干净的，
+  # 而每个分片的 worktree 都带着 MUT 标记 ⇒ 源码档整档拒绝开工。
+  m=$(grep -rl "NEGCTL-INSTR" src/ 2>/dev/null | head -5)
+  if [ -n "$d$m" ]; then
+    [ -n "$d" ] && { echo "工作树有未提交改动 ⇒ 分片会用 HEAD 的代码，结论对不上："; echo "$d" | sed 's/^/  /'; }
+    [ -n "$m" ] && { echo "源码里还有插桩标记（NEGCTL-INSTR）："; echo "$m" | sed 's/^/  /'; echo "修复：git checkout -- src/（若已提交，先 checkout 到干净版本再提交）"; }
+    echo "或 NEGCTL_WORKERS=1 走单树。"
     return 3
   fi
 }
