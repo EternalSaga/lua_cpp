@@ -2145,8 +2145,7 @@ HAND = {
         # **参考坐标**的键。方言里表键整体 −1，于是起点 `#t + 1` → `#t`，
         # 迭代器里的 `t[i - inc]` 直接用方言键（i 已经是方言键）；循环条件
         # 也要从"i > 1"（参考第一键是 1）改成"i >= 1"（方言第一键是 0）。
-        ("             if i > 1 then return i - inc, t[((i) - 1) - inc]"
-         "  else return nil end",
+        ("             if i > 1 then return i - inc, t[((_ENV.math.type(i) == \"integer\" and (i) - 1) or (_ENV.math.type(i) == \"float\" and _ENV.math.tointeger(i) and (_ENV.math.tointeger(i) - 1)) or i) - inc]  else return nil end",
          "             if i >= 1 then return i - inc, t[i - inc]"
          "  else return nil end", 1),
         ("           end, t, #t + 1", "           end, t, #t", 1),
