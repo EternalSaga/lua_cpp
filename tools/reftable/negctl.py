@@ -2435,8 +2435,12 @@ MUTATIONS = [
     dict(
         name="coroutine-close-keeps-errfunc",
         file="src/vm/lua.vm.cppm",
-        old="  c->thread.errfunc = -1;",
-        new="  // NEGCTL: 不清挂起 xpcall 的 msgh",
+        # 锚点要带上一行注释：`reset_dead_thread` 里有同样的一句（波 21 加的），
+        # 不带上下文就"不是恰好一次"。
+        old="""  // 专测这个形状（`local x = 134` 覆盖 msgh 槽，期望 close 返回 134）。
+  c->thread.errfunc = -1;""",
+        new="""  // 专测这个形状（`local x = 134` 覆盖 msgh 槽，期望 close 返回 134）。
+  // NEGCTL: 不清挂起 xpcall 的 msgh""",
         claim="coroutine.close 要清 errfunc（参考 resetCI）：否则 __close 的错误"
               "被挂起中的 msgh 吃掉（coroutine.lua:560）",
         probes=["close-errfunc"],
@@ -2583,15 +2587,19 @@ MUTATIONS = [
     dict(
         name="coroutine-close-no-loop",
         file="src/vm/lua.vm.cppm",
+        # 末尾那行注释是 c_close 独有的（reset_dead_thread 里同一段代码后面
+        # 是 `vm.cis().clear();`），用它把锚点钉成唯一。
         old="""      failed = true;
       errval = vm.s(static_cast<int>(r.err_value.raw()));
     }
-  }""",
+  }
+  // 协程已死：栈、上值、tbc、续延全部作废""",
         new="""      failed = true;
       errval = vm.s(static_cast<int>(r.err_value.raw()));
       break;  // NEGCTL: 关一层就收工
     }
-  }""",
+  }
+  // 协程已死：栈、上值、tbc、续延全部作废""",
         claim="__close 自己报错时要用新错误继续关剩下的（luaD_closeprotected 的 "
               "for(;;)）；只关一层会让另一个 __close 永远不跑",
         probes=["close-all"],
@@ -2611,8 +2619,16 @@ MUTATIONS = [
     dict(
         name="self-close-is-error",
         file="src/vm/lua.vm.cppm",
-        old="        failed = c->errored;\n        errval = c->err;",
-        new="        failed = true;  // NEGCTL: 把 CoClose 当新错误\n        errval = c->err;",
+        # 同上：`if` 行在 c_close 里没有行尾注释，reset_dead_thread 里有
+        # `// __close 里 close 了自己` ⇒ 带上它才唯一。
+        old="""      if (r.reason == DeoptReason::CoClose) {
+        failed = c->errored;
+        errval = c->err;
+        break;""",
+        new="""      if (r.reason == DeoptReason::CoClose) {
+        failed = true;  // NEGCTL: 把 CoClose 当新错误
+        errval = c->err;
+        break;""",
         claim="__close 里 coroutine.close(co) 关自己不是新错误（luaD_throwbaselevel）："
               "外层按内层落定的状态收尾",
         probes=["close-self"],
