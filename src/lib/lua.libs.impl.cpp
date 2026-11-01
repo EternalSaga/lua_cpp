@@ -290,10 +290,14 @@ inline Value call1(VM& vm, const Value& f, const Value& a) {
 /// luaL_callmeta：有元方法则调用它（1 参，nres 结果，写到 out[0..nres)）。
 /// 参考只判"是不是 nil"，非函数的元方法照调——错误消息因此是 "attempt to call
 /// a X value"，本侧由 vm.call 自然给出，不另写。
-/// **不支持 yield 穿过元方法**（参考的 __pairs 用 lua_callk + pairscont 做到）：
-/// 本侧 C 函数要接住 yield 得往 CallInfo 上挂续延，见文件头 TODO。
+///
+/// `k`（可选）是本 C 帧的续延（参考 lua_callk 的 `k`）。**必须在这里 arm，
+/// 不能在返回后补**：yield 一旦抛出，本函数的 C++ 栈就解退了，只有 CI 上
+/// 已经挂好的续延能在 resume 后把剩下的活干完。`out` 是 C++ 局部数组，跨
+/// yield 活不下来——所以续延要自己从栈上取结果（见 c_pairs_cont）。
+/// 错误展开时**撤掉**：那不是"挂起的保护帧"，留着会让 n_cont 记错账。
 inline bool call_metafield(VM& vm, const Value& o, std::string_view name,
-                           int nres, Value* out) {
+                           int nres, Value* out, state::CCont k = nullptr) {
   const Value* f = metafield(vm, o, name);
   if (f == nullptr || is_nil(f)) return false;
   const int func = vm.top();
@@ -301,7 +305,15 @@ inline bool call_metafield(VM& vm, const Value& o, std::string_view name,
   vm.s(func) = *f;
   vm.s(func + 1) = o;
   vm.top() = func + 2;
-  vm.call(func, 1, nres);
+  state::CallInfo* self = k != nullptr ? &vm.cis().back() : nullptr;
+  if (k != nullptr) vm.arm_cont(*self, k);
+  try {
+    vm.call(func, 1, nres);
+  } catch (const Raise& e) {
+    if (k != nullptr && !raw_unwind(e.reason)) vm.disarm_cont(*self);
+    throw;
+  }
+  if (k != nullptr) vm.disarm_cont(*self);  // 正常返回：续延作废
   for (int i = 0; i < nres; i++) out[i] = vm.s(func + i);
   vm.top() = func;
   return true;
@@ -340,14 +352,29 @@ class ScopedAnchor {
 
 // ---------- pairs / ipairs（DIALECT.md §1：ipairs 迭代 0,1,…） ----------
 
+/// pairscont（lbaselib.c:280）：`__pairs` 已经算完，四个结果就是栈顶那 4 个
+/// （`vm.call(..., 4)` 的落点）。参考的 `return 4` 是"结果在栈顶"，本侧的
+/// C 函数契约是"结果写回 base"，所以要自己搬一格。
+inline int c_pairs_cont(VM& vm, int base, int, bool) {
+  const int src = vm.top() - 4;
+  for (int i = 0; i < 4; i++) vm.s(base + i) = vm.s(src + i);
+  return 4;
+}
+
 /// pairs(t)（luaB_pairs）。**返回 4 个值**：迭代器、状态、初值、待关对象
 /// （参考第 4 个恒 nil，是给 `<close>` 用的）。有 `__pairs` 则调它拿 4 个值。
+///
+/// `__pairs` 里可以 yield（nextvar.lua 的 "testing yield inside __pairs" 专测
+/// 这一格，参考用 `lua_callk(..., pairscont)`）。续延必须由**本帧**挂：
+/// 不挂的话 resume 后控制流回到本 C 帧，`run_c` 只会把 `ci.cf` 从头再跑一遍
+/// ⇒ `__pairs` 被**第二次**调用（实测：每次都从 `coroutine.yield()` 重新开始，
+/// 循环一次也跑不到）。
 inline int c_pairs(VM& vm, int base, int narg) {
   if (narg < 1) err_expected(vm, 1);
   const Value t = vm.s(base);
   Value r[4];
   vm.ensure(base + 4);
-  if (call_metafield(vm, t, "__pairs", 4, r)) {
+  if (call_metafield(vm, t, "__pairs", 4, r, &c_pairs_cont)) {
     for (int i = 0; i < 4; i++) vm.s(base + i) = r[i];
     return 4;
   }

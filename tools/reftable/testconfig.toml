@@ -384,6 +384,12 @@ per = 0
 vmflags = ["--gc-gen"]
 
 [[negctl.probes]]
+name = "pairs-yield"
+kind = "driver"
+corpus = "pairs_yield.lua"
+note = "__pairs 里 yield 后续跑同一帧，不重跑 __pairs"
+
+[[negctl.probes]]
 name = "longstr-dedup"
 kind = "driver"
 corpus = "longstr_dedup.lua"

@@ -453,6 +453,41 @@ print("OK")
 """
 
 
+PAIRS_YIELD = """-- `__pairs` 里 yield：恢复后必须**继续**那次 pairs 调用（参考
+-- lua_callk + pairscont），而不是把 ci.cf 从头再跑一遍。重跑的现场是
+-- `__pairs` 被第二次调用、每次都从 coroutine.yield() 重新开始，循环一次也
+-- 跑不到（nextvar.lua 的 "testing yield inside __pairs" 专测这一格）。
+local calls = 0
+local t = setmetatable({10, 20, 30}, {__pairs = function (t)
+  calls = calls + 1
+  local inc = coroutine.yield()
+  return function (t, i)
+           if i > 0 then return i - inc, t[i - inc] else return nil end
+         end, t, #t
+end})
+
+local res = {}
+local co = coroutine.wrap(function ()
+  for i, p in pairs(t) do res[#res] = p end
+end)
+
+co()        -- 跑到 __pairs 里的 yield
+co(1)       -- 恢复：从这里**续跑**那次 pairs
+
+local function bad (tag)
+  io.stderr:write("pairs-yield " .. tag)
+  os.exit(1)
+end
+if calls ~= 1 then bad("__pairs called " .. calls .. " times") end
+if #res ~= 3 then bad("#res=" .. #res) end
+if res[0] ~= 30 or res[1] ~= 20 or res[2] ~= 10 then
+  bad("values " .. tostring(res[0]) .. "," .. tostring(res[1]) .. "," ..
+      tostring(res[2]))
+end
+print("OK")
+"""
+
+
 BAR4 = """local t = {}
 t[1] = "x"
 local function put(o, v) o.k = v end
@@ -1950,6 +1985,16 @@ MUTATIONS = [
         claim="目的地末端上限在方言里是 maxinteger−1（参考 maxinteger）。多留一格"
               "会让 `move({}, 0, maxI-1, 1)` 通过检查后跑 maxI 次",
         probes=["move-overflow"],
+    ),
+    # ============ 可 yield 的 C 函数（M8 波 17）============
+    dict(
+        name="pairs-no-continuation",
+        file="src/lib/lua.libs.impl.cpp",
+        old="  if (call_metafield(vm, t, \"__pairs\", 4, r, &c_pairs_cont)) {",
+        new="  if (call_metafield(vm, t, \"__pairs\", 4, r)) {  // NEGCTL: 不挂续延",
+        claim="`__pairs` 里 yield 后必须**续跑** pairs（参考 lua_callk+pairscont）；"
+              "不挂续延 ⇒ resume 回到本 C 帧时 ci.cf 从头再跑，__pairs 被二次调用",
+        probes=["pairs-yield"],
     ),
     # ============ chunk 内的长串字号（M8 波 16）============
     dict(
@@ -3543,7 +3588,8 @@ def main():
                       ("global_close.lua", GLOBAL_CLOSE),
                       ("upval_unwind.lua", UPVAL_UNWIND),
                       ("upval_unlink.lua", UPVAL_UNLINK),
-                      ("longstr_dedup.lua", LONGSTR_DEDUP)):
+                      ("longstr_dedup.lua", LONGSTR_DEDUP),
+                      ("pairs_yield.lua", PAIRS_YIELD)):
         open(os.path.join(tmp, name), "w").write(src)
 
     # **变异里写的探针名必须真的存在。** 写错一个字母 ⇒ `wanted` 匹配不到任何

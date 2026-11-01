@@ -2430,6 +2430,25 @@ lua.cli    解释器主程序
 >   一块——那会把块内与 locale 无关的断言（`load("a = (3,4)")`）一起藏掉。
 >
 > 负对照：`loadproto-no-longstr-pool` + 探针 `longstr-dedup`。
+>
+> **M8 波 17（2026-11-02）：可 yield 的 C 函数 —— `nextvar` 转绿（17/34）**
+>
+> `pairs(t)` 的 `__pairs` 里可以 yield（参考 `luaB_pairs` 用
+> `lua_callk(..., pairscont)`）。本侧的 C 函数契约是 `run_c` 直接调 `ci.cf`，
+> 而 yield 抛出后 **C++ 栈已经解退、CI 却还在链上**：resume 后控制流回到这个
+> C 帧，`run_c` 于是把 `c_pairs` **从头再跑一遍** ⇒ `__pairs` 被第二次调用，
+> 每次都从 `coroutine.yield()` 重新开始，循环一次也跑不到
+> （nextvar.lua 的 "testing yield inside __pairs"）。
+>
+> 机制其实已经在（`CallInfo::cont` + `run_c` 的"跑续延而非原函数"分支，
+> M5c-2 为 pcall 建的；`dofile` 也用过同一个套路）。缺的是 `pairs` 这一格：
+> `call_metafield` 加可选续延参数，**在 `vm.call` 之前 arm**（yield 一抛出就
+> 没有第二次机会），正常返回 disarm、错误展开也 disarm（那不是"挂起的保护
+> 帧"，留着会把 `n_cont` 记错）；续延 `c_pairs_cont` 从**栈顶**取那 4 个结果
+> 搬回 base——`out` 是 C++ 局部数组，跨 yield 活不下来。
+>
+> 负对照：`pairs-no-continuation` + 探针 `pairs-yield`（钉"`__pairs` 只被调
+> 一次"和三个值，重跑会打出 `calls=2`）。
 
 > **三条流程级教训（都花了时间，都机制化了）**：
 > ① **"通过"必须是可失败的**。第一轮差分报"6 个文件通过"，实测其中 5 个是
