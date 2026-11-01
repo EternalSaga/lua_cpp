@@ -51,8 +51,10 @@ ASTDUMP = os.path.join(BUILD, "astdump")
 # （math.random 的范围、string.char 的码位、table.create 的容量、os.exit 的状态码、
 # debug.getinfo 的栈层数……都不许动）。依据是 DIALECT.md §1/§2/§3 逐条。
 DOT_POS = {
-    "string": {"sub": {1: "string-pos", 2: "string-pos"},
-               "byte": {1: "string-pos", 2: "string-pos"},
+    # 第 2 参（闭区间末端）单独一条规则：参考的 `j == 0` 是"空区间"，
+    # 方言的 `j == 0` 是"首字符"，见 DIALECT §2 的 quirk ③。
+    "string": {"sub": {1: "string-pos", 2: "string-pos-end"},
+               "byte": {1: "string-pos", 2: "string-pos-end"},
                "find": {2: "string-pos"},
                "gmatch": {1: "string-pos"},
                "gsub": {4: "string-pos"},        # gsub(s, p, r, n, init)
@@ -85,9 +87,10 @@ KEY_ITERATORS = {"ipairs", "pairs", "next", "all"}
 FRAG = "\x00\x01FRAG\x01\x00"
 
 RULES = ["key-literal", "key-len", "key-wrap", "key-to-data", "for-bounds",
-         "select-index", "string-pos", "utf8-pos", "table-pos", "key-arg",
-         "key-next", "debug-pos"]
-FLAGS = ["flag-unknown-pos", "flag-pos-quirk", "flag-line-in-string"]
+         "select-index", "string-pos", "string-pos-end", "find-compare",
+         "utf8-pos", "table-pos", "key-arg", "key-next", "debug-pos"]
+FLAGS = ["flag-unknown-pos", "flag-pos-quirk", "flag-min-key",
+         "flag-line-in-string"]
 
 
 def dump_ast(path):
@@ -234,6 +237,79 @@ class Trans:
         if d is None:
             return None
         return (d[0], d[2]) if (d[0], d[2]) in self.key_vars else None
+
+    def declid(self, n):
+        """名字节点 → 它解析到的声明 id `(name, 可见起点)`（与 key_vars 同一套）。"""
+        if n is None or n["k"] != "name":
+            return None
+        d = self.resolve(n["v"], n["s"])
+        return (d[0], d[2]) if d is not None else None
+
+    # ---------- 库函数**返回值**的分类 ----------
+    # 参考与方言的 find 返回值不是同一个数：
+    #   参考 `(s, e)` = 1-based **闭区间**；方言 `(s, e)` = 0-based **半开** `[s, e)`。
+    # 于是第一个返回值在方言里已经 −1（它是位置值），第二个返回值的**数值不变**
+    # （参考的闭端 e 恰好等于方言的半开端 e）。静态无法从类型看出一个局部变量
+    # 装的是哪一个 ⇒ 从赋值处认出来（局部声明 + 多重赋值两条路径）。
+    def is_find_call(self, e):
+        if not is_node(e) or e["k"] != "call":
+            return False
+        if e.get("m") == "find":
+            return True
+        fn = e["fn"]
+        return (fn["k"] == "index" and fn.get("obj", {}).get("k") == "name"
+                and fn["obj"].get("v") == "string"
+                and fn.get("key", {}).get("k") == "str"
+                and fn["key"].get("v") == "find")
+
+    def is_minint_expr(self, e, which):
+        """`math.mininteger` / `math.maxinteger`（min/max 两个变量的上界问题：
+        参考对 `p <= 0` 的映射让 mininteger **原样**；对 maxinteger 加 `-1` 又
+        不能走溢出路径的 `mini - 1`）。"""
+        return (is_node(e) and e["k"] == "index"
+                and e.get("obj", {}).get("k") == "name"
+                and e["obj"].get("v") == "math"
+                and e.get("key", {}).get("k") == "str"
+                and e["key"].get("v") == which)
+
+    def classify_bindings(self):
+        """局部变量 → {find 首值 / find 次值 / mininteger / maxinteger}。"""
+        self.find_start = set()
+        self.find_end = set()
+        self.int_low = set()
+        self.int_high = set()
+
+        def bind(d, e, idx):
+            if d is None or e is None:
+                return
+            if self.is_find_call(e):
+                if idx <= 1:
+                    (self.find_start if idx == 0 else self.find_end).add(
+                        (d[0], d[2]))
+            elif self.is_minint_expr(e, "mininteger"):
+                self.int_low.add((d[0], d[2]))
+            elif self.is_minint_expr(e, "maxinteger"):
+                self.int_high.add((d[0], d[2]))
+
+        def chosen(inits, idx):
+            """第 idx 个变量拿到的初始化表达式；多返回值只从最后一个初始化来。"""
+            if idx < len(inits):
+                return inits[idx]
+            if inits and is_node(inits[-1]) and inits[-1]["k"] == "call":
+                return inits[-1]
+            return None
+
+        for n in self.walk():
+            if n["k"] == "local":
+                inits = n.get("i", [])
+                for i, (name, _attr) in enumerate(n.get("d", [])):
+                    bind(self.resolve(name, n["e"]), chosen(inits, i), i)
+            elif n["k"] == "assign":
+                ex = n.get("ex", [])
+                for i, tgt in enumerate(n.get("t", [])):
+                    if tgt["k"] == "name":
+                        bind(self.resolve(tgt["v"], tgt["s"]),
+                             chosen(ex, i), i)
 
     def is_key_expr(self, n):
         if n["k"] == "name":
@@ -496,6 +572,59 @@ class Trans:
     def flag(self, rule, n, why):
         self.flags.append((rule, self.line(n["s"]), self.short(n), why))
 
+    def mark_value_comparisons(self):
+        """`find(...) == 3` / `local a = find(...); a == 1`：右侧期望值是**参考**
+        坐标里的位置，得 −1。
+        为什么不能只靠返回值本身：`a` 是 find 的首值（方言里已经是 s0），比较的
+        字面量却是参考值 s；不一起改就是拿 s0 比 s。
+        次值 `e` **不动**：参考闭端 e 与方言半开端 e 是同一个数。
+        """
+        cmps = {"==", "~=", "<", "<=", ">", ">="}
+
+        def is_start(e):
+            if not is_node(e):
+                return False
+            if self.is_find_call(e):
+                return True
+            return self.declid(e) in self.find_start
+
+        def literal(e):
+            if is_node(e) and e["k"] == "int":
+                return e
+            if is_node(e) and e["k"] == "paren":
+                return literal(e["c"])
+            return None
+
+        for n in self.walk():
+            if n["k"] != "bin" or n["op"] not in cmps or len(n["c"]) != 2:
+                continue
+            a, b = n["c"]
+            # `find(...) == 3`：find 在比较里只贡献第一个返回值。
+            if is_start(a):
+                lit = literal(b)
+                if lit is not None:
+                    self.mark(lit, "find-compare")
+            elif is_start(b):
+                lit = literal(a)
+                if lit is not None:
+                    self.mark(lit, "find-compare")
+
+    def call_string_expr(self, n):
+        """`sub/byte` 的 end 位是字面量 0 时，取被切的那个字符串的源文本。
+
+        方言里"空区间"要写成 `j < i`，而 `j = 0` 在方言里是首字符。用
+        `j = -1 - #s`：负数归一化后是 −1，恒小于任何归一化后的 i（i 被夹到
+        `>= 0`）⇒ 对所有 i 都是空区间，而且不需要知道 i 是什么。"""
+        p = self.parent(n)
+        while p is not None and p["k"] == "paren":
+            p = self.parent(p)
+        if p is None or p["k"] != "call":
+            return None
+        if p.get("m") is not None:
+            return self.frag(p["fn"])
+        a = p.get("a") or []
+        return self.frag(a[0]) if a else None
+
     def shift_anchor(self, n, rule):
         """把锚点的取值改成"参考值 − 1"。"""
         k = n["k"]
@@ -509,7 +638,17 @@ class Trans:
             # （实测 0/142，而且**每一行都错**，看输出像"整体错一行"）。
             # 表位置（`table-pos`）**不适用**：表键的全域平移是 k−1（ADR-0012），
             # 含 0 与负数，所以那条保持无条件 −1。
-            if rule == "string-pos" and v <= 0:
+            if rule == "string-pos-end" and v == 0:
+                # DIALECT §2 的 quirk ③：参考 `j == 0` 是空区间，方言 `j == 0`
+                # 是首字符。官方套件里只有两条（strings.lua:44 与 :99），都走这里。
+                s_expr = self.call_string_expr(n)
+                if s_expr is None:
+                    self.flag("flag-pos-quirk", n,
+                              "end 位是 0 但认不出被切的串，未改")
+                    return
+                self.edit(n, f"(-1 - #({s_expr}))", "string-pos-end")
+                return
+            if rule in ("string-pos", "string-pos-end") and v <= 0:
                 self.edit(n, str(v), rule)
                 return
             self.edit(n, str(v - 1), rule if rule != "key-literal"
@@ -518,16 +657,53 @@ class Trans:
         if k == "flt":
             self.flag("flag-pos-quirk", n, "位置上是浮点字面量，不改（参考也当整数用）")
             return
+        if k == "index" and rule in ("string-pos", "string-pos-end",
+                                     "utf8-pos"):
+            # 位置上下文里的下标表达式 `t[k] - 1`：**只平移键，不平移取出来的值**
+            # （mark() 里那段注释的完整理由）。以前只拦住了"直接是 t[k]"的形状，
+            # 但 resolve_pos 会把 `t[k] - 1` 的锚点解析到里面的 `t[k]`，于是值被
+            # 多减一次——pm.lua:117 的 `t[#t] - 1` 实测变成 `(t[#t] - 1) - 1`。
+            return
         if k == "name":
             if self.keyid(n) is not None:
                 return  # 键变量：值已平移
+            did = self.declid(n)
+            if rule in ("string-pos", "string-pos-end"):
+                # find 的首个返回值读出来**已经是**方言位置（s0 = s−1）。
+                if did in self.find_start:
+                    return
+                # find 的次值是**半开**末端（数值 = 参考闭端）；当闭区间末端用时
+                # 要 −1。但空匹配在串首时 e == 0，`e - 1` 会变成 −1——方言的
+                # −1 是"最后一个字符"，不是"串首之前"（`f('aaa','b*')` 实测）。
+                # 空区间的通用写法是 `j = -1 - #s`（见 call_string_expr）。
+                if rule == "string-pos-end" and did in self.find_end:
+                    s_expr = self.call_string_expr(n)
+                    if s_expr is None:
+                        self.flag("flag-pos-quirk", n,
+                                  "find 次值当 end 用，但认不出被切的串")
+                        return
+                    self.edit(n,
+                              f"(({FRAG}) - 1 - ((({FRAG}) == 0) and "
+                              f"#({s_expr}) or 0))", "string-pos-end")
+                    return
+                # mininteger 走 `p <= 0` 那条：`mini - 1` 会溢出成 maxinteger，
+                # 而参考对这个值本来也夹到串首（实测 strings.lua:51-53）。
+                if did in self.int_low:
+                    return
+            elif did in self.int_low:
+                # 表键：参考键 minI 在方言里没有对应值（ADR-0012 §1 推论 2）。
+                # 写 `mini - 1` 会静默溢出成 maxinteger——那是转换器自己造的错，
+                # 不是方言差异，所以报旗不猜。
+                self.flag("flag-min-key", n,
+                          "mininteger 当表键，方言无对应值（ADR-0012）")
+                return
             self.edit(n, f"(({FRAG}) - 1)", "key-wrap")
             return
         if k == "un" and n["op"] == "-" and n.get("c", {}).get("k") == "int":
             # 负数字面量在 AST 里是 `un(-, int)`，不是 `int(-4)`；不特判就会落到
             # 最后那条"无条件包一层 −1"上（实测 `sub(s,-4)` → `sub(s,((-4) - 1))`）。
             # 字符串位置下负数**原样**（DIALECT §2 的 `p <= 0` 规则）。
-            if rule == "string-pos":
+            if rule in ("string-pos", "string-pos-end"):
                 return
         if k == "un" and n["op"] == "#":
             self.edit(n, f"(({FRAG}) - 1)", "key-len")
@@ -578,6 +754,7 @@ class Trans:
         self.funcs = self.func_decls()
         self.shapes = {}
         self.collect_shapes()
+        self.classify_bindings()
         # 键类型与位置上下文互相定义 ⇒ 迭代到不动点
         for _ in range(8):
             before = len(self.key_vars)
@@ -591,6 +768,7 @@ class Trans:
                 break
         self.pos = {}
         self.mark_positions(self.root)
+        self.mark_value_comparisons()
         self.emit()
         self.check_strings()
         return self.apply()

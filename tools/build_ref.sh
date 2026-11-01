@@ -42,7 +42,9 @@ if [ -n "$TESTS_DIR" ] && [ -f "$TESTS_DIR/ltests/ltests.c" ]; then
   [ -x "$BUILD/refdbg" ] || { echo "refdbg 未产出" >&2; exit 1; }
   # 自检：T 没装上就等于白编（ltests.c 整个文件包在 #if defined(LUA_DEBUG) 里，
   # 少了 LUA_USER_H 它会编成**空文件**而链接期才炸——所以这里必须跑一次）。
-  "$BUILD/refdbg" -e 'assert(T and T.totalmem and T.totalbytes, "T 没装上")' \
+  # 只认 5.5.1 的 ltests 真有的字段：`totalbytes` 是更老版本的 T 才有的，写进
+  # 自检会让**正确构建**报"T 没装上"（2026-11-01 实测：T 明明在，assert 却假）。
+  "$BUILD/refdbg" -e 'assert(T and T.totalmem, "T 没装上")' \
     || { echo "refdbg 自检失败：T 不可用" >&2; exit 1; }
   echo "测试版参考解释器：$BUILD/refdbg"
 else
