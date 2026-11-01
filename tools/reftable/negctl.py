@@ -394,6 +394,26 @@ print("OK")
 """
 
 
+UPVAL_UNLINK = """-- 开态上值先于它的线程被释放时，必须从线程的 openupvals 里摘链
+-- （luaF_unlinkupval）。allgc 是逆创建序 ⇒ 上值通常比线程先死，不摘链的话
+-- 线程析构里的 do_close_upvals 会读已释放的上值（asan: heap-use-after-free）。
+-- 这里的形状是**确定性**的：闭包丢掉之后上值只被线程持有，线程也丢掉，
+-- 一次 GC 就按逆序释放两者。
+local co = coroutine.create(function ()
+  local x = 1
+  local f = function () return x end   -- 开态上值指向 co 的栈
+  coroutine.yield(f)                   -- 挂起，上值保持打开
+end)
+local ok, f = coroutine.resume(co)
+assert(ok and type(f) == "function")
+f = nil
+co = nil
+collectgarbage()
+collectgarbage()
+print("OK")
+"""
+
+
 BAR4 = """local t = {}
 t[1] = "x"
 local function put(o, v) o.k = v end
@@ -2486,8 +2506,12 @@ MUTATIONS = [
         old="      if (uv->is_open() && uv->owner != nullptr) {",
         new="      if (false && uv->is_open() && uv->owner != nullptr) {",
         claim="开态上值释放时摘链（luaF_unlinkupval）：M5b-2a 的真 bug，"
-              "4000 例里 121 例命中，值比对单测零抓到——**只有 asan+语料抓得到**",
-        probes=["corpus-stress", "corpus-plain"],
+              "值比对单测零抓到——判据是 asan。**语料不是判据**：4000 例里"
+              "121 例命中是概率事件，改成规则语料后两个 vmdiff 探针已经抓不到"
+              "（实测，只报'弱探针'）；确定性形状见 upval_unlink.lua："
+              "闭包丢弃 ⇒ 上值只被挂起的协程持有 ⇒ 两者一起进垃圾 ⇒ 逆创建序"
+              "先释放上值，线程析构里 do_close_upvals 读悬垂指针。",
+        probes=["upval-unlink-asan"],
     ),
     dict(
         name="stress-topraise",
@@ -3468,7 +3492,8 @@ def main():
                       ("err_names.lua", ERR_NAMES),
                       ("io_absent.lua", IO_ABSENT),
                       ("global_close.lua", GLOBAL_CLOSE),
-                      ("upval_unwind.lua", UPVAL_UNWIND)):
+                      ("upval_unwind.lua", UPVAL_UNWIND),
+                      ("upval_unlink.lua", UPVAL_UNLINK)):
         open(os.path.join(tmp, name), "w").write(src)
 
     # **变异里写的探针名必须真的存在。** 写错一个字母 ⇒ `wanted` 匹配不到任何

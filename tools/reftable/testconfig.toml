@@ -384,6 +384,12 @@ per = 0
 vmflags = ["--gc-gen"]
 
 [[negctl.probes]]
+name = "upval-unlink-asan"
+kind = "driver"
+corpus = "upval_unlink.lua"
+note = "开态上值先于线程释放：不摘链 ⇒ 线程析构读已释放上值（asan，确定性）"
+
+[[negctl.probes]]
 name = "upval-unwind"
 kind = "driver"
 corpus = "upval_unwind.lua"
