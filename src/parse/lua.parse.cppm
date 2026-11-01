@@ -1877,9 +1877,12 @@ class Parser {
     const Attr defattr = defkind == code::kGdkConst ? Attr::Const : Attr::Reg;
     for (;;) {
       LUA_TRY(name, str_checkname());
-      LUA_TRY(attr, getvarattribute(defattr));
-      const std::uint8_t kind =
-          attr == Attr::Const ? code::kGdkConst : code::kGdkReg;
+      // **`getglobalattr` 而不是 `getvarattribute`**：参考的 globalnames 走
+      // `getglobalattribute`，它带"global variables cannot be to-be-closed"
+      // 这条检查。少了它，`global X<close>` 会被接受（goto.lua:302 的
+      // checkerr 期望解析期报 "cannot be"）。
+      LUA_TRY(kind, getglobalattr(defattr));
+      const Attr attr = kind == code::kGdkConst ? Attr::Const : Attr::Reg;
       lastidx = new_varkind(name, kind);
       s->decls.push(ar_, Decl{ar_.dup(name), attr});
       nvars++;

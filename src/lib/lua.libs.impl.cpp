@@ -110,7 +110,11 @@ inline double check_num(VM& vm, int base, int narg, int k) {
   const Value* v = &vm.s(base + k - 1);
   double d = 0;
   if (vm::to_number_coerce(v, &d)) return d;
-  argerr(vm, k, "number expected, got " + std::string(VM::typename_of(v->tt)));
+  // 参考 luaL_checknumber 走 luaL_typeerror → **luaT_objtypename**（元表
+  // `__name` 优先），不是 luaO_typename。拿 typename_of 会让
+  // `math.sin(io.input())` 报 "userdata" 而不是 "FILE*"
+  // （errors.lua:272 的 "named objects" 块）。
+  argerr(vm, k, "number expected, got " + got_text(vm, *v, true));
 }
 /// luaL_optinteger：nil 与**缺席**都取默认值（luaL_opt 的判据）
 inline std::int64_t opt_int(VM& vm, const Value* v, bool present, int arg, std::int64_t def) {
@@ -5701,13 +5705,13 @@ inline LStream* check_stream(VM& vm, const Value& v, int arg, bool present) {
 /// tolstream（liolib.c:151）：只查类型/元表，不查关闭。
 /// `present=false` 是给"缺席实参"用的：参考 lua_type 对缺席返回 LUA_TNONE，
 /// 文案是 "got no value"（`io.stdin.close` 官方 files.lua 第 34 行钉着）。
-inline LStream* tolstream(VM& vm, int base, bool present = true) {
-  return check_stream(vm, arg_at(vm, base, present ? 1 : 0, 1), 1, present);
+inline LStream* tolstream(VM& vm, int base, int narg) {
+  return check_stream(vm, arg_at(vm, base, narg, 1), 1, narg >= 1);
 }
 
 /// tofile（liolib.c:172）：再查"没关闭"。
-inline LStream* tofile(VM& vm, int base, bool present = true) {
-  LStream* p = tolstream(vm, base, present);
+inline LStream* tofile(VM& vm, int base, int narg) {
+  LStream* p = tolstream(vm, base, narg);
   if (p->closef == nullptr)
     vm.error("attempt to use a closed file", /*skip=*/1);
   return p;
@@ -5753,21 +5757,21 @@ inline LStream* new_file_at(VM& vm, int slot) {
 
 // ---------- 关闭 ----------
 
-inline int io_fclose(VM& vm, int base, int) {
-  LStream* p = tolstream(vm, base);
+inline int io_fclose(VM& vm, int base, int narg) {
+  LStream* p = tolstream(vm, base, narg);
   errno = 0;
   return oslib::file_result(vm, base, std::fclose(p->f) == 0, nullptr);
 }
 
-inline int io_pclose(VM& vm, int base, int) {
-  LStream* p = tolstream(vm, base);
+inline int io_pclose(VM& vm, int base, int narg) {
+  LStream* p = tolstream(vm, base, narg);
   errno = 0;
   return oslib::exec_result(vm, base, pclose(p->f));
 }
 
 /// 标准文件关不掉：把 closef 留在原地，交回 nil + 理由。
-inline int io_noclose(VM& vm, int base, int) {
-  LStream* p = tolstream(vm, base);
+inline int io_noclose(VM& vm, int base, int narg) {
+  LStream* p = tolstream(vm, base, narg);
   p->closef = &io_noclose;
   vm.ensure(base + 2);
   set_nil(&vm.s(base));
@@ -5777,7 +5781,7 @@ inline int io_noclose(VM& vm, int base, int) {
 
 /// aux_close（liolib.c:212）：先把 closef 摘掉再调，closef 自己不许再看它。
 inline int aux_close(VM& vm, int base, int narg) {
-  LStream* p = tolstream(vm, base);
+  LStream* p = tolstream(vm, base, narg);
   CFn cf = p->closef;
   p->closef = nullptr;
   return cf(vm, base, narg);
@@ -5785,7 +5789,7 @@ inline int aux_close(VM& vm, int base, int narg) {
 
 inline int f_close(VM& vm, int base, int narg) {
   // 关闭过的再关是错误（"attempt to use a closed file"）；缺席实参不是 nil
-  tofile(vm, base, narg >= 1);
+  tofile(vm, base, narg);
   return aux_close(vm, base, narg);
 }
 
@@ -5800,7 +5804,7 @@ inline int io_close(VM& vm, int base, int narg) {
 }
 
 inline int f_gc(VM& vm, int base, int narg) {
-  LStream* p = tolstream(vm, base);
+  LStream* p = tolstream(vm, base, narg);
   if (p->closef != nullptr && p->f != nullptr) aux_close(vm, base, narg);
   return 0;
 }
@@ -5820,8 +5824,8 @@ inline int io_type(VM& vm, int base, int narg) {
   return 1;
 }
 
-inline int f_tostring(VM& vm, int base, int) {
-  LStream* p = tolstream(vm, base);
+inline int f_tostring(VM& vm, int base, int narg) {
+  LStream* p = tolstream(vm, base, narg);
   if (p->closef == nullptr) {
     set_str(vm, &vm.s(base), "file (closed)");
   } else {
@@ -6128,7 +6132,7 @@ inline int io_read(VM& vm, int base, int narg) {
 }
 
 inline int f_read(VM& vm, int base, int narg) {
-  LStream* p = tofile(vm, base);
+  LStream* p = tofile(vm, base, narg);
   return g_read(vm, base, p->f, 1, narg, 2);
 }
 
@@ -6166,7 +6170,7 @@ inline int io_write(VM& vm, int base, int narg) {
 }
 
 inline int f_write(VM& vm, int base, int narg) {
-  LStream* p = tofile(vm, base);
+  LStream* p = tofile(vm, base, narg);
   const Value self = vm.s(base);
   const int r = g_write(vm, base, p->f, 2, narg);
   if (r == 1) vm.s(base) = self;
@@ -6193,7 +6197,7 @@ inline int check_option(VM& vm, int base, int narg, int k,
 }
 
 inline int f_seek(VM& vm, int base, int narg) {
-  LStream* p = tofile(vm, base);
+  LStream* p = tofile(vm, base, narg);
   static constexpr int kMode[] = {SEEK_SET, SEEK_CUR, SEEK_END};
   const int op = check_option(vm, base, narg, 2, "cur", {"set", "cur", "end"});
   const std::int64_t p3 = opt_int_at(vm, base, narg, 3, 0);
@@ -6208,7 +6212,7 @@ inline int f_seek(VM& vm, int base, int narg) {
 }
 
 inline int f_setvbuf(VM& vm, int base, int narg) {
-  LStream* p = tofile(vm, base);
+  LStream* p = tofile(vm, base, narg);
   static constexpr int kMode[] = {_IONBF, _IOFBF, _IOLBF};
   const int op = check_option(vm, base, narg, 2, nullptr, {"no", "full", "line"});
   const std::int64_t sz = opt_int_at(vm, base, narg, 3, 1024);  // LUAL_BUFFERSIZE
@@ -6218,8 +6222,8 @@ inline int f_setvbuf(VM& vm, int base, int narg) {
   return oslib::file_result(vm, base, res == 0, nullptr);
 }
 
-inline int f_flush(VM& vm, int base, int) {
-  LStream* p = tofile(vm, base);
+inline int f_flush(VM& vm, int base, int narg) {
+  LStream* p = tofile(vm, base, narg);
   errno = 0;
   return oslib::file_result(vm, base, std::fflush(p->f) == 0, nullptr);
 }
@@ -6299,7 +6303,7 @@ inline int aux_lines(VM& vm, int base, int narg, bool toclose) {
 }
 
 inline int f_lines(VM& vm, int base, int narg) {
-  tofile(vm, base);
+  tofile(vm, base, narg);
   return aux_lines(vm, base, narg, false);
 }
 

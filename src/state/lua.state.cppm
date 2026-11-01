@@ -534,6 +534,10 @@ struct VM {
     if (static_cast<int>(c.size()) <= skip) return {};
     const CallInfo& target = c[c.size() - 1 - static_cast<std::size_t>(skip)];
     if (target.is_c || target.p == nullptr) return {};
+    // 参考 luaG_addinfo：`src == NULL`（`string.dump(f, true)` 剥掉了调试信息）
+    // 打的是字面量 `"?:?: "`，不是"干脆不加前缀"。errors.lua:309 的
+    // `checkerr("^%?:%?:", f, {})` 钉的就是这一格。
+    if (!target.p->src->source) return "?:?: ";
     const int line =
         proto::get_func_line(*target.p->src, static_cast<int>(target.pc) - 1);
     if (line < 0) return {};  // 方言哨兵：无行信息不加前缀

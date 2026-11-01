@@ -561,7 +561,8 @@ class Trans:
         f = e["fn"]
         if f.get("k") == "index" and f.get("obj", {}).get("k") == "name" \
                 and f.get("key", {}).get("k") == "str":
-            return (f["obj"].get("v"), f["key"].get("v"))
+            lib = self.lib_of_expr(f["obj"]) or f["obj"].get("v")
+            return (lib, f["key"].get("v"))
         if f.get("k") == "name":
             d = self.declid(f)
             if d is not None and d in self.aliases:
@@ -984,9 +985,10 @@ class Trans:
                 lib, fname = self.aliases[d]
                 return DOT_POS.get(lib, {}).get(fname)
             return BASE_POS.get(fn["v"])
-        if fn["k"] == "index" and fn["obj"]["k"] == "name" \
-                and fn["key"]["k"] == "str":
-            return DOT_POS.get(fn["obj"]["v"], {}).get(fn["key"]["v"])
+        if fn["k"] == "index" and fn["key"]["k"] == "str" \
+                and fn["obj"].get("k") == "name":
+            lib = self.lib_of_expr(fn["obj"]) or fn["obj"]["v"]
+            return DOT_POS.get(lib, {}).get(fn["key"]["v"])
         return None
 
     def is_insert_ref(self, fn):
@@ -1016,10 +1018,21 @@ class Trans:
         return tbl
 
     def collect_aliases(self):
-        """局部别名 → (库名, 函数名)：`local unpack = table.unpack` 这类。
-        只认"初始化器就是某个库表字段"的确定形状；后来重新赋值就不认了
-        （别名集合在赋值处清掉，宁可不平移也不要乱平移）。"""
+        """局部/全局别名 → 库：`local unpack = table.unpack`、`_G.D = debug`。
+
+        两种粒度：
+          * `self.aliases[(decl, start)] = (lib, fn)`：别名指向**某个库函数**；
+          * `self.lib_aliases / global_lib_aliases`：别名指向**整张库表**
+            （errors.lua:263 的 `_G.D = debug`，之后 `D.upvalueid(x, 1)` 的
+            索引要按 debug 的位置表平移；不认识这层别名就会漏掉）。
+        只认"初始化器/赋值源就是库表或库字段"的确定形状；别的赋值一律撤掉
+        别名（保守）。"""
         self.aliases = {}
+        self.lib_aliases = {}
+        # 全局别名是**按位置**生效的：errors.lua 第 263 行 `_G.D = debug`、
+        # 第 269 行又 `_G.D = nil`。存成事件表，查的时候取"这条语句之前最后一次"。
+        self.global_lib_events = []  # (offset, name, lib | None)
+        libs = set(DOT_POS) | {"_G"}
 
         def target(e):
             if not is_node(e) or e["k"] != "index":
@@ -1029,6 +1042,21 @@ class Trans:
                 return None
             return (e["obj"]["v"], e["key"]["v"])
 
+        def lib_of(e):
+            if is_node(e) and e["k"] == "name" and e["v"] in libs:
+                return e["v"]
+            return None
+
+        def global_name(tgt):
+            """赋值目标是**全局**（裸名或 `_G.name`）时它的名字。"""
+            if tgt["k"] == "name":
+                return None if self.resolve(tgt["v"], tgt["s"]) else tgt["v"]
+            if tgt["k"] == "index" and tgt.get("obj", {}).get("k") == "name" \
+                    and tgt["obj"].get("v") in ("_G", "_ENV") \
+                    and tgt.get("key", {}).get("k") == "str":
+                return tgt["key"]["v"]
+            return None
+
         for n in self.walk():
             if n["k"] == "local":
                 inits = n.get("i", [])
@@ -1036,23 +1064,46 @@ class Trans:
                     d = self.resolve(name, n["e"])
                     if d is None:
                         continue
-                    t = target(inits[i]) if i < len(inits) else None
+                    src = inits[i] if i < len(inits) else None
+                    t = target(src)
                     if t is not None:
                         self.aliases[(d[0], d[2])] = t
+                    lb = lib_of(src)
+                    if lb is not None:
+                        self.lib_aliases[(d[0], d[2])] = lb
             elif n["k"] == "assign":
                 for i, tgt in enumerate(n.get("t", [])):
-                    if tgt["k"] != "name":
-                        continue
-                    d = self.resolve(tgt["v"], tgt["s"])
-                    if d is None:
-                        continue
-                    # 赋值覆盖别名：只有当整条赋值就是这一个目标、源也是
-                    # 单个库字段时才保留；其余情况一律撤掉（保守）。
-                    t = target(n["ex"][i]) if i < len(n.get("ex", [])) else None
-                    if t is not None:
-                        self.aliases[(d[0], d[2])] = t
-                    else:
-                        self.aliases.pop((d[0], d[2]), None)
+                    src = n["ex"][i] if i < len(n.get("ex", [])) else None
+                    t = target(src)
+                    lb = lib_of(src)
+                    if tgt["k"] == "name":
+                        d = self.resolve(tgt["v"], tgt["s"])
+                        if d is not None:
+                            if t is not None:
+                                self.aliases[(d[0], d[2])] = t
+                            else:
+                                self.aliases.pop((d[0], d[2]), None)
+                            if lb is not None:
+                                self.lib_aliases[(d[0], d[2])] = lb
+                            else:
+                                self.lib_aliases.pop((d[0], d[2]), None)
+                    g = global_name(tgt)
+                    if g is not None:
+                        self.global_lib_events.append((n["s"], g, lb))
+
+    def lib_of_expr(self, e):
+        """名字表达式的库名（含 `local D = debug` / `_G.D = debug` 的别名）。"""
+        if not is_node(e) or e["k"] != "name":
+            return None
+        d = self.declid(e)
+        if d is not None:
+            return self.lib_aliases.get(d)
+        best = None
+        for off, nm, lib in self.global_lib_events:
+            if nm == e["v"] and off < e["s"]:
+                if best is None or off > best[0]:
+                    best = (off, lib)
+        return None if best is None else best[1]
 
     def is_negative_expr(self, n):
         return is_node(n) and n["k"] == "un" and n["op"] == "-"
@@ -1960,16 +2011,27 @@ class Trans:
 
         被 `load` 的源码串由本侧解析，报错行号是 0-based；参考期望值 1 要变 0
         （constructs.lua:245/255/260）。只动正整数，`:` 分隔的其它内容不碰。"""
-        pat = re.compile(r":(\d+):")
+        # 两种写法都要认：普通串里的 `:2:`，以及 Lua 模式里的 `%:2%:`
+        # （goto.lua:307 的 `checkerr(..., "%:2%: attempt to assign …")`）。
+        # 单边带 `%` 的形状语义不同（比如 `%d:%d` 的时间串），不碰。
+        # 注意 `%:2%:` 里**两个冒号各带一个 `%`**（`%:` 才是转义后的冒号），
+        # 所以是两条模式，不是"可选百分号"。
+        pat = re.compile(r"%:(\d+)%:|:(\d+):")
+
+        def repl(m):
+            if m.group(1) is not None:
+                num = int(m.group(1))
+                return m.group(0) if num <= 0 else f"%:{num - 1}%:"
+            num = int(m.group(2))
+            return m.group(0) if num <= 0 else f":{num - 1}:"
+
         for n in self.walk():
             if n["k"] != "str" or not isinstance(n.get("v"), str):
                 continue
             raw = self.frag(n)
             if not pat.search(raw):
                 continue
-            new = pat.sub(
-                lambda m: f":{max(int(m.group(1)) - 1, 0)}:" if int(m.group(1)) > 0
-                else m.group(0), raw)
+            new = pat.sub(repl, raw)
             if new != raw:
                 self.edit(n, new, "line-in-string")
             else:
@@ -2097,6 +2159,10 @@ HAND = {
     "errors": [
         ('"aaa={13}; local bbbb=1; aaa[bbbb](3)"',
          '"aaa={13}; local bbbb=0; aaa[bbbb](3)"', 2),
+        # 这一段是 `checkmessage([[ … ]], "light userdata")` 的**嵌套源码**，
+        # 转换器不进字符串：`debug.upvalueid(f, 1)` 的上值索引要换成方言的 0。
+        ("local x = D.upvalueid(function () return debug end, 1)",
+         "local x = D.upvalueid(function () return debug end, 0)", 1),
     ],
     # 被测试的 chunk 由本文件写盘再 loadfile，行号期望值仍是参考坐标
     # （`currentline` 方言 0-based ⇒ 文件里 `# 注释\nreturn ...` 的 currentline 是 1）。

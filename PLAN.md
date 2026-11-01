@@ -2362,6 +2362,40 @@ lua.cli    解释器主程序
 >
 > 负对照：`tailcall-nresults-multret` + 探针 `tail-return-fill`、
 > `raise-top-lowers-to-frame-top` + 探针 `close-return-results`。
+>
+> **M8 波 14（2026-11-02 凌晨）：报错文案的身份来源 + 解析期属性 —— `goto` 转绿（14/34）**
+>
+> 这一批全是"文案/身份"层面的缺口，单看每条都很小，但都是**程序可见**的：
+> * 解析器 `globalnames` 走的是 `getvarattribute`，少了 `getglobalattr` 的
+>   "global variables cannot be to-be-closed" 检查 ⇒ `global X<close>` 被接受
+>   （goto.lua:302 的 checkerr）。
+> * `isEnv` 只判 `what == nullptr`，把**常量**也当成 `_ENV`；参考要求
+>   `local`/`upvalue`。`('_ENV').x` 里的 `'_ENV'` 是字符串常量 ⇒ 参考报
+>   `field 'x'`，本侧曾报 `global 'x'`。
+> * `OP_SETTABUP` 把上值**拷进 C++ 局部**再传给 `finishset`，而 `varinfo` 靠
+>   **地址**认上值 ⇒ `a.x = 1`（a 是 nil 上值）丢掉了 `(upvalue 'a')`。改用
+>   `upval_ref`。
+> * `pos_prefix` 对"剥掉调试信息"的 chunk（`string.dump(f, true)`）返回空串；
+>   参考 `luaG_addinfo` 在 `src == NULL` 时打的是字面量 `"?:?: "`。
+> * `check_num`（luaL_checknumber）用 `luaO_typename`，漏了元表 `__name`；
+>   参考走 `luaL_typeerror → luaT_objtypename`，所以 `math.sin(io.input())`
+>   报 `FILE*` 而不是 `userdata`。
+> * io 的 `tolstream` 用 `present` 当 `narg` 用（`arg_at(base, present?1:0, 1)`），
+>   缺席实参时读到 base 槽的残留值（报 "got table"）；参考对 `LUA_TNONE`
+>   一律 "got no value"。改成接 `narg`，全族调用点一起传。
+> * 转换器：`%:2%:` 形态的行号模式（`%:` 才是转义冒号，两条模式不是可选
+>   百分号）；全局库别名 `_G.D = debug` **按位置**生效（第 263 行赋值、第 269
+>   行清掉）；`debug.upvalueid` 的嵌套源码行进 HAND。
+>
+> 负对照：`parse-global-close-accepted`、`env-name-from-constant`、
+> `varinfo-settabup-copy`、`error-prefix-no-null-source`、
+> `checknum-typename-without-name`、`io-tolstream-ignores-narg`；
+> 探针 `global-close`、`err-names`、`io-absent`。
+>
+> **`errors` 现在卡在一条已登记的债上**：`table.sort({1,2,3}, coroutine.yield)`
+> 必须报 "attempt to yield across a C-call boundary"，本侧安静穿过（§7 债-2：
+> `VM::call` 要进不可让出区，同时 pcall/xpcall/resume 三条**该让出**的路径
+> 要换成可让出变体）。那是"一批"的量级，不塞进文案批。
 
 > **三条流程级教训（都花了时间，都机制化了）**：
 > ① **"通过"必须是可失败的**。第一轮差分报"6 个文件通过"，实测其中 5 个是

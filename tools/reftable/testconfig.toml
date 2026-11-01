@@ -384,6 +384,24 @@ per = 0
 vmflags = ["--gc-gen"]
 
 [[negctl.probes]]
+name = "err-names"
+kind = "driver"
+corpus = "err_names.lua"
+note = "field/upvalue/?:?:/FILE* 四种报错身份来源"
+
+[[negctl.probes]]
+name = "io-absent"
+kind = "driver"
+corpus = "io_absent.lua"
+note = "缺实参报 no value，不是读 base 槽的残留"
+
+[[negctl.probes]]
+name = "global-close"
+kind = "driver"
+corpus = "global_close.lua"
+note = "global X<close> / global <close> * 必须在解析期拒绝"
+
+[[negctl.probes]]
 name = "tail-return-fill"
 kind = "driver"
 corpus = "tail_return_fill.lua"

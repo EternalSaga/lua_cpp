@@ -308,6 +308,74 @@ print("OK")
 """
 
 
+ERR_NAMES = """-- 报错文案里几个"身份"来源，各自钉一格：
+--   1) `('_ENV').x` 的 '_ENV' 是**字符串常量** ⇒ "field 'x'"（不是 global）；
+--   2) 写 nil 上值 ⇒ "(upvalue 'a')"（varinfo 按地址认上值，传副本就丢）；
+--   3) `string.dump(f, true)` 剥了调试信息 ⇒ 前缀是字面量 "?:?: "；
+--   4) 元表 `__name`（FILE*）要进 luaL_check* 的 "got X"（luaT_objtypename）。
+local function check(tag, got, want)
+  if type(got) ~= "string" or not string.find(got, want, 1, true) then
+    io.stderr:write("err-names " .. tag .. ": " .. tostring(got))
+    os.exit(1)
+  end
+end
+
+local f = assert(load("print(('_ENV').x + 1)"))
+local ok, e = pcall(f)
+check("field", e, "field 'x'")
+
+local a
+local g = function () a.x = 1 end
+ok, e = pcall(g)
+check("upvalue", e, "upvalue 'a'")
+
+local h = assert(load(string.dump(function (x) return x + 1 end, true)))
+ok, e = pcall(h, {})
+check("stripped", e, "?:?: ")
+
+ok, e = pcall(math.sin, io.input())
+check("file-name", e, "FILE*")
+
+print("OK")
+"""
+
+IO_ABSENT = """-- 缺实参不是"读 base 槽里的残留值"：参考 lua_type 对缺席返回 LUA_TNONE，
+-- 文案是 "got no value"。`getmetatable(io.stdin).__gc()` 是最短入口。
+local m = getmetatable(io.stdin)
+local ok, e = pcall(m.__gc)
+if ok or not string.find(e, "got no value", 1, true) then
+  io.stderr:write("io-absent: " .. tostring(e))
+  os.exit(1)
+end
+local ok2, e2 = pcall(m.__close)
+if ok2 or not string.find(e2, "got no value", 1, true) then
+  io.stderr:write("io-absent close: " .. tostring(e2))
+  os.exit(1)
+end
+print("OK")
+"""
+
+GLOBAL_CLOSE = """-- `global X<close>` / `global <close> *` 都必须在**解析期**拒绝
+-- （参考消息含 "cannot be"；goto.lua:302 的 checkerr）。
+local f, e = load("global X<close>")
+if f ~= nil or not string.find(e, "cannot be", 1, true) then
+  io.stderr:write("global-close: " .. tostring(e))
+  os.exit(1)
+end
+local f2, e2 = load("global <close> *")
+if f2 ~= nil or not string.find(e2, "cannot be", 1, true) then
+  io.stderr:write("global-close star: " .. tostring(e2))
+  os.exit(1)
+end
+local f3 = load("global X<const>; X = 1")
+if f3 == nil then
+  io.stderr:write("global-close: <const> 被误拒")
+  os.exit(1)
+end
+print("OK")
+"""
+
+
 BAR4 = """local t = {}
 t[1] = "x"
 local function put(o, v) o.k = v end
@@ -1805,6 +1873,65 @@ MUTATIONS = [
         claim="目的地末端上限在方言里是 maxinteger−1（参考 maxinteger）。多留一格"
               "会让 `move({}, 0, maxI-1, 1)` 通过检查后跑 maxI 次",
         probes=["move-overflow"],
+    ),
+    # ============ 报错文案的身份来源 / 解析期属性（M8 波 14）============
+    dict(
+        name="parse-global-close-accepted",
+        file="src/parse/lua.parse.cppm",
+        old="      LUA_TRY(kind, getglobalattr(defattr));",
+        new="      LUA_TRY(kind, getvarattribute(defattr) == Attr::Const  // NEGCTL\n"
+            "                     ? code::kGdkConst : code::kGdkReg);",
+        claim="globalnames 必须走 getglobalattr（带 to-be-closed 检查）；"
+              "退回 getvarattribute 会接受 `global X<close>`（goto.lua:302）",
+        probes=["global-close"],
+    ),
+    dict(
+        name="env-name-from-constant",
+        file="src/ltm/lua.ltm.cppm",
+        old="""    if (what == nullptr ||
+        (std::strcmp(what, "local") != 0 && std::strcmp(what, "upvalue") != 0))
+      name = nullptr;""",
+        new="""    if (what == nullptr) name = nullptr;  // NEGCTL: 常量也算 _ENV""",
+        claim="isEnv 只认 local/upvalue：`('_ENV').x` 里的 '_ENV' 是字符串常量，"
+              "参考报 field 'x'（errors.lua:169）",
+        probes=["err-names"],
+    ),
+    dict(
+        name="varinfo-settabup-copy",
+        file="src/vm/lua.vm.cppm",
+        old="      Value& upv = upval_ref(a);",
+        new="      Value upv = upval_value(a);  // NEGCTL: 传副本",
+        claim="varinfo 按**地址**认上值；SETTABUP 传副本会丢掉 \"(upvalue 'a')\""
+              "（errors.lua:169 的 a.x = 1）",
+        probes=["err-names"],
+    ),
+    dict(
+        name="error-prefix-no-null-source",
+        file="src/state/lua.state.cppm",
+        old='    if (!target.p->src->source) return "?:?: ";',
+        new='    if (!target.p->src->source) return {};  // NEGCTL: 剥了调试信息就不加前缀',
+        claim="参考 luaG_addinfo 在 src == NULL 时打 \"?:?: \"，不是干脆不加"
+              "（errors.lua:309 只对 stripped dump 有这一格）",
+        probes=["err-names"],
+    ),
+    dict(
+        name="checknum-typename-without-name",
+        file="src/lib/lua.libs.impl.cpp",
+        old='  argerr(vm, k, "number expected, got " + got_text(vm, *v, true));',
+        new='  argerr(vm, k, "number expected, got " +  // NEGCTL\n'
+            '         std::string(VM::typename_of(v->tt)));',
+        claim="luaL_checknumber 走 luaL_typeerror → luaT_objtypename（__name 优先），"
+              "不是 luaO_typename（errors.lua:272 的 FILE*）",
+        probes=["err-names"],
+    ),
+    dict(
+        name="io-tolstream-ignores-narg",
+        file="src/lib/lua.libs.impl.cpp",
+        old="  return check_stream(vm, arg_at(vm, base, narg, 1), 1, narg >= 1);",
+        new="  return check_stream(vm, arg_at(vm, base, 1, 1), 1, true);  // NEGCTL",
+        claim="缺实参必须按 LUA_TNONE 报 \"no value\"；读 base 槽会拿到残留值"
+              "（`getmetatable(io.stdin).__gc()`）",
+        probes=["io-absent"],
     ),
     # ============ 调用帧的 nresults 与帧顶（M8 波 13）============
     dict(
@@ -3308,7 +3435,10 @@ def main():
                       ("tm_slot.lua", TM_SLOT),
                       ("concat_chain.lua", CONCAT_CHAIN),
                       ("tail_return_fill.lua", TAIL_RETURN_FILL),
-                      ("close_return_results.lua", CLOSE_RETURN_RESULTS)):
+                      ("close_return_results.lua", CLOSE_RETURN_RESULTS),
+                      ("err_names.lua", ERR_NAMES),
+                      ("io_absent.lua", IO_ABSENT),
+                      ("global_close.lua", GLOBAL_CLOSE)):
         open(os.path.join(tmp, name), "w").write(src)
 
     # **变异里写的探针名必须真的存在。** 写错一个字母 ⇒ `wanted` 匹配不到任何

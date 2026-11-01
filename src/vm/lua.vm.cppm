@@ -1284,7 +1284,11 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       return;
     }
     case P::OP_SETTABUP: {
-      Value upv = upval_value(a);
+      // **用引用而不是副本**：报错路径的 varinfo 按**地址**认上值（getupvalname
+      // 拿 o 和 uv_ref(uv) 比身份）。传副本进来身份比对必失败，退到"寄存器"
+      // 分支又不成立 ⇒ 消息里没有 "(upvalue 'a')"。errors.lua:169 一类的
+      // `a.x = 1`（a 是 nil 上值）实测丢名字。
+      Value& upv = upval_ref(a);
       const Value key = k[b];  // KB = k + GETARG_B（lvm.c:1112，非 Bx）
       const Value* val = P::get_k(i) ? &k[c] : &vm.s(ci.base + c);
       if (is_table(&upv) &&

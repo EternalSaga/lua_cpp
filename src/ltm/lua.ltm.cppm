@@ -193,8 +193,14 @@ inline const char* is_env(const proto::Proto& p, int pc, Instruction i,
   if (isup) {
     name = upvalname(p, t);
   } else {
+    // 参考 isEnv 要求 `what == strlocal || what == strupval`——**只认局部变量
+    // 或上值**。只判 nullptr 会把常量也算进来：errors.lua:169 的
+    // `('_ENV').x` 里 `'_ENV'` 是**字符串常量**（LOADK），参考因此报
+    // "field 'x'"，本侧曾误报 "global 'x'"。
     const char* what = basicgetobjname(p, &pc, t, &name);
-    if (what == nullptr) name = nullptr;  // 非 local/upvalue 不可能是 _ENV
+    if (what == nullptr ||
+        (std::strcmp(what, "local") != 0 && std::strcmp(what, "upvalue") != 0))
+      name = nullptr;
   }
   (void)scratch;
   return (name != nullptr && *name == "_ENV") ? "global" : "field";
