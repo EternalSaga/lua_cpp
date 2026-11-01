@@ -52,6 +52,12 @@ ROOT = os.environ.get("NEGCTL_ROOT") or os.path.dirname(os.path.dirname(HERE))
 CFG = None
 ASAN = None
 RUN_TIMEOUT = 1800
+# **单次探针的超时**。RUN_TIMEOUT（1800s）只适合"整条命令"的兜底；一条探针
+# 正常 <5s，一旦某条变异让它进入长循环（实测：摘掉 table.sort 的非法比较器
+# 自检后，语料不再报错而是久久不返回），1800s 的兜底会把一个并行分片从 45s
+# 拖到 400s+。这里给"一次探针运行"设上限：超时 = rc 124 ≠ 0，对变异就是
+# "抓到了"，对预检就是"这条探针自己会挂"（两种都是该知道的结论）。
+PROBE_TIMEOUT = 60
 
 
 def init_config(argv):
@@ -70,6 +76,8 @@ def init_config(argv):
             if os.environ.get("NEGCTL_ROOT")
             else str(CFG.path("paths.build_asan")))
     RUN_TIMEOUT = int(CFG.get("negctl.run_timeout_s", 1800))
+    global PROBE_TIMEOUT
+    PROBE_TIMEOUT = int(CFG.get("negctl.probe_timeout_s", 60))
     return rest
 
 # ---------------------------------------------------------------- 探针
@@ -1160,14 +1168,29 @@ def run_caps(drv, path, caps=None):
     caps = caps or caps_ladder(drv, path)
     env = asan_env()
     pressed = 0
-    for cap in caps:
-        rc, out = run([drv, f"--max-mem={cap}", path], env=env)
-        if ASAN_HIT.search(out):
-            return 1, f"cap={cap} asan 响"
-        for pat in (RETRY_RE, OOM_RE):
-            m = pat.search(out)
-            if m:
-                pressed = max(pressed, int(m.group(1)))
+    # **梯子内部并行**：各档之间彼此独立（同一份只读语料、各自一个驱动进程）。
+    # 串行时一档一次进程启动，实测 `cap-closure` 一条探针就能到 400s，把一个
+    # 并行分片从 45s 拖到 402s——分片的墙钟由最慢的那条探针决定。
+    # 梯子的**密度是判据的一部分**（AGENTS §4：窗口可能只有一次分配那么宽），
+    # 所以这里只能并行，不能减档。
+    # 按批提交：命中 asan 就停，浪费最多一批。
+    from concurrent.futures import ThreadPoolExecutor
+    width = max(1, int(CFG.get("negctl.caps_workers", 8)))
+
+    def one(cap):
+        return cap, run([drv, f"--max-mem={cap}", path], env=env,
+                        timeout=PROBE_TIMEOUT)
+
+    with ThreadPoolExecutor(max_workers=width) as ex:
+        for i in range(0, len(caps), width):
+            batch = caps[i:i + width]
+            for cap, (rc, out) in ex.map(one, batch):
+                if ASAN_HIT.search(out):
+                    return 1, f"cap={cap} asan 响"
+                for pat in (RETRY_RE, OOM_RE):
+                    m = pat.search(out)
+                    if m:
+                        pressed = max(pressed, int(m.group(1)))
     if not pressed:
         return 1, (f"帽梯子（{len(caps)} 档，最松 {caps[-1]}）一次都没压到分配失败"
                    " ⇒ 探针空转，不是机制没问题")
@@ -4472,7 +4495,7 @@ def main():
                 rc, out = run_caps(os.path.join(ASAN, "vmdriver"), cmd[1],
                                    cmd[2] if len(cmd) > 2 else None)
             else:
-                rc, out = run(cmd)
+                rc, out = run(cmd, timeout=PROBE_TIMEOUT)
             ok = rc == 0
             print(f"  {'✓' if ok else '✗ 探针自己就在响'}  {name}"
                   + ("" if ok else "：" + out.strip()[-140:]))
@@ -4488,6 +4511,7 @@ def main():
 
     try:
         for m in muts:
+            _t_m = _time.time()
             plist = patches_of(m)
             rels = [rel for rel, _, _ in plist]
             # `wanted` 必须在**建之前**算：它同时决定"建哪些目标"。
@@ -4552,13 +4576,13 @@ def main():
                             env.update(p.get("env", {}))
                             cmd = [sys.executable, os.path.join(HERE, net),
                                    f"--seeds={seeds}", f"--per={per}"]
-                            rc, out = run(cmd, env=env)
+                            rc, out = run(cmd, env=env, timeout=PROBE_TIMEOUT)
                         elif cmd[0] == "caps":
                             rc, out = run_caps(
                                 os.path.join(ASAN, "vmdriver"), cmd[1],
                                 cmd[2] if len(cmd) > 2 else None)
                         else:
-                            rc, out = run(cmd)
+                            rc, out = run(cmd, timeout=PROBE_TIMEOUT)
                         want = ("blind" not in m
                                 or name not in m.get("blind", []))
                         # miss_why：报名"这张探针本来就抓不到这个机制"（附原因）。
@@ -4609,6 +4633,11 @@ def main():
                     for rel in rels:  # 认权威快照，不认"我以为的原始内容"
                         open(os.path.join(ROOT, rel), "w",
                              encoding="utf-8").write(snapshot[rel])
+                # 每条变异的耗时打在日志里：分片并行的**负载均衡**只能靠这个看
+                # （实测有一次一个分片 402s、另两个 45s，全被一条拖住）。
+                _dt_m = _time.time() - _t_m
+                print(f"  · 本条耗时 {_dt_m:.1f}s"
+                      + ("  ← 异常慢，查它" if _dt_m > 60 else ""))
                 # 这里**不再重建**（原来每条变异收尾都全量建一次）。按需建之后，
                 # 下一条变异会自己把它要的目标建出来，而 ninja 按 mtime 判定：
                 # 还原写回文件 ⇒ 时间戳变 ⇒ 依赖它的目标必然重编，不会拿旧二进制。

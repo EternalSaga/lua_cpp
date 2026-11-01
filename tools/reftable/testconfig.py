@@ -109,6 +109,9 @@ DEFAULTS: dict = {
         "jobs": 8,
         "build_timeout_s": 3600,
         "run_timeout_s": 1800,
+        # 单次探针的超时（见 testconfig.toml 的注释）：正常探针 <5s，
+        # 没有它一条让语料进长循环的变异能把并行分片拖到 400s+。
+        "probe_timeout_s": 30,
         # caps_ladder 的算法边界，不是梯子本身
         "baseline_min": 1024,
         "baseline_max": 8_000_000,

@@ -121,7 +121,7 @@ gate() {   # 资产/清单不齐就别跑：在那种树上跑网只会给出假
 # `git worktree` + 自己的 `build-asan`（AGENTS：「要并行就给它一份独立的树」）。
 # 墙钟 = 单份耗时（不是 N 份相加），代价是 N 棵树各一次 asan 构建（实测
 # 一棵 43s / -j8，并行准备 ~90s）。
-NEGCTL_WORKERS=${NEGCTL_WORKERS:-3}
+NEGCTL_WORKERS=${NEGCTL_WORKERS:-5}
 NEGCTL_TREES=${NEGCTL_TREES:-/tmp/opencode/negctl-trees}
 
 # 并发跑 N 份 negctl，每份 `--chunk=i/N`。判据仍是**每个分片自己的退出码**：
@@ -195,7 +195,7 @@ negctl_prepare_trees() {
 
 negctl_cleanup_trees() {
   local i d
-  for i in $(seq 1 "${NEGCTL_WORKERS:-3}"); do
+  for i in $(seq 1 "${NEGCTL_WORKERS:-5}"); do
     d="$NEGCTL_TREES/w$i"
     [ -d "$d" ] && git worktree remove --force "$d" >/dev/null 2>&1
   done
@@ -245,7 +245,7 @@ case "$MODE" in
           -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=RelWithDebInfo \
           -DLUACPP_SANITIZERS=ON -DCMAKE_CXX_FLAGS=-DLUACPP_NEGCTL
     step "插桩构建 ninja" cmake --build /tmp/opencode/bneg -j"$JOBS"
-    if [ "${NEGCTL_WORKERS:-3}" -le 1 ]; then
+    if [ "${NEGCTL_WORKERS:-5}" -le 1 ]; then
       step "negctl [插桩档]" $PY tools/reftable/negctl.py \
             --instrumented=/tmp/opencode/bneg ${EXTRA[@]+"${EXTRA[@]}"}
     else
@@ -255,7 +255,7 @@ case "$MODE" in
     fi
     # 插桩态的源码里锚点已被生成器替换 ⇒ 源码变异档必须回到干净树才跑得了。
     step "还原 src/" git checkout -- src/
-    if [ "${NEGCTL_WORKERS:-3}" -le 1 ]; then
+    if [ "${NEGCTL_WORKERS:-5}" -le 1 ]; then
       step "negctl [源码档]" $PY tools/reftable/negctl.py ${EXTRA[@]+"${EXTRA[@]}"}
     else
       step "源码档工作树（${NEGCTL_WORKERS} 棵 + asan 构建）" \
