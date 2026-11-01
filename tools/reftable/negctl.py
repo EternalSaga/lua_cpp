@@ -67,15 +67,6 @@ def init_config(argv):
 
 # ---------------------------------------------------------------- 探针
 # 探针 = (名字, 命令, 期望)。期望 "fail" 表示这个机制被摘掉后它必须失败。
-XPCALL_MSGH = """local ok, m = xpcall(function() error('boom') end,
-                     function() return nil end)
-print("A", tostring(m))
-local ok2, m2 = xpcall(function() error('boom') end,
-                       function(e) return "handled" end)
-print("B", tostring(m2))
-"""
-
-
 TABLE_SCRATCH = """-- __index 每次现造一个新串；insert 的移位把它放在临时槽里，
 -- 再交给 __newindex -> rawset -> t_set（可能 rehash => 分配 => GC）。
 -- Scratch 不抬 top 的话，那个串只活在**没被 top 盖住的栈槽**里 => 被收掉
@@ -467,17 +458,23 @@ local t = setmetatable({10, 20, 30}, {__pairs = function (t)
 end})
 
 local res = {}
-local co = coroutine.wrap(function ()
+local co = coroutine.create(function ()
   for i, p in pairs(t) do res[#res] = p end
 end)
-
-co()        -- 跑到 __pairs 里的 yield
-co(1)       -- 恢复：从这里**续跑**那次 pairs
 
 local function bad (tag)
   io.stderr:write("pairs-yield " .. tag)
   os.exit(1)
 end
+
+-- **必须走 create/resume 并检查返回值**：被摘掉续延之后，clobber 的方式是
+-- `vm.call` 进不可让出区 ⇒ `coroutine.yield` 直接报 "yield across a C-call
+-- boundary"，错误从 `coroutine.wrap` 的调用点抛出来。`vmdriver` 对 Lua 运行
+-- 错误仍然返回 0，所以裸调 `co()` 会让探针「安静地漏掉」（实测插桩档）。
+local ok, err = coroutine.resume(co)
+if not ok then bad("first resume: " .. tostring(err)) end
+ok, err = coroutine.resume(co, 1)
+if not ok then bad("resume: " .. tostring(err)) end
 if calls ~= 1 then bad("__pairs called " .. calls .. " times") end
 if #res ~= 3 then bad("#res=" .. #res) end
 if res[0] ~= 30 or res[1] ~= 20 or res[2] ~= 10 then
@@ -545,6 +542,189 @@ local co6 = coroutine.create(function () table.sort({1, 2, 3}, coroutine.yield) 
 local ok6, msg6 = coroutine.resume(co6)
 if ok6 or not string.find(msg6, "yield across", 0, true) then fail("sort", msg6) end
 
+print("OK")
+"""
+
+
+# ---------- GC / 调试 / 错误 / 协程收尾（M8 波 19）----------
+FINALIZER_STEP = """-- 分配要**推进 GC**：`repeat local a = {} until finish` 靠 OP_NEWTABLE 的
+-- checkGC（lvm.c:1431）把终结器跑到。少了那个安全点，这个循环永远等不到
+-- `__gc`（实测 gc.lua/db.lua 直接挂死）。
+local finish = false
+setmetatable({}, {__gc = function () finish = true end})
+for i = 1, 200000 do
+  local u = {}
+  if finish then break end
+end
+if not finish then
+  io.stderr:write("finalizer-step: 200k allocations, no finalizer")
+  os.exit(1)
+end
+print("OK")
+"""
+
+GC_NAME = """-- CIST_FIN：`__gc` 里 `debug.getinfo(1)` 的 namewhat/name 是
+-- `metamethod`/`__gc`（ldebug.c:665；db.lua:919-923 的终结器断言）。
+local got = "none"
+setmetatable({}, {__gc = function ()
+  local t = debug.getinfo(1)
+  got = tostring(t.namewhat) .. "/" .. tostring(t.name)
+end})
+collectgarbage()
+if got ~= "metamethod/__gc" then
+  io.stderr:write("gc-name: " .. got)
+  os.exit(1)
+end
+print("OK")
+"""
+
+DEAD_TRACEBACK = """-- 错死的协程保留调用栈：参考的错误展开只 longjmp、不弹 CallInfo，所以
+-- `debug.traceback(co)` 还看得到 error 与它上面那串 f 帧（db.lua:843-848）。
+local function f (i)
+  if i == 0 then error("boom")
+  else coroutine.yield(); f(i - 1)
+  end
+end
+local co = coroutine.create(function (x) f(x) end)
+coroutine.resume(co, 2)
+while coroutine.status(co) == "suspended" do coroutine.resume(co) end
+local tb = debug.traceback(co)
+if not string.find(tb, "upvalue 'f'", 0, true) then
+  io.stderr:write("dead-traceback: " .. tb)
+  os.exit(1)
+end
+print("OK")
+"""
+
+ERROR_LEVEL = """-- `error(msg, level)` 的 level 是**帧层级**：level 2 指向调用 error 的那一
+-- 帧的**调用点**，不是 error 语句自己那一行（errors.lua:472-475 的 XX 四格）。
+-- 注意中间不能隔 C 帧：`pcall(inner)` 会让 level 2 落到 pcall 上（无行号）。
+local function inner ()
+  error("@L2", 2)
+end
+local function outer ()
+  inner()
+end
+local ok, e = pcall(outer)
+-- 0-based：outer 里那句 `inner()` 在第 8 行（1-based）⇒ 报 :7:
+if not string.find(e, ":7:", 0, true) then
+  io.stderr:write("error-level: " .. tostring(e))
+  os.exit(1)
+end
+print("OK")
+"""
+
+ERR_TOP = """-- 栈溢出被 pcall 吃掉后要**把 top 收回到函数槽**（luaD_pcall 的
+-- seterrorobj(status, oldtop)）。不收的话 top 还在上限附近，紧接着 xpcall
+-- 调 msgh 会再撞一次且没有保护点 ⇒ 整个 chunk 被打死。
+local function deep () return 1 + deep() end
+pcall(deep)
+local okp, r1, r2 = pcall(xpcall, deep, function () return "handled" end)
+if not okp then
+  io.stderr:write("err-top: second overflow escaped: " .. tostring(r1))
+  os.exit(1)
+end
+if r1 or r2 ~= "handled" then
+  io.stderr:write("err-top: " .. tostring(r1) .. "/" .. tostring(r2))
+  os.exit(1)
+end
+print("OK")
+"""
+
+XPCALL_YIELD = """-- xpcall 保护调用里 yield：参考用 lua_pcallk(..., finishpcall) 续延。
+-- 不挂续延的话 resume 回到 xpcall 帧时 run_c 会把它从头再跑一遍
+-- （coroutine.lua:357 的现场：第二个实参变成 table）。
+local co = coroutine.create(function ()
+  local ok, v = xpcall(function ()
+    coroutine.yield("Y")
+    error("boom")
+  end, function (e) return "H:" .. tostring(e) end)
+  return ok, v
+end)
+local ok1, y = coroutine.resume(co)
+if not ok1 or y ~= "Y" then
+  io.stderr:write("xpcall-yield: first " .. tostring(y))
+  os.exit(1)
+end
+local ok2, r1, r2 = coroutine.resume(co)
+if not ok2 or r1 ~= false or not string.find(tostring(r2), "H:", 0, true) then
+  io.stderr:write("xpcall-yield: second " .. tostring(r1) .. "/" .. tostring(r2))
+  os.exit(1)
+end
+print("OK")
+"""
+
+CLOSE_ALL = """-- `coroutine.close` 关到一个不剩：`__close` 自己报错时用**新错误**继续关
+-- 剩下的（luaD_closeprotected 的 for(;;)）。只关一层的话内层那个永远不跑。
+local seen = nil
+local function mk (tag)
+  return setmetatable({}, {__close = function (_, e)
+    if tag == "b" then error("B") end
+    seen = tag .. ":" .. tostring(e)
+  end})
+end
+local co = coroutine.create(function ()
+  local a <close> = mk("a")   -- 后声明先关：b 先跑
+  local b <close> = mk("b")
+  coroutine.yield()
+end)
+coroutine.resume(co)
+local ok, msg = coroutine.close(co)
+if seen == nil or not string.find(seen, "a:", 0, true)
+   or not string.find(tostring(msg), "B", 0, true) then
+  io.stderr:write("close-all: seen=" .. tostring(seen) .. " msg=" .. tostring(msg))
+  os.exit(1)
+end
+print("OK")
+"""
+
+CLOSE_TWICE = """-- 一次 close 消费掉"错死"状态：参考 luaE_resetthread → resetCI 把
+-- `L->status = LUA_OK` 写回去 ⇒ 第一次返回 (false, 原错误)，第二次起
+-- 返回 (true)（coroutine.lua:196 的 "after closing, no more errors"）。
+local co = coroutine.create(function () error(100) end)
+coroutine.resume(co)
+local s1, m1 = coroutine.close(co)
+local s2, m2 = coroutine.close(co)
+if s1 ~= false or m1 ~= 100 or s2 ~= true or m2 ~= nil then
+  io.stderr:write("close-twice: " .. tostring(s1) .. "," .. tostring(m1) ..
+                  " / " .. tostring(s2) .. "," .. tostring(m2))
+  os.exit(1)
+end
+print("OK")
+"""
+
+CLOSE_SELF = """-- `__close` 里 `coroutine.close(co)` 关自己：参考走 luaD_throwbaselevel，
+-- 外层 close 按内层落定的状态收尾，**不**把 CoClose 当新错误
+--（以前从槽 0 取到的是 __close 函数本身，main 拿到 (false, <function>)）。
+local co
+co = coroutine.create(function ()
+  local x <close> = setmetatable({}, {__close = function ()
+    coroutine.close(co)
+  end})
+  coroutine.yield()
+end)
+coroutine.resume(co)
+local ok, msg = coroutine.close(co)
+if not ok or msg ~= nil then
+  io.stderr:write("close-self: " .. tostring(ok) .. "/" .. tostring(msg))
+  os.exit(1)
+end
+print("OK")
+"""
+
+GC_COUNT = """-- `collectgarbage("count")` 的账：`restart()`/`step` 改债必须走
+-- `luaE_setdebt`（保 totalbytes-debt 不变）。直接 `debt_ = 0` 会把"当前
+-- 存活字节"改写成初值（实测 gc.lua 的 steps 段之后 600KB → 17GB，
+-- 随后 `until gcinfo() > 2*x` 把堆撑到 20GB）。
+local t = {}
+for i = 1, 20000 do t[#t] = ("x"):rep(64) end
+local c1 = collectgarbage("count")
+collectgarbage("restart")
+local c2 = collectgarbage("count")
+if c2 < c1 / 2 then
+  io.stderr:write("gc-count: " .. tostring(c1) .. " -> " .. tostring(c2))
+  os.exit(1)
+end
 print("OK")
 """
 
@@ -1202,8 +1382,10 @@ MUTATIONS = [
               "而它的单测断言也照抄 46 —— 实现与断言一起错，网永远绿。现在期望值来自"
               "直接链 liblua.a 调 luaO_chunkid 的实测。\n"
               "              **探针只能是 lex_tests**：dbgdiff 两侧 chunk 名都短，"
-              "截断分支压根进不去（实测那条变异在 dbgdiff 上零翻脸）",
-        probes=["lex_tests", "vm_tests"],
+              "截断分支压根进不去（实测那条变异在 dbgdiff 上零翻脸）。"
+              "vm_tests 也不挂：它从来不碰 chunk_id 的截断分支，挂上去只会"
+              "制造一条'弱探针'（实测多次全漏）",
+        probes=["lex_tests"],
     ),
     dict(
         name="debug-getinfo-rejects-gt-option",
@@ -2047,6 +2229,128 @@ MUTATIONS = [
               "会让 `move({}, 0, maxI-1, 1)` 通过检查后跑 maxI 次",
         probes=["move-overflow"],
     ),
+    # ============ GC 推进 / 终结器 / 死亡协程 / 错误层级（M8 波 19）============
+    dict(
+        name="gc-newtable-no-charge",
+        file="src/vm/lua.vm.cppm",
+        old="""      vm.gc_.check_gc();
+      return;
+    }
+    case P::OP_SELF: {""",
+        new="""      // NEGCTL: 新表不推进 GC
+      return;
+    }
+    case P::OP_SELF: {""",
+        claim="lvm.c:1431 的 checkGC 在 OP_NEWTABLE：少了它 `repeat local a = {} "
+              "until finish` 永远等不到终结器（gc.lua/db.lua 直接挂死）",
+        probes=["finalizer-step"],
+    ),
+    dict(
+        name="cist-fin-missing",
+        file="src/ltm/lua.ltm.cppm",
+        old="  if (ci.fin) {  // CIST_FIN：这次调用是个终结器（ldebug.c:665）",
+        new="  if (false) {  // NEGCTL: 不认终结器帧",
+        claim="funcnamefromcall 要认 CIST_FIN：`__gc` 里 debug.getinfo(1) 的 "
+              "namewhat/name 是 metamethod/__gc（ldebug.c:665，db.lua:920）",
+        probes=["gc-name"],
+    ),
+    dict(
+        name="dead-coroutine-no-frames",
+        file="src/vm/lua.vm.cppm",
+        old="      vm.install_dead_frames();",
+        new="      // NEGCTL: 不保留错误栈快照",
+        claim="错死的协程要保留调用栈（参考只 longjmp 不弹 CI）："
+              "debug.traceback(co) 还看得到 error 与递归帧（db.lua:843-848）",
+        probes=["dead-traceback"],
+    ),
+    dict(
+        name="error-level-ignored",
+        file="src/vm/lua.vm.cppm",
+        old="    vm.error(std::string(vm.string_view_of(v)), static_cast<int>(level));",
+        new="    vm.error(std::string(vm.string_view_of(v)), 1);  // NEGCTL: level 恒 1",
+        claim="error(msg, level) 的 level 是帧层级（luaL_where），不是布尔；"
+              "errors.lua:472-475 的 XX 四格钉着",
+        probes=["error-level"],
+    ),
+    dict(
+        name="err-top-not-restored",
+        patches=[
+            ("src/state/lua.state.cppm",
+             """      const Value err = s(eslot);
+      ensure(func + 1);
+      s(func) = err;
+      top() = func + 1;  // 错误对象就在 func，top = func+1""",
+             "      // NEGCTL: 不收回 top"),
+            ("src/state/lua.state.cppm",
+             "      return std::unexpected(Error{SlotIndex{func}, r.reason});",
+             "      return std::unexpected(Error{SlotIndex{eslot}, r.reason});"),
+        ],
+        claim="错误被保护点吃掉后 top 要收回到函数槽（luaD_pcall 的 "
+              "seterrorobj(status, oldtop)）；不收的话栈溢出后 xpcall 调 msgh "
+              "会再撞一次且无保护点",
+        probes=["err-top"],
+    ),
+    dict(
+        name="xpcall-no-continuation",
+        file="src/lib/lua.libs.impl.cpp",
+        old="    vm.arm_cont(*self, &c_xpcall_cont);",
+        new="    // NEGCTL: 不挂 xpcall 续延",
+        claim="xpcall 保护调用里 yield 要挂 finishpcall 续延；不挂则 resume 回来 "
+              "run_c 把 c_xpcall 从头再跑（coroutine.lua:357）",
+        probes=["xpcall-yield"],
+    ),
+    dict(
+        name="coroutine-close-no-loop",
+        file="src/vm/lua.vm.cppm",
+        old="""      failed = true;
+      errval = vm.s(static_cast<int>(r.err_value.raw()));
+    }
+  }""",
+        new="""      failed = true;
+      errval = vm.s(static_cast<int>(r.err_value.raw()));
+      break;  // NEGCTL: 关一层就收工
+    }
+  }""",
+        claim="__close 自己报错时要用新错误继续关剩下的（luaD_closeprotected 的 "
+              "for(;;)）；只关一层会让另一个 __close 永远不跑",
+        probes=["close-all"],
+    ),
+    dict(
+        name="coroutine-errored-sticky",
+        file="src/vm/lua.vm.cppm",
+        old="""  c->errored = false;
+  c->err = Value{};
+  vm.ensure(base + 2);""",
+        new="""  // NEGCTL: 错死状态不清（第二次 close 仍返回原错误）
+  vm.ensure(base + 2);""",
+        claim="一次 close 消费掉\"错死\"状态（luaE_resetthread → resetCI 写回 "
+              "LUA_OK）；第二次起 close 返回 true（coroutine.lua:196）",
+        probes=["close-twice"],
+    ),
+    dict(
+        name="self-close-is-error",
+        file="src/vm/lua.vm.cppm",
+        old="        failed = c->errored;\n        errval = c->err;",
+        new="        failed = true;  // NEGCTL: 把 CoClose 当新错误\n        errval = c->err;",
+        claim="__close 里 coroutine.close(co) 关自己不是新错误（luaD_throwbaselevel）："
+              "外层按内层落定的状态收尾",
+        probes=["close-self"],
+    ),
+    dict(
+        name="gc-count-debt-zero",
+        file="src/gc/lua.gc.cppm",
+        old="""  void restart() {
+    set_debt(0);
+    stopped_ = false;
+  }""",
+        new="""  void restart() {
+    debt_ = 0;  // NEGCTL: 直接清零（破坏 totalbytes-debt 不变式）
+    stopped_ = false;
+  }""",
+        claim="LUA_GCRESTART 必须走 luaE_setdebt：直接 debt_=0 会把 "
+              "collectgarbage(\"count\") 改写成初值（gc.lua 的 steps 段 600KB→17GB）",
+        probes=["gc-count"],
+    ),
     # ============ 元方法里的 yield（M8 波 18）============
     dict(
         name="call-not-noyield",
@@ -2593,16 +2897,6 @@ MUTATIONS = [
               "\"<no error object>\"（实测 `error()`、`error(nil)`、msgh 返回 nil "
               "三种情形都是它；官方 errors.lua 直接断言这句）",
         probes=["name-plain", "vm_tests"],
-    ),
-    dict(
-        name="xpcall-msgh-anchor",
-        file="src/lib/lua.libs.impl.cpp",
-        old="  const ScopedAnchor keep_msgh(vm.gc_, msgh);",
-        new="  // NEGCTL: 摘掉 msgh 的锚",
-        claim="xpcall 把实参整体下移时会**盖掉 msgh 原来所在的槽**，此后那个函数"
-              "只活在 C++ 局部里；被保护函数一分配就推进 GC ⇒ msgh 被收掉，"
-              "错误路径上 call1(msgh, e) 读已释放内存（asan + --gc-stress 实测）",
-        probes=["xpcall-msgh-inv"],
     ),
     dict(
         name="load-k-barrier",
@@ -3583,6 +3877,13 @@ def main():
     # 值是那个构建目录。183 次编译收敛到 1 次就靠它。
     ap.add_argument("--instrumented", default=None,
                     help="插桩构建目录；给了就走运行期选变异，不改源码不重建")
+    # 把源码档切成 N 份里的第 I 份（1-based）。**为什么要切**：源码档单条要
+    # 增量重建（~11-14s），合法总耗时曾经贴到 560s，而 10 分钟的挂死上限是硬
+    # 规矩（用户 2026-11-02 定）——再涨一点就会把"慢"报成"坏"。切块之后每步
+    # ~3 分钟，阈值重新变成诚实的挂死探测器。**切的是过滤后的序列**（已插桩
+    # 的变异不归源码档），所以 I/N 的并集恰好等于原来的全集。
+    ap.add_argument("--chunk", default=None,
+                    help="源码档切片：I/N（1-based），例如 2/3")
     a = ap.parse_args(argv)
 
     # --only 支持逗号分隔多条（以前写成整串子串匹配，`--only=a,b` 静默筛空，
@@ -3623,6 +3924,20 @@ def main():
             skipped_here = before - len(muts)
             print(f"源码档：跳过 {skipped_here} 条已由插桩档覆盖的变异"
                   f"（本档跑 {len(muts)} 条）")
+
+    if a.chunk is not None:
+        try:
+            i_str, n_str = a.chunk.split("/")
+            ci, cn = int(i_str), int(n_str)
+        except ValueError:
+            print(f"--chunk 形状必须是 I/N：{a.chunk}")
+            return 2
+        if cn <= 0 or ci < 1 or ci > cn:
+            print(f"--chunk 越界：{a.chunk}")
+            return 2
+        total = len(muts)
+        muts = muts[ci - 1::cn]
+        print(f"源码档切片 {ci}/{cn}：{total} 条里跑 {len(muts)} 条")
 
     if not os.path.exists(os.path.join(ASAN, "vmdriver")):
         sys.exit(f"缺 asan 构建 {ASAN}（先 ./build.sh asan）")
@@ -3696,7 +4011,6 @@ def main():
                       ("bar5.lua", BAR5), ("load1.lua", LOAD1),
                       ("clo1.lua", CLO1), ("wrap1.lua", WRAP1),
                       ("sib.lua", sib_proto_src()),
-                      ("xpcall_msgh.lua", XPCALL_MSGH),
                       ("msgh_lightc.lua", MSGH_LIGHTC),
                       ("table_scratch.lua", TABLE_SCRATCH),
                       ("move_overflow.lua", MOVE_OVERFLOW),
@@ -3711,7 +4025,17 @@ def main():
                       ("upval_unlink.lua", UPVAL_UNLINK),
                       ("longstr_dedup.lua", LONGSTR_DEDUP),
                       ("pairs_yield.lua", PAIRS_YIELD),
-                      ("tm_yield.lua", TM_YIELD)):
+                      ("tm_yield.lua", TM_YIELD),
+                      ("finalizer_step.lua", FINALIZER_STEP),
+                      ("gc_name.lua", GC_NAME),
+                      ("dead_traceback.lua", DEAD_TRACEBACK),
+                      ("error_level.lua", ERROR_LEVEL),
+                      ("err_top.lua", ERR_TOP),
+                      ("xpcall_yield.lua", XPCALL_YIELD),
+                      ("close_all.lua", CLOSE_ALL),
+                      ("close_twice.lua", CLOSE_TWICE),
+                      ("close_self.lua", CLOSE_SELF),
+                      ("gc_count.lua", GC_COUNT)):
         open(os.path.join(tmp, name), "w").write(src)
 
     # **变异里写的探针名必须真的存在。** 写错一个字母 ⇒ `wanted` 匹配不到任何

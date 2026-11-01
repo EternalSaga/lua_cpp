@@ -215,12 +215,6 @@ corpus = "bar5.lua"
 flags = ["--gc-stress", "--inv-check"]
 
 [[negctl.probes]]
-name = "xpcall-msgh-inv"
-kind = "driver"
-corpus = "xpcall_msgh.lua"
-flags = ["--gc-stress", "--inv-check"]
-
-[[negctl.probes]]
 name = "corpus-stress"
 kind = "net"
 net = "vmdiff"
@@ -382,6 +376,66 @@ net = "weakdiff"
 seeds = "1-1"
 per = 0
 vmflags = ["--gc-gen"]
+
+[[negctl.probes]]
+name = "finalizer-step"
+kind = "driver"
+corpus = "finalizer_step.lua"
+note = "OP_NEWTABLE 的 checkGC：分配推进 GC 才跑得到终结器"
+
+[[negctl.probes]]
+name = "gc-name"
+kind = "driver"
+corpus = "gc_name.lua"
+note = "__gc 里 debug.getinfo(1) 是 metamethod/__gc（CIST_FIN）"
+
+[[negctl.probes]]
+name = "dead-traceback"
+kind = "driver"
+corpus = "dead_traceback.lua"
+note = "错死协程的 debug.traceback 保留调用栈"
+
+[[negctl.probes]]
+name = "error-level"
+kind = "driver"
+corpus = "error_level.lua"
+note = "error(msg, level) 的 level 是帧层级"
+
+[[negctl.probes]]
+name = "err-top"
+kind = "driver"
+corpus = "err_top.lua"
+note = "栈溢出被吃掉后 top 收回函数槽，xpcall 的 msgh 才跑得起来"
+
+[[negctl.probes]]
+name = "xpcall-yield"
+kind = "driver"
+corpus = "xpcall_yield.lua"
+note = "xpcall 保护调用里的 yield 续延"
+
+[[negctl.probes]]
+name = "close-all"
+kind = "driver"
+corpus = "close_all.lua"
+note = "close 时 __close 报错要继续关剩下的"
+
+[[negctl.probes]]
+name = "close-twice"
+kind = "driver"
+corpus = "close_twice.lua"
+note = "一次 close 消费掉错死状态"
+
+[[negctl.probes]]
+name = "close-self"
+kind = "driver"
+corpus = "close_self.lua"
+note = "__close 里关自己不是新错误"
+
+[[negctl.probes]]
+name = "gc-count"
+kind = "driver"
+corpus = "gc_count.lua"
+note = "restart/step 改债要保 totalbytes-debt 不变式"
 
 [[negctl.probes]]
 name = "tm-yield"

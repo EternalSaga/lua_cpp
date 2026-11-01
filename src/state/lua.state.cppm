@@ -205,6 +205,11 @@ struct CallInfo {
   /// 这个标志下才给 ftransfer/ntransfer（ldebug.c:377）；② 报错时函数名解析
   /// 对它给 `("?")`/`"hook"`（ldebug.c:661）。
   bool hooked = false;
+  /// CIST_FIN：本帧正在**调用一个终结器**（参考 lgc.c:983 在 GCTM 前
+  /// `L->ci->callstatus |= CIST_FIN`）。可观测面只有一处：`__gc` 里
+  /// `debug.getinfo(1)` 的 namewhat/name 是 `metamethod`/`__gc`
+  /// （ldebug.c:665；db.lua:919-923 的终结器断言）。
+  bool fin = false;
   /// 本帧卡在"关闭 tbc"中（参考 CIST_CLSRET），>= 0 = 待关清单的下界。
   /// 关键：tbclist **本身就是待关清单**（close_tbc 逐条弹出），`__close` 里
   /// yield 展开时销毁的只是 close_tbc 的 C++ 循环状态，清单还在——所以"续关"
@@ -245,6 +250,15 @@ struct Thread {
   std::optional<PendingErr> pending;           // 展开中待处理的错误
   std::vector<UpVal*> openupvals;              // 开态上值，按槽升序
   std::vector<int> tbclist;                    // <close> 槽索引，升序
+  /// 错误展开时被弹掉的帧（**弹栈顺序**：最近的在前面）。参考的错误展开
+  /// 只 longjmp、**根本不弹 CI 链**，所以一个"错死"的协程上
+  /// `debug.traceback(co)` 还能看到整条调用栈；本侧的状态机逐帧 pop_back，
+  /// 于是要在弹掉之前留一份快照，协程死时倒回去装进 `cis`（db.lua:843-848）。
+  /// 只留两头（内层 32 + 外层 32 + 总数）：`luaL_traceback` 折叠时中间那段
+  /// 只打印 "(skipping N levels)"，从不读帧本身。
+  std::vector<CallInfo> unwind_head;   // 先弹掉的（最内层）
+  std::deque<CallInfo> unwind_tail;    // 最后弹掉的（最外层）
+  int unwind_count = 0;                // 真实被弹掉的帧数
   /// 本线程上"挂着续延的保护帧"条数（CallInfo::cont 非空者）。错误展开时
   /// 据此决定要不要扫 CI 链找收口点：为 0 直接跳过，否则深递归的逐帧弹栈
   /// 会退化成 O(n²)（V15 实测 208 秒）。
@@ -363,13 +377,15 @@ struct VM {
     main_co = new_coroutine();
     cur = main_co;
   }
-  /// 析构必须把线程局的 `current_vm` 摘掉：`~Collector` 会跑 `free_all`，
-  /// 而 free_all 跑全部待终结器 → 回调 `call_gc` → 它靠 current_vm 找回 VM。
-  /// 宿主侧的声明顺序是 Collector 在前、VM 在后（VM 持 Collector 引用），
-  /// 所以 VM 先死——不摘就是拿已析构对象当活 VM 用。
-  /// **代价（记进 PLAN 的已知偏差）**：关闭期的 `__gc` 因此不跑。参考在
-  /// `lua_close` 里是跑的；宿主想对齐，要在销毁 VM 之前自己 `collectgarbage()`。
+  /// lua_close 的对应物：**先跑完待跑的终结器**（参考 close_state →
+  /// luaC_freeallobjects → callallpendingfinalizers），再摘掉线程局的
+  /// `current_vm`。顺序不能反：终结器回调 `fin::call_gc` 靠 current_vm 找回
+  /// VM，而宿主侧的声明顺序是 Collector 在前、VM 在后（VM 持 Collector
+  /// 引用）⇒ VM 先析构，等 `~Collector` 的 free_all 再跑就只剩已析构的 VM
+  /// （以前的"关闭期 __gc 不跑"就是这么来的；gc.lua 末尾一句
+  /// `>>> closing state <<<` 专测它）。
   ~VM() {
+    gc_.close_state();
     if (current_vm == this) current_vm = nullptr;
   }
 
@@ -469,6 +485,46 @@ struct VM {
       ci.cont = nullptr;
       --cur->thread.n_cont;
     }
+  }
+
+  // ---------- 错死协程的错误栈快照（见 Thread::unwind_*） ----------
+  static constexpr int kUnwindKeep = 32;
+  /// 弹掉一帧之前先记一份（错误展开的状态机调用）。
+  void record_unwind_frame(const CallInfo& c) {
+    Thread& t = cur->thread;
+    ++t.unwind_count;
+    if (static_cast<int>(t.unwind_head.size()) < kUnwindKeep) {
+      t.unwind_head.push_back(c);
+    } else {
+      t.unwind_tail.push_back(c);
+      if (static_cast<int>(t.unwind_tail.size()) > kUnwindKeep)
+        t.unwind_tail.pop_front();
+    }
+  }
+  /// 错误被保护点吃掉了（pcall/xpcall/续延）：快照作废。
+  void clear_unwind() {
+    Thread& t = cur->thread;
+    t.unwind_head.clear();
+    t.unwind_tail.clear();
+    t.unwind_count = 0;
+  }
+  /// 协程错死：把快照装回 `cis`（外层→内层，中间用占位帧）。之后所有
+  /// 现成的 traceback/getinfo 代码都能照常工作——参考本来就不弹帧。
+  void install_dead_frames() {
+    Thread& t = cur->thread;
+    const int total = t.unwind_count;
+    if (total <= 0) return;
+    std::vector<CallInfo> frames;
+    frames.reserve(static_cast<std::size_t>(total));
+    for (auto it = t.unwind_tail.rbegin(); it != t.unwind_tail.rend(); ++it)
+      frames.push_back(*it);
+    const int kept =
+        static_cast<int>(frames.size() + t.unwind_head.size());
+    for (int i = 0; i < total - kept; i++) frames.push_back(CallInfo{});
+    for (auto it = t.unwind_head.rbegin(); it != t.unwind_head.rend(); ++it)
+      frames.push_back(*it);
+    t.cis.assign(frames.begin(), frames.end());
+    clear_unwind();
   }
 
   // ---------- 栈原语 ----------
@@ -727,6 +783,8 @@ struct VM {
         eslot = static_cast<int>(r2.err_value.raw());
       }
       if (self != nullptr) self->close_level = -1;
+      // 错误被这个保护点吃住了（线程还活着）⇒ 展开快照作废。
+      clear_unwind();
       // **把 top 收回到函数槽**（参考 luaD_pcall 的 `luaD_seterrorobj(status,
       // oldtop)`，oldtop = savestack(func)）。不收回的后果（实测 so2）：
       // 栈溢出被 pcall 吃掉后，top 还停在 kMaxStack 附近，紧接着 xpcall 调
@@ -767,6 +825,21 @@ inline std::int64_t ext_objsize(const GCObject* o) {
   }
 }
 
+/// remarkupvals 的"每个死线程那一半"：把开态上值标上（VUPVAL 的 traverse
+/// 会连槽值一起标）。参考只标值不标上值对象——本侧必须连对象一起标，因为
+/// 老闭包不会在 minor 里重新遍历，没人再标它。
+inline void ext_mark_upvals(gc::Collector& c, GCObject* o) {
+  auto* co = static_cast<Coroutine*>(o);
+  for (UpVal* uv : co->thread.openupvals) {
+    // 参考 remarkupvals：**只有本轮已访问过的上值**（!iswhite）才重标它的
+    // 槽值。白上值（线程和上值本轮都已死）不标——否则"死协程里刚建的可终结
+    // 对象"会被这里强行救活，gc.lua:527-546 的 `assert(collected)` 就永远等
+    // 不到终结器（实测：无条件标值让 gc 从绿变红）。
+    if (uv->is_open() && !c.white_of(reinterpret_cast<GCObject*>(uv)))
+      c.mark(&uv_ref(uv));
+  }
+}
+
 /// getgclist（lgc.c:163）。走到 UpVal 就是 bug：开态恒灰不入链、闭态恒黑，
 /// 参考的 getgclist 同样没有它的分支（lobject.h:680 的 UpVal 没有 gclist）。
 inline GCObject** ext_gclist(GCObject* o) {
@@ -804,10 +877,20 @@ inline std::int64_t traverse_thread(gc::Collector& c, Coroutine* co) {
   if (c.in_atomic()) {
     // 最终遍历：把 top 以上的死切片清成 nil（参考 setnilvalue2s）。不清的话
     // 那里留着的是"已经不会被标记"的指针——对象随后被释放，而 VM 只要有一次
-    // 越顶读就是 use-after-free。清它还有个副作用值得知道：它反过来暴露
-    // 任何"偷偷依赖 top 之上数据"的代码，那种代码本来就是错的。
-    for (std::size_t i = static_cast<std::size_t>(th.top); i < th.stack.size();
-         i++)
+    // 越顶读就是 use-after-free。
+    // **但"死"的判据不是 `top`**：挂起协程的局部变量可以停在 top 之上，由
+    // **开态上值**指着（`local x` 被内层闭包捕获，yield 时 top 退回 yield 的
+    // 实参区）。参考的 traversethread 只标 [0, top)，而开态上值自己的
+    // `markvalue(uv->v.p)` 会把那个槽连同它的值标上——所以这里也必须把它们
+    // 当作活区：否则 genc 的 `x = {123}` 会被这一扫抹成 nil
+    // （gengc.lua:83-105 的现场）。
+    std::size_t keep = static_cast<std::size_t>(th.top);
+    if (!th.openupvals.empty()) {
+      const int up = th.openupvals.back()->p_slot;  // 升序，最后一个最高
+      if (up >= 0 && static_cast<std::size_t>(up + 1) > keep)
+        keep = static_cast<std::size_t>(up + 1);
+    }
+    for (std::size_t i = keep; i < th.stack.size(); i++)
       set_nil(&th.stack[i]);
   }
   return 1 + th.top;
@@ -941,6 +1024,7 @@ inline void install_gc_hooks(gc::Collector& c) {
       .upval_open = [](const GCObject* o) {
         return static_cast<const UpVal*>(o)->is_open();
       },
+      .mark_upvals = &ext_mark_upvals,
       .destroy = &ext_destroy,
   });
   c.set_roots_fn(&mark_roots_vm);

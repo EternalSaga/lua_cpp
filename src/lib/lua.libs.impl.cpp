@@ -552,14 +552,15 @@ inline int c_print(VM& vm, int base, int narg) {
 /// 把实参下移盖掉 msgh：yield 之后本帧的 C++ 栈已经解退，续延只剩 CI 上的
 /// 函数指针，`msgh` 必须**还能从栈上找到**（参考把它当 errfunc 索引存在帧里，
 /// 同一个理由）。以前下移之后 msgh 只活在 C++ 局部里 ⇒ 续延根本没法实现。
-inline int c_xpcall_finish(VM& vm, int base, const Value& msgh, bool err) {
+/// `msgh` 按**值**收：续延那条路会传 `vm.s(base+1)`，而 `call1` 里的
+/// `vm.ensure` 可能让栈 vector 重新分配——按引用收就是一条悬垂引用。
+/// 值拷贝本身不需要锚：`call1` 在**任何 GC 之前**就把它写进了 `s(func)`，
+/// 之后它就是栈上的活值（参考侧 msgh 是 errfunc 索引，同一个道理）。
+inline int c_xpcall_finish(VM& vm, int base, Value msgh, bool err) {
   const int func = base + 2;
   if (err) {
     // 错误对象在 base（`close_at_boundary` 的约定：续延的结果位）。
     const Value e = vm.s(base);
-    // msgh 在 base+1；call1 会从当前 top 往上搭，可能正好盖掉它——先拷再锚
-    // （与 c_xpcall 主路径同一条理由：msgh 这个轻/真闭包不能只活在 C++ 栈上）。
-    const ScopedAnchor keep(vm.gc_, msgh);
     Value handled = call1(vm, msgh, e);
     if (is_nil(&handled)) handled = vm.no_error_object();
     vm.ensure(base + 2);
@@ -587,9 +588,10 @@ inline int c_xpcall(VM& vm, int base, int narg) {
   const Value msgh = arg_at(vm, base, narg, 2);
   check_type(vm, msgh, tt::TFUNCTION, 2, narg >= 2);
   const int nargs = narg - 2;
-  // **锚住 msgh**：它住在 base+1，本帧的 tbc/嵌套调用都可能推进 GC；续延那条
-  // 路也依赖它还在（参考 errfunc 就是一个栈索引，GC 自然会标）。
-  const ScopedAnchor keep_msgh(vm.gc_, msgh);
+  // **不锚 msgh**：新布局让它一直待在 base+1（栈上，`traverse_thread` 会标），
+  // 被保护的调用从 base+2 起，永远不会盖到它。旧布局把实参下移盖掉 base+1，
+  // 才需要「只活在 C++ 局部里 ⇒ 必须上锚」那条补丁；布局改掉之后补丁成了
+  // 死机制，按 AGENTS §5「没有判据的机制不留」删掉（连带它的负对照）。
   const int func = base + 2;
   vm.ensure(base + 3 + nargs);
   // arg i 从 base+2+i 搬到 base+3+i（**从高往低**拷，避免自己盖自己），

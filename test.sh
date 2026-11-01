@@ -143,12 +143,15 @@ case "$MODE" in
     done
     ;;
   negctl)
-    # negctl 的单步合法耗时是分钟级（源码档 43 条 × 逐条增量重建 ≈ 10 分钟），
-    # 所以这一档单独放宽；放宽的是**挂死探测的阈值**，不是判据。
-    # **不能写 `${STEP_TIMEOUT:-1800}`**：第 33 行已经把它设成 600 了，`:-` 永远
-    # 不生效——波 8 实测源码档就这么被 600s 砍在 43 条变异的中途，报 HANG。
-    # 要临时收紧用 `NEGCTL_STEP_TIMEOUT=… ./test.sh negctl`。
-    STEP_TIMEOUT=${NEGCTL_STEP_TIMEOUT:-1800}
+    # **10 分钟是硬上限**（用户 2026-11-02 定）：negctl 也用它，不再有 30 分钟
+    # 的豁免。历史背景：源码档曾因为"每条变异都全量重建"要 43 分钟，被 600s
+    # 砍成 HANG 之后这一档被放宽到 1800s；但"跳过已插桩变异 + 只建要跑的
+    # 目标"落地后实测已经降到 481s / 560s（插桩档 / 源码档）。
+    # 所以：**单步合法耗时再涨上去时，拆块（--only 切片）而不是抬阈值**——
+    # 阈值一旦贴着合法最坏情况（560 vs 600 只剩 7%），它就不再是挂死探测器，
+    # 而是随机把"慢"报成"坏"（第 27 行那条原则）。
+    # 要临时调整用 `NEGCTL_STEP_TIMEOUT=… ./test.sh negctl`。
+    STEP_TIMEOUT=${NEGCTL_STEP_TIMEOUT:-600}
     say "负对照：插桩档 + 源码变异档（缺一档就不是全量）"
     step "插桩生成器" $PY tools/reftable/negctl_instrument.py --all
     step "插桩构建" env CC=clang++ cmake -S . -B /tmp/opencode/bneg -G Ninja \
@@ -159,7 +162,14 @@ case "$MODE" in
           --instrumented=/tmp/opencode/bneg ${EXTRA[@]+"${EXTRA[@]}"}
     # 插桩态的源码里锚点已被生成器替换 ⇒ 源码变异档必须回到干净树才跑得了。
     step "还原 src/" git checkout -- src/
-    step "negctl [源码档]" $PY tools/reftable/negctl.py ${EXTRA[@]+"${EXTRA[@]}"}
+    # 源码档切 3 块：单条要增量重建，整档合法耗时 ~9 分钟，贴着 600s 的挂死
+    # 上限（用户定的硬规矩）。切块后每步 ~3 分钟，阈值才真的是探测器。
+    step "negctl [源码档 1/3]" $PY tools/reftable/negctl.py \
+          --chunk=1/3 ${EXTRA[@]+"${EXTRA[@]}"}
+    step "negctl [源码档 2/3]" $PY tools/reftable/negctl.py \
+          --chunk=2/3 ${EXTRA[@]+"${EXTRA[@]}"}
+    step "negctl [源码档 3/3]" $PY tools/reftable/negctl.py \
+          --chunk=3/3 ${EXTRA[@]+"${EXTRA[@]}"}
     # **两档都要重建**：源码变异档是拿 `build-asan/` 做增量重建的，`还原 src/`
     # 只还原源码、不还原二进制 ⇒ 收尾若不重建 asan，下一次直接跑网（或跑
     # `negctl --instrumented` 的预检）会拿到**最后一条变异的产物**。波 8 现场：

@@ -339,6 +339,11 @@ inline const char* funcname_fromcall(const CallInfo& ci,
     *name = &kHookName;
     return "hook";
   }
+  if (ci.fin) {  // CIST_FIN：这次调用是个终结器（ldebug.c:665）
+    static const std::string kGcName("__gc");
+    *name = &kGcName;
+    return "metamethod";
+  }
   if (ci.is_c || ci.p == nullptr) return nullptr;  // C 帧没有可走的字节码
   // ci.pc 是**下一条**指令（参考 savedpc 同款），所以正在执行的是 pc-1。
   return funcname_fromcode(*ci.p->src, static_cast<int>(ci.pc) - 1, name);

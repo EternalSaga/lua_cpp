@@ -2487,6 +2487,47 @@ lua.cli    解释器主程序
 > （六格：add 结果 / lt 分支 / concat / index 四格可让出 + table.insert 的
 > __newindex 与 table.sort 比较器两格必须报错）。
 
+> **M8 波 19（2026-11-02）：GC 记账/终结器/错误栈 —— `db` 转绿（19/34）**
+>
+> * **`luaE_setdebt` 的不变式**：`restart()` 和 `step_bytes()` 直接写
+>   `debt_ = 0` / `debt_ -= n`，把 `collectgarbage("count")` 的账
+>   （`totalbytes_ - debt_`）改写成初值——gc.lua 的 steps 段之后 count 从
+>   600KB 跳到 **17GB**，`until gcinfo() > 2*x` 于是把堆撑到 20GB，在
+>   m8diff 的 2GB 帽下变成 TIMEOUT。两处都改走 `set_debt`。
+> * **`OP_NEWTABLE` 的 checkGC**（lvm.c:1431）原来错放在 `OP_SETLIST`：
+>   `repeat local a = {} until finish` 这种"靠分配推进 GC、等 `__gc` 置位"的
+>   循环永远等不到终结器（gc.lua / db.lua 直接挂死）。
+> * **`CIST_FIN`**：`__gc` 里 `debug.getinfo(1)` 的 namewhat/name 是
+>   `metamethod`/`__gc`（ldebug.c:665）。终结器调用期间给调用者帧置
+>   `CallInfo::fin`，`funcname_fromcall` 认它。
+> * **关闭期终结器**：`~VM` 先 `Collector::close_state()`（separatetobefnz +
+>   callallpendingfinalizers）再摘 `current_vm`。以前 Collector 比 VM 活得久，
+>   等 `~Collector` 再跑时 VM 已经没了 ⇒ 程序结束时 `__gc` 静默消失
+>   （gc.lua 末尾的 `>>> closing state <<<`）。
+> * **`collectgarbage()` 在 `__gc` 里返回 nil**：参考 `lua_gc` 在 GCSTPGC 时
+>   返回 -1，`checkvalres` 让调用**不返回值**。新增 `internal_stop_` 与用户
+>   stop 分开（用户 stop 后 `"count"` 仍然有值）。
+> * **错死协程的错误栈**：参考的错误展开只 longjmp、不弹 CI 链，所以
+>   `debug.traceback(co)` 还看得到整条栈。本侧在展开状态机 pop 之前记一份
+>   有上限的快照（头 32 + 尾 32 + 总数，与 luaL_traceback 的折叠口径一致），
+>   协程错死时装回 `cis`。**活区判据也修了**：挂起协程的局部可以停在 top
+>   之上、由开态上值指着，原子阶段清死切片时不能清它们。
+> * **`remarkupvals`**：死线程的开态上值要重标槽值（且只在**已访问过**的
+>   上值上做，否则会把"死协程里刚建的可终结对象"救活，gc.lua 的
+>   `assert(collected)` 就永远等不到）。
+> * **`OP_SETUPVAL` 的写屏障**（lvm.c:1303）。`debug.setupvalue` 那半边还没核。
+> * **`error(msg, level)` 的 level 是帧层级**（wave 18 的 src 已包含，探针补齐）。
+> * **`xpcall` 的栈布局/续延**：msgh 留在 base+1（参考 lua_rotate），续延从
+>   栈上取；两个「msgh 只活在 C++ 局部」的锚点因此变成死机制，删掉
+>   （连带 `xpcall-msgh-anchor` 变异与 `xpcall-msgh-inv` 探针）。
+> * **negctl 源码档切块**（`--chunk=I/N`）：单条增量重建让整档贴到 560s 的
+>   10 分钟上限；切 3 块后每步 ~3 分钟，阈值回到"抓挂死"的本职。
+>
+> **已知未修（一行）**：`gengc.lua:105`。诊断已缩小到"老闭包不再被遍历后，
+> 它闭态上值的**值**在下一轮 minor 里没人标"——`markold` 的 OLD1→OLD 那一
+> 步的遍历、上值自身的年龄推进，二者必有一处与参考不同。修它之前先别动
+> `remarkupvals` 的判据（上面的 gc.lua 反例钉着）。
+
 > **三条流程级教训（都花了时间，都机制化了）**：
 > ① **"通过"必须是可失败的**。第一轮差分报"6 个文件通过"，实测其中 5 个是
 > **0 字节对 0 字节**：`api.lua`/`code.lua`/`memerr.lua` 开头就

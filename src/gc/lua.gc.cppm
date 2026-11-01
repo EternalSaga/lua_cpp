@@ -226,6 +226,12 @@ class Collector {
     /// 增量步长按它计费）。开态上值走这里标一次值，之后恒灰不再遍历。
     std::int64_t (*traverse)(Collector&, GCObject*) = nullptr;
     bool (*upval_open)(const GCObject*) = nullptr;    ///< upisopen
+    /// remarkupvals（lgc.c:406）：**死线程**的开态上值。GC 认不得 Thread 的
+    /// 字段，由 state 提供：对每个开态上值 `c.mark(uv)`（VUPVAL 的 traverse
+    /// 会把它的槽值一起标掉）。没有它，`x`（协程栈槽）被闭包捕获后，闭包
+    /// 一旦变老不再被遍历，槽里的值就会在 minor 里被当作垃圾收掉
+    /// （gengc.lua:83-105）。
+    void (*mark_upvals)(Collector&, GCObject*) = nullptr;
     /// 析构 + 释放对象自持的子块；对象本体也由它 reallocate(…, 0) 释放
     void (*destroy)(Collector&, GCObject*) = nullptr;
   };
@@ -245,6 +251,8 @@ class Collector {
 
   /// 外部遍历钩子的标记入口（lgc.c markvalue/markobject 的公开面）
   void mark(GCObject* o) { mark_object(o); }
+  /// remarkupvals 的判据要问"这个上值本轮访问过没有"（参考 `!iswhite(uv)`）
+  bool white_of(const GCObject* o) const { return iswhite(o); }
   void mark(const Value* v) { mark_value(v); }
   /// 原子阶段？（traversethread 靠它区分"最终遍历"）
   bool in_atomic() const { return state_ == State::Atomic; }
@@ -732,15 +740,26 @@ class Collector {
   bool stress() const { return stress_; }
   void stop(bool s = true) { stopped_ = s; }
   bool stopped() const { return stopped_; }
+  /// **内部停步**（参考 GCSTPGC/GCSTPCLS：跑终结器时 GC 整个停掉）。
+  /// 与"用户 stop"分开是**可观测**的：参考 `lua_gc` 只在内部停步时返回 -1，
+  /// `luaB_collectgarbage` 的 checkvalres 于是让整条调用**不返回值** ⇒
+  /// `collectgarbage()` 在 `__gc` 里是 nil；用户 `collectgarbage"stop"` 之后
+  /// 调 `collectgarbage"count"` 仍然有值（gc.lua:698-705 钉的是前者）。
+  void set_internal_stop(bool s) { internal_stop_ = s; }
+  bool internal_stop() const { return internal_stop_; }
   void set_pause(int percent) { gcpause_ = percent; }
   State state() const { return state_; }
   Kind kind() const { return kind_; }
   void set_stress(bool on) { stress_ = on; }
 
   // ---------- collectgarbage（lapi.c lua_gc 的其余分支） ----------
-  /// LUA_GCRESTART：luaE_setdebt(g,0) + 清 gcstp
+  /// LUA_GCRESTART：luaE_setdebt(g,0) + 清 gcstp。
+  /// **必须走 set_debt 而不是 `debt_ = 0`**：`totalbytes_ - debt_` 才是
+  /// `collectgarbage("count")`，直接清零等于把"当前存活字节数"改写成初值
+  /// （实测 gc.lua 的 steps 段之后 count 从 600KB 跳到 17GB，随后
+  /// `until gcinfo() > 2*x` 的循环按这个假数把堆撑到 20GB）。
   void restart() {
-    debt_ = 0;
+    set_debt(0);
     stopped_ = false;
   }
   /// LUA_GCISRUNNING：gcrunning(g) 是 "gcstp == 0"（lgc.h:216）——问的是
@@ -752,7 +771,9 @@ class Collector {
   bool step_bytes(std::int64_t n) {
     bool old = stopped_;
     stopped_ = false;
-    debt_ = (n <= 0) ? 0 : debt_ - n;
+    // 同上：改债要保 `totalbytes_ - debt_` 不变（参考 lua_gc 的 LUA_GCSTEP
+    // 也是 luaE_setdebt）。
+    set_debt((n <= 0) ? 0 : debt_ - n);
     bool work = false;
     if (debt_ <= 0) {
       step();
@@ -896,6 +917,20 @@ class Collector {
   /// 钩子自己负责：查 `__gc`、保护调用、0 结果、**不许 yield**、
   /// 报错只发警告然后吞掉（参考 luaE_warnerror："error in __gc (<msg>)"）。
   void set_callgc_fn(void (*fn)(Collector&, GCObject*)) { callgc_fn_ = fn; }
+  /// lua_close 的收尾（参考 close_state → luaC_freeallobjects）：**VM 还活着
+  /// 的时候**把待跑终结器跑完。没有它，程序结束时 `__gc` 永远不跑——
+  /// gc.lua 末尾那句 `>>> closing state <<<` 就是判据（参考在 lua_close 里
+  /// separatetobefnz + callallpendingfinalizers）。
+  /// 由 `~VM` 调用（Collector 比 VM 活得久，等到它析构时 VM 已经没了，
+  /// `fin::call_gc` 只能空转）。
+  void close_state() {
+    if (closing_) return;
+    closing_ = true;               // GCSTPCLS：此后不再接受新终结器
+    if (kind_ != Kind::Inc) minor2inc(Kind::Inc);
+    separate_to_befnz(true);
+    call_all_pending_finalizers();
+  }
+
   /// "新元表带 `__gc` 吗"的判据钩子：set_metatable 末尾调，命中就 check_finalizer。
   /// 判它要认得元方法名表，那是 ltm 的事；gc 只认 tt。
   void set_checkfinalizer_fn(void (*fn)(Collector&, GCObject*, obj::Table*)) {
@@ -1993,7 +2028,15 @@ class Collector {
     state_ = State::Atomic;
     mark_roots();  // registry/栈可能被 API 改动
     propagate_all();
-    // （参考此处 remarkupvals：本侧不需要，理由见 really_mark 的 VUPVAL 分支）
+    // remarkupvals（lgc.c:1556）：**死线程**的开态上值。参考的理由是"线程
+    // 若被回收，值会赋给上值，但那时屏障已经来不及"；本侧同一格的表现是
+    // 老闭包不再被遍历 ⇒ 上值的槽值没人标 ⇒ minor 里被收掉。只处理**白**
+    // （本轮已死）的线程：活线程的遍历自己会标。
+    if (ext_.mark_upvals != nullptr) {
+      for (GCObject* p = allgc_; p != nullptr; p = p->next)
+        if (p->tt == tt::VTHREAD && iswhite(p)) ext_.mark_upvals(*this, p);
+    }
+    propagate_all();
     gray_ = grayagain_;  // 遍历 grayagain（传播期屏障/弱表退回的对象）
     grayagain_ = nullptr;
     propagate_all();
@@ -2568,6 +2611,7 @@ class Collector {
   State state_ = State::Pause;
   Kind kind_ = Kind::Inc;
   bool stopped_ = false;
+  bool internal_stop_ = false;  // 参考 gcstp 的 GCSTPGC 位
   bool stress_ = false;   // 安全点强制推进（M5b-2a 验收 + 官方 tracegc 的替身）
   bool load_stress_ = false;  // 加载期安全点强制推进（缺口 ② 的负对照机关）
   bool anchor_built_ = false;  // 锚点表已在装配期建好

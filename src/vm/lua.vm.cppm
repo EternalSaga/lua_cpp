@@ -1207,7 +1207,15 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
     case P::OP_GETUPVAL: vm.s(ra) = upval_value(b); return;
     case P::OP_SETUPVAL: {
       UpVal* uv = cl->upvals[b];
-      state::uv_ref(uv) = vm.s(ra);  // 开态写 owner 线程栈；闭态写 uv->value
+      const Value val = vm.s(ra);
+      state::uv_ref(uv) = val;  // 开态写 owner 线程栈；闭态写 uv->value
+      // 参考 lvm.c:1303 的 `luaC_barrier(L, uv, s2v(ra))`：黑上值收白值时把
+      // 它拉回灰。分代下这是**承重**的——gengc.lua:96-105 的"协程闭包写新
+      // 表进上值，随后一次 minor 不能把它收掉"就靠这条；缺了只有分代档
+      // 能看见（值比对和增量档都绿）。
+      if (val.is_collectable())
+        vm.gc_.barrier_gc(reinterpret_cast<GCObject*>(uv),
+                          reinterpret_cast<GCObject*>(gc_value(&val)));
       return;
     }
     case P::OP_GETTABUP: {
@@ -1337,6 +1345,11 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       auto* t = vm.gc_.new_table(asz, hb);
       set_gc(&vm.s(ra), reinterpret_cast<GCObject*>(t));
       vm.top() = ra + 1;
+      // **lvm.c:1431 的 checkGC 在 OP_NEWTABLE，不在 OP_SETLIST**（以前放错了
+      // 一格）。少了它，`repeat u = {} until finish` 这种"靠分配推进 GC、
+      // 等 __gc 置位"的循环永远等不到终结器（实测 gc.lua/db.lua 直接挂死；
+      // 参考 292 次分配就结束）。
+      vm.gc_.check_gc();
       return;
     }
     case P::OP_SELF: {
@@ -1679,8 +1692,7 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
         vm.gc_.set_array(h, last - 1, val);
         last--;
       }
-      vm.gc_.check_gc();  // lvm.c:1431 checkGC(L, ra + 1)
-      return;
+      return;  // 参考的 OP_SETLIST **没有** checkGC（那处在 NEWTABLE）
     }
     case P::OP_CLOSURE: {
       const RProto* sub = ci.p->p[bx];
@@ -1876,6 +1888,8 @@ inline void execute(VM& vm, std::size_t entry) {
       if (prot != sz) {
         const Value e = vm.s(vm.pending()->value_slot);  // 先拷：下面要覆写栈
         vm.pending().reset();
+        // 错误被挂起中的保护帧接住了：快照作废（线程还活着）
+        vm.clear_unwind();
         while (vm.cis().size() > prot + 1) vm.cis().pop_back();
         // 被弹掉的帧里**未关的 <close> 必须在此处关**（对齐 try_call 边界的
         // closeprotected；参考 finishpcallk 的 close 循环）。tbclist 是
@@ -1901,9 +1915,12 @@ inline void execute(VM& vm, std::size_t entry) {
       if (vm.cis().size() == entry + 1) {
         const Raise r{SlotIndex{vm.pending()->value_slot}, vm.pending()->reason};
         vm.pending().reset();
+        vm.record_unwind_frame(vm.cis().back());
         vm.cis().pop_back();
         throw r;  // 重抛给本循环的 C 调用方（pcall/宿主边界）
       }
+      // 弹掉之前留快照：协程错死时 debug.traceback 还要看得到这条栈
+      vm.record_unwind_frame(vm.cis().back());
       vm.cis().pop_back();
       continue;
     }
@@ -2251,6 +2268,12 @@ inline int c_collectgarbage(VM& vm, int base, int narg) {
       "isrunning", "generational", "incremental", "param"};
   constexpr int kStop = 0, kRestart = 1, kCollect = 2, kCount = 3, kStep = 4,
                 kIsRunning = 5, kGen = 6, kInc = 7, kParam = 8;
+  // 参考 lua_gc 开头：`g->gcstp & (GCSTPGC|GCSTPCLS)` ⇒ 返回 -1，而
+  // luaB_collectgarbage 的 `checkvalres(res)` 只是 `break` ⇒ **整条调用不
+  // 返回值**。所以 `collectgarbage()` 在 `__gc` 里是 nil（gc.lua:698-705
+  // 用它判"回收器不可重入"）。注意只认**内部停步**：用户
+  // `collectgarbage"stop"` 之后 `"count"` 仍然有值。
+  if (vm.gc_.internal_stop()) return 0;
   const Value o = vm.s(base);
   // luaL_optstring：nil 或缺席都取默认值，只有"给了但不是串也不是数"才错
   std::string name = "collect";
@@ -2405,6 +2428,7 @@ inline std::pair<Kind, int> resume_into(VM& vm, Coroutine* c,
   c->started = true;
   c->status = state::CoStatus::Running;
   vm.cur = c;
+  vm.clear_unwind();  // 上一轮残留（若有）不能带进这次运行
   std::vector<Value> out;
   Kind kind;
   try {
@@ -2429,10 +2453,12 @@ inline std::pair<Kind, int> resume_into(VM& vm, Coroutine* c,
   } catch (const Raise& r) {
     if (r.reason == DeoptReason::Yield) {
       kind = Kind::Yielded;
+      vm.clear_unwind();  // 线程还活着：展开快照作废
       // 值在 yield 实参处（Raise 携带）；不能用 cis.back().func——尾调用不推 CI
       const int b = static_cast<int>(r.err_value.raw());
       for (int i = b; i < vm.top(); i++) out.push_back(vm.s(i));
     } else if (r.reason == DeoptReason::CoClose) {
+      vm.clear_unwind();
       // 协程内 close() 关自己（参考 luaD_throwbaselevel）：协程已结束，结果
       // 由 c_close 记在协程对象上——成功则 0 结果，__close 报错则以该错误结束
       if (c->errored) {
@@ -2447,6 +2473,11 @@ inline std::pair<Kind, int> resume_into(VM& vm, Coroutine* c,
       // 记下来供 coroutine.close 返回原错误（参考 status 透传，实测 k02）
       c->errored = true;
       c->err = out.back();
+      // **错死的协程保留错误栈**：参考的错误展开只 longjmp、不弹 CI 链，
+      // 所以 db.lua:843-848 的 `debug.traceback(co)` 还能看到 error 与它
+      // 上面那串 f 帧。本侧把展开时记下的快照装回 cis（折叠口径同
+      // luaL_traceback：头 10 + 尾 11）。
+      vm.install_dead_frames();
     }
   }
   c->status = (kind == Kind::Yielded) ? state::CoStatus::Suspend
@@ -2454,6 +2485,7 @@ inline std::pair<Kind, int> resume_into(VM& vm, Coroutine* c,
   if (kind == Kind::Returned) {
     c->errored = false;  // 正常返回死亡：close 应返回 (true)
     c->err = Value{};
+    vm.clear_unwind();
   }
   vm.cur = caller;  // 切回调用者
   vm.ensure(resbase + static_cast<int>(out.size()));
@@ -2710,12 +2742,29 @@ inline void call_gc(gc::Collector& c, GCObject* o) {
   // 停步 + 不许 yield，两个都必须在展开里还原
   const bool was_stopped = c.stopped();
   c.stop(true);
+  c.set_internal_stop(true);  // 参考 gcstp 的 GCSTPGC 位（collectgarbage 可见）
   struct Step_guard {
     gc::Collector& c;
     bool old;
-    ~Step_guard() { c.stop(old); }
+    ~Step_guard() { c.stop(old); c.set_internal_stop(false); }
   } step_guard{c, was_stopped};
   state::VM::NoYieldGuard no_yield{*vm};
+  // 参考 lgc.c:983：GCTM 调终结器之前给**调用者帧**置 CIST_FIN，
+  // `funcnamefromcall` 据此把这次调用报成 `metamethod`/`__gc`
+  // （`debug.getinfo(1)` 在 `__gc` 里的 namewhat 就是它）。按**下标**存，
+  // 因为终结器自己的帧会压在后面，按 back() 清会清错帧。
+  const std::size_t caller_idx =
+      vm->cis().empty() ? static_cast<std::size_t>(-1) : vm->cis().size() - 1;
+  struct Fin_guard {
+    state::VM* vm;
+    std::size_t idx;
+    ~Fin_guard() {
+      if (idx != static_cast<std::size_t>(-1) && idx < vm->cis().size())
+        vm->cis()[idx].fin = false;
+    }
+  } fin_guard{vm, caller_idx};
+  if (caller_idx != static_cast<std::size_t>(-1))
+    vm->cis()[caller_idx].fin = true;
   std::string err;
   bool failed = false;
   try {

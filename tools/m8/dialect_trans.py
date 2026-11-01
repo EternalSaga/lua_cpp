@@ -467,6 +467,19 @@ class Trans:
             if op in ("*", "/", "//", "%", "^", "&", "|", "~", "<<", ">>"):
                 return "int"
             return None
+        if k == "index" and e.get("obj", {}).get("k") == "name":
+            # `tr` 这种"装位置值的表"：`table.insert(tr, <行号>)` 之后
+            # `tr[i]` 读出来的还是位置（db.lua:798 的 `tr[1] == l.currentline-1`；
+            # 不认这层会把位置侧 +1 回参考坐标，两边都对不上）。
+            d = self.resolve(e["obj"]["v"], e["obj"]["s"])
+            if d is not None and (d[0], d[2]) in self.pos_tables:
+                return "pos"
+        if k == "index" and e.get("key", {}).get("k") == "str" and \
+                e["key"].get("v") == "ftransfer":
+            # 钩子里的 `ar.ftransfer` 是**局部变量索引**（DIALECT §3：0-based）。
+            # 参考的循环 `for i = ar.ftransfer, ar.ftransfer+ar.ntransfer-1`
+            # 在方言里两边都已经是方言坐标，整体不能再减（db.lua:541）。
+            return "pos"
         return "pos" if self.is_pos_value_call(e) else None
 
     def is_pos_expr(self, e):
@@ -917,9 +930,28 @@ class Trans:
             a = self.args(n)
             if not a:
                 continue
-            fnode = a[0]
-            if fnode.get("k") == "name":
-                fnode = self.func_at(fnode)
+
+            def as_func(x):
+                """名字 → 函数体。`local hook = function ... end` 不在 func_defs
+                里（collect_func_defs 只收 localfunc/globalfunc/funcstat），
+                回退到声明初始化式。"""
+                if x.get("k") != "name":
+                    return x
+                # **先看局部声明的初始化式**：`local foo = function...` 与
+                # 文件里更早的全局 `function foo` 同名时，func_at 会按
+                # func_defs 找到那个全局（decl=None 的条目不参与遮蔽过滤，
+                # 实测 db.lua 的 hook 被认成另一段里的 foo）。
+                d = self.declid(x)
+                if d is not None:
+                    init = self.decl_inits.get(d)
+                    if is_node(init):
+                        return init
+                return self.func_at(x)
+
+            fnode = as_func(a[0])
+            if not (is_node(fnode) and fnode.get("k") == "func") and len(a) > 1:
+                # `debug.sethook(co, hook, mask)`：带线程时钩子在第二个实参
+                fnode = as_func(a[1])
             if not is_node(fnode) or fnode.get("k") != "func":
                 continue
             body = fnode["body"]
@@ -1506,8 +1538,13 @@ class Trans:
                     self.count_pos_use(pair[0])
         elif k == "numfor":
             if (n["v"], n["b"]["s"]) in self.key_vars:
-                self.mark(n["from"], "for-bounds")
-                self.mark(n["limit"], "for-bounds")
+                # 边界**本身已经是方言位置值**时不要再减：`for i =
+                # ar.ftransfer, ...`（db.lua:541）里 ftransfer 是 0-based 方言
+                # 索引，迭代变量也活在方言坐标里，两边自洽。
+                if self.expr_kind(n["from"]) != "pos" and \
+                        self.expr_kind(n["limit"]) != "pos":
+                    self.mark(n["from"], "for-bounds")
+                    self.mark(n["limit"], "for-bounds")
             # step 是**差值**，不平移
         elif k == "genfor":
             it = n["ex"][0] if n.get("ex") else None
@@ -1990,6 +2027,36 @@ class Trans:
                           f"(({FRAG}) + 1) or ({FRAG}))",
                           "key-to-data-cond")
 
+    def collect_pos_tables(self):
+        """把"只装位置值的表"记下来：`table.insert(tr, <pos>)` / `tr[#tr+1] = <pos>`。
+
+        只认**位置值**写进去的那几格（本文件里是 hook 的行号参数 `l`）。
+        认出来之后 `tr[i]` 的坐标身份就是 pos，比较时两侧都在位置坐标里，
+        `count_compare` 不会误把位置侧 +1 回参考值。"""
+        self.pos_tables = set()
+
+        def target(e):
+            if not is_node(e) or e["k"] != "name":
+                return None
+            d = self.resolve(e["v"], e["s"])
+            return (d[0], d[2]) if d is not None else None
+
+        for n in self.walk():
+            if n["k"] != "call" or n.get("m") is not None:
+                continue
+            a = self.args(n)
+            if len(a) < 2:
+                continue
+            if not (self.is_lib_call(n, "table", "insert")
+                    or (n["fn"].get("k") == "index"
+                        and n["fn"].get("key", {}).get("v") == "insert")):
+                continue
+            # `table.insert(t, v)`：两参形式的 arg 1 是值。
+            if self.expr_kind(a[-1]) == "pos":
+                d = target(a[0])
+                if d is not None:
+                    self.pos_tables.add(d)
+
     def mark_message_expectations(self):
         """报错消息里带**位置**的期望值：`"at index " .. maxi`。
 
@@ -2077,7 +2144,9 @@ class Trans:
         self.mark_hook_params()
         self.mark_pattern_func_params()
         self.classify_bindings()
+        self.pos_tables = set()  # 先立空集：propagate_pos_vars 里的 expr_kind 要读
         self.propagate_pos_vars()
+        self.collect_pos_tables()
         self.position_param_analysis()
         self.mark_metamethod_params()
         # 键类型与位置上下文互相定义 ⇒ 迭代到不动点
@@ -2178,6 +2247,43 @@ HAND = {
     # 1-based。db.lua:199 的 `b[1]` 在方言的 `{10}` 上是 nil（键是 0）。
     "db": [
         ("     a = b[1] X + Y b[1]", "     a = b[0] X + Y b[0]", 1),
+        # C 帧的"槽"就是**实参槽**：参考 `debug.getlocal(0, 2)` 读到的值正是它
+        # 自己的第 2 个实参 2；方言把索引平移成 1 之后读到的是 1。所以期望值
+        # 必须跟着变成 1 —— 变的是"第几个槽"，`(C temporary)` 语义没动。
+        ("local n, v = debug.getlocal(0, 1)\n"
+         "assert(v == 2 and n == \"(C temporary)\")",
+         "local n, v = debug.getlocal(0, 1)\n"
+         "assert(v == 1 and n == \"(C temporary)\")", 1),
+        # hook 抓的是**调用实参本身**：参考 `select(2, 10, …)` 抓到的首元素是 2，
+        # 方言的调用点已经改成 `select(1, …)`（select 的索引 0-based），抓到的
+        # 就是 1。期望表是数据，不是位置，只能跟着改。
+        ("eqseq(inp, {2, 10, 20, 30, 40})",
+         "eqseq(inp, {1, 10, 20, 30, 40})", 1),
+        # `t[a]` 的键类型静态未知 ⇒ 方言要在运行期用 `_ENV.math.type` 分派
+        # （ADR-0012 只平移整数键）。这两个函数**本来只被 getinfo 看、从不调用**，
+        # 但多出来的 `_ENV` 引用是实打实的一个上值 ⇒ 期望的 nups 各 +1。
+        # 这不是方言缺陷：被检查的是"代码里到底有几个上值"。
+        ("assert(t.isvararg == true and t.nparams == 2 and t.nups == 1)",
+         "assert(t.isvararg == true and t.nparams == 2 and t.nups == 2)", 1),
+        ("assert(t.isvararg == true and t.nparams == 2 and t.nups == 0)",
+         "assert(t.isvararg == true and t.nparams == 2 and t.nups == 1)", 1),
+        # `c` 来自 `pcall(coroutine.resume, co)` 的第三个返回值（协程里 yield 的
+        # currentline），也是**方言位置**。转换器没有这条数据流，把位置侧 +1 回
+        # 参考坐标；两侧本来就在同一坐标里，不能加。
+        ("assert(a and b and c == ((l.currentline+1) + 1))",
+         "assert(a and b and c == l.currentline+1)", 1),
+        # 下面这一整块是 `prog = [[ … ]]` 里的**嵌套源码**（先 load 再
+        # `string.dump(..., true)` 剥调试信息）。转换器不进字符串，里面的
+        # 局部/上值索引仍是 1-based，只能人工平移；`currentline == -1` 是
+        # 哨兵，两侧同值，不动。
+        ("local n, v = debug.getlocal(1, 1)",
+         "local n, v = debug.getlocal(1, 0)", 1),
+        ("n, v = debug.getlocal(1, 2)",
+         "n, v = debug.getlocal(1, 1)", 1),
+        ("n, v = debug.getupvalue(f, 1)",
+         "n, v = debug.getupvalue(f, 0)", 1),
+        ('assert(debug.setupvalue(f, 1, 13) == "(no name)")',
+         'assert(debug.setupvalue(f, 0, 13) == "(no name)")', 1),
     ],
     # 同上：errors.lua 用 load 的源码串测"调用非函数时的名字推断"。
     # `{13}` 方言键是 0，计数器也要是 0，才仍指向那个 13。
