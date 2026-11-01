@@ -165,6 +165,22 @@ print("ok3", ok3, type(e3))
 """
 
 
+MOVE_OVERFLOW = """-- table.move 的**方言边界**：参考的合法起点是 1、末端上限 maxinteger；
+-- 方言起点 0、末端上限 maxinteger−1（ADR-0012 的键平移）。照抄参考常量会让
+-- `move({}, 0, maxI-1, 1)` 通过检查后跑 maxI 次（sort.lua:229 的期望是
+-- "destination wrap around"）。源表挂 __index 抛错，变异后不会真的长循环。
+-- **失败必须体现为退出码**：vmdriver 对 Lua 运行错误仍返回 0（它是对拍驱动），
+-- 所以这里用 os.exit(1)，否则 negctl 的 driver 探针判据（rc != 0）永远不响。
+local maxI = math.maxinteger
+local src = setmetatable({}, {__index = function () error("boom") end})
+local s, e = pcall(table.move, src, 0, maxI - 1, 1)
+if not (not s and string.find(e, "wrap around")) then
+  io.stderr:write("move-overflow: " .. tostring(e))
+  os.exit(1)
+end
+print("OK")
+"""
+
 BAR4 = """local t = {}
 t[1] = "x"
 local function put(o, v) o.k = v end
@@ -1655,6 +1671,15 @@ MUTATIONS = [
         probes=["table-plain", "vm_tests"],
     ),
     dict(
+        name="table-move-dest-bound",
+        file="src/lib/lua.libs.impl.cpp",
+        old="    if (!(t <= kMaxInt - n)) argerr(vm, 4, \"destination wrap around\");",
+        new="    if (!(t <= kMaxInt - n + 1)) argerr(vm, 4, \"destination wrap around\");",
+        claim="目的地末端上限在方言里是 maxinteger−1（参考 maxinteger）。多留一格"
+              "会让 `move({}, 0, maxI-1, 1)` 通过检查后跑 maxI 次",
+        probes=["move-overflow"],
+    ),
+    dict(
         name="table-sort-gate-ge1",
         file="src/lib/lua.libs.impl.cpp",
         old="  if (n > 1) {  // 站点 #19：这道门在**类型检查之前**（实测 F1/F2：",
@@ -3080,7 +3105,8 @@ def main():
                       ("sib.lua", sib_proto_src()),
                       ("xpcall_msgh.lua", XPCALL_MSGH),
                       ("msgh_lightc.lua", MSGH_LIGHTC),
-                      ("table_scratch.lua", TABLE_SCRATCH)):
+                      ("table_scratch.lua", TABLE_SCRATCH),
+                      ("move_overflow.lua", MOVE_OVERFLOW)):
         open(os.path.join(tmp, name), "w").write(src)
 
     # **变异里写的探针名必须真的存在。** 写错一个字母 ⇒ `wanted` 匹配不到任何

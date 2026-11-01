@@ -446,13 +446,20 @@ def forced(side: Side) -> list:
                      f"local ok, r0 = pcall(table.move, t, {K(1)}, {K(3)},"
                      f" {K(2)}, d)",
                      "return out(ok, r0 == nil and 'nil' or 'tab', t, log)"]))
+    # maxinteger 的**方言像**是 maxinteger−1（ADR-0012）。move 的目的地溢出
+    # 判据在方言里是 `t <= maxinteger - n`（见 c_move 的注释），所以这些格
+    # 必须按侧翻译 maxinteger；照抄参考字面量会让 `minI,minI,maxI` 在本侧
+    # 假报 destination wrap around（tablediff L143 实测）。
+    def MX(x):
+        return ("math.maxinteger - 1"
+                if side.d != 0 and x == "math.maxinteger" else x)
     for f_, e_, t_ in [("1", "2", "math.maxinteger"),
                        ("math.mininteger", "1", "1"),
                        ("math.maxinteger", "math.maxinteger", "math.mininteger"),
                        ("math.mininteger", "math.mininteger", "math.maxinteger")]:
         out.append(wrap(['local log = {s = ""}', "local t = {}",
                          f"t[{K(1)}] = 'a'",
-                         f"local ok, r0 = pcall(table.move, t, {f_}, {e_}, {t_})",
+                         f"local ok, r0 = pcall(table.move, t, {MX(f_)}, {MX(e_)}, {MX(t_)})",
                          "return out(ok, r0 == nil and 'nil' or 'tab', t, log)"]))
     # 负目标（站点 #15：三个位置各 −1）
     out.append(wrap(['local log = {s = ""}', "local t = {}",

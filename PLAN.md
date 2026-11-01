@@ -2242,6 +2242,68 @@ lua.cli    解释器主程序
 > 与 `__pairs` 自定义迭代器（nextvar.lua:917）——最后两类要人工分支；
 > `events:187` 的 "assert 变数字" 疑似 VM 栈/元方法问题，留给 VM 阶段。
 
+> **M8 波 11（2026-11-01 晚）：转换器第三轮 —— 「位置值当数据」的系统化**
+>
+> `m8diff` **4/34 → 11/34**：新增 `constructs`、`files`、`math`、`pm`、`sort`、
+> `tpack`、`utf8`。这一轮的核心不是加特判，而是把"位置"从一个**上下文标记**
+> 升级成**值类型**（`pos`/`int` 二元 + 一组来源分类），再让比较、算术、helper
+> 传参三处共用它。
+>
+> **位置值的来源与传播**（`classify_bindings` / `propagate_pos_vars`）：
+> `string.find` 首值、`utf8.offset` 两个返回值、`utf8.len` 的失败位置、
+> `string.unpack` 的"下一位置"（按格式串数出这是第几个返回值；`Xop` 对齐不
+> 产生值）、`debug.getinfo` 的行号字段、`string.match`/`gmatch` 的 `()`
+> 捕获、`debug.sethook` 钩子的第二个形参（行号）、`string.gsub` 替换函数的
+> `()` 形参、加载"带 currentline 的源码"得到的返回值。赋值链传到位，声明处
+> 的正整数字面量初值 −1（`local expected = 1` → 0）。
+>
+> **比较 `pos` vs 计数**：位置值比参考小 1；参考程序拿它当计数用时（`pos-1`
+> 就是"已消费字节数"、`#x` 是长度），方言侧要 `+1` 回到参考值；正整数字面量
+> 仍走"另一侧 −1"（输出更短，且与旧规则一致）。这条钉住了 tpack 的
+> `(pos-1)%4 == 0`、`pos == #x` 与 utf8 的 `expected-1 == #s+1`。
+>
+> **helper 的期望值**（`position_param_analysis`）：函数体里"形参与位置值比较"
+> 或"填进含 `:%d:`/`line %d` 的 format" ⇒ 该形参是**参考坐标期望值**，调用点
+> 整体 −1。这把 `checklen(s, p)`、`lexstring(x,y,n)`、`checksyntax(..., line)`
+> 一次覆盖；表形状的期望（db 的行号列表 `{2,3,…}`、`{2+i,…}`）按键平移。
+> 负值/0 是哨兵，不动。
+>
+> **`string.unpack` 的初值 0 与位置 0**：`utf8` 的 0 在参考里是越界、方言里
+> 是首字符，映射成 `-1 - #s`；`table.unpack(t,1,args.n)` 的具名计数字段要
+> `(args.n) and (args.n - 1) or nil`（nil 必须保留成"没给"，用默认末端）。
+>
+> **`gmatch`/`gsub` 的位置捕获**：`for p,c in gmatch(s,"()(...)")` 的第一个
+> 变量、`(pos - 1)` 作为闭区间末端时的"0 == 串首之前"（`-1 - #s`），以及
+> `p + j - 1` 这种"位置 + 键"混合和（键补回参考值，不整体 −1）。
+>
+> **人工分支机制**（`HAND`）：方言里没有机械对应的形状逐条列出、**恰好命中
+> 一次**（0 次/多次都当场炸）。现有：pm 的 gsub 期望串与 `()` 循环计数、
+> nextvar 的 `__pairs` 合成键、db/errors/literals 的**嵌套源码**（load 的
+> 源码串没经过转换器）、files 的 currentline 期望、sort 的 minI 块（无方言像，
+> 且这些断言不打印输出）、math 的 low-level 随机数断言（AGENTS §7 已定：整体
+> 删除）。`heavy` 单列 **MEMLIMIT**：它的进度/`memory:`/`size:` 是分配器口径，
+> OOM 路径由 `memcap.py` 把关，不假装逐字节可比。
+>
+> **`vmdriver --m8` 的 chunk 名改用真实文件名**：官方 db.lua 断言
+> `debug.getinfo().source` 形如 `@.*db%.lua$`；写死 `@vm` 是在测驱动。m8diff
+> 把转换后文件按原名写进临时目录，并把该路径也掩成 CHUNK。
+>
+> **顺带修的一处产品缺陷（有负对照）**：`table.move` 的**目的地溢出上限**要按
+> 方言坐标写成 `t <= maxinteger - n`（参考是 `- n + 1`）。照抄参考常量会让
+> `move({}, 0, maxI-1, 1)` 通过检查后跑 maxI 次（sort.lua:229 实测挂住）。
+> tablediff 的生成器相应把 move 边界用例里的 `maxinteger` 按侧翻成
+> `maxinteger-1`；negctl 新增 `table-move-dest-bound` + `move-overflow` 探针
+> （Lua 断言失败不会改 vmdriver 退出码，探针用 `os.exit(1)`）。
+>
+> 剩余 23 个文件的**第一处差异全部转到 VM/解析器侧**（本轮逐条核对）：
+> 分配驱动 GC 不跑终结器（gc）、尾调用多返回值调整留旧值（vararg）、
+> 长串常量不按 chunk 去重（literals）、跨 `__pairs` 的 yield 恢复错帧
+> （nextvar）、C 临时槽的 getlocal 值布局（db）、`('_ENV').x` 的错误名推断
+> （errors）、`debug.sethook`/闭包返回后的 upvalue（closure）、
+> 递归模式匹配段 SIGSEGV（cstack）、`global X<close>` 未拒绝（goto/解析器）、
+> `pcall` 递归 C 栈（calls）、分代屏障（gengc）、`<close>`/return（locals）、
+> `events:187` 的 assert 被写成数字、coroutine 关闭序列（coroutine）。
+
 > **三条流程级教训（都花了时间，都机制化了）**：
 > ① **"通过"必须是可失败的**。第一轮差分报"6 个文件通过"，实测其中 5 个是
 > **0 字节对 0 字节**：`api.lua`/`code.lua`/`memerr.lua` 开头就

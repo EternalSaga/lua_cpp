@@ -252,7 +252,11 @@ int main(int argc, char** argv) {
 
   parse::Parser::Options o;
   o.default_strict = strict;
-  parse::Parser p(src, "@vm", arena, o);
+  // --m8 档用**真实文件名**当 chunk 名：官方 db.lua:363 断言的
+  // `debug.getinfo().source` 形状是 `@.*db%.lua$`，参考侧本来就是真实路径。
+  // 写死 `@vm` 会让那条断言变成"测驱动"，而不是测方言（2026-11-01 实测）。
+  std::string chunkname = m8 ? ("@" + std::string(argv[argi])) : std::string("@vm");
+  parse::Parser p(src, chunkname.c_str(), arena, o);
   auto chunk = p.parse_chunk();
   if (!chunk) {
     std::printf("COMPILE\t%s\n", chunk.error().body.c_str());

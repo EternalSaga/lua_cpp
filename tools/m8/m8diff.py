@@ -23,7 +23,9 @@
     首行错误消息。
   * 随机种子：`math.randomseed` 是已知引擎偏差（AGENTS §7），`seeds 0X…:…`
     掩成 `seeds SEED`，不把随机数当语义比。
-  * `all.lua` 是总控 harness（dofile 其余文件），单列 HARNESS、不作为语料。
+  * `all.lua` 是总控 harness（dofile 其余文件），单列 HARNESS、不作为语料；
+    `heavy.lua` 是内存上限压力文件，进度/`memory:`/`size:` 是分配器口径，
+    单列 MEMLIMIT（OOM 路径由 memcap.py 把关）。
 
 VACUOUS 判据**不是输出字节数**：零输出（`_soft` 提前 return / 模块文件）或带
 "testC not active"/"skipping" 才算没跑；短输出但跑完的（verybig 只打印
@@ -80,9 +82,13 @@ def run(cmd, lua_path, timeout=TIMEOUT):
         return -1, "", "TIMEOUT"
 
 
-def norm(text, path, bump):
+def norm(text, path, bump, conv=None):
     """两侧共同的归一化：掩地址、掩 chunk 名、行号映射回参考系。"""
-    # chunk 名：参考侧是测试文件的绝对路径，本侧驱动写死 @vm ⇒ 渲染成 vm
+    # chunk 名：参考侧是测试文件的绝对路径，本侧是**转换后文件**的路径
+    # （--m8 档用真实文件名，官方 db.lua 的 `source` 断言才成立）。两者都掩成 CHUNK。
+    if conv:
+        text = re.sub(re.escape(conv),
+                      lambda m: "CHUNK", text)
     text = re.sub(re.escape(path) + r"|(?<![\w./-])vm(?=:\d)", "CHUNK", text)
     if bump:
         # 本侧 0-based 的行号/列号 +1 回参考系（DIALECT §3）
@@ -91,6 +97,23 @@ def norm(text, path, bump):
     # 随机数引擎是**已知偏差**（AGENTS §7）：`nextvar.lua` 把 randomseed 的两个
     # 返回值打进输出。随机数不比值只比性质，这两个种子按同一口径掩掉。
     text = re.sub(r"seeds 0X[0-9a-fA-F]+:[0-9a-fA-F]+", "seeds SEED", text)
+    # `math.randomseed` 的两个返回值是**引擎状态**（AGENTS §7 的已知偏差：
+    # 本侧用确定性 2×64 位引擎）。math.lua 会把它们和统计范围打印出来；
+    # 统计断言本身仍然跑（不满足就 goto doagain，打不出这行）。
+    text = re.sub(r"random seeds: .*", "random seeds: SEED", text)
+    text = re.sub(r"float random range in \d+ calls: \[.*\]",
+                  "float random range in N calls: RANGE", text)
+    text = re.sub(r"integer random range in \d+ calls: \[.*\]",
+                  "integer random range in N calls: RANGE", text)
+    # constructs.lua 用 `math.random(0,1)` 选常量折叠分支（0/1），两个分支
+    # 语义等价，只影响这一行打印；随机引擎是已知偏差（AGENTS §7）。
+    text = re.sub(r"testing short-circuit optimizations \([01]\)",
+                  "testing short-circuit optimizations (GLOB1)", text)
+    # `table.sort` 在 n > 128 时用**随机主元**（AGENTS §7：参考自己也不复现），
+    # 官方 sort.lua 把耗时和比较次数打进输出。两者都是诊断数字，不是排序结果；
+    # 排序正确性由同一文件里的逐元素断言把关。
+    text = re.sub(r"in \d+\.\d+ msec", "in TIME msec", text)
+    text = re.sub(r"with \d+ comparisons", "with N comparisons", text)
     return ADDR.sub("ADDR", text)
 
 
@@ -148,7 +171,8 @@ def our_side(conv, moddir):
 
 
 def convert(path, tmpdir):
-    conv = os.path.join(tmpdir, os.path.basename(path) + ".conv.lua")
+    # 与官方文件同名：`debug.getinfo().source` 里带的是这个文件名（db.lua:363）。
+    conv = os.path.join(tmpdir, os.path.basename(path))
     hits = os.path.join(tmpdir, os.path.basename(path) + ".hits.json")
     r = subprocess.run([sys.executable, TRANS, path, "-o", conv, "--hits", hits],
                        capture_output=True, text=True)
@@ -165,11 +189,21 @@ def one(path, tmpdir, moddir, keep=False):
     # 还会把 heavy 的 `toomanyidx` 带进来。显式判掉，别让它藏在 VACUOUS 里。
     if name == "all":
         return name, "HARNESS", ["  官方套件总控脚本（dofile 其余文件），不作为单文件语料"]
+    if name == "heavy":
+        # heavy.lua 是**内存上限压力**文件：它靠 `for i = 1, math.huge` 把分配
+        # 逼到失败，输出里的 `memory:` / `size:` 直接是分配器口径（参考 8+ 字节
+        # 标签槽、本侧 16 字节 Value），两侧必然不同（AGENTS §7 的同类偏差）。
+        # 它不在 all.lua 的常规清单里；OOM 行为由 memcap.py 的"加帽前后同结果"
+        # 把关，不在这里假装逐字节可比。
+        return name, "MEMLIMIT", [
+            "  内存上限压力文件：进度/memory/size 是分配器口径，不可逐字节比",
+            "  OOM 路径的判据是 memcap.py（加帽前后同结果），不是本网",
+        ]
     conv, hits, err = convert(path, tmpdir)
     if conv is None:
         return name, "TRANSFAIL", [err]
     a = norm(ref_side(path), path, bump=False)
-    b = norm(our_side(conv, moddir), path, bump=True)
+    b = norm(our_side(conv, moddir), path, bump=True, conv=conv)
     nedit = sum(len(v) for v in hits["rules"].values())
     nflag = sum(len(v) for v in hits["flags"].values())
     # **VACUOUS：参考侧压根没跑才算"这条对拍不可能失败"**（AGENTS §1.3）。

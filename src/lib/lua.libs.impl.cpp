@@ -2325,10 +2325,19 @@ inline int c_move(VM& vm, int base, int narg) {
   Scratch win(vm, scratch, 1);
   if (e >= f) {  // 站点 #15：三个位置参数各 −1；站点 #16/#17：判据同形
     const std::int64_t kMaxInt = std::numeric_limits<std::int64_t>::max();
-    if (!(f > 0 || e < kMaxInt + f))  // 短路保住了 kMaxInt + f 不溢出
+    // **判据按方言坐标写**：参考里合法起点从 1 开始，方言从 0 开始；
+    // 参考的"目的区间末端不越过 maxinteger"对应方言末端不越过 maxinteger−1
+    // （ADR-0012：参考键 k ↔ 方言 k−1）。靠前那道 `f > 0` 在两套坐标下
+    // **逐输入等价**（f_ref = f+1 ⇒ f_ref>0 ⟺ f>=0；f_d=0 时旧写法靠第二项
+    // `e < MAX+f` 也是同一个结论），所以保持参考写法不动——它顺带把
+    // `f=0,e=maxI`（参考侧不存在的输入）挡在 n 溢出之前。
+    if (!(f > 0 || e < kMaxInt + f))
       argerr(vm, 3, "too many elements to move");
     const std::int64_t n = e - f + 1;
-    if (!(t <= kMaxInt - n + 1)) argerr(vm, 4, "destination wrap around");
+    // 这一道**必须按方言坐标改**：照抄参考的 `t <= MAX - n + 1` 会让
+    // `move({}, 0, maxI-1, 1)` 通过检查后跑 maxI 次（sort.lua:229 期望的是
+    // "destination wrap around"，2026-11-01 实测直接挂住）。
+    if (!(t <= kMaxInt - n)) argerr(vm, 4, "destination wrap around");
     // 升序条件：目标在原区间右侧、或严格在左侧、或跨表且 `==` 不成立。
     // **`lua_compare(LUA_OPEQ)` 走 __eq**，而它是这一族里唯一可观察的面
     // （实测 E15：同表 0 次、异表恰好 1 次；方向本身在两表不同时看不出来）。

@@ -57,7 +57,7 @@ DOT_POS = {
     "string": {"sub": {1: "string-pos", 2: "string-pos-end"},
                "byte": {1: "string-pos", 2: "string-pos-end"},
                "find": {2: "string-pos"},
-               "gmatch": {1: "string-pos"},
+               "gmatch": {2: "string-pos"},      # gmatch(s, p, init)
                "gsub": {4: "string-pos"},        # gsub(s, p, r, n, init)
                "unpack": {2: "string-pos"}},     # unpack(fmt, data, pos)
     "utf8": {"len": {1: "utf8-pos", 2: "utf8-pos"},
@@ -67,17 +67,18 @@ DOT_POS = {
               "remove": {1: "table-pos"},
               "concat": {2: "table-pos", 3: "table-pos"},  # concat(t, sep, i, j)
               "unpack": {1: "table-pos", 2: "table-pos"},
-              "move": {1: "table-pos", 2: "table-pos"}},
+              "move": {1: "table-pos", 2: "table-pos", 3: "table-pos"}},
     "debug": {"getlocal": {1: "debug-pos"}, "setlocal": {1: "debug-pos"},
               "getupvalue": {1: "debug-pos"}, "setupvalue": {1: "debug-pos"},
               "upvalueid": {1: "debug-pos"},
               "upvaluejoin": {1: "debug-pos", 2: "debug-pos"}},
 }
 # 裸名（base 库）
+# `rawequal` **不在表里**：它比较的是值，不是键（files.lua:103 的
+# `rawequal(io.output(), io.stdout)` 曾被减一成 "arithmetic on a FILE*"）。
 BASE_POS = {"select": {0: "select-index"},
             "next": {1: "key-next"},
-            "rawget": {1: "key-arg"}, "rawset": {1: "key-arg"},
-            "rawequal": {1: "key-arg"}}
+            "rawget": {1: "key-arg"}, "rawset": {1: "key-arg"}}
 # 方法形式 `s:sub(i,j)` 与点号形式 `string.sub(s,i,j)` 的**参数下标相同**：
 # args() 把接收者算第 0 参，而点号形式的第一个实参本来就是那个串。
 # （第一版在这里写成了 {2,3}，理由是"接收者占一格"——那是把点号形式的下标当成
@@ -99,7 +100,8 @@ FRAG = "\x00\x01FRAG\x01\x00"
 RULES = ["key-literal", "key-len", "key-wrap", "key-wrap-float",
          "key-to-data", "key-to-data-cond", "for-bounds",
          "select-index", "string-pos", "string-pos-end", "find-compare",
-         "utf8-pos", "table-pos", "key-arg", "key-next", "debug-pos"]
+         "pos-param", "utf8-pos", "table-pos", "key-arg", "key-next",
+         "debug-pos", "line-in-string", "pos-to-count"]
 FLAGS = ["flag-unknown-pos", "flag-pos-quirk", "flag-min-key",
          "flag-line-in-string"]
 
@@ -187,6 +189,19 @@ class Trans:
         self.decls = []
         self.key_vars = set()
         self.value_key_vars = set()
+        # 值是**方言位置**的局部变量：`utf8.offset` 的返回值、`utf8.len` 的
+        # 失败位置、行号字段、模式里的 `()` 捕获。它们读出来已经是 0-based，
+        # 在位置上下文里**不许再减一**；而和它们比较的字面量是**参考值**，
+        # 要减一。
+        self.pos_vars = set()
+        # 已经在位置上下文里、但**不需要编辑**的键变量（`i + 1` 这种"键加差值"）。
+        # 它们不许再被 emit 当成数据补偿 +1（tpack.lua:302 的 `pos + 1` 曾被
+        # 加成 `(pos+1)+1`，unpack 初始化位置整体错一格）。
+        self.pos_no_shift = set()
+        # 形参是"参考坐标里的位置/行号期望值"（helper 传进来的字面量）。
+        # 调用点要把实参整体 −1。典型：utf8.lua 的 `checklen(s, p)`、
+        # literals.lua 的 `lexstring(x, y, n)`、errors.lua 的 `checksyntax(..., line)`。
+        self.ref_pos_params = set()
         self.pos_uses = {}
         self.pos = {}
         self._lines = None
@@ -322,8 +337,242 @@ class Trans:
                 and e.get("key", {}).get("k") == "str"
                 and e["key"].get("v") == which)
 
+    def call_name(self, e):
+        """调用的函数名：裸名 / 点号尾名 / 方法名。"""
+        if not is_node(e) or e["k"] != "call":
+            return None
+        if e.get("m") is not None:
+            return e["m"]
+        f = e["fn"]
+        if f.get("k") == "name":
+            return f.get("v")
+        if f.get("k") == "index" and f.get("key", {}).get("k") == "str":
+            return f["key"].get("v")
+        return None
+
+    def is_lib_call(self, e, lib, fn):
+        if not is_node(e) or e["k"] != "call" or e.get("m") is not None:
+            return False
+        f = e["fn"]
+        return (f.get("k") == "index"
+                and f.get("obj", {}).get("k") == "name"
+                and f["obj"].get("v") == lib
+                and f.get("key", {}).get("k") == "str"
+                and f["key"].get("v") == fn)
+
+    def is_line_field_expr(self, e):
+        """`x.currentline` / `x.linedefined` / `x.lastlinedefined`：行号值。
+        -1 是"没有行号"的哨兵，两侧同为 −1（db.lua:993 钉着）。"""
+        if not is_node(e):
+            return False
+        if e["k"] == "paren":
+            return self.is_line_field_expr(e["c"])
+        return (e["k"] == "index"
+                and e.get("key", {}).get("k") == "str"
+                and e["key"].get("v") in ("currentline", "linedefined",
+                                          "lastlinedefined"))
+
+    def capture_positions(self, pat):
+        """模式串里第几个捕获是**位置捕获 `()`**（1-based 分组号）。"""
+        out, n, i = set(), 0, 0
+        while i < len(pat):
+            ch = pat[i]
+            if ch == "%":
+                i += 2
+                continue
+            if ch == "(":
+                n += 1
+                if i + 1 < len(pat) and pat[i + 1] == ")":
+                    out.add(n)
+            i += 1
+        return out
+
+    def match_position_captures(self, call):
+        """`string.match(s, 字面模式)` 的**位置捕获 `()`** 是第几个返回值。
+
+        参考里 `()` 交回 1-based 位置，方言交回 0-based；调用点把它们当位置用
+        （pm.lua:161 的 `c == 11`、gmatch 的 `()%s*()`）。静态只知道模式是字面
+        串的情况——够官方套件用。"""
+        if not self.is_lib_call(call, "string", "match") and \
+                not (call.get("m") == "match"):
+            return set()
+        a = self.args(call)
+        if len(a) < 2 or a[1].get("k") != "str":
+            return set()
+        return self.capture_positions(a[1].get("v", ""))
+
+    def is_pos_value_call(self, e, idx=None):
+        """表达式（或它的第 idx 个返回值）是**方言位置**吗。"""
+        if not is_node(e):
+            return False
+        if e["k"] == "paren":
+            return self.is_pos_value_call(e["c"], idx)
+        if e["k"] == "call":
+            if self.is_next_call(e):
+                return idx in (None, 0)  # 首返回值是方言键
+            if self.is_lib_call(e, "utf8", "offset") or e.get("m") == "offset":
+                return idx in (None, 0, 1)
+            if self.is_lib_call(e, "utf8", "len"):
+                return idx == 1  # 首值是字符数（计数），次值是失败位置
+            if self.is_find_call(e):
+                return idx in (None, 0)
+            if idx is not None and e["k"] == "call":
+                return idx + 1 in self.match_position_captures(e)
+            if idx is None and e["k"] == "call":
+                return 1 in self.match_position_captures(e)
+        return self.is_line_field_expr(e)
+
+    def expr_kind(self, e, depth=0):
+        """表达式的坐标身份：'pos'（方言位置）、'int'（计数/差值）或 None。
+
+        `pos - pos` 是**计数**（`pi1 - pi == #utf8.char(...)`），`pos ± int` 还是
+        位置（`expected - 1`）。这一条弄反就会把计数当位置去减一，实测
+        utf8.lua:63 的 `pi1 - pi` 一旦被当位置，右边 `#utf8.char(...)` 会被减一。"""
+        if not is_node(e) or depth > 6:
+            return None
+        k = e["k"]
+        if k == "paren":
+            return self.expr_kind(e["c"], depth + 1)
+        if k == "name":
+            did = self.declid(e)
+            return "pos" if did in self.pos_vars or did in self.find_start \
+                or did in self.ref_pos_params else None
+        if k == "int":
+            return "int"
+        if k == "un":
+            if e["op"] == "#":
+                return "int"
+            return self.expr_kind(e["c"], depth + 1) if e["op"] in ("-", "+") \
+                else None
+        if k == "bin":
+            op = e["op"]
+            if op in ("+", "-"):
+                a = self.expr_kind(e["c"][0], depth + 1)
+                b = self.expr_kind(e["c"][1], depth + 1)
+                if a == "pos" and b == "int":
+                    return "pos"
+                if op == "+" and b == "pos" and a == "int":
+                    return "pos"
+                if a == "pos" and b == "pos" and op == "-":
+                    return "int"
+                # 行号 + 偏移：`l = l + t.linedefined`（db.lua:218）。偏移那一边
+                # 静态不知道类型（来自 `pairs(lines)` 的数据），但整体仍是行号。
+                if a == "pos" and b is None:
+                    return "pos"
+                if op == "+" and b == "pos" and a is None:
+                    return "pos"
+                return None
+            if op in ("*", "/", "//", "%", "^", "&", "|", "~", "<<", ">>"):
+                return "int"
+            return None
+        return "pos" if self.is_pos_value_call(e) else None
+
+    def is_pos_expr(self, e):
+        """表达式是不是"参考坐标之外"的**方言位置**。"""
+        return self.expr_kind(e) == "pos"
+
+    def collect_decl_inits(self):
+        """声明 → 初始化表达式（认"这个局部变量装的是不是一个 loader"用）。"""
+        self.decl_inits = {}
+        for n in self.walk():
+            if n["k"] != "local":
+                continue
+            inits = n.get("i", [])
+            for i, (name, _attr) in enumerate(n.get("d", [])):
+                d = self.resolve(name, n["e"])
+                if d is None or i >= len(inits):
+                    continue
+                self.decl_inits[(d[0], d[2])] = inits[i]
+
+    def expr_has_str(self, e, needle, depth=0):
+        if not is_node(e) or depth > 6:
+            return False
+        if e["k"] == "str":
+            return needle in (e.get("v") or "")
+        if e["k"] == "paren":
+            return self.expr_has_str(e["c"], needle, depth + 1)
+        if e["k"] == "bin" and e["op"] == "..":
+            return any(self.expr_has_str(c, needle, depth + 1) for c in e["c"])
+        return False
+
+    def loader_returns_line(self, e, depth=0):
+        """表达式是不是"加载一段会返回 currentline 的源码"的 loader。
+
+        形状：`load('return ' .. x .. ', ...currentline')`，可能包一层
+        `assert(...)`；也可以是一个装着它的局部变量。官方 literals.lua:36 的
+        `lexstring` 用它把行号当第二个返回值交回来——静态看不到 `l` 的类型，
+        只能顺着 loader 的源码串认。"""
+        if not is_node(e) or depth > 6:
+            return False
+        if e["k"] == "paren":
+            return self.loader_returns_line(e["c"], depth + 1)
+        if e["k"] == "name":
+            d = self.declid(e)
+            init = self.decl_inits.get(d) if d is not None else None
+            return init is not None and \
+                self.loader_returns_line(init, depth + 1)
+        if e["k"] != "call":
+            return False
+        nm = self.call_name(e)
+        a = self.args(e)
+        if nm in ("load", "loadstring", "loadfile"):
+            return bool(a) and self.expr_has_str(a[0], "currentline")
+        if nm == "assert":
+            return bool(a) and self.loader_returns_line(a[0], depth + 1)
+        return False
+
+    def returns_line(self, e):
+        return is_node(e) and e["k"] == "call" \
+            and self.loader_returns_line(e["fn"])
+
+    def unpack_result_count(self, fmt):
+        """`string.unpack(fmt, …)` 在"下一位置"之前返回几个值。
+
+        参考的下一位置是**最后一个返回值**；方言里它是 0-based 偏移
+        （DIALECT §2）。静态只认字面 fmt；认不出返回 None。"""
+        n, i = 0, 0
+        while i < len(fmt):
+            ch = fmt[i]
+            if ch in " \t\n\r<>=!" or ch.isdigit():
+                i += 1
+                continue
+            if ch in "x":
+                i += 1
+                continue
+            if ch == "X":
+                # `Xop` 是**对齐指令**：op 只用来算对齐，不产生值（`Xh`/`Xi8`/`XH`）。
+                i += 1
+                if i < len(fmt):
+                    i += 1  # 对齐用的选项字符
+                    while i < len(fmt) and fmt[i].isdigit():
+                        i += 1
+                continue
+            if ch in "bBhHlLjJTiIfdnzsc":
+                n += 1
+                i += 1
+                continue
+            return None
+        return n
+
+    def lib_call_name(self, e):
+        """调用点的 (库名, 函数名)，**认别名**（`local unpack = string.unpack`）。"""
+        if not is_node(e) or e["k"] != "call" or e.get("m") is not None:
+            return None
+        f = e["fn"]
+        if f.get("k") == "index" and f.get("obj", {}).get("k") == "name" \
+                and f.get("key", {}).get("k") == "str":
+            return (f["obj"].get("v"), f["key"].get("v"))
+        if f.get("k") == "name":
+            d = self.declid(f)
+            if d is not None and d in self.aliases:
+                return self.aliases[d]
+        return None
+
+    def is_lib_or_alias(self, e, lib, fn):
+        return self.lib_call_name(e) == (lib, fn)
+
     def classify_bindings(self):
-        """局部变量 → {find 首值 / find 次值 / mininteger / maxinteger}。"""
+        """局部变量 → {find 首值 / find 次值 / 位置值 / mininteger / maxinteger}。"""
         self.find_start = set()
         self.find_end = set()
         self.int_low = set()
@@ -332,19 +581,65 @@ class Trans:
         def bind(d, e, idx):
             if d is None or e is None:
                 return
+            did = (d[0], d[2])
             if self.is_find_call(e):
                 if idx <= 1:
-                    (self.find_start if idx == 0 else self.find_end).add(
-                        (d[0], d[2]))
+                    (self.find_start if idx == 0 else self.find_end).add(did)
             elif self.is_next_call(e):
                 # next 的第一个返回值是方言键（与 pairs 同族）：键位置不平移，
                 # 数据位置按整数条件补 +1。
                 if idx == 0:
-                    self.value_key_vars.add((d[0], d[2]))
+                    self.value_key_vars.add(did)
+            elif self.is_lib_or_alias(e, "utf8", "offset"):
+                # 两个返回值都是位置
+                if idx <= 1:
+                    self.pos_vars.add(did)
+            elif self.is_lib_or_alias(e, "utf8", "len"):
+                if idx == 1:  # 失败位置
+                    self.pos_vars.add(did)
+            elif self.is_lib_or_alias(e, "string", "unpack"):
+                a = e.get("a", [])
+                cnt = self.unpack_result_count(a[0].get("v", "")) \
+                    if a and a[0].get("k") == "str" else None
+                if cnt is not None and idx == cnt:
+                    self.pos_vars.add(did)
+            elif self.is_line_field_expr(e):
+                self.pos_vars.add(did)
+            elif self.returns_line(e):
+                # 加载的源码里带 `...currentline`：返回值里有行号。
+                self.pos_vars.add(did)
+            elif idx is not None and idx + 1 in self.match_position_captures(e):
+                self.pos_vars.add(did)
             elif self.is_minint_expr(e, "mininteger"):
-                self.int_low.add((d[0], d[2]))
+                self.int_low.add(did)
             elif self.is_minint_expr(e, "maxinteger"):
-                self.int_high.add((d[0], d[2]))
+                self.int_high.add(did)
+
+        for n in self.walk():
+            if n["k"] == "genfor" and n.get("names"):
+                it = n["ex"][0] if n.get("ex") else None
+                if is_node(it) and it.get("k") == "call" \
+                        and self.is_lib_call(it, "utf8", "codes"):
+                    # `for p, c in utf8.codes(s)`：p 是**位置**（0-based），
+                    # c 是码位。以前 p 被当整数手工计数器，`utf8.codepoint(s,p,p)`
+                    # 被减一成 p−1（utf8.lua:90）。
+                    self.pos_vars.add((n["names"][0], n["b"]["s"]))
+                elif is_node(it) and it.get("k") == "call" \
+                        and self.is_lib_call(it, "string", "gmatch"):
+                    # `for p, c in string.gmatch(s, "()(...)")`：位置捕获交回的
+                    # 是位置（0-based）。模式可能由常量拼成（utf8.lua:281 的
+                    # `"()(" .. utf8.charpattern .. ")"`）⇒ 认不出精确分组时，
+                    # 只要字面段里有 `()` 就保守地把**第一个**循环变量当位置。
+                    a = self.args(it)
+                    pos_idx = set()
+                    if len(a) >= 2 and a[1].get("k") == "str":
+                        pos_idx = self.capture_positions(a[1].get("v", ""))
+                    elif len(a) >= 2 and self.expr_has_str(a[1], "()"):
+                        pos_idx = {1}
+                    for ci in sorted(pos_idx):
+                        if ci - 1 < len(n["names"]):
+                            self.pos_vars.add(
+                                (n["names"][ci - 1], n["b"]["s"]))
 
         def chosen(inits, idx):
             """第 idx 个变量拿到的初始化表达式；多返回值只从最后一个初始化来。"""
@@ -365,6 +660,54 @@ class Trans:
                     if tgt["k"] == "name":
                         bind(self.resolve(tgt["v"], tgt["s"]),
                              chosen(ex, i), i)
+
+    def propagate_pos_vars(self):
+        """赋值链上的位置变量：`expected = e + 1`、`i = e`。
+
+        迭代到不动点：一个局部变量只要**某次**被赋成位置值，就当位置变量
+        （同一变量在别处赋值数据的情形在官方套件里没有；有也会被位置上下文的
+        检查兜住，最坏是少减一次，差分当场响）。"""
+        for _ in range(4):
+            before = len(self.pos_vars)
+            for n in self.walk():
+                if n["k"] == "assign":
+                    ex = n.get("ex", [])
+                    for i, tgt in enumerate(n.get("t", [])):
+                        if tgt["k"] != "name":
+                            continue
+                        d = self.resolve(tgt["v"], tgt["s"])
+                        if d is None:
+                            continue
+                        src = ex[i] if i < len(ex) else None
+                        if src is None:
+                            # 多返回值尾部：第 i 个目标拿的是最后一个调用的
+                            # 第 (i-len+1) 个返回值，静态分不清是哪一个。
+                            # 别拿 ex[-1] 整个当位置值——`a,b = find(...)` 的
+                            # b 会被误标成位置（pm.lua:27 的 `b == 1` 被减一）。
+                            continue
+                        if self.expr_kind(src) == "pos":
+                            self.pos_vars.add((d[0], d[2]))
+            if len(self.pos_vars) == before:
+                break
+
+    def shift_pos_var_inits(self):
+        """位置变量声明处的**参考坐标字面量**初值：`local expected = 1` → 0。
+
+        只改正字面量（0 与负数在两侧同义或本来就是"没有位置"的哨兵）。"""
+        for n in self.walk():
+            if n["k"] != "local":
+                continue
+            inits = n.get("i", [])
+            for i, (name, _attr) in enumerate(n.get("d", [])):
+                if i >= len(inits):
+                    continue
+                d = self.resolve(name, n["e"])
+                if d is None or (d[0], d[2]) not in self.pos_vars:
+                    continue
+                init = inits[i]
+                if is_node(init) and init["k"] == "int" and init["v"] > 0:
+                    self.edit(init, str(init["v"] - 1), "pos-param")
+
 
     def collect_func_defs(self):
         """名字 → 函数定义，**按出现位置取最近的前一个**。
@@ -394,6 +737,194 @@ class Trans:
             if best is None or start > best[0]:
                 best = (start, fnode)
         return None if best is None else best[1]
+
+    def callee_func(self, call):
+        """调用点的函数体（比 `funcs` 字典准：同名取最近的前一个定义）。"""
+        if call.get("m") is not None:
+            nm = call["m"]
+            for name, _s, fnode, _d in self.func_defs:
+                if name == nm:
+                    return fnode
+            return self.funcs.get(nm)
+        f = call["fn"]
+        if f.get("k") == "name":
+            return self.func_at(f) or self.funcs.get(f.get("v"))
+        # `string.find(...)` 的 `find` 是库字段，**不是**同名局部函数。
+        # 以前这里退回 `self.funcs.get("find")`，把 nextvar 里的
+        # `local function find(name)` 当成 string.find，于是它的形参被标成
+        # "位置期望"，把报错消息 `msg` 减了 1（实测 nextvar.lua:739）。
+        return None
+
+    def position_param_analysis(self):
+        """找出"形参装的是**参考坐标**里的位置/行号期望值"的函数。
+
+        官方套件大量用 helper 把期望值传进去：
+            local function checklen (s, p) ... assert(not a and b == p) end
+            checklen("abc\\xE3def", 4)          -- 4 是参考位置
+            local function lexstring (x, y, n) ... assert(s == y and l == n) end
+            lexstring("...", "abcefg", 2)       -- 2 是参考行号
+        转换器只看得到 helper 里的 `b == p`，看不到调用点的 4；但**函数体
+        给出了 p 的身份**——它和位置值比较。于是：函数体里判定哪些形参是
+        参考坐标值，调用点就把对应实参整体 −1。
+
+        判定来源三类（都要求是**字面模式/字面格式串**，不猜动态串）：
+          * 参数与位置值比较（`b == p`，b 是 utf8/find/行号/`()` 捕获）；
+          * 参数拼进含 "line" 的串、或填进含 `:%d:` 的 format，再拿去匹配报错；
+          * 参数转手传给另一个已知的"位置期望"形参（传递闭包）。
+        """
+        def params_of(fnode):
+            body = fnode["body"]
+            out = []
+            for p in body.get("p", []):
+                d = self.resolve(p, body["b"]["s"])
+                out.append((p, (d[0], d[2]) if d is not None else None))
+            return body, out
+
+        def as_param(e, pnames):
+            if is_node(e) and e["k"] == "paren":
+                e = e["c"]
+            if is_node(e) and e["k"] == "name" and e.get("v") in pnames:
+                return e.get("v")
+            return None
+
+        def fmt_numeric_args(fmt):
+            """format 串里 `%d` 对应的实参下标（`%%` 不算）。"""
+            out, i, argi = [], 0, 0
+            while i < len(fmt):
+                ch = fmt[i]
+                if ch != "%":
+                    i += 1
+                    continue
+                i += 1
+                if i >= len(fmt):
+                    break
+                if fmt[i] == "%":
+                    i += 1
+                    continue
+                while i < len(fmt) and fmt[i] in "-+ #0.123456789":
+                    i += 1
+                if i < len(fmt):
+                    if fmt[i] in "diouxX":
+                        out.append(argi)
+                    argi += 1
+                    i += 1
+            return out
+
+        cmps = {"==", "~=", "<", "<=", ">", ">="}
+        for _ in range(3):
+            before = len(self.ref_pos_params)
+            for nm, start, fnode, decl in self.func_defs:
+                if not is_node(fnode) or fnode.get("k") != "func":
+                    continue
+                body, ps = params_of(fnode)
+                pnames = {p: pid for p, pid in ps if pid is not None}
+                if not pnames:
+                    continue
+                for n in self.walk(fnode):
+                    if n["k"] == "bin" and n["op"] in cmps and len(n["c"]) == 2:
+                        a, b = n["c"]
+                        for x, y in ((a, b), (b, a)):
+                            pn = as_param(x, pnames)
+                            if pn is not None and self.is_pos_expr(y):
+                                self.ref_pos_params.add(pnames[pn])
+                    elif n["k"] == "bin" and n["op"] == "..":
+                        # `"line " .. line`
+                        for x, y in ((n["c"][0], n["c"][1]),
+                                     (n["c"][1], n["c"][0])):
+                            if x.get("k") == "str" and "line" in x.get("v", ""):
+                                pn = as_param(y, pnames)
+                                if pn is not None:
+                                    self.ref_pos_params.add(pnames[pn])
+                    elif n["k"] == "call":
+                        f = n["fn"]
+                        is_fmt = (f.get("k") == "index"
+                                  and f.get("obj", {}).get("v") == "string"
+                                  and f.get("key", {}).get("v") == "format")
+                        if is_fmt:
+                            a = self.args(n)
+                            if a and a[0].get("k") == "str":
+                                fmt = a[0].get("v", "")
+                                # 只认**行号形状**的格式串：`:%d:` / `line %d`。
+                                # 一刀切把所有 `%d` 实参都当期望值会把
+                                # `incd(maxint)` 的 maxint 减一（math.lua:374）。
+                                if re.search(r":%[-+ #0-9.]*d:|line %[-+ #0-9.]*d",
+                                             fmt):
+                                    for ai in fmt_numeric_args(fmt):
+                                        if ai + 1 < len(a):
+                                            pn = as_param(a[ai + 1], pnames)
+                                            if pn is not None:
+                                                self.ref_pos_params.add(pnames[pn])
+                        # 转手：f(..., p, ...) 且被调函数的对应形参已知
+                        callee = self.callee_func(n)
+                        if callee is not None:
+                            cargs = self.args(n)
+                            off = 1 if n.get("m") is not None else 0
+                            cbody, cps = params_of(callee)
+                            for i in range(off, len(cargs)):
+                                pn = as_param(cargs[i], pnames)
+                                if pn is None:
+                                    continue
+                                ci = i - off
+                                if ci < len(cps) and cps[ci][1] in self.ref_pos_params:
+                                    self.ref_pos_params.add(pnames[pn])
+            if len(self.ref_pos_params) == before:
+                break
+
+    def mark_pattern_func_params(self):
+        """`string.gsub(s, "模式", function(a,w,b) … end)`：替换函数的形参。
+
+        模式里 `()` 捕获交回的是**位置**（方言已是 0-based）⇒ 对应形参是位置
+        变量（pm.lua:227 的 `t[a]` 被当键减一，写到了 a−1）。其余捕获是串。"""
+        for n in self.walk():
+            if n["k"] != "call" or n.get("m") is not None:
+                continue
+            if not self.is_lib_call(n, "string", "gsub"):
+                continue
+            a = self.args(n)
+            if len(a) < 3 or a[1].get("k") != "str":
+                continue
+            fnode = a[2]
+            if fnode.get("k") == "name":
+                fnode = self.func_at(fnode)
+            if not is_node(fnode) or fnode.get("k") != "func":
+                continue
+            caps = self.capture_positions(a[1].get("v", ""))
+            body = fnode["body"]
+            for i, pname in enumerate(body.get("p", [])):
+                d = self.resolve(pname, body["b"]["s"])
+                if d is None:
+                    continue
+                did = (d[0], d[2])
+                if i + 1 in caps:
+                    self.pos_vars.add(did)
+                else:
+                    self.shapes.setdefault(did, set()).add("str")
+
+    def mark_hook_params(self):
+        """`debug.sethook(f, "l")` 的钩子函数：第二个形参是**行号**（方言 0-based）。
+
+        db.lua:19 的 `test(s, l, p)` 把**参考行号表** `l` 传进来，钩子里拿它和
+        `line` 比较；把 `line` 认成位置值，`l` 才会被标成"参考期望值"，调用点
+        的 `{2,3,…}` 才会整体 −1。"""
+        for n in self.walk():
+            if n["k"] != "call" or n.get("m") is not None:
+                continue
+            if not self.is_lib_call(n, "debug", "sethook"):
+                continue
+            a = self.args(n)
+            if not a:
+                continue
+            fnode = a[0]
+            if fnode.get("k") == "name":
+                fnode = self.func_at(fnode)
+            if not is_node(fnode) or fnode.get("k") != "func":
+                continue
+            body = fnode["body"]
+            ps = body.get("p", [])
+            if len(ps) > 1:
+                d = self.resolve(ps[1], body["b"]["s"])
+                if d is not None:
+                    self.pos_vars.add((d[0], d[2]))
 
     def mark_metamethod_params(self):
         """`__index(t, k)` / `__newindex(t, k, v)` 的 **k 是方言键**。
@@ -467,8 +998,22 @@ class Trans:
     def pos_table(self, call):
         fn, m = call["fn"], call.get("m")
         if m is not None:
-            return METHOD_POS.get(m)
-        return self.pos_table_ref(fn)
+            tbl = METHOD_POS.get(m)
+        else:
+            tbl = self.pos_table_ref(fn)
+        # `debug.getlocal([thread,] f, local)` / `setlocal([thread,] level, local, v)`：
+        # 带 thread 的形式里**变量下标后移一格**（前面多一个 thread 实参）。
+        # 官方 db.lua:270 的 `debug.getlocal(co, foo, 1)` 以前把 foo 当索引
+        # 减一，报 "perform arithmetic on a function value"。
+        if tbl and fn is not None and fn.get("k") == "index" \
+                and fn.get("obj", {}).get("v") == "debug":
+            fname = fn.get("key", {}).get("v")
+            nargs = len(self.args(call))
+            thread_form = ((fname == "getlocal" and nargs >= 3) or
+                           (fname == "setlocal" and nargs >= 4))
+            if thread_form and 1 in tbl:
+                tbl = {2: tbl[1]}
+        return tbl
 
     def collect_aliases(self):
         """局部别名 → (库名, 函数名)：`local unpack = table.unpack` 这类。
@@ -509,6 +1054,27 @@ class Trans:
                     else:
                         self.aliases.pop((d[0], d[2]), None)
 
+    def is_negative_expr(self, n):
+        return is_node(n) and n["k"] == "un" and n["op"] == "-"
+
+    def key_sign_ok(self, n):
+        """表达式里键变量的系数是不是 **+1 且只做加法**。
+
+        这种表达式（`i + 1`、`i - 1`、`n + i`）的值与键同向平移 ⇒ 方言里已经
+        正确，不用再包 −1。反过来 `n - i`（键在减号右边）整体要 −1：
+        constructs.lua:365 的 `cases[n - i]` 是**另一个键**，不减一会索引到
+        参考坐标的键（差一格）。"""
+        if n["k"] == "paren":
+            return self.key_sign_ok(n["c"])
+        if n["k"] == "name":
+            return True
+        if n["k"] == "bin" and n["op"] == "+":
+            return all(self.key_sign_ok(p) for p in n["c"])
+        if n["k"] == "bin" and n["op"] == "-":
+            return self.key_sign_ok(n["c"][0]) and \
+                not self.is_key_expr(n["c"][1])
+        return not self.is_key_expr(n)
+
     def resolve_pos(self, n, rule):
         """位置上下文表达式 ⇒ 真正要 −1 的那个**锚点**（可能没有）。"""
         while True:
@@ -517,7 +1083,20 @@ class Trans:
                 continue
             if n["k"] == "bin" and n["op"] in ("+", "-"):
                 if any(self.is_key_expr(p) for p in n["c"]):
-                    return None
+                    if self.has_pos(n):
+                        # 位置 + 键 的混合和（utf8.lua:287 的 `p + j - 1`）。
+                        # 键变量在方言里是 −1 的，位置也是 −1 的，两处偏移叠加；
+                        # 把键变量补回参考值即可（不再整体 −1）。
+                        return (n, "pos-key-sum")
+                    if self.key_sign_ok(n):
+                        self.pos_no_shift.add(id(n))
+                        for x in self.walk(n):
+                            if x["k"] == "name" and self.keyid(x) is not None:
+                                self.pos_no_shift.add(id(x))
+                        return None
+                    # 键被取负/在减号右边：整体当参考坐标值，包 −1
+                    # （compensate_inside 会先把键补回参考值）。
+                    return (n, rule)
                 nxt = next((p for p in n["c"] if p["k"] != "int"), None)
                 if nxt is None:
                     break  # 全字面量（`t[1 + 2]`）：改第一个
@@ -536,18 +1115,33 @@ class Trans:
         # 没有这种写法，实测 grep 过）。
         if n["k"] == "str":
             return
+        if rule in ("key-arg", "key-next") and \
+                self.shape_of(n) in ("str", "other"):
+            # `rawset(t, n, v)` / `next(t, k)` 的键是**字符串**（或非整数）：
+            # 方言只平移整数键（ADR-0012），减一会造出 "sub a 'string'"。
+            return
         if n["k"] == "index":
             # **位置上下文里的下标表达式 ⇒ 只平移键，不动取出来的值**。
             # 理由：`t[k]` 的值是程序自己存进去的——若存的是 find/match 的位置，
             # 本侧的库已经返回 0-based，再减一就错两格（实测 pm.lua:117 的
-            # `string.sub(s, t[1], t[#t] - 1)`：改成"键平移 + 值也减一"之后
-            # 匹配结果整体偏一，差分立刻响）。若存的是计数，那是"值需要减一"，
+            # `string.sub(s, t[1], t[#t] - 1)`）。若存的是计数，那是"值需要减一"，
             # 静态分不出来 ⇒ 交给差分当预言机，不在这儿猜。
-            # **例外：`for` 的界**。`for i = 1, x.n do` 里的 `x.n` 是计数，
-            # 方言要的是 `x.n - 1`（循环体 0..n-1）；不翻会让循环多走一格，
-            # 索引到 nil（官方 vararg.lua:10 实测）。
-            if rule != "for-bounds":
+            # **例外 1：`for` 的界**。`for i = 1, x.n do` 里的 `x.n` 是计数，
+            # 方言要的是 `x.n - 1`（循环体 0..n-1）。
+            # **例外 2：字符串字段**。`args.n` / `t.n` 这类**具名字段**是计数，
+            # 不是表里存的位置；`table.unpack(args, 1, args.n)` 的末端要 −1
+            # （vararg.lua:25 以前没减，`unpack` 多给了一个值，c12 收到 2 个
+            # 实参 ⇒ `assert(not a)` 失败）。数字/动态下标仍按原规则。
+            if rule != "for-bounds" and not (
+                    n.get("key", {}).get("k") == "str"):
                 return
+        if rule == "string-pos-end" and n["k"] == "bin" \
+                and n["op"] in ("+", "-") and self.expr_kind(n) == "pos":
+            # `p - 1` 整体作为闭区间末端：p 是方言位置（`()` 捕获）。
+            # 锚点会只改 p，外层 `- 1` 与条件式的 −1 叠加成 p−2。整段标记，
+            # 由 shift_anchor 在"值 == 0"时换成空区间（`-1 - #s`）。
+            self.pos[id(n)] = rule
+            return
         a = self.resolve_pos(n, rule)
         if a is not None:
             self.pos[id(a[0])] = a[1]
@@ -614,6 +1208,29 @@ class Trans:
         if k == "un" and e["op"] in ("#", "-"):
             return "int"
         if k == "un" and e["op"] == "not":
+            return "other"
+        if k == "index" and e.get("key", {}).get("k") == "str" \
+                and e["key"].get("v") in ("func",):
+            # `debug.getinfo(..).func` 是**函数**，当表键时不是整数
+            # （db.lua:345 的 `a[f] = 1` 被减一 ⇒ arithmetic on a function）。
+            return "other"
+        if k == "index" and e.get("obj", {}).get("k") == "name" \
+                and e["obj"].get("v") == "io" \
+                and e.get("key", {}).get("k") == "str" \
+                and e["key"].get("v") in ("stdin", "stdout", "stderr"):
+            # 文件句柄（userdata）当键：不是整数（nextvar.lua:489 的 `[io.stdin]`）。
+            return "other"
+        if k == "index" and e.get("obj", {}).get("k") == "name" \
+                and e["obj"].get("v") in (
+                    "string", "table", "math", "io", "os", "debug",
+                    "coroutine", "utf8", "package") \
+                and e.get("key", {}).get("k") == "str":
+            # `math.maxinteger` / `math.mininteger` **是整数**（键要平移）；
+            # 其余库字段是函数/表/文件句柄，当键时不是整数
+            # （db.lua:403 的 `a[debug.getlocal]`）。
+            if e["obj"].get("v") == "math" and e["key"].get("v") in (
+                    "maxinteger", "mininteger"):
+                return "int"
             return "other"
         if k == "paren":
             return self.shape_of(e["c"], depth + 1)
@@ -697,6 +1314,23 @@ class Trans:
                     b = body["b"]
                     d = self.resolve(pname, b["s"])
                     add(d, self.shape_of(a[i]))
+        # `string.gsub(s, p, fn)` 的替换函数：形参是**捕获串**（数据），不是表键。
+        # pm.lua:203 的 `setglobal(n,v) rawset(_G,n,v)` 被当整数键减一，
+        # 直接报 "attempt to sub a 'string' with a 'number'"。
+        for n in self.walk():
+            if n["k"] != "call" or n.get("m") is not None:
+                continue
+            if not self.is_lib_call(n, "string", "gsub"):
+                continue
+            a = self.args(n)
+            if len(a) < 3 or a[2].get("k") != "name":
+                continue
+            fnode = self.funcs.get(a[2].get("v"))
+            if fnode is None:
+                continue
+            body = fnode["body"]
+            for pname in body.get("p", []):
+                add(self.resolve(pname, body["b"]["s"]), "str")
 
     def func_decls(self):
         """函数名 → FuncE（够认出自家函数就行，不做完整解析）。"""
@@ -750,6 +1384,10 @@ class Trans:
         sh = self.shape_of(key)
         if sh in ("str", "other"):
             return False
+        # 位置值当键：值已经是**方言位置**（`b.activelines[b.linedefined]`、
+        # `a[p]` 的 p 来自 utf8.offset），这里减一会错一格（db.lua:47）。
+        if self.expr_kind(key) == "pos":
+            return False
         return True
 
     def mark_positions(self, n):
@@ -795,27 +1433,50 @@ class Trans:
                     if i in tbl:
                         if is_insert and i == 1 and len(args) == 2:
                             continue
+                        if tbl[i] == "debug-pos" and self.is_negative_expr(a):
+                            # 负数是"变长实参"那一族，两侧同规不平移
+                            # （db.lua:284 的 `debug.getlocal(1, -i)`）。
+                            continue
                         self.mark(a, tbl[i])
                         self.count_pos_use(a)
-            elif n.get("m") is None and n["fn"].get("k") == "name" \
-                    and n["fn"].get("v") == "pcall":
-                # `pcall(table.insert, t, pos, v)`：函数引用在实参里，直接调用的
-                # 规则套不到。只对 pcall 做这一条（官方 nextvar.lua:555 用
-                # `pcall(table.insert, a, 0, 20)` 测非法位置；方言里 0 是合法
-                # 位置，必须把那个 0 变成 −1 才仍然非法）。
-                args = self.args(n)
-                if args:
-                    ptbl = self.pos_table_ref(args[0])
-                    if ptbl:
-                        fargs = args[1:]
-                        is_insert = self.is_insert_ref(args[0])
-                        for i, a in enumerate(fargs):
-                            if i not in ptbl:
-                                continue
-                            if is_insert and i == 1 and len(fargs) == 2:
-                                continue
-                            self.mark(a, ptbl[i])
-                            self.count_pos_use(a)
+            # **函数引用当实参**：`pcall(table.insert, t, pos, v)`、
+            # `checkerror("out of bounds", utf8.len, s, 0, 2)`。函数引用后面
+            # 那些实参按被调函数的**位置表**平移（`checkerror` 内部就是 pcall，
+            # 静态只看得见外面的实参形状）。函数是形参（`pcall(f, ...)`）时
+            # 认不出，跳过。
+            args = self.args(n)
+            for j, a in enumerate(args):
+                ptbl = self.pos_table_ref(a)
+                if not ptbl:
+                    continue
+                fargs = args[j + 1:]
+                is_insert = self.is_insert_ref(a)
+                for i, x in enumerate(fargs):
+                    if i not in ptbl:
+                        continue
+                    if is_insert and i == 1 and len(fargs) == 2:
+                        continue
+                    self.mark(x, ptbl[i])
+                    self.count_pos_use(x)
+            # **helper 的"参考坐标期望值"形参**：调用点整体 −1。
+            callee = self.callee_func(n)
+            if callee is not None and is_node(callee) and callee.get("k") == "func":
+                body = callee["body"]
+                ps = body.get("p", [])
+                off = 1 if n.get("m") is not None else 0
+                for i in range(off, len(args)):
+                    ci = i - off
+                    if ci >= len(ps):
+                        break
+                    d = self.resolve(ps[ci], body["b"]["s"])
+                    if d is None or (d[0], d[2]) not in self.ref_pos_params:
+                        continue
+                    x = args[i]
+                    # 实参本身已经是方言位置（`p` 从 utf8.offset 来）⇒ 不再减。
+                    if self.is_pos_expr(x):
+                        continue
+                    self.mark(x, "pos-param")
+                    self.count_pos_use(x)
         for c in children(n):
             self.mark_positions(c)
 
@@ -837,52 +1498,98 @@ class Trans:
         """
         cmps = {"==", "~=", "<", "<=", ">", ">="}
 
-        def is_start(e):
-            if not is_node(e):
-                return False
-            if self.is_find_call(e) or self.is_next_call(e):
-                return True
-            return self.declid(e) in self.find_start
-
-        def is_line_field(e):
-            """`x.currentline` / `x.linedefined`：方言里是 0-based 行号
-            （DIALECT §3），参考的期望字面量要 −1。只认正字面量——-1 是
-            "没有行号"的哨兵，两侧同为 −1（db.lua:993 钉着）。"""
-            if is_node(e) and e["k"] == "paren":
-                return is_line_field(e["c"])
-            return (is_node(e) and e["k"] == "index"
-                    and e.get("key", {}).get("k") == "str"
-                    and e["key"].get("v") in ("currentline", "linedefined"))
-
-        def literal(e):
-            if is_node(e) and e["k"] == "int":
-                return e
-            if is_node(e) and e["k"] == "paren":
-                return literal(e["c"])
-            return None
-
         for n in self.walk():
             if n["k"] != "bin" or n["op"] not in cmps or len(n["c"]) != 2:
                 continue
             a, b = n["c"]
-            # `find(...) == 3`：find 在比较里只贡献第一个返回值。
-            if is_start(a):
-                lit = literal(b)
-                if lit is not None:
-                    self.mark(lit, "find-compare")
-            elif is_start(b):
-                lit = literal(a)
-                if lit is not None:
-                    self.mark(lit, "find-compare")
-            # 行号字面量（files.lua:571 的 `currentline == 2` → 方言 1）
-            if is_line_field(a):
-                lit = literal(b)
-                if lit is not None and lit["v"] > 0:
-                    self.mark(lit, "find-compare")
-            elif is_line_field(b):
-                lit = literal(a)
-                if lit is not None and lit["v"] > 0:
-                    self.mark(lit, "find-compare")
+            ha, hb = self.has_pos(a), self.has_pos(b)
+            if ha and hb:
+                continue  # 两侧都在位置坐标里，平移相消
+            if ha:
+                self.count_compare(a, b)
+            elif hb:
+                self.count_compare(b, a)
+
+    def has_pos(self, e, depth=0):
+        """表达式在**值位置**上是否含有位置值（不钻进下标/实参/表构造器）。"""
+        if not is_node(e) or depth > 8:
+            return False
+        if self.expr_kind(e) == "pos":
+            return True
+        if e["k"] in ("index", "call", "table"):
+            return self.expr_kind(e) == "pos"
+        return any(self.has_pos(c, depth + 1) for c in children(e))
+
+    def bump_pos_vars(self, e, depth=0):
+        """把表达式里的位置值 +1 回到**参考坐标值**（计数比较用）。
+
+        位置在方言里比参考小 1；当参考程序把它当**计数**用时
+        （`(pos - 1) % 4 == 0` 里 `pos - 1` 是"已消费字节数"），方言侧要
+        先 `+1` 才回到参考值。只走值位置，不碰下标/实参（那是键空间）。"""
+        if not is_node(e) or depth > 8:
+            return
+        if self.expr_kind(e) == "pos":
+            self.edit(e, f"(({FRAG}) + 1)", "pos-to-count")
+            return
+        if e["k"] in ("index", "call", "table"):
+            return
+        for c in children(e):
+            self.bump_pos_vars(c, depth + 1)
+
+    def count_compare(self, pos_e, other):
+        """位置值 vs **计数**的比较。正整数字面量走"另一侧 −1"（输出更短），
+        其余情况把位置侧 +1 回参考坐标值。"""
+        if not is_node(other):
+            return
+        if other["k"] == "int":
+            if other["v"] > 0:
+                self.mark(other, "find-compare")
+            else:
+                self.bump_pos_vars(pos_e)
+            return
+        if other["k"] == "paren":
+            self.count_compare(pos_e, other["c"])
+            return
+        if other["k"] in ("nil", "true", "false", "str", "table", "func"):
+            return
+        if self.shape_of(other) in ("str", "other"):
+            return
+        self.bump_pos_vars(pos_e)
+
+    def utf8_string_expr(self, n):
+        """utf8 位置参数所属的**字符串表达式**。
+
+        处理两种形状：
+          * 直接调用 `utf8.len(s, 0, 2)` / `utf8.offset(s, 1, 2)`：串是第 0 参；
+          * 函数引用当实参 `checkerror(msg, utf8.len, s, 0, 2)`：串在函数引用
+            的**后一个**实参。
+        参考里 0 不是合法位置，方言里 0 是首字符 ⇒ "越界"用例要换成
+        `-1 - #s`（对任何长度都落到负数区，必然越界）。"""
+        p = self.parent(n)
+        while p is not None and p["k"] == "paren":
+            p = self.parent(p)
+        if p is None or p["k"] != "call":
+            return None
+        args = self.args(p)
+        for j, a in enumerate(args):
+            if self.pos_table_ref(a) is not None:
+                return self.frag(args[j + 1]) if j + 1 < len(args) else None
+        return self.frag(args[0]) if args else None
+
+    def pos_base(self, n):
+        """表达式里承载"位置"的那个子表达式（`p - 1` 的 p）。"""
+        if not is_node(n):
+            return None
+        if n["k"] == "paren":
+            return self.pos_base(n["c"])
+        if self.expr_kind(n) == "pos":
+            if n["k"] in ("name", "call", "index"):
+                return n
+            for c in children(n):
+                r = self.pos_base(c)
+                if r is not None:
+                    return r
+        return None
 
     def call_string_expr(self, n):
         """`sub/byte` 的 end 位是字面量 0 时，取被切的那个字符串的源文本。
@@ -930,6 +1637,21 @@ class Trans:
             return
         if k == "int":
             v = n["v"]
+            if rule == "utf8-pos":
+                # utf8 位置是 0-based；负数**两侧同义**（-1 = 最后一个字符，
+                # 参考 `len+pos+1`、方言 `len+pos` 落到同一字节），所以原样。
+                # 参考里 0 不是合法位置（1-based），方言里 0 是首字符 ⇒ 用它
+                # 测"越界"的地方要换成 -1（utf8.lua:158 的 `utf8.len(s,0,2)`）。
+                if v > 0:
+                    self.edit(n, str(v - 1), rule)
+                elif v == 0:
+                    s_expr = self.utf8_string_expr(n)
+                    if s_expr is None:
+                        self.flag("flag-pos-quirk", n,
+                                  "utf8 位置 0（参考越界）认不出所属串，未改")
+                        return
+                    self.edit(n, f"(-1 - #({s_expr}))", rule)
+                return
             # **字符串位置是条件式映射**（DIALECT §2）：`p > 0 → p−1；p <= 0 原样`。
             # 两侧对 `p <= 0` 的含义本来就重合：参考 `posrelat(p) = len+p+1` 再夹到
             # `>= 1`，方言 `len+p` 再夹到 `>= 0`——落到同一个字符上。
@@ -957,6 +1679,20 @@ class Trans:
         if k == "flt":
             self.flag("flag-pos-quirk", n, "位置上是浮点字面量，不改（参考也当整数用）")
             return
+        if k == "index" and self.is_minint_expr(n, "mininteger"):
+            # `[math.mininteger]` 当键：参考键 minI 在方言里没有对应值
+            # （ADR-0012 §1 推论 2），`mini - 1` 会静默溢出成 maxinteger。
+            # 表键保持原值，期望值也保持（nextvar.lua:120 的 ipairs 回绕测试）。
+            self.flag("flag-min-key", n,
+                      "mininteger 当键，方言无对应值（ADR-0012）")
+            return
+        if k == "index" and n.get("key", {}).get("k") == "str" \
+                and rule == "table-pos":
+            # `table.unpack(args, 1, args.n)`：`args.n` 是计数，方言末端 −1；
+            # 但 nil 要**保留**——参考把显式 nil 当"没给"，用默认末端
+            # （vararg.lua:47 的 `call(print, {'+'})` 里 args.n 就是 nil）。
+            self.edit(n, f"(({FRAG}) and (({FRAG}) - 1) or nil)", rule)
+            return
         if k == "index" and rule in ("string-pos", "string-pos-end",
                                      "utf8-pos"):
             # 位置上下文里的下标表达式 `t[k] - 1`：**只平移键，不平移取出来的值**
@@ -970,7 +1706,24 @@ class Trans:
             if self.is_value_key(n):
                 return  # pairs 的键：值本来就是方言键
             did = self.declid(n)
-            if rule in ("string-pos", "string-pos-end"):
+            if did in self.pos_vars or did in self.ref_pos_params:
+                # 已经是**方言位置**（utf8.offset 的返回值、行号字段、
+                # `()` 捕获；或 helper 的期望值形参——调用点已经减过）。
+                # 位置上下文里再 −1 就错两格。
+                # 例外：当**闭区间末端**用时，`p - 1` 在 p == 0 时会变成 −1
+                # （方言的 −1 是"最后一个字符"，不是"串首之前"）。空匹配在
+                # 串首时的通用写法与 find 次值同一条：`-1 - #s`。
+                if rule == "string-pos-end":
+                    s_expr = self.call_string_expr(n)
+                    if s_expr is None:
+                        self.flag("flag-pos-quirk", n,
+                                  "位置变量当 end 用，但认不出被切的串")
+                        return
+                    self.edit(n,
+                              f"(({FRAG}) - ((({FRAG}) == 0) and "
+                              f"#({s_expr}) or 0))", "string-pos-end")
+                return
+            if rule in ("string-pos", "string-pos-end", "utf8-pos"):
                 # find 的首个返回值读出来**已经是**方言位置（s0 = s−1）。
                 if did in self.find_start:
                     return
@@ -1001,20 +1754,42 @@ class Trans:
                 return
             self.edit(n, f"(({FRAG}) - 1)", "key-wrap")
             return
-        if k == "un" and n["op"] == "-" and n.get("c", {}).get("k") == "int":
-            # 负数字面量在 AST 里是 `un(-, int)`，不是 `int(-4)`；不特判就会落到
-            # 最后那条"无条件包一层 −1"上（实测 `sub(s,-4)` → `sub(s,((-4) - 1))`）。
-            # 字符串位置下负数**原样**（DIALECT §2 的 `p <= 0` 规则）。
-            if rule in ("string-pos", "string-pos-end"):
-                return
+        if k == "un" and n["op"] == "-" and \
+                rule in ("string-pos", "string-pos-end", "utf8-pos",
+                         "debug-pos"):
+            # 字符串/utf8/调试变量索引的**负值**原样：`-1` 是"最后一个"、
+            # 调试索引里负数另有所指。`-#x` 这类表达式也不能包条件式
+            # （tpack.lua:311 的 `unpack(..., -#x)`）。
+            return
         if k == "un" and n["op"] == "#":
             self.edit(n, f"(({FRAG}) - 1)", "key-len")
+            return
+        if rule == "string-pos-end" and self.expr_kind(n) == "pos":
+            # 位置表达式当闭区间末端：值本身已经是"参考末端 − 1"，
+            # 只有 0（串首之前）要换成空区间 `-1 - #s`。
+            base = self.pos_base(n)
+            s_expr = self.call_string_expr(n)
+            if base is None or s_expr is None:
+                self.flag("flag-pos-quirk", n,
+                          "位置表达式当 end 用，但认不出基准/被切的串")
+                return
+            self.edit(n,
+                      f"(({FRAG}) - ((({self.frag(base)}) == 0) and "
+                      f"#({s_expr}) or 0))", "string-pos-end")
             return
         numeric = (k == "bin" and n["op"] in
                    ("+", "-", "*", "/", "//", "%", "^", "&", "|", "~",
                     "<<", ">>")) or (k == "un" and n["op"] in ("-", "~"))
         if k in ("bin", "un"):
             self.compensate_inside(n)
+        if rule == "pos-key-sum":
+            # 位置与键的混合和：键变量补回参考值，整体不再 −1。
+            self.pos_no_shift.add(id(n))
+            return
+        if rule == "utf8-pos":
+            # utf8 的位置是字节下标，整数表达式直接 −1（不用浮点规范化）。
+            self.edit(n, f"(({FRAG}) - 1)", rule)
+            return
         if numeric:
             # 数值表达式的值可能是**浮点**（`2^i`、`n/2`）。参考索引时会把
             # "整值浮点"规范化成整数键，方言的整数键要再 −1；但**非整浮点键
@@ -1027,12 +1802,28 @@ class Trans:
                       f"(math.tointeger({FRAG}) - 1)) or ({FRAG}))",
                       "key-wrap-float")
             return
+        if k == "table":
+            # 整张表都是参考坐标的期望值（db.lua:19 的行号列表 `{2,3,…}`）。
+            # 正整数字面量直接 −1；算术表达式（`{1, 2+i, …}`）整段包一层；
+            # 嵌套表递归打标；字符串/布尔等不动。
+            for el in n.get("l", []):
+                if el.get("k") == "int":
+                    if el["v"] > 0:
+                        self.edit(el, str(el["v"] - 1), rule)
+                elif el.get("k") == "table":
+                    self.pos[id(el)] = rule
+                elif el.get("k") == "bin" and el.get("op") in (
+                        "+", "-", "*", "/", "//", "%", "^"):
+                    self.pos[id(el)] = rule
+            return
         self.edit(n, f"(({FRAG}) - 1)", "key-wrap")
 
     def data_space(self, n):
         """键变量的**这一次出现**在数据空间里吗（⇒ 要补偿 +1）？
         穿过算术/括号往上走，看第一个有身份的父亲。"""
         cur, p = n, self.parent(n)
+        if id(cur) in self.pos_no_shift:
+            return False
         while p is not None and p["k"] in ("bin", "un", "paren"):
             if p["k"] == "un" and p["op"] in ("#", "not"):
                 # `#x` 的操作数是表/串，`not x` 的结果是布尔——都不是"把键
@@ -1041,9 +1832,11 @@ class Trans:
                 # 没被补偿（tpack.lua:97 的掩码算错，后两行跟着炸）。
                 return False
             cur, p = p, self.parent(p)
+            if id(cur) in self.pos_no_shift:
+                return False
         if p is None:
             return False
-        if id(cur) in self.pos:
+        if id(cur) in self.pos or id(cur) in self.pos_no_shift:
             return False  # 位置上下文（表键、字符串位置、select 下标…）
         if p["k"] == "assign":
             return any(id(cur) == id(x) for x in p.get("ex", []))
@@ -1076,23 +1869,61 @@ class Trans:
                           f"(({FRAG}) + 1) or ({FRAG}))",
                           "key-to-data-cond")
 
-    def check_strings(self):
-        pat = re.compile(r":\d+:")
+    def mark_message_expectations(self):
+        """报错消息里带**位置**的期望值：`"at index " .. maxi`。
+
+        方言的报错索引是 0-based（DIALECT §3），参考消息里的下标要减一
+        （strings.lua:398 的 `table.concat` 报 `at index maxi`，本侧报
+        `maxi-1`）。只认 "at index" 这条消息形状；`mini` 是位置下界的哨兵，
+        两侧同值，不动。"""
         for n in self.walk():
-            if n["k"] == "str" and isinstance(n.get("v"), str) \
-                    and pat.search(n["v"]):
+            if n["k"] != "bin" or n["op"] != ".." or len(n["c"]) != 2:
+                continue
+            for x, y in ((n["c"][0], n["c"][1]),
+                         (n["c"][1], n["c"][0])):
+                if x.get("k") != "str" or "at index" not in (x.get("v") or ""):
+                    continue
+                if y.get("k") == "name" and self.declid(y) in self.int_low:
+                    continue
+                self.mark(y, "find-compare")
+
+    def check_strings(self):
+        """报错消息里写死的**行号**：`":1: attempt to assign…"`。
+
+        被 `load` 的源码串由本侧解析，报错行号是 0-based；参考期望值 1 要变 0
+        （constructs.lua:245/255/260）。只动正整数，`:` 分隔的其它内容不碰。"""
+        pat = re.compile(r":(\d+):")
+        for n in self.walk():
+            if n["k"] != "str" or not isinstance(n.get("v"), str):
+                continue
+            raw = self.frag(n)
+            if not pat.search(raw):
+                continue
+            new = pat.sub(
+                lambda m: f":{max(int(m.group(1)) - 1, 0)}:" if int(m.group(1)) > 0
+                else m.group(0), raw)
+            if new != raw:
+                self.edit(n, new, "line-in-string")
+            else:
                 self.flag("flag-line-in-string", n,
-                          "串里有 `:行号:` 形状，多半是报错消息的期望值")
+                          "串里有 `:行号:` 形状且行号为 0，未改")
 
     # ---------- 主流程 ----------
     def run(self):
         self.collect_decls()
+        self.collect_decl_inits()
         self.funcs = self.func_decls()
         self.collect_aliases()
         self.shapes = {}
         self.collect_shapes()
-        self.classify_bindings()
         self.collect_func_defs()
+        # 这两条给 pos_vars 添"行号/位置"形参，**必须早于** propagate_pos_vars：
+        # `L = l - 1`（l 是钩子行号）要靠传播把 L 也标成行号（db.lua:365）。
+        self.mark_hook_params()
+        self.mark_pattern_func_params()
+        self.classify_bindings()
+        self.propagate_pos_vars()
+        self.position_param_analysis()
         self.mark_metamethod_params()
         # 键类型与位置上下文互相定义 ⇒ 迭代到不动点
         for _ in range(8):
@@ -1108,6 +1939,8 @@ class Trans:
         self.pos = {}
         self.mark_positions(self.root)
         self.mark_value_comparisons()
+        self.mark_message_expectations()
+        self.shift_pos_var_inits()
         self.emit()
         self.check_strings()
         return self.apply()
@@ -1148,6 +1981,153 @@ class Trans:
         return render(tree, 0, len(self.src))
 
 
+# ---------- 人工分支 ----------
+# 方言里**没有机械对应**的形状（登记在 PLAN 里），逐条人工给出方言版。
+# 每条都必须**恰好命中一次**：命中 0 次说明转换器或原文变了，立刻炸；
+# 命中多次说明规则写得太宽。人工分支不是"放过"——它和别处一样进 m8diff 对拍。
+HAND = {
+    # `string.gsub` 模式里的**位置捕获 `()`** 在方言里是 0-based，替换串 `%1`
+    # 因此产出 `01o 45o`。这不是库缺陷，是方言语义；期望串只能人工换成方言值。
+    "pm": [
+        ("assert(string.gsub('alo alo', '()[al]', '%1') == '12o 56o')",
+         "assert(string.gsub('alo alo', '()[al]', '%1') == '01o 45o')", 1),
+        # `()` 位置捕获当循环变量：i 是方言位置（0 起），手工计数器 a 要跟着
+        # 变成"上一个位置 + 1"的方言写法，末尾 `a == 5` 已经是方言计数。
+        ("for i in string.gmatch('abcde', '()') do assert(i == a+1); a=i end",
+         "for i in string.gmatch('abcde', '()') do assert(i == a); a = i + 1 end",
+         1),
+        # 上面那种计数的终值是"下一个位置"，与参考同为 6（转换器把它当位置减了 1）。
+        ("assert(a==5)", "assert(a==6)", 1),
+        # `a` 在同文件更早被标成位置变量（`a = i`），这一处是**计数**比较，
+        # 转换器把它减了 1；参考值 3 才是对的。
+        ("assert(a == 2)", "assert(a == 3)", 1),
+    ],
+    # `__pairs` 自定义迭代器交回的键**不是表键**（表是空的），是迭代器自己造的
+    # 序号：参考写 `return foo, x, 0` 然后 foo 交回 1,2,3…。方言无法知道这种
+    # 合成键要不要平移，所以这里保留原值（PLAN 登记的 nextvar 人工分支）。
+    "nextvar": [
+        ('assert(((math.type(k) == "integer") and ((k) + 1) or (k)) == i '
+         'and v == ((math.type(k) == "integer") and ((k) + 1) or (k))+1)',
+         'assert(k == i and v == k + 1)', 1),
+        # `__pairs` 自定义迭代器：状态 `#t + 1` 与迭代器里的 `i - inc` 都是
+        # **参考坐标**的键。方言里表键整体 −1，于是起点 `#t + 1` → `#t`，
+        # 迭代器里的 `t[i - inc]` 直接用方言键（i 已经是方言键）；循环条件
+        # 也要从"i > 1"（参考第一键是 1）改成"i >= 1"（方言第一键是 0）。
+        ("             if i > 1 then return i - inc, t[((i) - 1) - inc]"
+         "  else return nil end",
+         "             if i >= 1 then return i - inc, t[i - inc]"
+         "  else return nil end", 1),
+        ("           end, t, #t + 1", "           end, t, #t", 1),
+    ],
+    # 被 `load` 的**源码串**不经过转换器（嵌套源码），里面引用表键的代码仍是
+    # 1-based。db.lua:199 的 `b[1]` 在方言的 `{10}` 上是 nil（键是 0）。
+    "db": [
+        ("     a = b[1] X + Y b[1]", "     a = b[0] X + Y b[0]", 1),
+    ],
+    # 同上：errors.lua 用 load 的源码串测"调用非函数时的名字推断"。
+    # `{13}` 方言键是 0，计数器也要是 0，才仍指向那个 13。
+    "errors": [
+        ('"aaa={13}; local bbbb=1; aaa[bbbb](3)"',
+         '"aaa={13}; local bbbb=0; aaa[bbbb](3)"', 2),
+    ],
+    # 被测试的 chunk 由本文件写盘再 loadfile，行号期望值仍是参考坐标
+    # （`currentline` 方言 0-based ⇒ 文件里 `# 注释\nreturn ...` 的 currentline 是 1）。
+    "files": [
+        ('testloadfile("# a comment\\nreturn require\'debug\'.getinfo(1)'
+         '.currentline", 2)',
+         'testloadfile("# a comment\\nreturn require\'debug\'.getinfo(1)'
+         '.currentline", 1)', 1),
+    ],
+    # literals.lua 把一大段参考源码放进 `[=[ … ]=]` 再用 load 跑（嵌套源码）。
+    # 里面两处引用位置：`string.find` 的首位置与 `string.sub` 的闭区间。
+    "literals": [
+        ("assert(string.find(a1, a2) == 34)",
+         "assert(string.find(a1, a2) == 33)", 1),
+        ("assert(string.sub(a, 1, 40) == string.sub(b, 1, 40))",
+         "assert(string.sub(a, 0, 39) == string.sub(b, 0, 39))", 1),
+        # 另一段嵌套源码返回自己的 `currentline`（方言 0-based ⇒ 比换行数少 1）。
+        ("  assert(dostring(prog) == nn)",
+         "  assert(dostring(prog) == nn - 1)", 1),
+    ],
+    # math.lua:851-877 的 "low-level" 随机数断言写死了参考引擎（4×64 位、
+    # `rotl(s1*5,7)*9`）的输出位模式。AGENTS §7 明确：本侧换确定性引擎，
+    # 这一段**永远过不去**，M8 转换时整体删除；同文件里"重播种子复现序列"
+    # 与逐位统计检验与引擎无关，照跑。
+    "math": [
+        ("""-- low-level!! For the current implementation of random in Lua,
+-- the first call after seed 1007 should return 0x7a7040a5a323c9d6
+do
+  -- all computations should work with 32-bit integers
+  local h <const> = 0x7a7040a5   -- higher half
+  local l <const> = 0xa323c9d6   -- lower half
+
+  math.randomseed(1007)
+  -- get the low 'intbits' of the 64-bit expected result
+  local res = (h << 32 | l) & ~(~0 << intbits)
+  assert(random(0) == res)
+
+  math.randomseed(1007, 0)
+  -- using higher bits to generate random floats; (the '% 2^32' converts
+  -- 32-bit integers to floats as unsigned)
+  local res
+  if floatbits <= 32 then
+    -- get all bits from the higher half
+    res = (h >> (32 - floatbits)) % 2^32
+  else
+    -- get 32 bits from the higher half and the rest from the lower half
+    res = (h % 2^32) * 2^(floatbits - 32) + ((l >> (64 - floatbits)) % 2^32)
+  end
+  local rand = random()
+  assert(eq(rand, 0x0.7a7040a5a323c9d6, 2^-floatbits))
+  assert(rand * 2^floatbits == res)
+end
+""", "", 1),
+    ],
+    # sort.lua 的 minI 测试：方言里 `minI` 当表键没有对应值（ADR-0012 §1
+    # 推论 2），`minI ± 1` 还会静默溢出。这些断言在参考侧**不打印任何输出**，
+    # 删掉不影响对拍面；保留它们只会测"转换器没法表达的程序"。
+    "sort": [
+        ("  a = table.move({[minI] = 1, [minI + 1] = 2, [minI + 2] = 3},\n"
+         "                 minI, minI + 2, ((math.tointeger(-10) and "
+         "(math.tointeger(-10) - 1)) or (-10)), {})\n"
+         "  eqT(a, {[((math.tointeger(-10) and (math.tointeger(-10) - 1)) "
+         "or (-10))] = 1, [((math.tointeger(-9) and (math.tointeger(-9) - 1)) "
+         "or (-9))] = 2, [((math.tointeger(-8) and (math.tointeger(-8) - 1)) "
+         "or (-8))] = 3})\n\n", "", 1),
+        ("  a = table.move({[((maxI) - 1)] = 100}, ((maxI) - 1), "
+         "((maxI) - 1), minI)\n"
+         "  eqT(a, {[minI] = 100, [((maxI) - 1)] = 100})\n\n"
+         "  a = table.move({[minI] = 100}, minI, minI, ((maxI) - 1))\n"
+         "  eqT(a, {[minI] = 100, [((maxI) - 1)] = 100})\n\n", "", 1),
+        ("  checkmove(minI, -2, -5, -2, maxI - 6)\n"
+         "  checkmove(minI + 1, -1, -2, -1, maxI - 3)\n"
+         "  checkmove(minI, -2, 0, minI, 0)  -- non overlapping\n"
+         "  checkmove(minI + 1, -1, 1, minI + 1, 1)  -- non overlapping\n",
+         "", 1),
+        ('checkerror("too many", table.move, {}, minI, '
+         '((math.tointeger(-1) and (math.tointeger(-1) - 1)) or (-1)), 0)\n',
+         "", 1),
+        ('checkerror("too many", table.move, {}, minI, ((maxI) - 1), 0)\n',
+         "", 1),
+        ('checkerror("wrap around", table.move, {}, minI, '
+         '((math.tointeger(-2) and (math.tointeger(-2) - 1)) or (-2)), 1)\n',
+         "", 1),
+    ],
+}
+
+
+def apply_hand(name, text):
+    for item in HAND.get(name, []):
+        old, new = item[0], item[1]
+        want = item[2] if len(item) > 2 else 1
+        n = text.count(old)
+        if n != want:
+            raise SystemExit(
+                f"人工分支失效：{name} 里这段出现 {n} 次（要求 {want} 次）：\n{old}")
+        text = text.replace(old, new)
+    return text
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("src")
@@ -1157,6 +2137,8 @@ def main():
     a = ap.parse_args()
     t = Trans(a.src)
     out = t.run()
+    name = os.path.splitext(os.path.basename(a.src))[0]
+    out = apply_hand(name, out)
     if a.out:
         with open(a.out, "wb") as f:
             f.write(out.encode("latin-1"))

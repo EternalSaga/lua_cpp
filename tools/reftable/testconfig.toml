@@ -384,6 +384,12 @@ per = 0
 vmflags = ["--gc-gen"]
 
 [[negctl.probes]]
+name = "move-overflow"
+kind = "driver"
+corpus = "move_overflow.lua"
+note = "table.move 的方言边界（起点 0 / 末端 maxinteger−1）；照抄参考常量会挂住"
+
+[[negctl.probes]]
 name = "table-plain"
 kind = "net"
 net = "tablediff"
