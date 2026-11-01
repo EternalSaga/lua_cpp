@@ -714,6 +714,96 @@ print("OK")
 """
 
 
+MSGH_TRACE = """-- msgh 在**抛出那一刻**跑（luaG_errormsg），所以它看到的栈还没展开：
+-- `debug.traceback` 必须能看到出错点的内层帧（locals.lua:544 的
+-- \"in metamethod 'close'\"、errors.lua 的深递归 traceback 都靠这个）。
+local function inner () error(\"boom\") end
+local function outer () inner() end
+local ok, tb = xpcall(outer, debug.traceback)
+if ok or not string.find(tb, \"inner\", 0, true) then
+  io.stderr:write(\"msgh-trace: \" .. tostring(tb))
+  os.exit(1)
+end
+print(\"OK\")
+"""
+
+ERR_CHAIN = """-- msgh 自己可以再报错（参考 luaG_errormsg 会重新进），但要能给出一条
+-- 收敛链：errors.lua:635 的 `xpcall(error, err, 170)` 期望 \"END\"；
+-- 300 层时由 C 栈那一档收成 \"C stack overflow\"（errors.lua:639）。
+local function err (n)
+  if type(n) ~= \"number\" then return n
+  elseif n == 0 then return \"END\"
+  else error(n - 1) end
+end
+local res, msg = xpcall(error, err, 170)
+if res or msg ~= \"END\" then
+  io.stderr:write(\"err-chain 170: \" .. tostring(msg))
+  os.exit(1)
+end
+local res2, msg2 = xpcall(error, err, 300)
+if res2 or msg2 ~= \"C stack overflow\" then
+  io.stderr:write(\"err-chain 300: \" .. tostring(msg2))
+  os.exit(1)
+end
+print(\"OK\")
+"""
+
+ERRERR = """-- msgh 永远报错 ⇒ 递归到硬上限后收成 \"error in error handling\"
+-- （errors.lua:591 的 `xpcall(error, error)`；cstack.lua:29 同一条）。
+local ok, r1, r2 = pcall(xpcall,
+                         function () error(\"a\") end,
+                         function () error(\"b\") end)
+if not ok or r1 ~= false or r2 ~= \"error in error handling\" then
+  io.stderr:write(\"errerr: \" .. tostring(ok) .. \"/\" .. tostring(r1) ..
+                  \"/\" .. tostring(r2))
+  os.exit(1)
+end
+print(\"OK\")
+"""
+
+CLOSE_ERRFUNC = """-- `coroutine.close` 要清掉挂起中的 xpcall 留下的 msgh（参考 resetCI 的
+-- `L->errfunc = 0`）：__close 里的 error(134) 不能被那个 msgh 吃掉
+-- （coroutine.lua:560-573）。
+local c = coroutine.create(function ()
+  local clo <close> = setmetatable({}, {__close = function ()
+    local x = 134   -- 覆盖 msgh 槽
+    error(x)
+  end})
+  xpcall(coroutine.yield, function () return \"XXX\" end)
+end)
+assert(coroutine.resume(c))
+local st, msg = coroutine.close(c)
+if st or msg ~= 134 then
+  io.stderr:write(\"close-errfunc: \" .. tostring(st) .. \"/\" .. tostring(msg))
+  os.exit(1)
+end
+print(\"OK\")
+"""
+
+LOAD_UPVALS = """-- binary chunk 的 upvalue 初值全是 nil 的**闭态 UpVal**（luaF_initupvals）：
+-- 空的会在 `debug.getupvalue(f, n)` 里 SIGSEGV（calls.lua:427 的现场）。
+global *
+XX = 123
+local x
+local function h ()
+  local y = x   -- 第 1 个上值
+  return XX     -- 第 2 个上值 _ENV
+end
+local d = string.dump(h)
+x = load(d, \"\", \"b\")
+if debug.getupvalue(x, 1) ~= \"_ENV\" then
+  io.stderr:write(\"load-upvals: no _ENV\")
+  os.exit(1)
+end
+debug.setupvalue(x, 1, _G)
+if x() ~= 123 then
+  io.stderr:write(\"load-upvals: call\")
+  os.exit(1)
+end
+print(\"OK\")
+"""
+
+
 BAR4 = """local t = {}
 t[1] = "x"
 local function put(o, v) o.k = v end
@@ -2198,6 +2288,59 @@ MUTATIONS = [
         claim="目的地末端上限在方言里是 maxinteger−1（参考 maxinteger）。多留一格"
               "会让 `move({}, 0, maxI-1, 1)` 通过检查后跑 maxI 次",
         probes=["move-overflow"],
+    ),
+    # ============ msgh 在 raise 侧（M8 波 20）============
+    dict(
+        name="msgh-not-at-raise",
+        file="src/state/lua.state.cppm",
+        old="    if (ef >= 0) {\n      // 见 kMsghSoftDepth/kMsghHardDepth：两档上限。",
+        new="    if (false) {  // NEGCTL: msgh 不跑\n      // 见 kMsghSoftDepth/kMsghHardDepth：两档上限。",
+        claim="msgh 在抛出那一刻跑（luaG_errormsg），traceback 才看得到展开前的栈"
+              "（locals.lua:544 的 in metamethod 'close'）",
+        probes=["msgh-trace"],
+    ),
+    dict(
+        name="msgh-soft-depth-off",
+        file="src/state/lua.state.cppm",
+        old="      if (cur->thread.msgh_depth >= kMsghSoftDepth) {",
+        new="      if (false) {  // NEGCTL: 不换 C stack overflow",
+        claim="msgh 递归到软上限时错误对象换成 C stack overflow（errors.lua:639），"
+              "而不是直接跳到 errerr",
+        probes=["err-chain"],
+    ),
+    dict(
+        name="msgh-hard-depth-off",
+        file="src/state/lua.state.cppm",
+        old="      if (cur->thread.msgh_depth >= kMsghHardDepth) errerr();",
+        new="      if (false) errerr();  // NEGCTL: 没有硬上限",
+        claim="msgh 永远报错要收在 error in error handling（errors.lua:591）；"
+              "没有硬上限就是原生栈溢出",
+        probes=["errerr"],
+    ),
+    dict(
+        name="coroutine-close-keeps-errfunc",
+        file="src/vm/lua.vm.cppm",
+        old="  c->thread.errfunc = -1;",
+        new="  // NEGCTL: 不清挂起 xpcall 的 msgh",
+        claim="coroutine.close 要清 errfunc（参考 resetCI）：否则 __close 的错误"
+              "被挂起中的 msgh 吃掉（coroutine.lua:560）",
+        probes=["close-errfunc"],
+    ),
+    dict(
+        name="load-no-upvalue-init",
+        file="src/load/lua.load.cppm",
+        old="""  for (auto& u : cl->upvals) {
+    UpVal* uv = vm.new_upval();
+    uv->closed = true;
+    u = uv;""",
+        new="""  for (auto& u : cl->upvals) {
+    if (true) continue;  // NEGCTL: 不建闭态 nil 上值
+    UpVal* uv = vm.new_upval();
+    uv->closed = true;
+    u = uv;""",
+        claim="binary chunk 的每个 upvalue 要有闭态 nil UpVal（luaF_initupvals）："
+              "空的会在 debug.getupvalue 里 SIGSEGV（calls.lua:427）",
+        probes=["load-upvals"],
     ),
     # ============ GC 推进 / 终结器 / 死亡协程 / 错误层级（M8 波 19）============
     dict(
@@ -4004,7 +4147,12 @@ def main():
                       ("close_all.lua", CLOSE_ALL),
                       ("close_twice.lua", CLOSE_TWICE),
                       ("close_self.lua", CLOSE_SELF),
-                      ("gc_count.lua", GC_COUNT)):
+                      ("gc_count.lua", GC_COUNT),
+                      ("msgh_trace.lua", MSGH_TRACE),
+                      ("err_chain.lua", ERR_CHAIN),
+                      ("errerr.lua", ERRERR),
+                      ("close_errfunc.lua", CLOSE_ERRFUNC),
+                      ("load_upvals.lua", LOAD_UPVALS)):
         open(os.path.join(tmp, name), "w").write(src)
 
     # **变异里写的探针名必须真的存在。** 写错一个字母 ⇒ `wanted` 匹配不到任何

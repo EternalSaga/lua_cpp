@@ -764,8 +764,10 @@ inline void precall(VM& vm, int func, int nresults, int nccmt0 = 0) {
 /// total、pack 的 c 尺寸、concat、gsub 的缓冲），一处漏接就是一次 abort，
 /// 而"漏了哪个"没法靠人眼守住。
 [[noreturn]] inline void raise_no_memory(VM& vm) {
-  if (vm.gc_.has_memerrmsg()) vm.raise_value(vm.gc_.memerrmsg());
-  vm.error("not enough memory");
+  // OOM 路径**不跑 msgh**（参考 luaM_error → luaD_throw(LUA_ERRMEM) 绕开
+  // luaG_errormsg）；跑的话报错本身还要分配，是无限递归。
+  if (vm.gc_.has_memerrmsg()) vm.raise_plain(vm.gc_.memerrmsg());
+  vm.error_plain("not enough memory");
 }
 
 inline void run_c(VM& vm) {
@@ -775,6 +777,12 @@ inline void run_c(VM& vm) {
   int n = 0;
   try {
     if (ci.cont != nullptr) {  // 被 yield 穿过的保护帧：跑续延而非原函数
+      // 参考 finishpcallk：`L->errfunc = ci->u.c.old_errfunc`。保护帧挂起期间
+      // errfunc 一直是它的 msgh（这样恢复后保护范围内再出错仍走同一个 msgh）。
+      if (ci.old_errfunc != state::kErrfuncUnset) {
+        vm.cur->thread.errfunc = ci.old_errfunc;
+        ci.old_errfunc = state::kErrfuncUnset;
+      }
       const CCont k = ci.cont;
       const bool err = ci.cont_err;
       vm.disarm_cont(ci);  // poscall 即将弹本帧，先清（避免悬标记）
@@ -2566,6 +2574,12 @@ inline int c_close(VM& vm, int base, int narg) {
   // 变量（M5c-2 Stage 1 在 pcall 收口处踩过同一个坑）。
   vm.cis().clear();
   vm.pending().reset();
+  // **参考 resetCI 也清 `L->errfunc`**（lstate.c:158 的注释："stack unwind
+  // can throw away the error function"）。不清的话，协程里一个**挂起中的
+  // xpcall** 留下的 msgh 会被 close 时的 __close 错误误用——coroutine.lua:560
+  // 专测这个形状（`local x = 134` 覆盖 msgh 槽，期望 close 返回 134）。
+  c->thread.errfunc = -1;
+  c->thread.msgh_depth = 0;
   c->thread.n_cont = 0;  // 续延随帧一起作废
   bool failed = was_errored;
   // **关到一个不剩为止**（参考 luaE_resetthread → luaD_closeprotected 的

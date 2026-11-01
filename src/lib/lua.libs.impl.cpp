@@ -561,16 +561,15 @@ inline int c_print(VM& vm, int base, int narg) {
 /// `vm.ensure` 可能让栈 vector 重新分配——按引用收就是一条悬垂引用。
 /// 值拷贝本身不需要锚：`call1` 在**任何 GC 之前**就把它写进了 `s(func)`，
 /// 之后它就是栈上的活值（参考侧 msgh 是 errfunc 索引，同一个道理）。
-inline int c_xpcall_finish(VM& vm, int base, Value msgh, bool err) {
+inline int c_xpcall_finish(VM& vm, int base, bool err) {
   const int func = base + 2;
   if (err) {
     // 错误对象在 base（`close_at_boundary` 的约定：续延的结果位）。
+    // **msgh 已经跑过了**（raise 时由 `Thread::errfunc` 调），这里只摆结果。
     const Value e = vm.s(base);
-    Value handled = call1(vm, msgh, e);
-    if (is_nil(&handled)) handled = vm.no_error_object();
     vm.ensure(base + 2);
     set_bool(&vm.s(base), false);
-    vm.s(base + 1) = handled;
+    vm.s(base + 1) = e;
     return 2;
   }
   // 成功：结果在 [base+2, top)，先压回 base 再按 pcall 的规矩插 ok 位
@@ -580,15 +579,20 @@ inline int c_xpcall_finish(VM& vm, int base, Value msgh, bool err) {
   return lua::vm::base::c_pcall_cont(vm, base, 0, false);
 }
 
-/// 被 yield 打断后的续延。yield 时 msgh 仍在 base+1，所以直接从栈上取。
+/// 被 yield 打断后的续延。errfunc 由 run_c 在进续延前从 `old_errfunc` 还原。
 inline int c_xpcall_cont(VM& vm, int base, int, bool err) {
-  return c_xpcall_finish(vm, base, vm.s(base + 1), err);
+  return c_xpcall_finish(vm, base, err);
 }
 
 /// xpcall(f, msgh, ...)（luaB_xpcall）：出错时把错误值交给 msgh，返回
 /// (false, msgh 的返回值)；成功时和 pcall 一样在结果前插 true。
-/// 已知简化：msgh 自己报错会直接抛出（参考把它也纳入保护，返回 false +
-/// 新错误；errors.lua 的 "error in error handling" 段需要它，见 PLAN 债）。
+///
+/// **msgh 不在 catch 侧跑**：参考把 msgh 的栈槽号存进 `L->errfunc`，
+/// `luaG_errormsg` 在**抛出那一刻**调它（所以它看得到还没展开的栈——
+/// locals.lua 的 "in metamethod 'close'"、errors.lua 的深递归 traceback 都
+/// 靠这个）。本侧通过 `Thread::errfunc` 对齐：这里只把 `base+1` 交下去。
+/// msgh 自己报错会重新进 `raise_value`（errfunc 仍设着），递归到 C 栈上限
+/// 转成 "error in error handling"（errors.lua:591 与 cstack.lua）。
 inline int c_xpcall(VM& vm, int base, int narg) {
   const Value msgh = arg_at(vm, base, narg, 2);
   check_type(vm, msgh, tt::TFUNCTION, 2, narg >= 2);
@@ -606,18 +610,14 @@ inline int c_xpcall(VM& vm, int base, int narg) {
   vm.s(func) = vm.s(base);
   state::CallInfo* self = &vm.cis().back();
   try {
-    auto r = vm.try_call(func, nargs, state::kMultRet, self);
+    // errfunc = base+1：msgh 就在这个槽里（参考 lua_pcallk 的 errfunc 索引 2）。
+    auto r = vm.try_call(func, nargs, state::kMultRet, self, base + 1);
     if (!r) {
+      // 错误对象已经过 msgh（含 nil → "<no error object>" 的替换）。
       const Value e = vm.s(static_cast<int>(r.error().value.raw()));
-      // msgh 返回 nil 也要换成 "<no error object>"：参考在 luaG_errormsg 里
-      // **先跑 msgh 再判 nil**，一处覆盖两种情形；本侧的 msgh 在这里，所以补一次
-      // （实测 `xpcall(function() error("boom") end, function() return nil end)`
-      // 参考给的是那句串，不是 nil）。
-      Value handled = call1(vm, msgh, e);
-      if (is_nil(&handled)) handled = vm.no_error_object();
       vm.ensure(base + 2);
       set_bool(&vm.s(base), false);
-      vm.s(base + 1) = handled;
+      vm.s(base + 1) = e;
       return 2;
     }
   } catch (const Raise& e) {
@@ -631,7 +631,7 @@ inline int c_xpcall(VM& vm, int base, int narg) {
     vm.arm_cont(*self, &c_xpcall_cont);
     throw;
   }
-  return c_xpcall_finish(vm, base, msgh, false);
+  return c_xpcall_finish(vm, base, false);
 }
 
 // ============================================================

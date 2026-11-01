@@ -2528,6 +2528,52 @@ lua.cli    解释器主程序
 > 步的遍历、上值自身的年龄推进，二者必有一处与参考不同。修它之前先别动
 > `remarkupvals` 的判据（上面的 gc.lua 反例钉着）。
 
+> **M8 波 20（2026-11-02）：msgh 在 raise 侧 —— `calls`、`errors` 转绿（22/34）**
+>
+> * **msgh 移到抛出那一刻**（参考 `luaG_errormsg`）：`Thread::errfunc` 存 msgh
+>   的栈槽号，`raise_value` 在 throw 之前用 `luaD_callnoyield` 调它、用返回值
+>   替换错误对象。**`VM::error` 也走同一条**（以前它自己 push+throw，绕过了
+>   msgh——`error("x")` 是最常见的形状，所以这一条不补等于没做）。OOM 路径
+>   （`error_plain`/`raise_no_memory`）仍绕开（参考 `luaM_error` 不跑 msgh，
+>   否则报错自己还要分配）。
+> * `try_call` 负责设置/恢复 `errfunc`（**closeprotected 跑完才还原**，
+>   参考 `luaD_pcall` 的次序）；yield 路径把旧值存 `CallInfo::old_errfunc`，
+>   `run_c` 在进续延前还原（参考 `finishpcallk`）。`c_xpcall` 的 catch 侧不再
+>   跑 msgh。
+> * 两级 C 栈：`CCallGuard` 按参考三档（==200 报 C stack overflow、201..219
+>   放行、>=220 errerr），`kMaxStack` 改成参考的 **1000000**（原来 1<<20），
+>   增长夹到 MAXSTACK，溢出时先扩到 `ERRORSTACKSIZE`（+40）再报错，
+>   `try_call` 收尾 `shrink_stack()`（参考 `luaD_shrinkstack`）。
+> * **msgh 递归的两档上限**（`kMsghSoftDepth=175`/`kMsghHardDepth=190`）：
+>   本侧每个 msgh 层级的 C++ 帧比参考大（实测 ~197 层爆原生栈），所以在
+>   参考的 220 之前就要收：软层把错误对象换成 "C stack overflow"（仍跑一次
+>   msgh，errors.lua:639 的 300 层），硬层 errerr（errors.lua:591）。
+>   170 层那条（errors.lua:635）刚好在软层之下，仍然是 "END"。
+> * `coroutine.close` 清 `errfunc`（参考 `resetCI`）：否则挂起中的 xpcall 的
+>   msgh 会吃掉 `__close` 的错误（coroutine.lua:560 的 134）。
+> * 加载：**每个 upvalue 建一个闭态 nil 的 UpVal**（`luaF_initupvals`）——
+>   binary chunk 的 upvalue 在 load 时全是 nil，空指针会让
+>   `debug.getupvalue` SIGSEGV（calls.lua:427）。loop 里每次分配前已写进
+>   `cl->upvals`（随锚可达）。
+> * 转换器：`checksyntax` 的期望行号（4 参文件级版本；3 参局部版本由
+>   pos-param 管，别重复编辑）、字符串里的 `"line N"`、calls 的二进制头版本
+>   字节 0xD5（ADR-0007）、`sub(c,1,i-1)` 在 i==1 时的空区间（`-1 - #c`）、
+>   `xpcall(string.find, …)` 的返回值穿透。
+>
+> 负对照新增 5 条：`msgh-not-at-raise` / `msgh-soft-depth-off` /
+> `msgh-hard-depth-off` / `coroutine-close-keeps-errfunc` /
+> `load-no-upvalue-init`；探针 `msgh-trace` / `err-chain` / `errerr` /
+> `close-errfunc` / `load-upvals`。
+>
+> **剩下的三个（诊断已缩小）**：
+> * `cstack`：`final count` 250005 vs 250044（差 39）。逻辑计数来自
+>   CCallGuard/栈上限，但 msgh 递归的深度上限与参考不同（本侧 190 vs 216），
+>   第二段计数会差；要逐字节对齐得让原生栈装下参考的层级，或让计数不依赖它。
+> * `locals`：`call_close` 拿到的 `<close>` 值是一张**元表被收掉**的表
+>   （同一指针、tt 仍是 table，但 `__close` 查不到）。与 gengc:105 同族：
+>   分代下"老/被触碰的容器收新引用"的屏障某一格没覆盖。
+> * `gengc`：105 行，见上。
+
 > **三条流程级教训（都花了时间，都机制化了）**：
 > ① **"通过"必须是可失败的**。第一轮差分报"6 个文件通过"，实测其中 5 个是
 > **0 字节对 0 字节**：`api.lua`/`code.lua`/`memerr.lua` 开头就

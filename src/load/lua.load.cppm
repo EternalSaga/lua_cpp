@@ -148,17 +148,28 @@ inline int load_main(VM& vm, std::unique_ptr<proto::Proto> p,
   const RProto* rp = load_proto(vm, *vm.protos.back(), &strpool);  // rp 有锚
   Closure* cl = vm.new_lua_closure(rp);  // 可失败分配：rp 有锚，死不了
   g.anchor_obj(reinterpret_cast<GCObject*>(cl));
+  // **luaF_initupvals（lfunc.c:35）：每个上值先建一个闭态、值为 nil 的
+  // UpVal**。binary chunk（`load(string.dump(f), "", "b")`）的 upvalue 在
+  // 加载时全是 nil，只有 `load` 的 env 会覆盖第 1 个；`debug.getupvalue(f, 2)`
+  // 对没覆盖到的必须看到 nil 的**值**，而不是空指针 —— 空的会在
+  // `uv_ref(uv)` 直接 SIGSEGV（calls.lua:427 的现场）。
+  // 必须在锚之后分配：`new_upval` 可失败，cl 此刻只活在 C++ 局部里；
+  // 每个新上值**立刻**写进 cl->upvals（随锚可达）再做下一次分配。
+  for (auto& u : cl->upvals) {
+    UpVal* uv = vm.new_upval();
+    uv->closed = true;
+    u = uv;
+    g.barrier_gc(reinterpret_cast<GCObject*>(cl),
+                 reinterpret_cast<GCObject*>(uv));
+  }
   g.unanchor_obj(
       reinterpret_cast<GCObject*>(const_cast<RProto*>(rp)));  // cl->p 已持它
-  // 上值不单独钉锚：从 new_upval 到写进 cl->upvals[0] 之间**没有任何可失败
-  // 分配**（set_gc 只写字段）。这不是运气——是这条链上刻意不塞分配。
-  UpVal* env_uv = vm.new_upval();  // 可失败分配：cl 有锚
-  env_uv->closed = true;
-  set_gc(&env_uv->value, reinterpret_cast<GCObject*>(env));
+  // `load` 的 env 写进第 1 个上值（参考 load_aux 的 lua_setupvalue(L, -2, 1)；
+  // 名字不是 `_ENV` 也照样写第 1 个）。
   if (!cl->upvals.empty()) {
-    cl->upvals[0] = env_uv;
+    set_gc(&cl->upvals[0]->value, reinterpret_cast<GCObject*>(env));
     g.barrier_gc(reinterpret_cast<GCObject*>(cl),
-                 reinterpret_cast<GCObject*>(env_uv));  // lfunc.c:56
+                 reinterpret_cast<GCObject*>(cl->upvals[0]));  // lfunc.c:56
   }
   g.load_safety_point();  // 此刻 cl->p / cl->upvals 都填完了
 

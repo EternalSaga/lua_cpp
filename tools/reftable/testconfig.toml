@@ -378,6 +378,36 @@ per = 0
 vmflags = ["--gc-gen"]
 
 [[negctl.probes]]
+name = "msgh-trace"
+kind = "driver"
+corpus = "msgh_trace.lua"
+note = "msgh 在 raise 时跑：traceback 含出错点内层帧"
+
+[[negctl.probes]]
+name = "err-chain"
+kind = "driver"
+corpus = "err_chain.lua"
+note = "msgh 递归链：170 层收敛，300 层收成 C stack overflow"
+
+[[negctl.probes]]
+name = "errerr"
+kind = "driver"
+corpus = "errerr.lua"
+note = "msgh 永远报错 → error in error handling"
+
+[[negctl.probes]]
+name = "close-errfunc"
+kind = "driver"
+corpus = "close_errfunc.lua"
+note = "coroutine.close 清掉挂起 xpcall 的 msgh"
+
+[[negctl.probes]]
+name = "load-upvals"
+kind = "driver"
+corpus = "load_upvals.lua"
+note = "binary chunk 的 upvalue 是闭态 nil，不是空指针"
+
+[[negctl.probes]]
 name = "finalizer-step"
 kind = "driver"
 corpus = "finalizer_step.lua"

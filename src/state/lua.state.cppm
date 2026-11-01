@@ -18,6 +18,8 @@ module;
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <expected>
 #include <format>
@@ -167,7 +169,24 @@ inline int do_close_upvals(std::vector<UpVal*>& open, int level, Getter&& get) {
 }
 
 inline constexpr int kMultRet = -1;     // LUA_MULTRET
-inline constexpr int kMaxStack = 1 << 20;  // 参考 LUA_MAXSTACK（超限报 "stack overflow"）
+/// 参考的 MAXSTACK = min(LUAI_MAXSTACK, MAXSTACK_BYSIZET) = **1000000**
+/// （ldo.c:186-207）。以前写 1<<20（1048576），cstack.lua 的
+/// `final count: 250044` 直接对不上——那是 1000000 / 每帧槽数。
+inline constexpr int kMaxStack = 1000000;
+/// STACKERRSPACE = 2 * LUA_MINSTACK（ldo.c:195）：栈溢出时把栈扩到
+/// MAXSTACK + 这个数，**给错误处理（msgh/traceback）留空间**；在那片额外区里
+/// 还要更多就是 errerr（ldo.c:360-385）。
+inline constexpr int kErrStackSpace = 40;
+/// `CallInfo::old_errfunc` 的"没设过"哨兵（槽号 -1 是合法的"没有"）
+inline constexpr int kErrfuncUnset = -2;
+/// msgh 嵌套的两档上限（对应参考 luaE_checkcstack 的 200/220 两档，只是
+/// 按本侧更大的 C++ 帧缩了距离）：
+///   * soft = 175：**仍跑一次 msgh**，但错误对象换成 "C stack overflow"
+///     ——errors.lua:639 的 `xpcall(error, err, 300)` 期望的正是这句；
+///   * hard = 190：直接 errerr（"error in error handling"），给"msgh 自己
+///     永远报错"（errors.lua:591）收尾。190 是实测 197 层爆原生栈前的余量。
+inline constexpr int kMsghSoftDepth = 175;
+inline constexpr int kMsghHardDepth = 190;
 inline constexpr int kMaxCCalls = 200;  // LUAI_MAXCCALLS（"C stack overflow"）
 inline constexpr int kMinStack = 20;    // LUA_MINSTACK（钩子/调用点保证的最小余量）
 
@@ -205,6 +224,9 @@ struct CallInfo {
   /// 这个标志下才给 ftransfer/ntransfer（ldebug.c:377）；② 报错时函数名解析
   /// 对它给 `("?")`/`"hook"`（ldebug.c:661）。
   bool hooked = false;
+  /// 被 yield 打断的保护帧：进保护点前的 `L->errfunc`（用于重入时还原，
+  /// 参考 finishpcallk 的 `L->errfunc = ci->u.c.old_errfunc`）。
+  int old_errfunc = kErrfuncUnset;
   /// CIST_FIN：本帧正在**调用一个终结器**（参考 lgc.c:983 在 GCTM 前
   /// `L->ci->callstatus |= CIST_FIN`）。可观测面只有一处：`__gc` 里
   /// `debug.getinfo(1)` 的 namewhat/name 是 `metamethod`/`__gc`
@@ -259,6 +281,17 @@ struct Thread {
   std::vector<CallInfo> unwind_head;   // 先弹掉的（最内层）
   std::deque<CallInfo> unwind_tail;    // 最后弹掉的（最外层）
   int unwind_count = 0;                // 真实被弹掉的帧数
+  /// 当前的错误处理函数（参考 `L->errfunc`：**栈槽号**，-1 = 没有）。
+  /// 参考在 luaD_pcall 里把 msgh 的栈索引存进 L->errfunc，luaG_errormsg 在
+  /// **抛出的那一刻**用它调 msgh——所以 msgh 看到的栈还没展开（`locals.lua`
+  /// 的 "in metamethod 'close'"、`errors.lua` 的深递归 traceback 都靠这个）。
+  int errfunc = -1;
+  /// msgh 的**嵌套深度**（msgh 自己报错会再跑 msgh）。只用来在原生栈耗尽
+  /// 之前转成 errerr：参考靠"201..219 放行"撑到 220，但本侧每个 msgh 层级
+  /// 的 C++ 帧更大（~40KB），实测 197 层就爆原生栈。这个计数**只影响**错误
+  /// 处理路径，不碰普通 C 调用的 200 档边界（errors.lua 的 "C stack
+  /// overflow" 仍然在 200）。
+  int msgh_depth = 0;
   /// 本线程上"挂着续延的保护帧"条数（CallInfo::cont 非空者）。错误展开时
   /// 据此决定要不要扫 CI 链找收口点：为 0 直接跳过，否则深递归的逐帧弹栈
   /// 会退化成 O(n²)（V15 实测 208 秒）。
@@ -530,14 +563,55 @@ struct VM {
   // ---------- 栈原语 ----------
   Value& s(int i) { return cur->thread.stack[static_cast<std::size_t>(i)]; }
   const Value& s(int i) const { return cur->thread.stack[static_cast<std::size_t>(i)]; }
-  /// luaD_growstack：只增不减；越限报 "stack overflow"（参考 MAXSTACK）
+  /// luaD_growstack：只增不减；越限报 "stack overflow"（参考 MAXSTACK）。
+  /// 越限时的**额外区**是规格的一部分（ldo.c:377-385）：先把栈扩到
+  /// ERRORSTACKSIZE（MAXSTACK + 2*LUA_MINSTACK），再报错——msgh/traceback
+  /// 需要那 40 格才跑得起来（errors.lua 的 "stack overflow" 段）。已经在那片
+  /// 额外区里还要更多 ⇒ `errerr`（"error in error handling"）。
   void ensure(int n) {
     if (n > static_cast<int>(cur->thread.stack.size())) {
-      if (n > kMaxStack) error("stack overflow");
+      if (n > kMaxStack) {
+        if (static_cast<int>(cur->thread.stack.size()) > kMaxStack) errerr();
+        if (cur->thread.stack.size() <
+            static_cast<std::size_t>(kMaxStack + kErrStackSpace))
+          cur->thread.stack.resize(
+              static_cast<std::size_t>(kMaxStack + kErrStackSpace));
+        error("stack overflow");
+      }
       int ns = static_cast<int>(cur->thread.stack.size());
       while (ns < n) ns *= 2;
+      // **夹到 MAXSTACK**（参考 luaD_growstack 的 `if (newsize > MAXSTACK)
+      // newsize = MAXSTACK;`）。不夹的话栈会长到 2 的幂（1048576），
+      // "stack overflow" 的实际触发点上移——cstack.lua 的
+      // `final count: 250044` 实测变成 262140。
+      if (ns > kMaxStack) ns = kMaxStack;
       cur->thread.stack.resize(static_cast<std::size_t>(ns));  // 索引免疫搬移（宪法 3）
     }
+  }
+  /// luaD_shrinkstack（ldo.c:1105）：错误处理完把"错误额外区"收回去。
+  /// 不收的话栈尺寸一直停在 ERRORSTACKSIZE（> kMaxStack），下一次 `ensure`
+  /// 直接走 errerr 分支——实测 `pcall(深度递归)` 之后 `xpcall(…, msgh)`
+  /// 立刻返回 "error in error handling"（err-top 探针）。
+  void shrink_stack() {
+    Thread& t = cur->thread;
+    if (static_cast<int>(t.stack.size()) <= kMaxStack) return;
+    int inuse = t.top;
+    for (const CallInfo& ci : t.cis)
+      if (ci.top > inuse) inuse = ci.top;
+    inuse += 1;
+    if (inuse < kMinStack) inuse = kMinStack;
+    int want = inuse * 2;
+    if (want > kMaxStack) want = kMaxStack;
+    if (want < static_cast<int>(t.stack.size()))
+      t.stack.resize(static_cast<std::size_t>(want));
+  }
+  /// luaD_errerr（ldo.c:215）：**不再跑 msgh**、直接以 LUA_ERRERR 抛出。
+  [[noreturn]] void errerr() {
+    obj::TString* ts = gc_.new_string("error in error handling");
+    Value v;
+    set_gc(&v, reinterpret_cast<GCObject*>(ts));
+    push(v);
+    throw Raise{SlotIndex{cur->thread.top - 1}, DeoptReason::Error};
   }
   void push(const Value& v) {
     ensure(cur->thread.top + 1);
@@ -545,14 +619,23 @@ struct VM {
   }
 
   // ---------- 错误（lerr/ldebug 接线） ----------
-  /// luaG_runerror：intern("source:line: msg") → 压栈 → Raise（seterrorobj
-  /// 模式：抛出前错误值必须已在栈上）。行号 0-based（方言）。
+  /// luaG_runerror：intern("source:line: msg") → 压栈 → raise_value
+  /// （= luaG_errormsg：**先跑 msgh 再抛**）。行号 0-based（方言）。
   /// skip=1：位置取调用点（C 库函数的 luaL_error level 1）；见 pos_prefix。
   [[noreturn]] void error(std::string msg, int skip = 0) {
     const std::string pre = pos_prefix(skip);
     obj::TString* ts = gc_.new_string(pre.empty() ? msg : pre + msg);
     Value v;
     set_gc(&v, reinterpret_cast<GCObject*>(ts));
+    // **先上栈再 raise_value**：msgh 里任何一次分配都不能把这条消息收掉
+    // （raise_value 只拿到一个 Value 引用，根必须在栈上）。
+    push(v);
+    raise_value(s(cur->thread.top - 1));
+  }
+  /// `luaD_throw(L, LUA_ERRMEM)` 的那半：**不跑 msgh**。参考的 OOM 路径
+  /// （luaM_error / 预 intern 的 memerrmsg）绕开 luaG_errormsg——报错自己
+  /// 还要分配的话就是无限递归。
+  [[noreturn]] void raise_plain(const Value& v) {
     push(v);
     throw Raise{SlotIndex{cur->thread.top - 1}, DeoptReason::Error};
   }
@@ -560,12 +643,38 @@ struct VM {
   /// 抛出前错误值必须在栈上（seterrorobj 模式）。
   [[noreturn]] void raise_value(const Value& v) {
     Value obj = v;
-    // luaG_errormsg（ldebug.c:849）：错误对象是 nil 就换成固定串
-    // "<no error object>"（实测 `error()`、`error(nil)`、以及 msgh 返回 nil
-    // 都得到它）。**这条不许省**：官方 errors.lua 直接断言这句。
-    // 次序差异（记进 PLAN）：参考是"先跑 msgh 再判 nil"，本侧 msgh 在 catch
-    // 侧（libs::c_xpcall），所以 msgh 看到的是**换过之后**的串而不是 nil；
-    // 那边对 msgh 的返回值再补一次 no_error_object()，把 msgh_nil 对齐。
+    // luaG_errormsg（ldebug.c:840）：**先跑 msgh，再判 nil**。
+    // msgh 在**抛出的那一刻**跑，所以它看到的栈还是完整的（参考只在
+    // luaG_errormsg 里调 `luaD_callnoyield(errfunc, 1)`）。
+    // msgh 自己报错会重新进本函数（errfunc 仍然设着）→ 递归直到 C 栈上限
+    // → `errerr`（errors.lua:591 的 `xpcall(error, error)` 与 cstack.lua）。
+    const int ef = cur->thread.errfunc;
+    if (ef >= 0) {
+      // 见 kMsghSoftDepth/kMsghHardDepth：两档上限。
+      if (cur->thread.msgh_depth >= kMsghHardDepth) errerr();
+      if (cur->thread.msgh_depth >= kMsghSoftDepth) {
+        // 软层：**这一次仍然跑 msgh**，但把错误对象换成 "C stack overflow"
+        // （= 参考第一档 CCallGuard 产出的消息）。若 msgh 又报错，下一层
+        // 再去判断 hard（errerr）。
+        obj::TString* ts = gc_.new_string("C stack overflow");
+        set_gc(&obj, reinterpret_cast<GCObject*>(ts));
+      }
+      struct Depth {
+        Thread& t;
+        explicit Depth(Thread& th) : t(th) { ++t.msgh_depth; }
+        ~Depth() { --t.msgh_depth; }
+      } depth{cur->thread};
+      const Value msgh = s(ef);
+      const int func = cur->thread.top;
+      ensure(func + 2);
+      s(func) = msgh;
+      s(func + 1) = obj;
+      cur->thread.top = func + 2;
+      call(func, 1, 1);  // luaD_callnoyield：msgh 里 yield 报 "across a C-call boundary"
+      obj = s(func);
+      cur->thread.top = func;
+    }
+    // nil 换成固定串（实测 `error()`、`error(nil)`、msgh 返回 nil 都得到它）。
     if (is_nil(&obj)) obj = no_error_object();
     push(obj);
     throw Raise{SlotIndex{cur->thread.top - 1}, DeoptReason::Error};
@@ -577,13 +686,12 @@ struct VM {
     set_str(&v, "<no error object>");
     return v;
   }
-  /// 无位置前缀（OOM 等，参考 memerrmsg 形态）
+  /// 无位置前缀、也不跑 msgh（OOM 等，参考 memerrmsg 形态）
   [[noreturn]] void error_plain(std::string msg) {
     obj::TString* ts = gc_.new_string(msg);
     Value v;
     set_gc(&v, reinterpret_cast<GCObject*>(ts));
-    push(v);
-    throw Raise{SlotIndex{cur->thread.top - 1}, DeoptReason::Error};
+    raise_plain(v);
   }
   /// luaG_addinfo 的方言版："source:line: "。参考只对 **level-1 帧**加前缀
   /// （luaL_where / luaG_runerror 的 where(L,1)）：该帧是 C 帧或无行信息则
@@ -701,9 +809,21 @@ struct VM {
   struct CCallGuard {
     VM& v;
     explicit CCallGuard(VM& vm) : v(vm) {
-      if (++v.c_calls > kMaxCCalls) {
-        --v.c_calls;
-        v.error("C stack overflow");
+      ++v.c_calls;
+      if (std::getenv("LUACPP_DBG_CC") && v.c_calls % 10 == 0)
+        std::fprintf(stderr, "CC %d\n", v.c_calls);
+      // luaE_checkcstack（ldo.c:376-386）的三档：
+      //   == 200 → "C stack overflow"（还能跑 msgh，下一层可能再溢出）
+      //   201..219 → **放行**（给错误处理留余量）
+      //   >= 220 → 直接 errerr（"error in error handling"，不再跑 msgh）
+      if (v.c_calls >= kMaxCCalls) {
+        if (v.c_calls == kMaxCCalls) {
+          --v.c_calls;
+          v.error("C stack overflow");
+        } else if (v.c_calls >= kMaxCCalls / 10 * 11) {
+          --v.c_calls;
+          v.errerr();
+        }
       }
     }
     CCallGuard(const CCallGuard&) = delete;
@@ -747,18 +867,25 @@ struct VM {
   /// 待关状态记在 self 上（close_level + cont_errval），execute 重入本帧续关。
   /// 错误值**必须搬离栈**：它住在 top 之上，恢复后随便一次 push 就冲掉。
   Expected<void> try_call(int func, int narg, int nresults,
-                          CallInfo* self = nullptr) {
+                          CallInfo* self = nullptr, int errfunc = -1) {
     // 参考 luaD_pcall（ldo.c:1087/1093）：进保护点前存 allowhook，出错时还原。
     // 这条不是可有可无：钩子里报错会**跳过** call_hook 尾部的 allowhook=true
     // （参考靠 longjmp 天然跳过），没有保护边界上的这次还原，一次钩子报错
     // 之后本线程从此再也收不到钩子事件（官方 db.lua 的"钩子里报错"那几段
     // 紧接着还要继续用钩子，就是靠它）。
     const bool old_allowhook = cur->thread.allowhook;
+    // 参考 luaD_pcall：`L->errfunc = ef`（msgh 的栈槽号；-1 = 没有）。
+    // 保护帧记下旧值——yield 之后本函数的 C++ 栈没了，续延路径要靠
+    // `CallInfo::old_errfunc` 还原。
+    const int old_errfunc = cur->thread.errfunc;
+    cur->thread.errfunc = errfunc;
+    if (self != nullptr) self->old_errfunc = old_errfunc;
     try {
       // **可让出**：参考 lua_pcallk/lua_xpcallk 的保护点不置 nny，yield 从
       // 这里穿过去由 `CallInfo::cont` 收尾（M5c-2 的机制）。`__gc` 那条路
       // 自带 NoYieldGuard，所以这里放宽不会让 `__gc` 里能 yield。
       callk(func, narg, nresults);
+      cur->thread.errfunc = old_errfunc;
       return {};
     } catch (const Raise& r) {
       // yield 穿过本保护点：不转错误、不跑 closeprotected，原样上抛给
@@ -783,8 +910,12 @@ struct VM {
         eslot = static_cast<int>(r2.err_value.raw());
       }
       if (self != nullptr) self->close_level = -1;
+      // **参照 luaD_pcall 的次序**：errfunc 要等 closeprotected 跑完才还原
+      // （参考在这一段里仍然让 __close 的错误走 msgh）。
+      cur->thread.errfunc = old_errfunc;
       // 错误被这个保护点吃住了（线程还活着）⇒ 展开快照作废。
       clear_unwind();
+      shrink_stack();  // luaD_pcall：错误处理后收回错误额外区
       // **把 top 收回到函数槽**（参考 luaD_pcall 的 `luaD_seterrorobj(status,
       // oldtop)`，oldtop = savestack(func)）。不收回的后果（实测 so2）：
       // 栈溢出被 pcall 吃掉后，top 还停在 kMaxStack 附近，紧接着 xpcall 调
@@ -889,6 +1020,14 @@ inline std::int64_t traverse_thread(gc::Collector& c, Coroutine* co) {
       const int up = th.openupvals.back()->p_slot;  // 升序，最后一个最高
       if (up >= 0 && static_cast<std::size_t>(up + 1) > keep)
         keep = static_cast<std::size_t>(up + 1);
+    }
+    // 待关变量也一样：`<close>` 是帧里的局部，OP_CLOSE/OP_RETURN 之前 top 可能
+    // 还没盖到它；把它清了，`call_close` 拿到 nil 去查 `__close` 就是
+    // `*nullptr`（locals.lua 的 "testing errors in __close" 实测 SIGSEGV）。
+    if (!th.tbclist.empty()) {
+      const int tbc = th.tbclist.back();  // 升序
+      if (tbc >= 0 && static_cast<std::size_t>(tbc + 1) > keep)
+        keep = static_cast<std::size_t>(tbc + 1);
     }
     for (std::size_t i = keep; i < th.stack.size(); i++)
       set_nil(&th.stack[i]);

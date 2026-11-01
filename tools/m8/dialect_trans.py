@@ -2085,6 +2085,9 @@ class Trans:
         # 单边带 `%` 的形状语义不同（比如 `%d:%d` 的时间串），不碰。
         # 注意 `%:2%:` 里**两个冒号各带一个 `%`**（`%:` 才是转义后的冒号），
         # 所以是两条模式，不是"可选百分号"。
+        # `"line 5"` / `"to close '{' at line 1"`：**消息里的行号**也是 0-based
+        # （我们的 parser/lexer 生成 "line %d"），期望串要跟着减一。
+        line_pat = re.compile(r"\bline (\d+)")
         pat = re.compile(r"%:(\d+)%:|:(\d+):")
 
         def repl(m):
@@ -2098,12 +2101,16 @@ class Trans:
             if n["k"] != "str" or not isinstance(n.get("v"), str):
                 continue
             raw = self.frag(n)
-            if not pat.search(raw):
-                continue
-            new = pat.sub(repl, raw)
+            new = raw
+            if pat.search(new):
+                new = pat.sub(repl, new)
+            if line_pat.search(new):
+                new = line_pat.sub(
+                    lambda m: f"line {max(int(m.group(1)) - 1, 0)}"
+                    if int(m.group(1)) > 0 else m.group(0), new)
             if new != raw:
                 self.edit(n, new, "line-in-string")
-            else:
+            elif pat.search(raw):
                 self.flag("flag-line-in-string", n,
                           "串里有 `:行号:` 形状且行号为 0，未改")
 
@@ -2118,17 +2125,32 @@ class Trans:
             if n["k"] != "call" or n.get("m") is not None:
                 continue
             fn = n["fn"]
-            if fn.get("k") != "name" or \
-                    fn.get("v") not in ("lineerror", "stxlineerror"):
+            if fn.get("k") != "name":
                 continue
+            nm = fn.get("v")
             if self.declid(fn) is None:
                 continue
             a = self.args(n)
-            if len(a) < 2 or a[1].get("k") != "int":
+            if nm in ("lineerror", "stxlineerror"):
+                idx = 1
+            elif nm == "checksyntax" and len(a) == 4:
+                # **只有文件级那个 4 参版本**：errors.lua:72 的局部 checksyntax
+                # 是 (prog, msg, line)，它的行号已经由 `pos-param` 在调用点
+                # 平移过；这里再改就是同一格两次编辑（apply 会拒绝）。
+                idx = 3
+            else:
                 continue
-            v = a[1].get("v")
+            if len(a) <= idx or a[idx].get("k") != "int":
+                continue
+            # 同一格可能已经被 `pos-param` 处理过（文件级 checksyntax 在
+            # 局部同名函数声明**之前**的调用，`callee_func` 能认对）：重复
+            # 编辑会被 apply 拒绝，而且会错两格。
+            if any(e[0] == a[idx]["s"] and e[1] == a[idx]["e"]
+                   for e in self.edits):
+                continue
+            v = a[idx].get("v")
             if isinstance(v, int) and v > 0:
-                self.edit(a[1], str(v - 1), "test-line-arg")
+                self.edit(a[idx], str(v - 1), "test-line-arg")
 
     # ---------- 主流程 ----------
     def run(self):
@@ -2294,6 +2316,25 @@ HAND = {
         # 转换器不进字符串：`debug.upvalueid(f, 1)` 的上值索引要换成方言的 0。
         ("local x = D.upvalueid(function () return debug end, 1)",
          "local x = D.upvalueid(function () return debug end, 0)", 1),
+        # 消息里 `%d+` 抓的行号与 currentline **都是方言坐标**，相减的偏移
+        # 不变（-2）；转换器把位置侧当计数又 +1 了。
+        ('  assert(tonumber(line) == ((debug.getinfo(1, "l").currentline - 2) + 1))',
+         '  assert(tonumber(line) == debug.getinfo(1, "l").currentline - 2)', 1),
+        # `xpcall(string.find, …)` 的返回值穿过 xpcall：首值是方言位置（0），
+        # 次值是半开末端（与参考闭端同值）。转换器没有这条转手路径。
+        ("assert(a and b == 1 and c == 2)",
+         "assert(a and b == 0 and c == 2)", 1),
+    ],
+    # calls.lua:512-525 的二进制 chunk 头：ADR-0007 把**版本字节**改成 0xD5
+    # （双向互斥），其余字段与参考相同。这是方言的规格，不是待修 bug。
+    "calls": [
+        # 注意 HAND 的替换文本最终按 **latin-1** 写盘：这里只能用 ASCII。
+        ("    0x55,                   -- version 5.5 (0x55)",
+         "    0xD5,                   -- version 5.5 (dialect byte, ADR-0007)", 1),
+        # `sub(c, 1, i-1)` 在 i==1 时是**空区间**（参考 end=0）。方言里
+        # end=-1 是"最后一个字符"，必须写成 `-1 - #c`（DIALECT §2 quirk ③）。
+        ("    local s = string.sub(c, 0, i - 1) ..",
+         "    local s = string.sub(c, 0, (i == 0 and -1 - #c or i - 1)) ..", 1),
     ],
     # 被测试的 chunk 由本文件写盘再 loadfile，行号期望值仍是参考坐标
     # （`currentline` 方言 0-based ⇒ 文件里 `# 注释\nreturn ...` 的 currentline 是 1）。
