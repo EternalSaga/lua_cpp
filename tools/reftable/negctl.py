@@ -205,6 +205,13 @@ try("le", function () return print("x", a <= 10) end)
 try("ge", function () return print("x", 10 <= a) end)
 try("eq", function () return print("x", a == b) end)
 
+-- events.lua:244 的**原形状**：`==` 的结果参与 `and`、再当实参传给 assert。
+-- 只写成 `print("x", a == b)` 抓不到 __eq 的结果槽（那条路径 top 恰好够高）。
+local et = {__eq = function () return false end}
+local ea = setmetatable({}, et)
+local eb = setmetatable({}, et)
+try("eq-and", function () return assert(ea == ea and ea ~= eb) end)
+
 -- l_isfalse 包含 nil：__eq / __lt 返回 nil 不能当成真
 local f1 = setmetatable({}, {__lt = function () return nil end,
                              __eq = function () return nil end})
