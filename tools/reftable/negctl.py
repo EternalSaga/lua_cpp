@@ -4198,6 +4198,10 @@ def main():
     # 退出码不够**——退出码只说"有盲区"，不说"哪条变异的哪条探针漏了"。
     # 插桩档（LUACPP_NEGCTL）与源码变异档比判定集时，这是唯一的公共口径。
     ap.add_argument("--emit-verdicts", default=None)
+    # 只跑预检（干净构建上探针必须安静）然后退出。并行分片时**只跑一次**
+    # 就够：各分片用的是同一份构建、同一批探针，重复 N 遍纯属浪费。
+    ap.add_argument("--preflight-only", action="store_true")
+    ap.add_argument("--skip-preflight", action="store_true")
     # 插桩档：用**已经编好的** `-DLUACPP_NEGCTL` 构建跑变异，不 patch 源码、不重建。
     # 值是那个构建目录。183 次编译收敛到 1 次就靠它。
     ap.add_argument("--instrumented", default=None,
@@ -4453,25 +4457,34 @@ def main():
     # 失败"的探针会让挂在它上面的每个变异都看起来被抓到——那正是本工具立身的
     # 理由（不可能失败的检查比没有检查更糟），却也正是它自己最容易犯的错。
     # 语料类探针（corpus-*）跑一遍太贵，预检跳过；窄探针一个不落。
-    print("\n=== 预检：干净构建上探针必须全部安静 ===")
+    import time as _time
+    _t_pf = _time.time()
     blind0 = 0
-    for name, cmd, _ in probes(tmp):
-        # 语料类（cmd is None 的、以及 corpus-*/gen-corpus）跑一遍太贵，预检跳过
-        if cmd is None or name.startswith("corpus-") or name == "gen-corpus":
-            continue
-        if cmd[0] == "caps":
-            rc, out = run_caps(os.path.join(ASAN, "vmdriver"), cmd[1],
-                               cmd[2] if len(cmd) > 2 else None)
-        else:
-            rc, out = run(cmd)
-        ok = rc == 0
-        print(f"  {'✓' if ok else '✗ 探针自己就在响'}  {name}"
-              + ("" if ok else "：" + out.strip()[-140:]))
-        if not ok:
-            blind0 += 1
+    if a.skip_preflight:
+        print("\n=== 预检：跳过（由父进程统一跑过一次）===")
+    else:
+        print("\n=== 预检：干净构建上探针必须全部安静 ===")
+        for name, cmd, _ in probes(tmp):
+            # 语料类（cmd is None 的、以及 corpus-*/gen-corpus）跑一遍太贵，预检跳过
+            if cmd is None or name.startswith("corpus-") or name == "gen-corpus":
+                continue
+            if cmd[0] == "caps":
+                rc, out = run_caps(os.path.join(ASAN, "vmdriver"), cmd[1],
+                                   cmd[2] if len(cmd) > 2 else None)
+            else:
+                rc, out = run(cmd)
+            ok = rc == 0
+            print(f"  {'✓' if ok else '✗ 探针自己就在响'}  {name}"
+                  + ("" if ok else "：" + out.strip()[-140:]))
+            if not ok:
+                blind0 += 1
+        print(f"（预检耗时 {_time.time() - _t_pf:.1f}s）")
     if blind0:
         print(f"{blind0} 个探针在干净构建上就失败——先修探针，再谈负对照")
         return 1
+    if a.preflight_only:
+        return 1 if blind0 else 0
+    _t_run = _time.time()
 
     try:
         for m in muts:
@@ -4640,6 +4653,7 @@ def main():
         for k, v in sorted(flaky_mut.items()):
             print(f"   {k:38s} {v}")
         print("   ⇒ 本轮结论不可信。这些既不算盲区也不算通过，先查因。")
+    print(f"（本轮变异执行耗时 {_time.time() - _t_run:.1f}s）")
     print("\n================ 负对照汇总 ================")
     blind = 0
     for m in muts:
