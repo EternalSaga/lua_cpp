@@ -314,7 +314,7 @@ ERR_NAMES = """-- 报错文案里几个"身份"来源，各自钉一格：
 --   3) `string.dump(f, true)` 剥了调试信息 ⇒ 前缀是字面量 "?:?: "；
 --   4) 元表 `__name`（FILE*）要进 luaL_check* 的 "got X"（luaT_objtypename）。
 local function check(tag, got, want)
-  if type(got) ~= "string" or not string.find(got, want, 1, true) then
+  if type(got) ~= "string" or not string.find(got, want, 0, true) then
     io.stderr:write("err-names " .. tag .. ": " .. tostring(got))
     os.exit(1)
   end
@@ -343,12 +343,12 @@ IO_ABSENT = """-- 缺实参不是"读 base 槽里的残留值"：参考 lua_type
 -- 文案是 "got no value"。`getmetatable(io.stdin).__gc()` 是最短入口。
 local m = getmetatable(io.stdin)
 local ok, e = pcall(m.__gc)
-if ok or not string.find(e, "got no value", 1, true) then
+if ok or not string.find(e, "got no value", 0, true) then
   io.stderr:write("io-absent: " .. tostring(e))
   os.exit(1)
 end
 local ok2, e2 = pcall(m.__close)
-if ok2 or not string.find(e2, "got no value", 1, true) then
+if ok2 or not string.find(e2, "got no value", 0, true) then
   io.stderr:write("io-absent close: " .. tostring(e2))
   os.exit(1)
 end
@@ -358,16 +358,16 @@ print("OK")
 GLOBAL_CLOSE = """-- `global X<close>` / `global <close> *` 都必须在**解析期**拒绝
 -- （参考消息含 "cannot be"；goto.lua:302 的 checkerr）。
 local f, e = load("global X<close>")
-if f ~= nil or not string.find(e, "cannot be", 1, true) then
+if f ~= nil or not string.find(e, "cannot be", 0, true) then
   io.stderr:write("global-close: " .. tostring(e))
   os.exit(1)
 end
 local f2, e2 = load("global <close> *")
-if f2 ~= nil or not string.find(e2, "cannot be", 1, true) then
+if f2 ~= nil or not string.find(e2, "cannot be", 0, true) then
   io.stderr:write("global-close star: " .. tostring(e2))
   os.exit(1)
 end
-local f3 = load("global X<const>; X = 1")
+local f3 = load("global X<const>; return 1")
 if f3 == nil then
   io.stderr:write("global-close: <const> 被误拒")
   os.exit(1)
@@ -1879,8 +1879,9 @@ MUTATIONS = [
         name="parse-global-close-accepted",
         file="src/parse/lua.parse.cppm",
         old="      LUA_TRY(kind, getglobalattr(defattr));",
-        new="      LUA_TRY(kind, getvarattribute(defattr) == Attr::Const  // NEGCTL\n"
-            "                     ? code::kGdkConst : code::kGdkReg);",
+        new="      LUA_TRY(attr_, getvarattribute(defattr));  // NEGCTL\n"
+            "      const std::uint8_t kind =\n"
+            "          attr_ == Attr::Const ? code::kGdkConst : code::kGdkReg;",
         claim="globalnames 必须走 getglobalattr（带 to-be-closed 检查）；"
               "退回 getvarattribute 会接受 `global X<close>`（goto.lua:302）",
         probes=["global-close"],
@@ -3221,11 +3222,11 @@ MUTATIONS = [
     dict(
         name="io-noclose-marks-closed",
         file="src/lib/lua.libs.impl.cpp",
-        old="""inline int io_noclose(VM& vm, int base, int) {
-  LStream* p = tolstream(vm, base);
+        old="""inline int io_noclose(VM& vm, int base, int narg) {
+  LStream* p = tolstream(vm, base, narg);
   p->closef = &io_noclose;""",
-        new="""inline int io_noclose(VM& vm, int base, int) {
-  LStream* p = tolstream(vm, base);
+        new="""inline int io_noclose(VM& vm, int base, int narg) {
+  LStream* p = tolstream(vm, base, narg);
   p->closef = nullptr;  // NEGCTL: 把标准文件真的关掉""",
         claim="标准文件关不掉：io_noclose 必须把 closef 留在原地（liolib.c:770）。"
               "置空之后 `io.close(io.stdin)` 虽然照样返回 nil,msg，但 stdin 从此是"
