@@ -38,6 +38,22 @@ static std::int64_t slen(std::string_view s) {
 static std::string_view greet(std::string_view who) { return who; }
 static void poke(std::int64_t) {}
 
+// ---- 方向对照用的最小回调桥（只在 --bench 下用）----------------------------
+// 宿主侧循环调用一个 Lua 函数 N 次。它刻意**不是** M7 的 API（那是借用/回调
+// 那一刀的事），只为回答一个问题：C++→Lua 与 Lua→C++ 的单次成本差多少。
+static int c_call_n(state::VM& vm, int base, int narg) {
+  if (narg < 2) return 0;
+  const Value f = vm.s(base);
+  const std::int64_t n = vm.s(base + 1).payload.i;
+  for (std::int64_t i = 0; i < n; i++) {
+    vm.ensure(base + 2);
+    vm.s(base) = f;
+    vm.top() = base + 1;
+    vm.call(base, 0, 0);
+  }
+  return 0;
+}
+
 static const char* kScript = R"LUA(
 assert(add(2, 3) == 5)
 assert(scale(4, 2.5) == 10.0)
@@ -71,7 +87,50 @@ assert(string.find(err4, "boolean expected, got string", 0, true), err4)
 print("ffi_host: ok")
 )LUA";
 
-int main() {
+static const char* kBench = R"LUA(
+local N = 1000000
+local body = function(x) return x end
+local s = 0
+
+local t0 = os.clock()
+for i = 0, N - 1 do s = body(s) end
+local d1 = (os.clock() - t0) / N * 1e9
+
+local t1 = os.clock()
+call_n(body, N)
+local d2 = (os.clock() - t1) / N * 1e9
+
+local t2 = os.clock()
+for i = 0, N - 1 do s = add(s, 1) end
+local d3 = (os.clock() - t2) / N * 1e9
+
+print(string.format("lua->lua %6.1f ns   cpp->lua %6.1f ns   lua->cpp %6.1f ns",
+                    d1, d2, d3))
+)LUA";
+
+static int run_chunk(state::VM& vm, ast::Arena& arena, const char* src,
+                     const char* name) {
+  parse::Parser::Options o;
+  parse::Parser p(src, name, arena, o);
+  auto chunk = p.parse_chunk();
+  if (!chunk) {
+    std::fprintf(stderr, "ffi_host: compile error: %s\n",
+                 chunk.error().body.c_str());
+    return 1;
+  }
+  const int func = load::load_main(vm, p.take_proto());
+  auto r = vm.try_call(func, 0, state::kMultRet);
+  if (!r) {
+    const Value& e = vm.s(static_cast<int>(r.error().value.raw()));
+    std::fprintf(stderr, "ffi_host: error: %s\n",
+                 is_string(&e) ? std::string(vm.string_view_of(e)).c_str()
+                               : "<non-string error>");
+    return 1;
+  }
+  return 0;
+}
+
+int main(int argc, char** argv) {
   gc::RootTable roots;
   gc::Collector collector{roots};
   state::VM vm{collector};
@@ -87,23 +146,10 @@ int main() {
   ffi::Extern(vm, "greet", &greet);
   ffi::Extern(vm, "poke", &poke);
 
-  parse::Parser::Options o;
-  parse::Parser p(kScript, "@ffi_host", arena, o);
-  auto chunk = p.parse_chunk();
-  if (!chunk) {
-    std::fprintf(stderr, "ffi_host: compile error: %s\n",
-                 chunk.error().body.c_str());
-    return 1;
+  load::set_cfn(vm, "call_n", c_call_n);
+
+  if (argc > 1 && std::string_view(argv[1]) == "--bench") {
+    return run_chunk(vm, arena, kBench, "@ffi_bench");
   }
-  const int func = load::load_main(vm, p.take_proto());
-  auto r = vm.try_call(func, 0, state::kMultRet);
-  if (!r) {
-    const Value& e = vm.s(static_cast<int>(r.error().value.raw()));
-    std::fprintf(stderr, "ffi_host: error: %s\n",
-                 is_string(&e)
-                     ? std::string(vm.string_view_of(e)).c_str()
-                     : "<non-string error>");
-    return 1;
-  }
-  return 0;
+  return run_chunk(vm, arena, kScript, "@ffi_host");
 }
