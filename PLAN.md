@@ -2137,6 +2137,58 @@ lua.cli    解释器主程序
 > 变成 `'01o 45o'`）、gmatch 里手工维护的位置计数。静态分不出"这个数据值是
 > 不是位置"，**不猜**——它们要的是按模式工作的人工分支，登记为 M8 后续。
 
+> **M6 第八批（2026-11-01）：io 库 + 全 userdata 合流 + 第十九张网 `iodiff`**
+>
+> `libsurface` **138/139**（io 11/11、文件句柄元表 10/10），八网 + 20 张差分网
+> 双构建全绿。`m8diff`：**`attrib` 与 `strings` 逐字节通过（2/34）**，`files`
+> 只剩一条**转换器**的"行号当数据"（helper 的第二个实参），io 本身没有失败。
+>
+> **udata 是带着产品入口进的 master**：WIP 分支 fc6fe41 当初押在"没有产品入口
+> 就没有负对照"上，io.open 就是那个入口。合流时补了三处只有真入口才暴露的东西：
+> ① `debug.setmetatable(udata, mt)` 原来落到 `vm.mt[TUSERDATA]`（按类型共享）
+> ——那是字符串/数字的机制，后果是给**所有** userdata 换表、句柄自己的
+> `__index`/`__gc` 一起消失；② `debug.getuservalue/setuservalue` 从"恒 nil"的
+> 占位接上真身（索引 0-based，越界给 nil，与参考的 `luaL_pushfail` 同形）；
+> ③ `dofile` 补了 `lua_callk` 的续延（`dofilecont`）——官方 files.lua 的
+> `coroutine.wrap(dofile)` 那一格要求 yield 能穿过 C 函数，本侧按 `arm_cont`
+> 的既有协议挂续延，结果从 base+1 挪回 base。
+>
+> **io 库照 liolib.c 逐函数**，边角都是规格：`LStream{ FILE*, closef }` 用
+> `closef==nullptr` 表示已关闭；标准文件 `io_noclose` 必须把 closef 留在原地；
+> `read_number` 的**200 字节前缀窗口**（官方用 1001 位数钉"读失败且只吃掉前
+> 200 字节"）；`g_read` 的"前面成功的保留、失败那个变 nil、ferror 整体换成
+> fileresult"；`g_write` 失败时第四个返回值是**已写字节数**；`io.write` 成功
+> 返回默认输出句柄；`io.input/output` 的 registry 槽 `_IO_input/_IO_output`
+> 与"数字文件名"（`lua_tostring` 的强转）。
+>
+> **`iodiff`（第十九张网，57 格）**：两侧只差 `SEL0` 一个字节（临时文件名不进
+> 输出、地址掩 ADDR），在 `--gc-stress --inv-check=8` 与 asan 下同样全绿。
+> 它是 udata 的**产品入口判据**：`f:read`（对象自带元表）、`<close>`、`__gc`
+> （`debug.setmetatable` 换自定义表后 collectgarbage 必须调到）、`tostring`。
+> 六条新负对照全部有网响应：`udata-metatable-by-type`、`udata-no-checkfinalizer`、
+> `udata-mark-metatable-skip`、`udata-newfile-no-metatable`、
+> `io-noclose-marks-closed`、`io-read-number-window`。两条老变异因为这次改源码
+> 锚点漂了（`debug-pushfail-is-false` 指到新的 getuservalue、`dofile-results-not-moved`
+> 指到新的续延），已重锚并逐个实测抓到——**改源码时先跑 `negctl --only`，别等全量**。
+>
+> **`libsurface` 的两处口径订正**（以前 io 恒 0/16）：参考的 liolib.c 里方法数组
+> 叫 `meth` / `metameth`，自动发现规则只认 `method|metafunc|metatable` ⇒ 七个
+> 文件方法被算成"库表缺口"；本侧 `open_io` 又只扫函数体、扫不到 `create_meta`
+> 里注册的方法。两处一起修之后 io 才显示 11/11 + 元表 10/10。
+>
+> **转换器顺带修的四条**（都是被 io 解开后露出来的，判据仍是 failscan + m8diff
+> 逐文件第一处差异行号）：
+> ① **表构造器的显式键** `{[k]=v}` 以前整批没平移（AST 里它不在 IndexE，而在
+> `table.r` 的二元组里）——`strings.lua` 的 `{[maxi]="alo"}` 与 `concat(maxi−1,…)`
+> 对不上就是这么露的；
+> ② `table.concat` 的第 3/4 参是表位置，补进位置表；
+> ③ 比较/`not` 的结果是**布尔键**，不许 −1（`a[1<2]` 平移会造出
+> "arithmetic on a boolean value"，attrib.lua:424）；顺手让"没有局部声明的裸名"
+> 与函数/表/nil 布尔一起按"非整数键"处理（`a[print]`、`a[f]`）；
+> ④ `currentline/linedefined` 与正字面量的比较要 −1（行号 0-based）——但
+> **经 helper 传进去的行号期望值**（files.lua:571 的 `testloadfile(..., 2)`）
+> 静态不可见，`files` 就卡在这一条；这是"位置当数据"的同一族，登记 M8 后续。
+
 > **三条流程级教训（都花了时间，都机制化了）**：
 > ① **"通过"必须是可失败的**。第一轮差分报"6 个文件通过"，实测其中 5 个是
 > **0 字节对 0 字节**：`api.lua`/`code.lua`/`memerr.lua` 开头就

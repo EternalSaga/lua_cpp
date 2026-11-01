@@ -1550,7 +1550,7 @@ inline int c_format(VM& vm, int base, int narg) {
         buf = out.prep();
         const Value& pv = arg_at(vm, base, narg, arg);
         const bool is_lcf = tt::novariant(pv.tt) == tt::TFUNCTION &&
-                            (pv.tt & 0x30) == tt::VLCF;
+                            tt::withvariant(pv.tt) == tt::VLCF;
         const bool has_ptr = is_lcf || pv.is_collectable();
         // 参考：`form[strlen(form)-1] = 's'` 后 `l_sprintf(buff, maxitem, form, p)`
         // ⇒ 宽度/左对齐这些修饰符作用在**字符串**上，与 %p 自己的出码无关。
@@ -4449,10 +4449,17 @@ inline int c_setmetatable(VM& vm, int base, int narg) {
   // **先拷 obj**：CFn 契约里 base 既是结果槽也是第一个实参槽
   const Value obj = vm.s(base);
   obj::Table* m = kind == tt::TTABLE ? obj::gco2t(gc_value(&mtv)) : nullptr;
-  if (tt::novariant(obj.tt) == tt::TTABLE)
+  const std::uint8_t objkind = tt::novariant(obj.tt);
+  if (objkind == tt::TTABLE)
     vm.gc_.set_metatable(obj::gco2t(gc_value(&obj)), m);
+  else if (objkind == tt::TUSERDATA)
+    // **全 userdata 有自己的元表**（lua_setmetatable 的 LUA_TUSERDATA 分支）。
+    // 落到下面的 `vm.mt[type]` 是"按类型共享"那张，那是字符串/数字的机制——
+    // 后果是 `debug.setmetatable(io.tmpfile(), mt)` 给**所有** userdata 换表，
+    // 而 file 句柄自己的 `__index`/`__gc` 一起消失。
+    vm.gc_.set_metatable(obj::gco2u(gc_value(&obj)), m);
   else
-    vm.mt[tt::novariant(obj.tt)] = m;
+    vm.mt[objkind] = m;
   vm.ensure(base + 1);
   vm.s(base) = obj;
   if (vm.top() < base + 1) vm.top() = base + 1;
@@ -4460,26 +4467,46 @@ inline int c_setmetatable(VM& vm, int base, int narg) {
 }
 
 /// debug.getuservalue(u [, n]) / debug.setuservalue(u, v [, n])。
-/// **本侧还没有完整 userdata**（Udata 对象没建，只有轻 userdata），所以
-/// getuservalue 恒交回 nil、setuservalue 恒报 "userdata expected, got X"——
-/// 两条**正是参考对非 userdata 的行为**（实测 `debug.getuservalue(1)` 就是
-/// nil），不是空壳。io 的文件句柄那批把 Udata 带进来后要接上真身
-/// （gaps.json 的 udata 那一行钉着它）。
+/// Udata 落地之后接上真身（gaps.json 的 udata 行）。**索引 0-based**
+/// （DIALECT §3 的索引族：getlocal/上值索引已经平移，uservalue 同族）。
+/// n 越界时参考的 lua_getiuservalue/lua_setiuservalue 交回"没有" ⇒ 调用方给 nil。
 /// 闸门顺序照参考：`luaL_optinteger` 写在第一行，所以它先于类型检查报错。
 inline int c_getuservalue(VM& vm, int base, int narg) {
-  opt_int_at(vm, base, narg, 2, 1);
-  vm.ensure(base + 1);
-  set_nil(&vm.s(base));  // luaL_pushfail = lua_pushnil
-  if (vm.top() < base + 1) vm.top() = base + 1;
-  return 1;
+  const std::int64_t n = opt_int_at(vm, base, narg, 2, 0);
+  vm.ensure(base + 2);
+  if (tt::novariant(arg_at(vm, base, narg, 1).tt) != tt::TUSERDATA) {
+    set_nil(&vm.s(base));
+    return 1;
+  }
+  const Value* uv = vm.gc_.get_uservalue(
+      obj::gco2u(gc_value(&vm.s(base))),
+      n < 0 ? std::numeric_limits<std::uint32_t>::max()
+            : static_cast<std::uint32_t>(n));
+  if (uv == nullptr) {
+    set_nil(&vm.s(base));
+    return 1;
+  }
+  vm.s(base) = *uv;
+  set_bool(&vm.s(base + 1), true);
+  return 2;
 }
+
 inline int c_setuservalue(VM& vm, int base, int narg) {
-  opt_int_at(vm, base, narg, 3, 1);
+  const std::int64_t n = opt_int_at(vm, base, narg, 3, 0);
   check_type(vm, arg_at(vm, base, narg, 1), tt::TUSERDATA, 1, narg >= 1);
-  // 本侧没有 Udata ⇒ 上面那条必抛。抛不了的话（将来接了 Udata）这里补实现。
-  if (narg < 2) err_expected(vm, 2);
-  vm.top() = base;
-  return 0;
+  if (narg < 2) err_expected(vm, 2);  // luaL_checkany(L, 2)
+  // 参考的 settop(2)：多的实参丢掉，缺席的那个补 nil。成功时 1 个返回值是
+  // **栈顶那个值**（ldblib.c 的 `return 1`，不是 udata）。
+  const Value v = arg_at(vm, base, narg, 2);
+  const bool ok = vm.gc_.set_uservalue(
+      obj::gco2u(gc_value(&vm.s(base))),
+      n < 0 ? std::numeric_limits<std::uint32_t>::max()
+            : static_cast<std::uint32_t>(n),
+      v);
+  vm.ensure(base + 2);
+  if (!ok) set_nil(&vm.s(base));
+  else vm.s(base) = v;
+  return 1;
 }
 
 /// getupvalue(f, n) → (name, value) | **零个值**；setupvalue(f, n, v) → name |
@@ -5128,27 +5155,48 @@ inline int c_loadfile(VM& vm, int base, int narg) {
 /// 而不是返回（`return lua_error(L)`，消息原样、无位置前缀，实测），成功就调用它
 /// 并把全部结果交回（参考 dofilecont 的 `gettop - 1`：结果落在实参槽之上，
 /// poscall 把它们下移到 base —— 本侧要自己挪）。
+/// dofilecont（lbaselib.c:482）：被 yield 穿过时恢复后把结果摆回 base。
+/// 参考的 `return lua_gettop(L) - 1` 依赖"函数槽在 1"；本侧把加载出的 chunk
+/// 固定在 **base+1**（见 c_dofile 的 settop(1)），所以结果从 base+1 起。
+inline int c_dofile_cont(VM& vm, int base, int, bool) {
+  const int slot = base + 1;
+  const int n = vm.top() - slot;
+  for (int i = 0; i < n; i++) vm.s(base + i) = vm.s(slot + i);
+  vm.top() = base + n;
+  return n;
+}
+
 inline int c_dofile(VM& vm, int base, int narg) {
+  // 参考 lua_settop(L, 1)：缺席实参补成 nil，多余的实参丢掉——这样加载出的
+  // chunk 永远落在 base+1，续延才能在恢复后知道结果从哪开始。
+  const Value a1 = arg_at(vm, base, narg, 1);
+  vm.ensure(base + 2);
+  vm.s(base) = a1;
+  vm.top() = base + 1;
   std::string err;
   int slot = -1;
-  if (narg < 1 || is_nil(&vm.s(base))) {
+  if (narg < 1 || is_nil(&a1)) {
     if (vm.load_stdin_fn == nullptr) vm.error_plain("no loader (HOST)");
     slot = vm.load_stdin_fn(vm, err, "bt");
   } else {
     if (vm.load_file_fn == nullptr) vm.error_plain("no loader (HOST)");
-    const std::string path = arg_str(vm, vm.s(base), 1);
+    const std::string path = arg_str(vm, a1, 1);
     slot = vm.load_file_fn(vm, path, err, "bt");
   }
   if (slot < 0) vm.error_plain(err);  // lua_error：不是 (nil, msg)，是抛
-  vm.ensure(base + 1);
-  const Value cl = vm.s(slot);
-  vm.s(slot) = cl;
-  vm.top() = slot + 1;
-  vm.call(slot, 0, state::kMultRet);  // 结果落在 [slot, top)
-  const int n = vm.top() - slot;
-  for (int i = 0; i < n; i++) vm.s(base + i) = vm.s(slot + i);  // 往下挪，不重叠
-  vm.top() = base + n;
-  return n;
+  state::CallInfo* self = &vm.cis().back();
+  try {
+    vm.call(base + 1, 0, state::kMultRet);  // 结果落在 [base+1, top)
+  } catch (const Raise& e) {
+    // 只有 yield 能让 dofile 在调用中途恢复（参考 lua_callk + dofilecont）。
+    // 错误展开**不能**挂续延：那会把一条正在解退的帧记成"保护帧"。
+    if (raw_unwind(e.reason)) {
+      vm.arm_cont(*self, &c_dofile_cont);
+      throw;
+    }
+    throw;
+  }
+  return c_dofile_cont(vm, base, 0, false);
 }
 
 // ============================================================
@@ -5572,6 +5620,782 @@ inline void open_os(VM& vm) {
   vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(lib));
 }
 
+// ============================================================
+// io 库（liolib.c，M6 第八批）—— 全 userdata 的**产品入口**
+// ============================================================
+//
+// 这是 Udata 对象模型落进 master 的那一批（WIP 分支 fc6fe41 的合并没有产品
+// 入口，所以按"没有负对照的机制等于没测"压着）。io.open 返回的句柄让四条机制
+// 第一次从 Lua 侧可达：`__index`（f:read）、`__gc`（文件描述符不泄漏）、
+// `__close`（`local f <close>`）、`__tostring`（"file (0x…)"）。
+//
+// **为什么照抄 liolib.c 而不是按 C++ 风格重写**：整个库的规格都在边角上——
+// `f:read` 的多返回值计数、`read_number` 的 200 字节前缀窗口、`io.write`
+// 失败时第四个返回值是"已写字节数"、`io.output`/`input` 的 registry 槽、
+// 标准文件关不掉（`io_noclose`）。这些没有一条能靠"重新设计"守住差分。
+namespace iolib {
+
+using strlib::arg_str;
+using strlib::arg_str_at;
+using strlib::num_as_text;
+using strlib::opt_str_at;
+
+/// LStream（lauxlib.h:47）：文件句柄的 payload。
+/// `closef == nullptr` 就是"已关闭"（参考 isclosed）；`f == nullptr` 是
+/// "还没打开完的句柄"——__gc 对这两种都不动手，区别在于前者不再尝试。
+struct LStream {
+  std::FILE* f;
+  CFn closef;
+};
+
+inline LStream* stream_of(const Value& v) {
+  return reinterpret_cast<LStream*>(
+      obj::getudatamem(obj::gco2u(gc_value(&v))));
+}
+
+inline const Value* reg_get(VM& vm, std::string_view key) {
+  Value k;
+  set_str(vm, &k, key);
+  return vm.gc_.t_get(vm.registry, k);
+}
+
+inline void reg_set(VM& vm, std::string_view key, const Value& v) {
+  Value k;
+  set_str(vm, &k, key);
+  vm.gc_.t_set(vm.registry, k, v);
+}
+
+/// registry["FILE*"] → 文件元表（参考 LUA_FILEHANDLE）。
+inline obj::Table* file_mt(VM& vm) {
+  const Value* p = reg_get(vm, "FILE*");
+  return (p != nullptr && tt::novariant(p->tt) == tt::TTABLE)
+             ? obj::gco2t(gc_value(p))
+             : nullptr;
+}
+
+/// luaL_testudata：类型对 + **元表是同一张**才算。判元表不是形式主义：
+/// `debug.setmetatable({}, getmetatable(io.stdin))` 造出来的表不能被当成句柄
+/// （参考同样比对元表）。
+inline LStream* test_stream(VM& vm, const Value& v) {
+  if (tt::novariant(v.tt) != tt::TUSERDATA) return nullptr;
+  if (vm.metatable_of(v) != file_mt(vm)) return nullptr;
+  return stream_of(v);
+}
+
+inline LStream* check_stream(VM& vm, const Value& v, int arg, bool present) {
+  LStream* p = test_stream(vm, v);
+  if (p == nullptr)
+    argerr(vm, arg, "FILE* expected, got " + got_text(vm, v, present));
+  return p;
+}
+
+/// tolstream（liolib.c:151）：只查类型/元表，不查关闭。
+/// `present=false` 是给"缺席实参"用的：参考 lua_type 对缺席返回 LUA_TNONE，
+/// 文案是 "got no value"（`io.stdin.close` 官方 files.lua 第 34 行钉着）。
+inline LStream* tolstream(VM& vm, int base, bool present = true) {
+  return check_stream(vm, arg_at(vm, base, present ? 1 : 0, 1), 1, present);
+}
+
+/// tofile（liolib.c:172）：再查"没关闭"。
+inline LStream* tofile(VM& vm, int base, bool present = true) {
+  LStream* p = tolstream(vm, base, present);
+  if (p->closef == nullptr)
+    vm.error("attempt to use a closed file", /*skip=*/1);
+  return p;
+}
+
+/// newprefile（liolib.c:192）：先建一个**关闭态**的句柄，失败时状态一致。
+inline Value new_pre_file(VM& vm) {
+  obj::Udata* u = vm.gc_.new_udata(sizeof(LStream), 0);
+  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(u));
+  LStream* p = reinterpret_cast<LStream*>(obj::getudatamem(u));
+  p->f = nullptr;
+  p->closef = nullptr;
+  vm.gc_.set_metatable(u, file_mt(vm));
+  Value v;
+  set_gc(&v, u);
+  vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(u));
+  return v;
+}
+
+/// 建句柄并**立刻写进一个栈槽**当根，再返回 payload。
+/// 为什么不在 opencheck 里拿返回值：`new_udata` 之后到写进槽之间不许再有
+/// 可失败分配，否则紧帽下新对象会被扫掉（同 strlib 的"根纪律"）。
+inline LStream* new_pre_file_at(VM& vm, int slot) {
+  vm.ensure(slot + 1);
+  obj::Udata* u = vm.gc_.new_udata(sizeof(LStream), 0);
+  Value v;
+  set_gc(&v, u);
+  vm.s(slot) = v;  // 槽即根
+  LStream* p = reinterpret_cast<LStream*>(obj::getudatamem(u));
+  p->f = nullptr;
+  p->closef = nullptr;
+  vm.gc_.set_metatable(u, file_mt(vm));
+  return p;
+}
+
+inline int io_fclose(VM& vm, int base, int);  // 定义在下面（newfile 要先引用）
+
+inline LStream* new_file_at(VM& vm, int slot) {
+  LStream* p = new_pre_file_at(vm, slot);
+  p->closef = &io_fclose;  // newfile：常规文件
+  return p;
+}
+
+// ---------- 关闭 ----------
+
+inline int io_fclose(VM& vm, int base, int) {
+  LStream* p = tolstream(vm, base);
+  errno = 0;
+  return oslib::file_result(vm, base, std::fclose(p->f) == 0, nullptr);
+}
+
+inline int io_pclose(VM& vm, int base, int) {
+  LStream* p = tolstream(vm, base);
+  errno = 0;
+  return oslib::exec_result(vm, base, pclose(p->f));
+}
+
+/// 标准文件关不掉：把 closef 留在原地，交回 nil + 理由。
+inline int io_noclose(VM& vm, int base, int) {
+  LStream* p = tolstream(vm, base);
+  p->closef = &io_noclose;
+  vm.ensure(base + 2);
+  set_nil(&vm.s(base));
+  set_str(vm, &vm.s(base + 1), "cannot close standard file");
+  return 2;
+}
+
+/// aux_close（liolib.c:212）：先把 closef 摘掉再调，closef 自己不许再看它。
+inline int aux_close(VM& vm, int base, int narg) {
+  LStream* p = tolstream(vm, base);
+  CFn cf = p->closef;
+  p->closef = nullptr;
+  return cf(vm, base, narg);
+}
+
+inline int f_close(VM& vm, int base, int narg) {
+  // 关闭过的再关是错误（"attempt to use a closed file"）；缺席实参不是 nil
+  tofile(vm, base, narg >= 1);
+  return aux_close(vm, base, narg);
+}
+
+inline int io_close(VM& vm, int base, int narg) {
+  if (narg < 1) {  // 没实参 ⇒ 用默认输出
+    const Value* p = reg_get(vm, "_IO_output");
+    if (p == nullptr) vm.error("default output file is closed", /*skip=*/1);
+    vm.s(base) = *p;
+    narg = 1;  // 下面 tofile 的"缺席"判据要看**已填好的**这一槽
+  }
+  return f_close(vm, base, narg);
+}
+
+inline int f_gc(VM& vm, int base, int narg) {
+  LStream* p = tolstream(vm, base);
+  if (p->closef != nullptr && p->f != nullptr) aux_close(vm, base, narg);
+  return 0;
+}
+
+// ---------- 查询 / 描述 ----------
+
+inline int io_type(VM& vm, int base, int narg) {
+  if (narg < 1) err_expected(vm, 1);
+  LStream* p = test_stream(vm, vm.s(base));
+  if (p == nullptr) {
+    set_nil(&vm.s(base));
+  } else if (p->closef == nullptr) {
+    set_str(vm, &vm.s(base), "closed file");
+  } else {
+    set_str(vm, &vm.s(base), "file");
+  }
+  return 1;
+}
+
+inline int f_tostring(VM& vm, int base, int) {
+  LStream* p = tolstream(vm, base);
+  if (p->closef == nullptr) {
+    set_str(vm, &vm.s(base), "file (closed)");
+  } else {
+    set_str(vm, &vm.s(base), "file (" + hex_ptr(p->f) + ")");
+  }
+  return 1;
+}
+
+// ---------- 打开 ----------
+
+/// l_checkmode（liolib.c:36）：`[rwa]%+?b*`，别的一律 invalid mode。
+inline bool check_mode(std::string_view m) {
+  if (m.empty()) return false;
+  std::size_t i = 0;
+  if (m[i] != 'r' && m[i] != 'w' && m[i] != 'a') return false;
+  i++;
+  if (i < m.size() && m[i] == '+') i++;
+  for (; i < m.size(); i++)
+    if (m[i] != 'b') return false;  // L_MODEEXT == "b"
+  return true;
+}
+
+/// l_checkmodep（liolib.c:86 的默认分支）：popen 只认 "r" / "w"。
+inline bool check_mode_popen(std::string_view m) {
+  return m.size() == 1 && (m[0] == 'r' || m[0] == 'w');
+}
+
+inline void open_check(VM& vm, int slot, const std::string& fname,
+                       const char* mode) {
+  LStream* p = new_file_at(vm, slot);
+  errno = 0;
+  p->f = std::fopen(fname.c_str(), mode);
+  if (p->f == nullptr) {
+    const int en = errno;
+    vm.error("cannot open file '" + fname + "' (" +
+                 std::string(std::strerror(en)) + ")",
+             /*skip=*/1);
+  }
+}
+
+inline int io_open(VM& vm, int base, int narg) {
+  const std::string filename = arg_str_at(vm, base, narg, 1);
+  const std::string mode = opt_str_at(vm, base, narg, 2, "r");
+  const int slot = base + narg;  // 句柄先放实参之上（参考压栈一个道理）
+  LStream* p = new_file_at(vm, slot);
+  if (!check_mode(mode)) argerr(vm, 2, "invalid mode");
+  errno = 0;
+  p->f = std::fopen(filename.c_str(), mode.c_str());
+  // 打开失败：参考交回 nil, msg, errno；上面那个还没打开完的句柄留着被回收，
+  // f_gc 看到 f==nullptr 就不动手（"ignore incompletely open files"）。
+  if (p->f == nullptr)
+    return oslib::file_result(vm, base, false, filename.c_str());
+  vm.s(base) = vm.s(slot);
+  return 1;
+}
+
+inline int io_popen(VM& vm, int base, int narg) {
+  const std::string filename = arg_str_at(vm, base, narg, 1);
+  const std::string mode = opt_str_at(vm, base, narg, 2, "r");
+  const int slot = base + narg;
+  LStream* p = new_pre_file_at(vm, slot);
+  if (!check_mode_popen(mode)) argerr(vm, 2, "invalid mode");
+  errno = 0;
+  p->f = popen(filename.c_str(), mode.c_str());
+  p->closef = &io_pclose;
+  if (p->f == nullptr)
+    return oslib::file_result(vm, base, false, filename.c_str());
+  vm.s(base) = vm.s(slot);
+  return 1;
+}
+
+inline int io_tmpfile(VM& vm, int base, int narg) {
+  const int slot = base + narg;
+  LStream* p = new_file_at(vm, slot);
+  errno = 0;
+  p->f = std::tmpfile();
+  if (p->f == nullptr) return oslib::file_result(vm, base, false, nullptr);
+  vm.s(base) = vm.s(slot);
+  return 1;
+}
+
+// ---------- 默认输入 / 输出 ----------
+
+inline std::FILE* getiofile(VM& vm, std::string_view key,
+                            std::string_view what) {
+  const Value* v = reg_get(vm, key);
+  LStream* p = (v != nullptr) ? test_stream(vm, *v) : nullptr;
+  if (p == nullptr || p->closef == nullptr)
+    vm.error("default " + std::string(what) + " file is closed", /*skip=*/1);
+  return p->f;
+}
+
+inline int g_iofile(VM& vm, int base, int narg, std::string_view key,
+                    const char* mode) {
+  if (narg >= 1 && !is_nil(&vm.s(base))) {
+    const Value v = vm.s(base);
+    std::optional<std::string> fname;
+    if (is_string(&v)) {
+      fname = std::string(obj::gco2ts(gc_value(&v))->view());
+    } else if (is_number(&v)) {
+      fname = num_as_text(v);  // lua_tostring 对数字也压成文件名
+    }
+    if (fname.has_value()) {
+      const int slot = base + narg;
+      open_check(vm, slot, *fname, mode);
+      reg_set(vm, key, vm.s(slot));
+    } else {
+      check_stream(vm, v, 1, true);  // tofile：非法句柄在这里报错
+      reg_set(vm, key, v);
+    }
+  }
+  const Value* cur = reg_get(vm, key);
+  if (cur == nullptr) set_nil(&vm.s(base));
+  else vm.s(base) = *cur;
+  return 1;
+}
+
+inline int io_input(VM& vm, int base, int narg) {
+  return g_iofile(vm, base, narg, "_IO_input", "r");
+}
+
+inline int io_output(VM& vm, int base, int narg) {
+  return g_iofile(vm, base, narg, "_IO_output", "w");
+}
+
+// ---------- 读 ----------
+
+inline bool read_line_to(VM& vm, std::FILE* f, bool chop, int slot) {
+  std::string s;
+  int c = EOF;
+  do {
+    while ((c = getc_unlocked(f)) != EOF && c != '\n') s.push_back(char(c));
+  } while (c != EOF && c != '\n');
+  if (!chop && c == '\n') s.push_back('\n');
+  vm.ensure(slot + 1);
+  set_str(vm, &vm.s(slot), s);
+  return c == '\n' || !s.empty();
+}
+
+inline void read_all_to(VM& vm, std::FILE* f, int slot) {
+  std::string s;
+  char buff[8192];
+  std::size_t nr;
+  do {
+    nr = std::fread(buff, 1, sizeof(buff), f);
+    s.append(buff, nr);
+  } while (nr == sizeof(buff));
+  vm.ensure(slot + 1);
+  set_str(vm, &vm.s(slot), s);
+}
+
+inline bool read_chars_to(VM& vm, std::FILE* f, std::size_t n, int slot) {
+  std::string s(n, '\0');
+  const std::size_t nr = n == 0 ? 0 : std::fread(s.data(), 1, n, f);
+  s.resize(nr);
+  vm.ensure(slot + 1);
+  set_str(vm, &vm.s(slot), s);
+  return nr > 0;
+}
+
+inline bool test_eof(std::FILE* f) {
+  const int c = getc_unlocked(f);
+  ungetc(c, f);  // c == EOF 时是 no-op
+  return c != EOF;
+}
+
+/// read_number（liolib.c:446）。**200 字节窗口是规格**：超长的合法数字前缀
+/// 故意读失败、只消耗掉那个前缀（官方 files.lua 用 1001 位的数字钉这一格）。
+inline bool read_number_to(VM& vm, std::FILE* f, int slot) {
+  constexpr int kMaxLen = 200;
+  char buff[kMaxLen + 1];
+  int n = 0;
+  int c = 0;
+  bool ok = true;
+
+  auto nextc = [&]() -> bool {
+    if (n >= kMaxLen) {
+      buff[0] = '\0';  // invalidate result
+      ok = false;
+      return false;
+    }
+    buff[n++] = char(c);
+    c = getc_unlocked(f);
+    return true;
+  };
+  auto test2 = [&](const char* set) {
+    if (c == set[0] || c == set[1]) return nextc();
+    return false;
+  };
+  auto readdigits = [&](bool hex) {
+    int count = 0;
+    while ((hex ? std::isxdigit(c) : std::isdigit(c)) != 0 && nextc()) count++;
+    return count;
+  };
+
+  do {
+    c = getc_unlocked(f);
+  } while (std::isspace(c) != 0);
+  test2("-+");
+  int count = 0;
+  bool hex = false;
+  if (test2("00")) {
+    if (test2("xX")) hex = true;
+    else count = 1;  // 开头那个 '0' 是合法数字
+  }
+  count += readdigits(hex);
+  if (test2(".")) count += readdigits(hex);
+  if (count > 0 && test2(hex ? "pP" : "eE")) {
+    test2("-+");
+    readdigits(false);
+  }
+  ungetc(c, f);
+  buff[n] = '\0';
+  if (!ok) return false;
+  // lua_stringtonumber 的语义：整串吃完才算数（l_str2int / l_str2d 各自跳过
+  // 允许的尾随空白；这里的 buffer 只装"被接受的前缀"，所以比到 n）。
+  std::int64_t i = 0;
+  double d = 0;
+  if (const char* e = num::l_str2int(buff, &i); e != nullptr && e == buff + n) {
+    vm.ensure(slot + 1);
+    set_int(&vm.s(slot), i);
+    return true;
+  }
+  if (const char* e = num::l_str2d(buff, &d); e != nullptr && e == buff + n) {
+    vm.ensure(slot + 1);
+    set_flt(&vm.s(slot), d);
+    return true;
+  }
+  return false;
+}
+
+struct ReadSpec {
+  bool numeric;
+  std::int64_t n;
+  char kind;
+};
+
+/// g_read（liolib.c:582）。实参格式先**全部拷成 C++ 表示**，因为结果写回 base
+/// 会覆盖格式所在的槽（io.read 的格式就在 base 上）。
+/// 返回值个数照参考：每个格式产一个结果；中途失败时**已经读到的结果保留**，
+/// 失败的那一个变成 nil；ferror 则整体换成 luaL_fileresult 的三个值。
+inline int g_read(VM& vm, int base, std::FILE* f, int fmt_off, int narg,
+                  int arg0) {
+  const int nfmt = narg - fmt_off;
+  clearerr(f);
+  errno = 0;
+  std::vector<ReadSpec> specs;
+  specs.reserve(static_cast<std::size_t>(nfmt));
+  for (int i = 0; i < nfmt; i++) {
+    const Value v = vm.s(base + fmt_off + i);
+    if (is_number(&v)) {
+      specs.push_back({true, check_int(vm, v, arg0 + i, true), '\0'});
+    } else {
+      std::string p = arg_str(vm, v, arg0 + i, true);
+      if (!p.empty() && p[0] == '*') p.erase(0, 1);  // 兼容旧式 "*n"
+      const char k = p.empty() ? '\0' : p[0];
+      if (k != 'n' && k != 'l' && k != 'L' && k != 'a')
+        argerr(vm, arg0 + i, "invalid format");
+      specs.push_back({false, 0, k});
+    }
+  }
+  if (nfmt == 0) {
+    const bool ok = read_line_to(vm, f, true, base);
+    if (std::ferror(f) != 0)
+      return oslib::file_result(vm, base, false, nullptr);
+    if (!ok) set_nil(&vm.s(base));
+    return 1;
+  }
+  // 参考 luaL_checkstack(nargs + LUA_MINSTACK, "too many arguments")
+  if (nfmt + 5 > state::kMaxStack - base)
+    vm.error("too many arguments", /*skip=*/1);
+  vm.ensure(base + (nfmt > 4 ? nfmt : 4));
+  int nres = 0;
+  bool success = true;
+  for (int i = 0; i < nfmt && success; i++) {
+    const int slot = base + i;
+    const ReadSpec& sp = specs[static_cast<std::size_t>(i)];
+    if (sp.numeric) {
+      success = (sp.n == 0) ? test_eof(f)
+                            : read_chars_to(vm, f, static_cast<std::size_t>(sp.n),
+                                            slot);
+      if (sp.n == 0) set_str(vm, &vm.s(slot), "");
+      if (!success) set_nil(&vm.s(slot));
+    } else {
+      switch (sp.kind) {
+        case 'n': success = read_number_to(vm, f, slot); break;
+        case 'l': success = read_line_to(vm, f, true, slot); break;
+        case 'L': success = read_line_to(vm, f, false, slot); break;
+        case 'a': read_all_to(vm, f, slot); success = true; break;
+        default: break;  // 收集阶段已拦
+      }
+      if (!success) set_nil(&vm.s(slot));
+    }
+    nres++;
+  }
+  if (std::ferror(f) != 0)
+    return oslib::file_result(vm, base, false, nullptr);
+  return nres;
+}
+
+inline int io_read(VM& vm, int base, int narg) {
+  std::FILE* f = getiofile(vm, "_IO_input", "input");
+  return g_read(vm, base, f, 0, narg, 1);
+}
+
+inline int f_read(VM& vm, int base, int narg) {
+  LStream* p = tofile(vm, base);
+  return g_read(vm, base, p->f, 1, narg, 2);
+}
+
+// ---------- 写 ----------
+
+/// g_write（liolib.c:713）。数字走 num_as_text（与 tostring 同一份），其余
+/// 走 luaL_checklstring。失败时交回 (nil, msg, errno, 已写字节数)。
+inline int g_write(VM& vm, int base, std::FILE* f, int first, int narg) {
+  std::size_t total = 0;
+  errno = 0;
+  for (int arg = first; arg <= narg; arg++) {
+    const Value v = vm.s(base + arg - 1);
+    std::string text = is_number(&v) ? num_as_text(v) : arg_str(vm, v, arg);
+    const std::size_t len = text.size();
+    const std::size_t got = std::fwrite(text.data(), 1, len, f);
+    total += got;
+    if (got < len) {
+      const int n = oslib::file_result(vm, base, false, nullptr);
+      vm.ensure(base + 4);
+      set_int(&vm.s(base + 3), static_cast<std::int64_t>(total));
+      return n + 1;
+    }
+  }
+  return 1;  // 成功：调用方把 base 摆成"要返回的句柄"
+}
+
+inline int io_write(VM& vm, int base, int narg) {
+  std::FILE* f = getiofile(vm, "_IO_output", "output");
+  const Value* cur = reg_get(vm, "_IO_output");
+  if (cur == nullptr) vm.error("default output file is closed", /*skip=*/1);
+  const Value out = *cur;
+  const int r = g_write(vm, base, f, 1, narg);
+  if (r == 1) vm.s(base) = out;  // io.write 成功返回默认输出句柄
+  return r;
+}
+
+inline int f_write(VM& vm, int base, int narg) {
+  LStream* p = tofile(vm, base);
+  const Value self = vm.s(base);
+  const int r = g_write(vm, base, p->f, 2, narg);
+  if (r == 1) vm.s(base) = self;
+  return r;
+}
+
+// ---------- 杂项 ----------
+
+inline int check_option(VM& vm, int base, int narg, int k,
+                        const char* deflt,
+                        std::initializer_list<const char*> names) {
+  const bool present = k <= narg && !is_nil(&vm.s(base + k - 1));
+  // 与 luaL_checkoption 同形：给了值走 checkstring，没给且有默认走默认，
+  // 没给也没默认就把 checkstring 的 "string expected, got no value" 抛出去。
+  const std::string opt = present
+      ? arg_str(vm, vm.s(base + k - 1), k)
+      : (deflt != nullptr ? std::string(deflt) : arg_str_at(vm, base, narg, k));
+  int idx = 0;
+  for (const char* nm : names) {
+    if (opt == nm) return idx;
+    idx++;
+  }
+  argerr(vm, k, "invalid option '" + opt + "'");
+}
+
+inline int f_seek(VM& vm, int base, int narg) {
+  LStream* p = tofile(vm, base);
+  static constexpr int kMode[] = {SEEK_SET, SEEK_CUR, SEEK_END};
+  const int op = check_option(vm, base, narg, 2, "cur", {"set", "cur", "end"});
+  const std::int64_t p3 = opt_int_at(vm, base, narg, 3, 0);
+  const off_t offset = static_cast<off_t>(p3);
+  if (static_cast<std::int64_t>(offset) != p3)
+    argerr(vm, 3, "not an integer in proper range");
+  errno = 0;
+  if (fseeko(p->f, offset, kMode[op]) != 0)
+    return oslib::file_result(vm, base, false, nullptr);
+  set_int(&vm.s(base), static_cast<std::int64_t>(ftello(p->f)));
+  return 1;
+}
+
+inline int f_setvbuf(VM& vm, int base, int narg) {
+  LStream* p = tofile(vm, base);
+  static constexpr int kMode[] = {_IONBF, _IOFBF, _IOLBF};
+  const int op = check_option(vm, base, narg, 2, nullptr, {"no", "full", "line"});
+  const std::int64_t sz = opt_int_at(vm, base, narg, 3, 1024);  // LUAL_BUFFERSIZE
+  errno = 0;
+  const int res =
+      setvbuf(p->f, nullptr, kMode[op], static_cast<std::size_t>(sz));
+  return oslib::file_result(vm, base, res == 0, nullptr);
+}
+
+inline int f_flush(VM& vm, int base, int) {
+  LStream* p = tofile(vm, base);
+  errno = 0;
+  return oslib::file_result(vm, base, std::fflush(p->f) == 0, nullptr);
+}
+
+inline int io_flush(VM& vm, int base, int) {
+  std::FILE* f = getiofile(vm, "_IO_output", "output");
+  errno = 0;
+  return oslib::file_result(vm, base, std::fflush(f) == 0, nullptr);
+}
+
+// ---------- lines ----------
+
+constexpr int kMaxArgLine = 250;  // MAXARGLINE
+
+inline bool truthy_v(const Value* v) {
+  return !(v->tt == tt::VNIL || v->tt == tt::VFALSE);
+}
+
+/// io_readline 的上值布局（liolib.c:355 的注释）：
+/// [0] 文件，[1] 格式个数，[2] 结束时是否关文件，[3..] 格式。
+inline int io_readline(VM& vm, int base, int) {
+  state::Closure* cl = state::cl_value(&vm.s(base - 1));
+  LStream* p = stream_of(cl->upvalues[0]);
+  if (p->closef == nullptr) vm.error("file is already closed", /*skip=*/1);
+  const int n = static_cast<int>(cl->upvalues[1].payload.i);
+  // 格式从 upvalue[3] 起；结果写回 base（调用约定），格式先拷出来交给 g_read。
+  vm.ensure(base + n + 1);
+  for (int i = 0; i < n; i++) vm.s(base + i) = cl->upvalues[3 + i];
+  const int nres = g_read(vm, base, p->f, 0, n, 2);
+  // g_read 至少返一个值（失败时是 nil）。第一个为假 ⇒ EOF 或错误。
+  if (nres > 0 && truthy_v(&vm.s(base))) return nres;
+  if (nres > 1) {  // 第二个是错误消息
+    const std::string msg = arg_str(vm, vm.s(base + 1), 2, true);
+    vm.error(msg, /*skip=*/1);
+  }
+  if (truthy_v(&cl->upvalues[2])) {
+    // 这个生成器自己开的文件：EOF 时关掉（参考 aux_close）。
+    vm.s(base) = cl->upvalues[0];
+    aux_close(vm, base, 1);
+  }
+  return 0;
+}
+
+/// aux_lines（liolib.c:340）。格式实参从 arg 2 起。
+inline int aux_lines(VM& vm, int base, int narg, bool toclose) {
+  const int n = narg - 1;  // 格式个数
+  if (n > kMaxArgLine) argerr(vm, kMaxArgLine + 2, "too many arguments");
+  if (n < 0) return 0;
+  std::vector<Value> ups;
+  ups.reserve(static_cast<std::size_t>(3 + n));
+  ups.push_back(vm.s(base));  // 文件（io.lines 已经把它摆到 base）
+  {
+    Value v;
+    set_int(&v, n);
+    ups.push_back(v);
+    set_bool(&v, toclose);
+    ups.push_back(v);
+  }
+  for (int i = 0; i < n; i++) ups.push_back(vm.s(base + 1 + i));
+  // 锚：new_c_closure 是可失败分配，ups 此刻只活在 C++ vector 里。不过它们
+  // 都还是原实参/闭包上值的拷贝，真正的对象由栈与文件句柄持有；这里仍按
+  // strlib 的根纪律逐个锚住新串可能太贵——它们本来就在栈上（base+1+i），所以
+  // 只有在下面写 base 之前需要保证不搬；new_c_closure 内部只分配闭包本体。
+  state::Closure* cl = vm.new_c_closure(
+      &io_readline, std::span<const Value>(ups.data(), ups.size()));
+  vm.ensure(base + 4);
+  Value f;
+  state::set_closure(&f, cl);
+  vm.s(base) = f;  // 闭包挂根
+  if (toclose) {
+    set_nil(&vm.s(base + 1));
+    set_nil(&vm.s(base + 2));
+    vm.s(base + 3) = ups[0];
+    return 4;
+  }
+  return 1;
+}
+
+inline int f_lines(VM& vm, int base, int narg) {
+  tofile(vm, base);
+  return aux_lines(vm, base, narg, false);
+}
+
+inline int io_lines(VM& vm, int base, int narg) {
+  if (narg < 1) set_nil(&vm.s(base));  // 至少一个实参
+  narg = narg < 1 ? 1 : narg;         // 上面那次 set_nil 也算了一个实参
+  bool toclose;
+  if (is_nil(&vm.s(base))) {
+    const Value* def = reg_get(vm, "_IO_input");
+    if (def == nullptr) vm.error("default input file is closed", /*skip=*/1);
+    vm.s(base) = *def;
+    check_stream(vm, vm.s(base), 1, true);
+    toclose = false;
+  } else {
+    const std::string filename = arg_str(vm, vm.s(base), 1, true);
+    const int slot = base + narg;
+    open_check(vm, slot, filename, "r");
+    vm.s(base) = vm.s(slot);
+    toclose = true;
+  }
+  return aux_lines(vm, base, narg, toclose);
+}
+
+// ---------- 装配 ----------
+
+inline void create_meta(VM& vm) {
+  obj::Table* mt = vm.gc_.new_table(0, 4);
+  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(mt));
+  {
+    Value k, v;
+    set_str(vm, &k, "__name");
+    set_str(vm, &v, "FILE*");  // luaL_newmetatable 会写这一项
+    vm.gc_.t_set(mt, k, v);
+  }
+  set_field(vm, mt, "__gc", &f_gc);
+  set_field(vm, mt, "__close", &f_gc);
+  set_field(vm, mt, "__tostring", &f_tostring);
+  obj::Table* methods = vm.gc_.new_table(0, 7);
+  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(methods));
+  set_field(vm, methods, "read", &f_read);
+  set_field(vm, methods, "write", &f_write);
+  set_field(vm, methods, "lines", &f_lines);
+  set_field(vm, methods, "flush", &f_flush);
+  set_field(vm, methods, "seek", &f_seek);
+  set_field(vm, methods, "close", &f_close);
+  set_field(vm, methods, "setvbuf", &f_setvbuf);
+  {
+    Value k, v;
+    set_str(vm, &k, "__index");
+    set_gc(&v, reinterpret_cast<GCObject*>(methods));
+    vm.gc_.t_set(mt, k, v);
+  }
+  {
+    Value v;
+    set_gc(&v, reinterpret_cast<GCObject*>(mt));
+    reg_set(vm, "FILE*", v);
+  }
+  vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(methods));
+  vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(mt));
+}
+
+inline void set_value_field(VM& vm, obj::Table* lib, std::string_view k,
+                            const Value& v) {
+  Value key;
+  set_str(vm, &key, k);
+  vm.gc_.t_set(lib, key, v);
+}
+
+inline void create_std_file(VM& vm, obj::Table* lib, std::FILE* f,
+                            const char* key, const char* fname) {
+  const Value v = new_pre_file(vm);
+  ScopedAnchor keep(vm.gc_, v);
+  LStream* p = stream_of(v);
+  p->f = f;
+  p->closef = &io_noclose;
+  if (key != nullptr) reg_set(vm, key, v);
+  set_value_field(vm, lib, fname, v);
+}
+
+/// luaopen_io（liolib.c:817）。**顺序照参考的 iolib/meth/metameth 三张表**：
+/// 字段顺序会进表的 hash 插入历史，而 pairs 顺序是可观测面（ADR-0009）。
+inline void open_io(VM& vm) {
+  obj::Table* lib = vm.gc_.new_table(0, 11);
+  vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(lib));
+  create_meta(vm);
+  set_field(vm, lib, "close", &io_close);
+  set_field(vm, lib, "flush", &io_flush);
+  set_field(vm, lib, "input", &io_input);
+  set_field(vm, lib, "lines", &io_lines);
+  set_field(vm, lib, "open", &io_open);
+  set_field(vm, lib, "output", &io_output);
+  set_field(vm, lib, "popen", &io_popen);
+  set_field(vm, lib, "read", &io_read);
+  set_field(vm, lib, "tmpfile", &io_tmpfile);
+  set_field(vm, lib, "type", &io_type);
+  set_field(vm, lib, "write", &io_write);
+  create_std_file(vm, lib, stdin, "_IO_input", "stdin");
+  create_std_file(vm, lib, stdout, "_IO_output", "stdout");
+  create_std_file(vm, lib, stderr, nullptr, "stderr");
+  set_lib_global(vm, "io", lib);
+  vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(lib));
+}
+
+}  // namespace iolib
+
 void open(VM& vm) {
   open_base(vm);
   // 顺序照参考的 luaL_openlibs：_G、coroutine（base 里 requiref）、package、
@@ -5580,6 +6404,7 @@ void open(VM& vm) {
   // 保证一致；namediff 早就因此不放别名用例）。
   open_package(vm);
   open_table(vm);
+  iolib::open_io(vm);      // M6 第八批：io 库（全 userdata 的产品入口）
   open_os(vm);      // M6 第七批：os 库（11 个，含 os.date 的格式校验）
   open_string(vm);  // M6 第四批：string 库（含第五批的匹配器与 pack 三件套）
   open_math(vm);    // M6 第六批：math 库（+ 本侧自己的随机数引擎，见 AGENTS §7）

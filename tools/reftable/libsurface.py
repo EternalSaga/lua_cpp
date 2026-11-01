@@ -46,7 +46,8 @@ OUR_SCOPES = {
     "table":     [("src/lib/lua.libs.impl.cpp", "open_table")],
     "math":      [("src/lib/lua.libs.impl.cpp", "open_math")],
     "utf8":      [("src/lib/lua.libs.impl.cpp", "open_utf8")],
-    "io":        [("src/lib/lua.libs.impl.cpp", "open_io")],
+    "io":        [("src/lib/lua.libs.impl.cpp", "open_io"),
+                  ("src/lib/lua.libs.impl.cpp", "create_meta")],
     "os":        [("src/lib/lua.libs.impl.cpp", "open_os")],
     "debug":     [("src/lib/lua.libs.impl.cpp", "open_debug")],
     "package":   [("src/lib/lua.libs.impl.cpp", "open_package")],
@@ -142,7 +143,8 @@ def main() -> int:
         # 不存在的名字，直接显示 0/0，看着像"做完了"）
         arrays = re.findall(r"luaL_Reg\s+(\w+)\[\]\s*=", src)
         metas = [a for a in arrays
-                 if re.search(r"method|metafunc|metatable", a, re.I)]
+                 if re.search(r"method|metafunc|metatable|^(meth|metameth)$",
+                              a, re.I)]
         arrays = [a for a in arrays if a not in metas]
         want = []
         for arr in arrays:

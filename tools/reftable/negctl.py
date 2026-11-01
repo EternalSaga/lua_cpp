@@ -687,14 +687,14 @@ MUTATIONS = [
     dict(
         name="debug-pushfail-is-false",
         file="src/lib/lua.libs.impl.cpp",
-        old="""  vm.ensure(base + 1);
-  set_nil(&vm.s(base));  // luaL_pushfail = lua_pushnil
-  if (vm.top() < base + 1) vm.top() = base + 1;
-  return 1;""",
-        new="""  vm.ensure(base + 1);
-  set_bool(&vm.s(base), false);  // NEGCTL: 把 fail 当成 false
-  if (vm.top() < base + 1) vm.top() = base + 1;
-  return 1;""",
+        old="""  if (tt::novariant(arg_at(vm, base, narg, 1).tt) != tt::TUSERDATA) {
+    set_nil(&vm.s(base));
+    return 1;
+  }""",
+        new="""  if (tt::novariant(arg_at(vm, base, narg, 1).tt) != tt::TUSERDATA) {
+    set_bool(&vm.s(base), false);  // NEGCTL: 把 fail 当成 false
+    return 1;
+  }""",
         claim="`luaL_pushfail` 的宏就是 lua_pushnil ⇒ 交回的是 **nil**，不是 false。"
               "直觉上 false 更'像失败'，但 `type(debug.getuservalue(1))` 在参考是 "
               "'nil'（实测），三处（getinfo 越界 / getuservalue / upvalueid 无效索引）"
@@ -2455,8 +2455,8 @@ MUTATIONS = [
     dict(
         name="dofile-results-not-moved",
         file="src/lib/lua.libs.impl.cpp",
-        old="  for (int i = 0; i < n; i++) vm.s(base + i) = vm.s(slot + i);  // 往下挪，不重叠",
-        new="  // NEGCTL: 不挪回 base",
+        old="  for (int i = 0; i < n; i++) vm.s(base + i) = vm.s(slot + i);",
+        new="  // NEGCTL: 不把结果挪回 base",
         claim="参考 dofilecont 返回 `gettop - 1`，结果由 poscall 从\"函数那一格\"下移到 "
               "C 函数的 base。本侧 vm.call 把结果写在闭包所在槽（slot > base），"
               "不自己挪就会**多吐一个实参槽、少一个结果**：df-multi 的 select('#') "
@@ -2816,8 +2816,83 @@ MUTATIONS = [
               "进程 abort（实测 rc=-6）。判据是两只探针：base 的 rep 与 pack 的 c。",
         probes=["base-plain", "pack-plain"],
     ),
+    # ---- M6 第八批：io 库 + 全 userdata（产品入口终于有了）----
+    dict(
+        name="udata-metatable-by-type",
+        file="src/state/lua.state.cppm",
+        old="        return obj::gco2u(gc_value(&o))->metatable;",
+        new="        return mt[tt::TUSERDATA];  // NEGCTL: 退回按类型共享的表",
+        claim="全 userdata 的元表是**对象自带**的（ltm.c:77 / lapi.c:815）。退回"
+              "按类型共享那张之后，`f:read` 找不到 __index、`getmetatable(f)` 变成"
+              "所有 userdata 共用的一张——io 的句柄当场不可用。",
+        probes=["io-plain", "io-stress"],
+    ),
+    dict(
+        name="udata-no-checkfinalizer",
+        file="src/gc/lua.gc.cppm",
+        old="""      barrier_gc(obj2gco(u), obj2gco(mt));
+      if (checkfinalizer_fn_ != nullptr)
+        checkfinalizer_fn_(*this, obj2gco(u), mt);""",
+        new="""      barrier_gc(obj2gco(u), obj2gco(mt));  // NEGCTL: 不登记终结器""",
+        claim="set_metatable(Udata) 与表走同一条协议：写字段、屏障、**checkfinalizer**。"
+              "少最后一段 ⇒ 句柄的 __gc 永远不注册；`debug.setmetatable(f,{__gc=...})`"
+              " 之后 collectgarbage 看不到回调。",
+        probes=["io-plain", "io-stress"],
+    ),
+    dict(
+        name="udata-mark-metatable-skip",
+        file="src/gc/lua.gc.cppm",
+        old="""        if (u->nuvalue == 0) {
+          mark_object(obj::obj2gco(u->metatable));  // markobjectN：可为空
+          set2black(o);""",
+        new="""        if (u->nuvalue == 0) {
+          set2black(o);  // NEGCTL: 不标元表""",
+        claim="无 uservalue 的 Udata 直接涂黑，**但元表必须先标掉**（lgc.c:356）。"
+              "漏了它，只有句柄引用的元表会在同一轮被扫掉；`__gc` 的调用点随后"
+              "读悬垂元表（判据是 asan + 那个 collectgarbage 后再读的语料）。",
+        probes=["io-plain", "io-stress"],
+    ),
+    dict(
+        name="udata-newfile-no-metatable",
+        file="src/lib/lua.libs.impl.cpp",
+        old="""  vm.s(slot) = v;  // 槽即根
+  LStream* p = reinterpret_cast<LStream*>(obj::getudatamem(u));
+  p->f = nullptr;
+  p->closef = nullptr;
+  vm.gc_.set_metatable(u, file_mt(vm));""",
+        new="""  vm.s(slot) = v;  // 槽即根
+  LStream* p = reinterpret_cast<LStream*>(obj::getudatamem(u));
+  p->f = nullptr;
+  p->closef = nullptr;
+  // NEGCTL: 新句柄不挂文件元表""",
+        claim="io.open/io.lines/io.tmpfile 造的句柄必须挂上 registry[\"FILE*\"] 那张表，"
+              "否则 `f:read` 走不到 __index，`tostring(f)` 退化成 `userdata: 0x…`。",
+        probes=["io-plain"],
+    ),
+    dict(
+        name="io-noclose-marks-closed",
+        file="src/lib/lua.libs.impl.cpp",
+        old="""inline int io_noclose(VM& vm, int base, int) {
+  LStream* p = tolstream(vm, base);
+  p->closef = &io_noclose;""",
+        new="""inline int io_noclose(VM& vm, int base, int) {
+  LStream* p = tolstream(vm, base);
+  p->closef = nullptr;  // NEGCTL: 把标准文件真的关掉""",
+        claim="标准文件关不掉：io_noclose 必须把 closef 留在原地（liolib.c:770）。"
+              "置空之后 `io.close(io.stdin)` 虽然照样返回 nil,msg，但 stdin 从此是"
+              "closed file，后续 io.type / 读取全变。",
+        probes=["io-plain"],
+    ),
+    dict(
+        name="io-read-number-window",
+        file="src/lib/lua.libs.impl.cpp",
+        old="  constexpr int kMaxLen = 200;",
+        new="  constexpr int kMaxLen = 2000;  // NEGCTL: 放大 200 字节窗口",
+        claim="read_number 的前缀窗口是 200（liolib.c 的 L_MAXLENNUM）：1001 位的"
+              "数字必须**读失败并只吃掉前 200 字节**。放大窗口之后它能整段解析出来。",
+        probes=["io-plain"],
+    ),
 ]
-
 
 def patches_of(m):
     """统一成 [(file, old, new), ...]；单 patch 的简写也走同一条路。"""

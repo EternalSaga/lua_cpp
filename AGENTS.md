@@ -40,7 +40,7 @@
 
 ```bash
 ./test.sh check      # 完整性 + 资产预检（秒级，不建不跑）
-./test.sh quick      # check + 常规构建 + 八网 + 19 张差分网        ≈ 27s
+./test.sh quick      # check + 常规构建 + 八网 + 20 张差分网        ≈ 27s
 ./test.sh full       # + asan 双构建 + 八网×2 + 差分网×2（asan 档）  ≈ 44s
 ./test.sh negctl     # 负对照两档（插桩档 + 源码变异档）             ≈ 18 分钟
 ./test.sh selftest   # 入口自己的负对照：它必须能为正确的理由变红
@@ -103,6 +103,13 @@ DIALECT**，难点是**三个不同的 `-1`**：`currentline=-1`（没有行号�
 chunk 名都短）；有了 `load(src, chunkname)` 就能从 Lua 侧造任意名字 ⇒
 `dbgprobe.lua` 的 `cs-*` 21 格钉住三条分支与 45/46、59/60、56/57 三个边界。
 `lex_tests` L8 那条独立判据（直接链 liblua.a 实测）保留。
+**`iodiff`**（io 库 + **全 userdata 的产品入口**；两侧同一批用例，只差 `SEL0`
+一个字节，临时文件名从不进输出、地址掩成 `ADDR`）。它同时是 udata 四条机制的
+判据面：`f:read`（**对象自带**元表的 `__index`）、`local f <close>`（`__close`）、
+`debug.setmetatable(f,{__gc=…})` + `collectgarbage`（`__gc` 注册与遍历）、
+`tostring(f)`（`__tostring`）。缺口明记：`io.popen` 要起子进程、不进网；
+uservalue 的**写**路径没有产品入口——io 句柄的 `nuvalue` 是 0（与参考一致），
+Lua 侧造不出带 uservalue 的 userdata，barrier 的判据等 M7 的 FFI。
 
 ```bash
 python3 tools/reftable/vmdiff.py --seeds=1-20 --per=200      # 参数必须用 =，空格形式被忽略

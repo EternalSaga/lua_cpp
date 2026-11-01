@@ -54,6 +54,11 @@ seeds = "1-1"
 per = 0
 budget_s = 60.0
 
+[nets.iodiff]
+seeds = "1-1"
+per = 0
+budget_s = 60.0
+
 [nets.dbgdiff]
 seeds = "1-1"
 per = 0
@@ -315,6 +320,21 @@ kind = "net"
 net = "osdiff"
 seeds = "1-1"
 per = 0
+
+[[negctl.probes]]
+name = "io-plain"
+kind = "net"
+net = "iodiff"
+seeds = "1-1"
+per = 0
+
+[[negctl.probes]]
+name = "io-stress"
+kind = "net"
+net = "iodiff"
+seeds = "1-1"
+per = 0
+vmflags = ["--gc-stress", "--inv-check=8"]
 
 [[negctl.probes]]
 name = "base-plain"

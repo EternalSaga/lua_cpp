@@ -74,6 +74,8 @@ DEFAULTS: dict = {
                     "timeout_s": 180, "workers": 1},
         # os 没有位置参数 ⇒ sides=1、用例固定 ⇒ per=0（生成器不理 --n）
         "osdiff": {"seeds": "1-1", "per": 0, "budget_s": 60.0},
+        # io 同理（只差 SEL0 一个字节），用例固定
+        "iodiff": {"seeds": "1-1", "per": 0, "budget_s": 60.0},
         "basediff": {"seeds": "1-1", "per": 0, "budget_s": 60.0},
         "dbgdiff": {"seeds": "1-1", "per": 0, "budget_s": 60.0},
         "matchdiff": {"seeds": "1-6", "per": 400, "budget_s": 180.0},

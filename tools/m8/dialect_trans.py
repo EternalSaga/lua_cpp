@@ -64,6 +64,7 @@ DOT_POS = {
              "offset": {2: "utf8-pos"}},         # offset(s, n, i)：n 是计数
     "table": {"insert": {1: "table-pos"},       # insert(t, pos, v) 的 pos
               "remove": {1: "table-pos"},
+              "concat": {2: "table-pos", 3: "table-pos"},  # concat(t, sep, i, j)
               "unpack": {1: "table-pos", 2: "table-pos"},
               "move": {1: "table-pos", 2: "table-pos"}},
     "debug": {"getlocal": {1: "debug-pos"}, "setlocal": {1: "debug-pos"},
@@ -403,7 +404,11 @@ class Trans:
                  "pow", "math", "tonumber", "unpack", "find"}
 
     def shape_of(self, e, depth=0):
-        """表达式**大概**是什么形状：'str' / 'int' / None（不知道）。"""
+        """表达式**大概**是什么形状：'str' / 'int' / 'other' / None（不知道）。
+
+        'other' 是给键平移用的：**只有整数键随方言平移**。函数/表/布尔/nil
+        当键时平移会造出运行时错（实测 attrib.lua:433 `a[print]=assert` 被
+        改成 `a[print-1]`），所以知道"不是整数"和知道"是字符串"一样重要。"""
         if e is None or depth > 4 or not is_node(e):
             return None
         k = e["k"]
@@ -413,6 +418,8 @@ class Trans:
             return "int"
         if k == "flt":
             return "int"
+        if k in ("nil", "true", "false", "table", "func"):
+            return "other"
         if k == "bin":
             if e["op"] == "..":
                 return "str"
@@ -424,18 +431,25 @@ class Trans:
             return None
         if k == "un" and e["op"] in ("#", "-"):
             return "int"
+        if k == "un" and e["op"] == "not":
+            return "other"
         if k == "paren":
             return self.shape_of(e["c"], depth + 1)
         if k == "name":
             # 名字：查"见过的值形状"（初值 + 赋值 + **调用点传进来的实参**）。
             # 只认"全是串"这一种确定情形；混合或未知返回 None（照整数键处理）。
             d = self.resolve(e["v"], e["s"])
-            if d is not None:
-                sh = self.shapes.get((d[0], d[2]))
-                if sh and sh <= {"str"}:
-                    return "str"
-                if sh and sh <= {"int"}:
-                    return "int"
+            if d is None:
+                # 没有局部声明 ⇒ 全局。**当键时不平移**：官方套件里出现在键
+                # 位置的裸名多是函数（print/assert/f），而全局整数键极少。
+                return "other"
+            sh = self.shapes.get((d[0], d[2]))
+            if sh and sh <= {"str"}:
+                return "str"
+            if sh and sh <= {"int"}:
+                return "int"
+            if sh and sh <= {"other"}:
+                return "other"
             return None
         if k == "call":
             f = e["fn"]
@@ -529,10 +543,26 @@ class Trans:
           * `a[{}]`（gc.lua:224 ⇒ "arithmetic on a table value"）
           * `string.sub` 的函数名也是 IndexE，键是字符串（第一版把它改成了
             `string.((sub)-1)`）"""
-        key = idx["key"]
+        return self.key_node_shiftable(idx["key"])
+
+    def key_node_shiftable(self, key):
+        """键节点要不要 −1。表构造器的 `{[k]=v}` 也用这一条（AST 里它在
+        `table.r` 的二元组里，不是 IndexE，以前整批漏掉——strings.lua:413
+        的 `{[maxi]="alo"}` 与 concat(maxi−1,…) 对不上就是这么露的）。"""
         if key["k"] in ("nil", "true", "false", "table", "func"):
             return False
-        return self.shape_of(key) != "str"
+        # 比较/`not` 的结果是**布尔**，不是整数键（`a[1<2]` 在参考里就是
+        # `a[true]`；平移它会造出 "arithmetic on a boolean value"，实测
+        # attrib.lua:424）。
+        if key["k"] == "bin" and key["op"] in ("==", "~=", "<", "<=", ">",
+                                               ">="):
+            return False
+        if key["k"] == "un" and key["op"] == "not":
+            return False
+        sh = self.shape_of(key)
+        if sh in ("str", "other"):
+            return False
+        return True
 
     def mark_positions(self, n):
         k = n["k"]
@@ -540,6 +570,13 @@ class Trans:
             if self.key_is_shiftable(n):
                 self.mark(n["key"], "key-literal")
                 self.count_pos_use(n["key"])
+        elif k == "table":
+            # 构造器里的显式键 `{[k]=v}`：**键平移、值不动**（与 `t[k]=v` 同规）。
+            # 数组部分（`l`）是值不是键。
+            for pair in n.get("r", []):
+                if len(pair) == 2 and self.key_node_shiftable(pair[0]):
+                    self.mark(pair[0], "key-literal")
+                    self.count_pos_use(pair[0])
         elif k == "numfor":
             if (n["v"], n["b"]["s"]) in self.key_vars:
                 self.mark(n["from"], "for-bounds")
@@ -588,6 +625,16 @@ class Trans:
                 return True
             return self.declid(e) in self.find_start
 
+        def is_line_field(e):
+            """`x.currentline` / `x.linedefined`：方言里是 0-based 行号
+            （DIALECT §3），参考的期望字面量要 −1。只认正字面量——-1 是
+            "没有行号"的哨兵，两侧同为 −1（db.lua:993 钉着）。"""
+            if is_node(e) and e["k"] == "paren":
+                return is_line_field(e["c"])
+            return (is_node(e) and e["k"] == "index"
+                    and e.get("key", {}).get("k") == "str"
+                    and e["key"].get("v") in ("currentline", "linedefined"))
+
         def literal(e):
             if is_node(e) and e["k"] == "int":
                 return e
@@ -607,6 +654,15 @@ class Trans:
             elif is_start(b):
                 lit = literal(a)
                 if lit is not None:
+                    self.mark(lit, "find-compare")
+            # 行号字面量（files.lua:571 的 `currentline == 2` → 方言 1）
+            if is_line_field(a):
+                lit = literal(b)
+                if lit is not None and lit["v"] > 0:
+                    self.mark(lit, "find-compare")
+            elif is_line_field(b):
+                lit = literal(a)
+                if lit is not None and lit["v"] > 0:
                     self.mark(lit, "find-compare")
 
     def call_string_expr(self, n):
