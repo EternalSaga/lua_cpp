@@ -14,10 +14,20 @@
     （实测），拼进去会把非严格的 chunk 变成严格的。
   * 同一个 `LUA_PATH`：`require"tracegc"` 是**同目录的 Lua 模块**（不是 C 模块，
     这是本轮订正的一条错登记），不设 path 两侧都会 module not found。
+    **本侧额外把整个测试目录转换到 `mods/` 并优先加载**：`bwcoercion`/`tracegc`
+    这类模块也要是方言版，否则 `string.sub(mtname,3)` 在方言里切出的是 `'and'`
+    而不是 `'band'`；参考侧仍用原目录（它要 1-based 原件）。
   * 地址掩成 ADDR、chunk 名掩成 CHUNK（两侧路径必然不同）。
   * 行号：本侧 0-based ⇒ `CHUNK:<n>: ` 里的 n 加一回参考系（dbgdiff 同一条映射）。
   * 参考侧的 stack traceback 不比对（里面有地址与 C 帧，方言映射未定），只取
     首行错误消息。
+  * 随机种子：`math.randomseed` 是已知引擎偏差（AGENTS §7），`seeds 0X…:…`
+    掩成 `seeds SEED`，不把随机数当语义比。
+  * `all.lua` 是总控 harness（dofile 其余文件），单列 HARNESS、不作为语料。
+
+VACUOUS 判据**不是输出字节数**：零输出（`_soft` 提前 return / 模块文件）或带
+"testC not active"/"skipping" 才算没跑；短输出但跑完的（verybig 只打印
+"testing RK"）照常判。
 
 用法：m8diff.py [--only a,b] [--per=N] [--keep] [--report]
 """
@@ -60,9 +70,8 @@ def limits(cpu_s):
     return apply
 
 
-def run(cmd, timeout=TIMEOUT):
-    env = dict(os.environ, LUA_PATH=os.path.join(TESTS, "?.lua") + ";;",
-               LUA_CPATH=";;")
+def run(cmd, lua_path, timeout=TIMEOUT):
+    env = dict(os.environ, LUA_PATH=lua_path, LUA_CPATH=";;")
     try:
         p = subprocess.run(cmd, capture_output=True, timeout=timeout, env=env,
                            preexec_fn=limits(timeout), stdin=subprocess.DEVNULL)
@@ -79,11 +88,43 @@ def norm(text, path, bump):
         # 本侧 0-based 的行号/列号 +1 回参考系（DIALECT §3）
         text = re.sub(r"CHUNK:(-?\d+)",
                       lambda m: f"CHUNK:{int(m.group(1)) + 1}", text)
+    # 随机数引擎是**已知偏差**（AGENTS §7）：`nextvar.lua` 把 randomseed 的两个
+    # 返回值打进输出。随机数不比值只比性质，这两个种子按同一口径掩掉。
+    text = re.sub(r"seeds 0X[0-9a-fA-F]+:[0-9a-fA-F]+", "seeds SEED", text)
     return ADDR.sub("ADDR", text)
 
 
+def prepare_mods(tmpdir):
+    """把测试目录里的**模块**也转换一份，供 `require` 用。
+
+    官方套件不是一个文件：`bitwise` 开头 `require "bwcoercion"`、`locals`/`gengc`
+    要 `require "tracegc"`。m8diff 只转换主文件时，这些 require 加载的是**未转换
+    的 1-based 源码**——`bwcoercion` 的 `string.sub(mtname, 3)` 在方言里切出
+    `"and"` 而不是 `"band"`，bitwise.lua:86 的 `string.find(msg, "'band'")`
+    就永远失败。这不是库或转换器的语义错，是**测试环境只转换了一半**。
+    转换失败的文件跳过（require 会回落到原始目录）。
+    """
+    moddir = os.path.join(tmpdir, "mods")
+    os.makedirs(moddir, exist_ok=True)
+    for fn in os.listdir(TESTS):
+        if not fn.endswith(".lua"):
+            continue
+        out = os.path.join(moddir, fn)
+        r = subprocess.run([sys.executable, TRANS, os.path.join(TESTS, fn),
+                            "-o", out], capture_output=True, text=True)
+        if r.returncode != 0 and os.path.exists(out):
+            os.unlink(out)
+    return moddir
+
+
+def lua_path_for(moddir):
+    return (os.path.join(moddir, "?.lua") + ";" +
+            os.path.join(TESTS, "?.lua") + ";;")
+
+
 def ref_side(path):
-    rc, out, err = run([REFRUN, "-e", PRELUDE, path])
+    rc, out, err = run([REFRUN, "-e", PRELUDE, path],
+                       os.path.join(TESTS, "?.lua") + ";;")
     lines = out.splitlines()
     if rc != 0:
         first = next((ln for ln in err.splitlines() if ln.strip()), "(no message)")
@@ -94,8 +135,9 @@ def ref_side(path):
     return "\n".join(lines)
 
 
-def our_side(conv):
-    rc, out, err = run([VMDRIVER, "--m8", "-e", PRELUDE, conv])
+def our_side(conv, moddir):
+    rc, out, err = run([VMDRIVER, "--m8", "-e", PRELUDE, conv],
+                       lua_path_for(moddir))
     lines = [ln for ln in out.splitlines()
              if not (ln.startswith("OOM\t") or ln.startswith("RETRY\t"))]
     if rc != 0:
@@ -116,23 +158,28 @@ def convert(path, tmpdir):
     return conv, json.load(open(hits)), ""
 
 
-def one(path, tmpdir, keep=False):
+def one(path, tmpdir, moddir, keep=False):
     name = os.path.basename(path)[:-4]
+    # `all.lua` 是官方套件的**总控 harness**（设置全局、dofile 其余文件），
+    # 不是语言测试。triage 早就把它标成 HARNESS；逐文件跑它 = 再跑一遍全套，
+    # 还会把 heavy 的 `toomanyidx` 带进来。显式判掉，别让它藏在 VACUOUS 里。
+    if name == "all":
+        return name, "HARNESS", ["  官方套件总控脚本（dofile 其余文件），不作为单文件语料"]
     conv, hits, err = convert(path, tmpdir)
     if conv is None:
         return name, "TRANSFAIL", [err]
     a = norm(ref_side(path), path, bump=False)
-    b = norm(our_side(conv), path, bump=True)
+    b = norm(our_side(conv, moddir), path, bump=True)
     nedit = sum(len(v) for v in hits["rules"].values())
     nflag = sum(len(v) for v in hits["flags"].values())
-    # **VACUOUS：两侧都几乎不输出 ⇒ 这条"通过"是假的**（AGENTS §1.3：不可能失败的
-    # 检查比没有检查更糟）。实测第一轮"6 个文件通过"里 5 个是 0 字节——api/code/
-    # memerr 开头就 `if not T then return end`（ltests 门后，两侧一起跳过），
-    # big/bwcoercion 被 _soft 挡掉。判据必须把这种"通过"挑出来，否则整张网是空的。
-    if len(a.strip()) < 32:
-        return name, "VACUOUS", [f"  参考侧只输出 {len(a.strip())} 字节 ⇒ 这条对拍"
-                                 f"几乎不可能失败（多半是 `if not T then return end`"
-                                 f" 门后，两侧一起跳过）"]
+    # **VACUOUS：参考侧压根没跑才算"这条对拍不可能失败"**（AGENTS §1.3）。
+    # 判据不能按"输出字节数"一刀切：`verybig.lua` 跑完 152 行只打印
+    # "testing RK"（11 字节），`utf8.lua` 也只多一行 "ok"——它们是真跑完的，
+    # 按 32 字节门槛会被误判成空条。真正的空条只有三种形状：零输出（`_soft`
+    # 提前 return / 模块文件），以及 ltests 的 "testC not active: skipping"。
+    if not a.strip() or "testC not active" in a or "skipping" in a.lower():
+        return name, "VACUOUS", [f"  参考侧输出 {len(a.strip())} 字节且带跳过标记"
+                                 f" ⇒ 两侧都没真正执行（不是通过）"]
     if a == b:
         return name, "PASS", [f"  （改写 {nedit} 处，报旗 {nflag} 处，"
                               f"参考侧输出 {len(a)} 字节）"]
@@ -161,11 +208,12 @@ def main():
         want = set(a.only.split(","))
         files = [f for f in files if os.path.basename(f)[:-4] in want]
     tmpdir = tempfile.mkdtemp(prefix="m8.")
+    moddir = prepare_mods(tmpdir)
     if a.keep:
         print(f"转换后的文件在 {tmpdir}", file=sys.stderr)
     npass, rows = 0, []
     for f in files:
-        name, st, diffs = one(f, tmpdir)
+        name, st, diffs = one(f, tmpdir, moddir)
         rows.append((name, st, diffs))
         if st == "PASS":
             npass += 1

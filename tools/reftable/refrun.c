@@ -76,28 +76,15 @@ int main(int argc, char **argv) {
   if (i < argc) {
     /* 脚本：把剩余参数作为 ... 传进去（vmref.lua 靠 ... 拿路径） */
     const char *file = argv[i];
-    FILE *f = fopen(file, "rb");
-    if (f == NULL) {
-      fprintf(stderr, "refrun: cannot open %s\n", file);
-      status = 1;
-      goto done;
+    /* **用 luaL_loadfile，不是 loadbuffer**：官方测试的 all.lua/main.lua
+     * 首行是 `#!`/`#` 特殊注释，luaL_loadfilex 的 skipcomment 会跳掉它；
+     * loadbuffer 不跳，参考侧会在第 1 行报 "unexpected symbol near '#'"，
+     * 于是"两侧对拍"变成"本侧能跑、参考侧根本没跑"（2026-11-01 实测）。 */
+    status = luaL_loadfile(L, file);
+    if (status == LUA_OK) {
+      for (int k = i + 1; k < argc; k++) lua_pushstring(L, argv[k]);
+      status = lua_pcall(L, argc - i - 1, 0, 0);
     }
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    char *buf = (char *)malloc((size_t)n + 1);
-    if (buf == NULL || fread(buf, 1, (size_t)n, f) != (size_t)n) {
-      fputs("refrun: cannot read script\n", stderr);
-      fclose(f);
-      status = 1;
-      goto done;
-    }
-    buf[n] = '\0';
-    fclose(f);
-    char name[1024];
-    snprintf(name, sizeof(name), "@%s", file);
-    status = run(L, buf, name, argc - i - 1, argv + i + 1);
-    free(buf);
     if (status != LUA_OK) {
       traceback(L);
       goto done;

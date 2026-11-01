@@ -40,6 +40,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -83,11 +84,20 @@ BASE_POS = {"select": {0: "select-index"},
 # 从 1 数起，实测 `s:sub(1,5)` 只改了 j 没改 i，差分当场抓到。）
 METHOD_POS = {m: spec for libs in DOT_POS.values() for m, spec in libs.items()}
 # 迭代器：第一个名字是**键**（跟着方言平移）
-KEY_ITERATORS = {"ipairs", "pairs", "next", "all"}
+# 迭代器分两族，**别合并**：
+#   * `ipairs` 给的是**整数下标**：方言里已经 −1 ⇒ 按"键变量"处理（位置处不再
+#     减、数据处 +1 补偿、循环界跟着平移）；
+#   * `pairs`/`next`/`all` 给的是**表里存的键值本身**：方言的键已经平移过，读出来
+#     就是方言键 ⇒ 位置处不减、数据处也**不补偿**。把它们当整数键变量会让
+#     `t[k] = v` 变成 `t[k-1] = v`（vararg.lua:106 实测），而数据处 +1 会让
+#     `type(k)` 变成 `type(k+1)`（gc.lua:230 实测，table 键直接算不过来）。
+INDEX_ITERATORS = {"ipairs"}
+VALUE_ITERATORS = {"pairs", "next", "all"}
 # 包裹型改写的"原片段"占位符（渲染时换成**已应用内层编辑**的文本）
 FRAG = "\x00\x01FRAG\x01\x00"
 
-RULES = ["key-literal", "key-len", "key-wrap", "key-to-data", "for-bounds",
+RULES = ["key-literal", "key-len", "key-wrap", "key-wrap-float",
+         "key-to-data", "key-to-data-cond", "for-bounds",
          "select-index", "string-pos", "string-pos-end", "find-compare",
          "utf8-pos", "table-pos", "key-arg", "key-next", "debug-pos"]
 FLAGS = ["flag-unknown-pos", "flag-pos-quirk", "flag-min-key",
@@ -128,6 +138,30 @@ def _collect(v):
 
 
 class Trans:
+    def _ast_input(self, path, raw):
+        """给 astdump 的输入：跳过 BOM / 首行 `#` 注释（shebang）。
+
+        `astdump` 直接解析原文，遇到 `#!../lua` 或 `# testing ...` 就报
+        "unexpected symbol near '#'"（官方 all.lua / main.lua）。这里不在原文
+        上删行——那会让所有 span 偏移、定点替换全错；而是生成一份**字节数相同**
+        的副本，把这些字节换成空格。Lua 里空行/空白不改变语法与行号，span 也就
+        与原文逐字节对齐。
+        """
+        prefix = 3 if raw.startswith(b"\xef\xbb\xbf") else 0
+        end = prefix
+        if raw[prefix:prefix + 1] == b"#":
+            nl = raw.find(b"\n", prefix)
+            end = len(raw) if nl < 0 else nl
+        if end == 0:
+            return path, None
+        data = bytearray(raw)
+        for i in range(end):
+            data[i] = 0x20  # 空格；保留长度与行号
+        fd, tmp = tempfile.mkstemp(prefix="dialect_ast_", suffix=".lua")
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        return tmp, tmp
+
     def __init__(self, path):
         self.path = path
         # **必须按字节读**：astdump 的 span 是字节偏移，而 Python 的 str 是码点。
@@ -140,13 +174,19 @@ class Trans:
             raise SystemExit("内部错误：latin-1 解码改变了长度")
         if FRAG in self.src:
             raise SystemExit("源里有占位符控制串，转换器拒绝处理（会串改内容）")
-        self.d = dump_ast(path)
+        astp, asttmp = self._ast_input(path, raw)
+        try:
+            self.d = dump_ast(astp)
+        finally:
+            if asttmp is not None:
+                os.unlink(asttmp)
         self.root = self.d["ast"]
         self.hits, self.edits = [], []
         self.flags = []
         self.parents = {}
         self.decls = []
         self.key_vars = set()
+        self.value_key_vars = set()
         self.pos_uses = {}
         self.pos = {}
         self._lines = None
@@ -239,6 +279,10 @@ class Trans:
             return None
         return (d[0], d[2]) if (d[0], d[2]) in self.key_vars else None
 
+    def is_value_key(self, n):
+        """`for k in pairs(t)` 的 k：值就是方言键，**任何地方都不平移**。"""
+        return self.declid(n) in self.value_key_vars
+
     def declid(self, n):
         """名字节点 → 它解析到的声明 id `(name, 可见起点)`（与 key_vars 同一套）。"""
         if n is None or n["k"] != "name":
@@ -262,6 +306,11 @@ class Trans:
                 and fn["obj"].get("v") == "string"
                 and fn.get("key", {}).get("k") == "str"
                 and fn["key"].get("v") == "find")
+
+    def is_next_call(self, e):
+        """`next(t[, k])` 的第一个返回值是**方言键**（与 `pairs` 的键同族）。"""
+        return (is_node(e) and e["k"] == "call" and e.get("m") is None
+                and e["fn"].get("k") == "name" and e["fn"].get("v") == "next")
 
     def is_minint_expr(self, e, which):
         """`math.mininteger` / `math.maxinteger`（min/max 两个变量的上界问题：
@@ -287,6 +336,11 @@ class Trans:
                 if idx <= 1:
                     (self.find_start if idx == 0 else self.find_end).add(
                         (d[0], d[2]))
+            elif self.is_next_call(e):
+                # next 的第一个返回值是方言键（与 pairs 同族）：键位置不平移，
+                # 数据位置按整数条件补 +1。
+                if idx == 0:
+                    self.value_key_vars.add((d[0], d[2]))
             elif self.is_minint_expr(e, "mininteger"):
                 self.int_low.add((d[0], d[2]))
             elif self.is_minint_expr(e, "maxinteger"):
@@ -312,6 +366,73 @@ class Trans:
                         bind(self.resolve(tgt["v"], tgt["s"]),
                              chosen(ex, i), i)
 
+    def collect_func_defs(self):
+        """名字 → 函数定义，**按出现位置取最近的前一个**。
+        `self.funcs` 按名字建字典，重名时后定义覆盖前一个（官方 events.lua 里
+        就有多个 `f`）；用它给 `t.__index = f` 找 `f` 会找错重载，进而标错
+        形参（实测：给一个只有 `op` 一个形参的 f 标了 __index 键）。"""
+        self.func_defs = []
+        for n in self.walk():
+            if n["k"] == "localfunc":
+                d = self.resolve(n["v"], n["s"])
+                self.func_defs.append((n["v"], n["s"], n["f"],
+                                       (d[0], d[2]) if d else None))
+            elif n["k"] in ("globalfunc", "funcstat"):
+                nm = n.get("m") or ((n.get("path") or ["?"])[-1])
+                self.func_defs.append((nm, n["s"], n["f"], None))
+
+    def func_at(self, name_node):
+        name = name_node.get("v")
+        off = name_node["s"]
+        did = self.declid(name_node)
+        best = None
+        for nm, start, fnode, decl in self.func_defs:
+            if nm != name or start >= off:
+                continue
+            if decl is not None and did is not None and decl != did:
+                continue
+            if best is None or start > best[0]:
+                best = (start, fnode)
+        return None if best is None else best[1]
+
+    def mark_metamethod_params(self):
+        """`__index(t, k)` / `__newindex(t, k, v)` 的 **k 是方言键**。
+
+        它是表里存的键，运行时由 VM 直接交过来（已经平移过）⇒ 键位置不再减、
+        数据位置按整数条件补 +1。nextvar.lua:641 的
+        `__newindex=function(t,k,v) rawset(t,k,v) end` 被错误地改成
+        `rawset(t,k-1,v)`，插入全落进负数键、`#t` 永远是 0。
+        """
+        KEYS = ("__index", "__newindex")
+
+        def mark_func(fnode):
+            if is_node(fnode) and fnode["k"] == "name":
+                fnode = self.func_at(fnode)
+            if not is_node(fnode) or fnode["k"] != "func":
+                return
+            body = fnode["body"]
+            ps = body.get("p", [])
+            if len(ps) > 1:
+                self.value_key_vars.add((ps[1], body["b"]["s"]))
+
+        for n in self.walk():
+            if n["k"] == "table":
+                for pair in n.get("r", []):
+                    if len(pair) == 2 and pair[0]["k"] == "str" \
+                            and pair[0].get("v") in KEYS:
+                        mark_func(pair[1])
+            elif n["k"] == "assign":
+                ex = n.get("ex", [])
+                for i, tgt in enumerate(n.get("t", [])):
+                    if tgt["k"] == "index" \
+                            and tgt.get("key", {}).get("k") == "str" \
+                            and tgt["key"].get("v") in KEYS and i < len(ex):
+                        mark_func(ex[i])
+            elif n["k"] == "funcstat":
+                path = n.get("path") or []
+                if path and path[-1] in KEYS:
+                    mark_func(n["f"])
+
     def is_key_expr(self, n):
         if n["k"] == "name":
             return self.keyid(n) is not None
@@ -322,16 +443,71 @@ class Trans:
         return False
 
     # ---------- 位置上下文 ----------
-    def pos_table(self, call):
-        fn, m = call["fn"], call.get("m")
-        if m is not None:
-            return METHOD_POS.get(m)
+    def pos_table_ref(self, fn):
+        """函数引用节点（`table.insert` / 别名 `unpack`）→ 位置表。"""
+        if not is_node(fn):
+            return None
         if fn["k"] == "name":
+            d = self.declid(fn)
+            if d is not None and d in self.aliases:
+                lib, fname = self.aliases[d]
+                return DOT_POS.get(lib, {}).get(fname)
             return BASE_POS.get(fn["v"])
         if fn["k"] == "index" and fn["obj"]["k"] == "name" \
                 and fn["key"]["k"] == "str":
             return DOT_POS.get(fn["obj"]["v"], {}).get(fn["key"]["v"])
         return None
+
+    def is_insert_ref(self, fn):
+        return (is_node(fn) and fn["k"] == "index"
+                and fn.get("obj", {}).get("k") == "name"
+                and fn["obj"].get("v") == "table"
+                and fn.get("key", {}).get("v") == "insert")
+
+    def pos_table(self, call):
+        fn, m = call["fn"], call.get("m")
+        if m is not None:
+            return METHOD_POS.get(m)
+        return self.pos_table_ref(fn)
+
+    def collect_aliases(self):
+        """局部别名 → (库名, 函数名)：`local unpack = table.unpack` 这类。
+        只认"初始化器就是某个库表字段"的确定形状；后来重新赋值就不认了
+        （别名集合在赋值处清掉，宁可不平移也不要乱平移）。"""
+        self.aliases = {}
+
+        def target(e):
+            if not is_node(e) or e["k"] != "index":
+                return None
+            if e.get("obj", {}).get("k") != "name" or \
+                    e.get("key", {}).get("k") != "str":
+                return None
+            return (e["obj"]["v"], e["key"]["v"])
+
+        for n in self.walk():
+            if n["k"] == "local":
+                inits = n.get("i", [])
+                for i, (name, _attr) in enumerate(n.get("d", [])):
+                    d = self.resolve(name, n["e"])
+                    if d is None:
+                        continue
+                    t = target(inits[i]) if i < len(inits) else None
+                    if t is not None:
+                        self.aliases[(d[0], d[2])] = t
+            elif n["k"] == "assign":
+                for i, tgt in enumerate(n.get("t", [])):
+                    if tgt["k"] != "name":
+                        continue
+                    d = self.resolve(tgt["v"], tgt["s"])
+                    if d is None:
+                        continue
+                    # 赋值覆盖别名：只有当整条赋值就是这一个目标、源也是
+                    # 单个库字段时才保留；其余情况一律撤掉（保守）。
+                    t = target(n["ex"][i]) if i < len(n.get("ex", [])) else None
+                    if t is not None:
+                        self.aliases[(d[0], d[2])] = t
+                    else:
+                        self.aliases.pop((d[0], d[2]), None)
 
     def resolve_pos(self, n, rule):
         """位置上下文表达式 ⇒ 真正要 −1 的那个**锚点**（可能没有）。"""
@@ -361,14 +537,17 @@ class Trans:
         if n["k"] == "str":
             return
         if n["k"] == "index":
-            # **表索引出现在位置上下文里 ⇒ 只平移键，不动取出来的值**。
+            # **位置上下文里的下标表达式 ⇒ 只平移键，不动取出来的值**。
             # 理由：`t[k]` 的值是程序自己存进去的——若存的是 find/match 的位置，
             # 本侧的库已经返回 0-based，再减一就错两格（实测 pm.lua:117 的
             # `string.sub(s, t[1], t[#t] - 1)`：改成"键平移 + 值也减一"之后
             # 匹配结果整体偏一，差分立刻响）。若存的是计数，那是"值需要减一"，
             # 静态分不出来 ⇒ 交给差分当预言机，不在这儿猜。
-            # 键本身已经由 mark_positions 的 index 分支标过，这里直接返回。
-            return
+            # **例外：`for` 的界**。`for i = 1, x.n do` 里的 `x.n` 是计数，
+            # 方言要的是 `x.n - 1`（循环体 0..n-1）；不翻会让循环多走一格，
+            # 索引到 nil（官方 vararg.lua:10 实测）。
+            if rule != "for-bounds":
+                return
         a = self.resolve_pos(n, rule)
         if a is not None:
             self.pos[id(a[0])] = a[1]
@@ -402,6 +581,9 @@ class Trans:
     NUM_FUNCS = {"len", "byte", "random", "min", "max", "floor", "ceil",
                  "fmod", "sqrt", "abs", "sin", "cos", "tan", "exp", "log",
                  "pow", "math", "tonumber", "unpack", "find"}
+    OTHER_FUNCS = {"running", "create", "wrap", "isyieldable", "status",
+                   "setmetatable", "getmetatable", "rawget", "require",
+                   "open", "tmpfile", "lines"}
 
     def shape_of(self, e, depth=0):
         """表达式**大概**是什么形状：'str' / 'int' / 'other' / None（不知道）。
@@ -461,6 +643,8 @@ class Trans:
                 return "str"
             if nm in self.NUM_FUNCS:
                 return "int"
+            if nm in self.OTHER_FUNCS:
+                return "other"
         return None
 
     def collect_shapes(self):
@@ -481,6 +665,10 @@ class Trans:
                     d = self.resolve(name, n["e"])
                     init = n["i"][i] if i < len(n.get("i", [])) else None
                     add(d, self.shape_of(init))
+            elif k == "localfunc":
+                # 局部函数声明也是"值"，当键时不是整数（nextvar.lua:486 的
+                # `[checkerror] = 6` 因为它被当整数键减 1 而报 arithmetic）
+                add(self.resolve(n["v"], n["s"]), "other")
             elif k == "assign":
                 for i, tgt in enumerate(n.get("t", [])):
                     if tgt["k"] != "name":
@@ -567,14 +755,17 @@ class Trans:
     def mark_positions(self, n):
         k = n["k"]
         if k == "index":
-            if self.key_is_shiftable(n):
+            if self.is_value_key(n["key"]):
+                pass  # pairs 的键：本身已是方言键
+            elif self.key_is_shiftable(n):
                 self.mark(n["key"], "key-literal")
                 self.count_pos_use(n["key"])
         elif k == "table":
             # 构造器里的显式键 `{[k]=v}`：**键平移、值不动**（与 `t[k]=v` 同规）。
             # 数组部分（`l`）是值不是键。
             for pair in n.get("r", []):
-                if len(pair) == 2 and self.key_node_shiftable(pair[0]):
+                if len(pair) == 2 and not self.is_value_key(pair[0]) \
+                        and self.key_node_shiftable(pair[0]):
                     self.mark(pair[0], "key-literal")
                     self.count_pos_use(pair[0])
         elif k == "numfor":
@@ -588,15 +779,43 @@ class Trans:
                 f = it["fn"]
                 nm = f.get("v") if f.get("k") == "name" else (
                     f["key"].get("v") if f.get("k") == "index" else None)
-                if nm in KEY_ITERATORS and n.get("names"):
+                if nm in INDEX_ITERATORS and n.get("names"):
                     self.key_vars.add((n["names"][0], n["b"]["s"]))
+                elif nm in VALUE_ITERATORS and n.get("names"):
+                    self.value_key_vars.add((n["names"][0], n["b"]["s"]))
         elif k == "call":
             tbl = self.pos_table(n)
             if tbl:
-                for i, a in enumerate(self.args(n)):
+                args = self.args(n)
+                # `table.insert(t, v)` 的两参形式没有位置——arg 1 是**值**。
+                # 只有三参 `insert(t, pos, v)` / 方法 `t:insert(pos, v)` 的
+                # arg 1 才是位置。一刀切会把值减 1（coroutine.lua:126 实测）。
+                is_insert = self.is_insert_ref(n["fn"]) or n.get("m") == "insert"
+                for i, a in enumerate(args):
                     if i in tbl:
+                        if is_insert and i == 1 and len(args) == 2:
+                            continue
                         self.mark(a, tbl[i])
                         self.count_pos_use(a)
+            elif n.get("m") is None and n["fn"].get("k") == "name" \
+                    and n["fn"].get("v") == "pcall":
+                # `pcall(table.insert, t, pos, v)`：函数引用在实参里，直接调用的
+                # 规则套不到。只对 pcall 做这一条（官方 nextvar.lua:555 用
+                # `pcall(table.insert, a, 0, 20)` 测非法位置；方言里 0 是合法
+                # 位置，必须把那个 0 变成 −1 才仍然非法）。
+                args = self.args(n)
+                if args:
+                    ptbl = self.pos_table_ref(args[0])
+                    if ptbl:
+                        fargs = args[1:]
+                        is_insert = self.is_insert_ref(args[0])
+                        for i, a in enumerate(fargs):
+                            if i not in ptbl:
+                                continue
+                            if is_insert and i == 1 and len(fargs) == 2:
+                                continue
+                            self.mark(a, ptbl[i])
+                            self.count_pos_use(a)
         for c in children(n):
             self.mark_positions(c)
 
@@ -621,7 +840,7 @@ class Trans:
         def is_start(e):
             if not is_node(e):
                 return False
-            if self.is_find_call(e):
+            if self.is_find_call(e) or self.is_next_call(e):
                 return True
             return self.declid(e) in self.find_start
 
@@ -681,9 +900,34 @@ class Trans:
         a = p.get("a") or []
         return self.frag(a[0]) if a else None
 
+    def compensate_inside(self, n):
+        """把整个表达式包 −1 之前，先把里面的**整数键变量**补回参考值。
+
+        `t[2^i]`：i 是 `ipairs` 的键变量，存的是 `i_ref-1`；参考键是 `2^i_ref`，
+        方言键要 `2^i_ref - 1 = 2^(i+1) - 1`。只包一层 −1（`2^i - 1`）会算错
+        指数。加/减链不走这里（锚点会把 −1 落在正确的那一项上，`t[i+1]` 的
+        `(i-1)+1` 正好是方言键）。
+        **不钻进 index/call**：那些位置的键/实参由别处处理，盲目 +1 会把
+        `a[b[i]]` 的内层整数键也改掉。
+        """
+        stack = list(children(n))
+        while stack:
+            x = stack.pop()
+            if x["k"] == "name" and self.keyid(x) is not None:
+                self.edit(x, f"(({FRAG}) + 1)", "key-to-data")
+            elif x["k"] in ("index", "call"):
+                continue
+            else:
+                stack.extend(children(x))
+
     def shift_anchor(self, n, rule):
         """把锚点的取值改成"参考值 − 1"。"""
         k = n["k"]
+        # 非整数键（nil/布尔/表/函数/串）在任何位置上下文里都**原样**。
+        # `next(a, nil)` 的初值键被当成候选整数时会被写成 `(nil)-1`（实测
+        # nextvar.lua:706）。串本来在 mark() 里就跳过，这里一并兜住。
+        if k in ("nil", "true", "false", "table", "func", "str"):
+            return
         if k == "int":
             v = n["v"]
             # **字符串位置是条件式映射**（DIALECT §2）：`p > 0 → p−1；p <= 0 原样`。
@@ -723,6 +967,8 @@ class Trans:
         if k == "name":
             if self.keyid(n) is not None:
                 return  # 键变量：值已平移
+            if self.is_value_key(n):
+                return  # pairs 的键：值本来就是方言键
             did = self.declid(n)
             if rule in ("string-pos", "string-pos-end"):
                 # find 的首个返回值读出来**已经是**方言位置（s0 = s−1）。
@@ -764,15 +1010,36 @@ class Trans:
         if k == "un" and n["op"] == "#":
             self.edit(n, f"(({FRAG}) - 1)", "key-len")
             return
+        numeric = (k == "bin" and n["op"] in
+                   ("+", "-", "*", "/", "//", "%", "^", "&", "|", "~",
+                    "<<", ">>")) or (k == "un" and n["op"] in ("-", "~"))
+        if k in ("bin", "un"):
+            self.compensate_inside(n)
+        if numeric:
+            # 数值表达式的值可能是**浮点**（`2^i`、`n/2`）。参考索引时会把
+            # "整值浮点"规范化成整数键，方言的整数键要再 −1；但**非整浮点键
+            # 不平移**（ADR-0012 只平移整数键）。静态分不出，生成运行期条件：
+            #   math.tointeger(v) 非空 ⇒ 整数键 ⇒ v-1；否则原样。
+            # 实测 nextvar.lua:353 的 `t[2^i]`：2^62 是浮点，直接 `2^62 - 1`
+            # 会被浮点舍入回 2^62，和查询用的整数 `(1<<lim)-1` 对不上。
+            self.edit(n,
+                      f"((math.tointeger({FRAG}) and "
+                      f"(math.tointeger({FRAG}) - 1)) or ({FRAG}))",
+                      "key-wrap-float")
+            return
         self.edit(n, f"(({FRAG}) - 1)", "key-wrap")
 
     def data_space(self, n):
         """键变量的**这一次出现**在数据空间里吗（⇒ 要补偿 +1）？
-        穿过算术/括号/`#` 之外的一元运算往上走，看第一个有身份的父亲。"""
+        穿过算术/括号往上走，看第一个有身份的父亲。"""
         cur, p = n, self.parent(n)
         while p is not None and p["k"] in ("bin", "un", "paren"):
-            if p["k"] == "un":
-                return False  # `#x` / `-x` / `not x`：操作数不是"值流出去"
+            if p["k"] == "un" and p["op"] in ("#", "not"):
+                # `#x` 的操作数是表/串，`not x` 的结果是布尔——都不是"把键
+                # 当数值用"。但 `-x` / `~x` 是算术，值要继续往外流：以前把
+                # 所有一元运算都当"不流出"，于是 `-1 << (i*8)` 里的键变量
+                # 没被补偿（tpack.lua:97 的掩码算错，后两行跟着炸）。
+                return False
             cur, p = p, self.parent(p)
         if p is None:
             return False
@@ -792,9 +1059,22 @@ class Trans:
             if rule is not None:
                 self.shift_anchor(n, rule)
         for n in self.walk():
-            if n["k"] == "name" and self.keyid(n) is not None \
-                    and self.data_space(n):
+            if n["k"] != "name" or not self.data_space(n):
+                continue
+            if self.keyid(n) is not None:
+                # `ipairs` 的整数下标：值已经平移过，数据空间要补回参考值。
                 self.edit(n, f"(({FRAG}) + 1)", "key-to-data")
+            elif self.is_value_key(n):
+                # `pairs` 的键：**运行时才知道是不是整数键**。整数键在方言里
+                # 已经 −1，比较/拼接时要补回参考值；字符串/表键原样。
+                # 一刀切 +1 会把表键变成 "arithmetic on a table value"
+                # （gc.lua:230），一刀切不补会让 `k == v` 在整数键上错一格
+                # （gc.lua:249）。所以这里生成**条件表达式**，判据是
+                # `math.type(k) == "integer"`（浮点键不随方言平移，ADR-0012）。
+                self.edit(n,
+                          f'((math.type({FRAG}) == "integer") and '
+                          f"(({FRAG}) + 1) or ({FRAG}))",
+                          "key-to-data-cond")
 
     def check_strings(self):
         pat = re.compile(r":\d+:")
@@ -808,9 +1088,12 @@ class Trans:
     def run(self):
         self.collect_decls()
         self.funcs = self.func_decls()
+        self.collect_aliases()
         self.shapes = {}
         self.collect_shapes()
         self.classify_bindings()
+        self.collect_func_defs()
+        self.mark_metamethod_params()
         # 键类型与位置上下文互相定义 ⇒ 迭代到不动点
         for _ in range(8):
             before = len(self.key_vars)

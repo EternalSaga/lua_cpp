@@ -2189,6 +2189,59 @@ lua.cli    解释器主程序
 > **经 helper 传进去的行号期望值**（files.lua:571 的 `testloadfile(..., 2)`）
 > 静态不可见，`files` 就卡在这一条；这是"位置当数据"的同一族，登记 M8 后续。
 
+> **M8 波 10（2026-11-01 下午）：转换器第二轮 + 度量口径三处订正**
+>
+> `m8diff` **2/34 → 4/34**：`attrib`、`strings` 之外，`bitwise` 与 `verybig`
+> 也逐字节通过。更值钱的是**此前的"2/34"本身是假低**：VACUOUS 判据按
+> "参考侧输出 < 32 字节"一刀切，把 `verybig`（真实跑完 152 行、只打印
+> "testing RK"）、`utf8`、`closure` 等短输出测试全藏了，其中 5 个其实有差异。
+> 现在 VACUOUS 只认三种真跳过形状：零输出（`_soft` 提前 return / 模块文件）
+> 与 ltests 的 "testC not active"/"skipping"。改完 `all.lua` 显式标成
+> **HARNESS**（总控脚本，不作为单文件语料），`main.lua` 在 `_port` 下变
+> VACUOUS（参考和本侧都不跑 CLI 部分）。
+>
+> **转换器这轮修的（每条都有"修前/修后"实测）**：
+> * **`pairs`/`next` 的键 ≠ 整数下标**：`ipairs` 的 i 是方言下标（位置不再减、
+>   数据 +1、循环界平移）；`pairs` 的 k 是表里存的键（键位置不减，数据位置按
+>   `math.type(k)=="integer"` 条件 +1——整数键要补回参考值，字符串/表键原样）。
+>   `next` 的第一个返回值与赋值给局部变量的键走同一族。gc.lua:230 的
+>   "arithmetic on a table value" 与 vararg.lua:106 的 `t[k]` 偏一都因此消失。
+> * **`table.insert` 的两参 vs 三参**：两参是值、三参第 2 个才是位置；
+>   `pcall(table.insert, t, pos, v)` 这种函数引用在实参里的形状也补了
+>   （nextvar.lua:555 用非法位置 0 测错误：方言里 0 合法，必须变成 −1）。
+> * **`for` 的界是 `x.n` 这类下标表达式**：方言要 `x.n-1`；以前 mark() 对
+>   index 一律"只平移键"，循环多走一格（vararg.lua:10）。
+> * **数值键表达式的浮点规范化**：`t[2^i]` 的 2^62 是浮点，直接 `2^62-1`
+>   会被舍入回 2^62；改成 `math.tointeger(v) and v-1 or v`（非整浮点键本来
+>   就不平移，ADR-0012）。nextvar.lua:355 通过。
+> * **键变量出现在 `2^i` 这类非加减表达式里**要先 +1 再整体 −1；加减链仍走
+>   锚点（`t[i+1]` → `(i-1)+1`）。nextvar.lua:353 通过。
+> * **`__index`/`__newindex` 的键形参**：它是方言键，键位置不减；数据位置
+>   条件 +1。events.lua:44 的 `p[i]` 与 nextvar.lua:641 的 `rawset(t,k,v)`
+>   不再被写坏。
+> * **`local unpack = table.unpack` 别名**按声明位置解析（重名函数取最近的
+>   前一个定义）；sort.lua 的 unpack 位置实参因此开始正确平移。
+> * **`next(a,nil)` 的 nil 键**、表构造器显式键、布尔键等非整数键一律原样。
+> * **测试目录里的模块也转换**：`require "bwcoercion"`/`"tracegc"` 以前加载
+>   未转换的 1-based 源码（`string.sub(mtname,3)` 在方言里切出 `'and'`），
+>   bitwise.lua 因此永远失败。m8diff/failscan 现在把整个测试目录转换到
+>   `mods/` 并让本侧 `LUA_PATH` 优先它；参考侧仍用原目录。
+> * **refrun 改用 `luaL_loadfile`**：它之前用 `loadbuffer`，不跳首行 `#`
+>   特殊注释 ⇒ 参考侧对 all/main 直接报 "unexpected symbol near '#'"。
+>
+> **度量口径的三处订正之外，还有一个真实事故**：`failscan.py` 是手写循环，
+> **没有 RLIMIT_AS**（AGENTS §4 早写着"手工跑官方套件必须带"）。这轮转换器
+> 修好之后 gc.lua 第一次走到 `GC1()` 的 `repeat u = {} until finish`——它依赖
+> "分配触发的 GC 要跑 `__gc`"，而本侧分配路径不跑终结器 ⇒ 无限分配，实测
+> 一个 vmdriver 吃到 **27GB** 被内核 OOM kill。现已给 failscan 补 2GB 帽
+> （与 m8diff 同值）。这条同时是 VM/GC 的待办：**终结器必须在分配驱动的 GC
+> 步里跑**，否则不是测试问题，是产品缺陷（gc.lua 现在报 TIMEOUT）。
+>
+> 本轮结束时剩余结构：`utf8` 的失败位置返回值当数据、`pm` 的捕获位置、
+> `errors/db/literals` 的行号期望、`tpack` 的格式串变量、`sort` 的 minI 溢出
+> 与 `__pairs` 自定义迭代器（nextvar.lua:917）——最后两类要人工分支；
+> `events:187` 的 "assert 变数字" 疑似 VM 栈/元方法问题，留给 VM 阶段。
+
 > **三条流程级教训（都花了时间，都机制化了）**：
 > ① **"通过"必须是可失败的**。第一轮差分报"6 个文件通过"，实测其中 5 个是
 > **0 字节对 0 字节**：`api.lua`/`code.lua`/`memerr.lua` 开头就

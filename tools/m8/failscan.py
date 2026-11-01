@@ -16,10 +16,17 @@ L2"，因为官方套件用 `assert`，**第一个失败就中断整个 chunk** 
 用法：
     python3 tools/m8/failscan.py strings            # 按官方测试名（不带 .lua）
     python3 tools/m8/failscan.py strings tpack pm   # 多个
-环境：LUACPP_BUILD 指定构建目录（默认 build）。
+环境：LUACPP_BUILD 指定构建目录（默认 build）；M8_MEM_MB 改地址空间帽（默认 2GB）。
+
+**它和 m8diff 共用"转换后的模块目录"**：`require "bwcoercion"` 等模块也要是
+方言版，否则看到的失败是"模块仍 1-based"而不是库/转换器的问题。
+**每次跑 vmdriver 都带 RLIMIT_AS**：这个工具是手写循环，官方 heavy.lua 的
+`toomanyidx()` 要求分配失败才算通过，没有帽就由内核 OOM killer 决定（2026-11-01
+实测把 30GB 机器吃到 27GB）。
 """
 import os
 import re
+import resource
 import subprocess
 import sys
 import tempfile
@@ -31,6 +38,20 @@ VMDRIVER = os.path.join(BUILD, "vmdriver")
 TRANS = os.path.join(HERE, "dialect_trans.py")
 REFDIR = open(os.path.join(ROOT, "tools", ".refdir")).read().strip()
 TESTS = open(os.path.join(ROOT, "tools", ".testsdir")).read().strip()
+MEM_MB = int(os.environ.get("M8_MEM_MB", "2048"))
+
+def limits(cpu_s: int):
+    """**必须带地址空间帽**：failscan 是"手写循环跑官方套件"的那一类工具，
+    而官方 `heavy.lua` 的 `toomanyidx()` 就是 `for i = 1, math.huge` —— 它
+    要求分配失败才算通过，没有帽时由内核 OOM killer 决定，测试就变成事故
+    （AGENTS §4 / 长程计划 §8 的原话）。m8diff 早就有这道帽，failscan 没有；
+    2026-11-01 实测就因此把一台 30GB 的机器吃到 27GB。"""
+    def apply():
+        cap = MEM_MB * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu_s, cpu_s + 2))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (64 << 20, 64 << 20))
+    return apply
 
 # 与 m8diff 同一个 harness 前缀（两侧的环境必须一样，否则看到的是环境差）
 PRELUDE = ("_soft, _port, _nomsg, T = true, true, true, nil\n"
@@ -58,7 +79,23 @@ def convert(path: str, out: str) -> bool:
     return True
 
 
-def one(name: str) -> int:
+def prepare_mods(base: str) -> str:
+    """转换测试目录里的模块（`bwcoercion`/`tracegc`）——`require` 加载的是它们，
+    只转换主文件会让模块仍以 1-based 运行（bitwise.lua 的 `'band'` 就是）。"""
+    moddir = os.path.join(base, "mods")
+    os.makedirs(moddir, exist_ok=True)
+    for fn in os.listdir(TESTS):
+        if not fn.endswith(".lua"):
+            continue
+        out = os.path.join(moddir, fn)
+        r = subprocess.run([sys.executable, TRANS, os.path.join(TESTS, fn),
+                            "-o", out], capture_output=True, text=True)
+        if r.returncode != 0 and os.path.exists(out):
+            os.unlink(out)
+    return moddir
+
+
+def one(name: str, moddir: str) -> int:
     path = os.path.join(TESTS, name + ".lua")
     if not os.path.exists(path):
         print(f"{name}: 没有 {path}")
@@ -71,11 +108,15 @@ def one(name: str) -> int:
         pre = os.path.join(td, "pre.lua")
         with open(pre, "w") as f:
             f.write(PRELUDE + NOFAIL_ASSERT)
-        env = dict(os.environ, LUA_PATH=os.path.join(TESTS, "?.lua") + ";;",
+        env = dict(os.environ,
+                   LUA_PATH=(os.path.join(moddir, "?.lua") + ";" +
+                             os.path.join(TESTS, "?.lua") + ";;"),
                    LUA_CPATH=";;")
         try:
             p = subprocess.run([VMDRIVER, "--m8", "-e", PRELUDE + NOFAIL_ASSERT,
-                                conv], capture_output=True, timeout=120, env=env)
+                                conv], capture_output=True, timeout=120, env=env,
+                               preexec_fn=limits(120),
+                               stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
             print("  超时（120s）")
             return 1
@@ -103,8 +144,10 @@ def main() -> int:
     if len(sys.argv) < 2:
         print(__doc__)
         return 2
-    for n in sys.argv[1:]:
-        one(n)
+    with tempfile.TemporaryDirectory(prefix="failscan_mods.") as md:
+        moddir = prepare_mods(md)
+        for n in sys.argv[1:]:
+            one(n, moddir)
     return 0
 
 
