@@ -2014,11 +2014,10 @@ MUTATIONS = [
         claim="加载期把子 proto 挂进 RProto::p 的前向屏障（参考 lundump.c:256）。"
               "缺了它：老父 proto 指着新子 proto，minor 直接收掉子 proto，"
               "下一个兄弟 load 时遍历父表读已释放内存。"
-              "**matchdiff 抓不到它**（语料的兄弟函数太少，窗口开不了那么久），"
-              "只有按 sib_proto_src 那个形状专门造的探针在 asan 下才响——"
-              "常规构建连崩都不崩。",
-        probes=["sib-proto"],
-        blind=["match-gen"],
+              "**插桩档实测 matchdiff 也会响**（asan 的 UAF 落在 state 的 proto "
+              "遍历上）——旧登记说'语料兄弟函数太少抓不到'是**常规构建的窗口**；"
+              "插桩构建的代码形状把窗口拉长了。所以盲区登记撤掉，两条探针都算数。",
+        probes=["sib-proto", "match-gen"],
     ),
     dict(
         name="cap-position-plus1",
