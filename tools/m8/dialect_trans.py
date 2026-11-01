@@ -1262,6 +1262,8 @@ class Trans:
                 return "int"
             if nm in self.OTHER_FUNCS:
                 return "other"
+            if nm in self.ret_shapes:
+                return self.ret_shapes[nm]
         return None
 
     def collect_shapes(self):
@@ -1270,6 +1272,7 @@ class Trans:
         都是字符串键，平移会造出 `attempt to sub a 'string'` 的运行时错——
         虽然"响"了，但那是转换器自己造的响，不是方言差异。"""
         self.shapes = {}   # (name, vis_start) → set()
+        self.ret_shapes = {}  # 函数名 → 它所有 return 的形状（见下）
 
         def add(d, sh):
             if d is not None and sh:
@@ -1331,6 +1334,43 @@ class Trans:
             body = fnode["body"]
             for pname in body.get("p", []):
                 add(self.resolve(pname, body["b"]["s"]), "str")
+        self.collect_return_shapes()
+
+    def collect_return_shapes(self):
+        """`local function f(...) ... return <表> end` ⇒ 调用 `f(...)` 的形状。
+
+        官方 events.lua:313 的 `t[Set{1,3,5}] = 1` 是**表键**；认不出 `Set`
+        返回表，就会按整数键减一 ⇒ "perform arithmetic on a table value"。
+        只认"所有 return 都是同一形状"（跳过内层函数），混合或未知不表态，
+        维持原来的按整数键处理。两轮是为了传递闭包（f 返回 g()）。
+        """
+        for _ in range(2):
+            changed = False
+            for nm, fnode in self.funcs.items():
+                if not is_node(fnode) or fnode.get("k") != "func":
+                    continue
+                shapes = set()
+
+                def visit(n):
+                    if not is_node(n):
+                        return
+                    if n is not fnode and n["k"] in ("func", "localfunc"):
+                        return
+                    if n["k"] == "return":
+                        ex = n.get("ex") or []
+                        shapes.add(self.shape_of(ex[0]) if ex else "other")
+                        return
+                    for c in children(n):
+                        visit(c)
+
+                visit(fnode)
+                if len(shapes) == 1:
+                    sh = next(iter(shapes))
+                    if sh is not None and self.ret_shapes.get(nm) != sh:
+                        self.ret_shapes[nm] = sh
+                        changed = True
+            if not changed:
+                break
 
     def func_decls(self):
         """函数名 → FuncE（够认出自家函数就行，不做完整解析）。"""

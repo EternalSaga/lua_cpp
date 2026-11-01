@@ -2296,13 +2296,51 @@ lua.cli    解释器主程序
 > （Lua 断言失败不会改 vmdriver 退出码，探针用 `os.exit(1)`）。
 >
 > 剩余 23 个文件的**第一处差异全部转到 VM/解析器侧**（本轮逐条核对）：
-> 分配驱动 GC 不跑终结器（gc）、尾调用多返回值调整留旧值（vararg）、
-> 长串常量不按 chunk 去重（literals）、跨 `__pairs` 的 yield 恢复错帧
-> （nextvar）、C 临时槽的 getlocal 值布局（db）、`('_ENV').x` 的错误名推断
-> （errors）、`debug.sethook`/闭包返回后的 upvalue（closure）、
-> 递归模式匹配段 SIGSEGV（cstack）、`global X<close>` 未拒绝（goto/解析器）、
-> `pcall` 递归 C 栈（calls）、分代屏障（gengc）、`<close>`/return（locals）、
-> `events:187` 的 assert 被写成数字、coroutine 关闭序列（coroutine）。
+> 分配驱动 GC 不跑终结器（gc）、尾调用多返回值不补 nil（vararg / locals ——
+> 两处同一个根因）、长串常量不按 chunk 去重（literals）、跨 `__pairs` 的
+> yield 恢复错帧（nextvar）、C 临时槽的 getlocal 值布局（db）、
+> `('_ENV').x` 的错误名推断（errors）、`debug.sethook`/闭包返回后的 upvalue
+> （closure）、`global X<close>` 未拒绝（goto/解析器）、分代屏障（gengc）、
+> coroutine 关闭序列（coroutine）。
+>
+> **`cstack` 与 `calls` 是同一个根因，且早先的登记是错的**：`cstack` 不是死在
+> 模式匹配段——它在**第一节**（`xpcall(loop, loop)`，栈溢出时的消息处理）就
+> core dump；`calls:164` 的 `assert(pcall(loop))` 是同一形状。也就是说"栈溢出
+> 时再溢出"这条路径本身没有保住 C 栈余量（参考靠 `LUAI_MAXCCALLS` 与
+> `luaE_...` 的错误状态机），不是塌方在模式匹配器。
+>
+> **`events:187` 的"assert 变数字"也不是它自己的问题**，而是比较元方法的
+> **结果槽取早了**：`ltm::callorder_tm` 里 `res = vm.top()` 发生在
+> `call_tmres → raise_top` **之前**；当 `vm.top()` 还低于帧的活跃寄存器窗口时，
+> 元方法返回值被写回调用者的活槽（正好是"等待调用的那个函数"的槽）。四行复现：
+> `local a = setmetatable({}, {__lt=function() return true end})` 之后
+> `print("x", a < 10)` 报 `attempt to call a boolean value (global 'print')`；
+> `local q = a < 10; print("x", q)` 正常（没有待发起的调用 ⇒ 槽不被踩）。
+> `__add` 一族的 `call_tmres` 走的是显式目标槽，不受影响。
+> 修法方向：`res` 必须在 `raise_top` 之后取（或直接用帧顶 `ci.top`），
+> 与参考 `luaT_callorderTM` 用 `L->top.p` 的前提（savestate 已抬顶）对齐。
+>
+> **M8 波 12（2026-11-01 夜）：元方法结果槽三连修 —— `events` 转绿（12/34）**
+>
+> `events` 一个文件里其实叠了三处、四个 bug，修完逐条对拍通过：
+> * `callorder_tm`（`__lt`/`__le`）与 `equalobj`（`__eq`）的**结果槽**都取在
+>   `raise_top` 之前。改成先抬顶再取；`vm.ensure` 那行顺手删掉（`call_tmres`
+>   里的 `ensure(func+3)` 已覆盖，且先 ensure 后拷贝会让 p1/p2 悬空）。
+> * **nil 也是假**：两处都写成 `tag != tt::VFALSE`，把 `__eq`/`__lt` 返回 nil
+>   当成真。参考是 `!l_isfalse`（nil / false）。改用 `is_false(&vm.s(res))`。
+> * `luaV_concat` 的**元方法分支自己又减了一次** `total/top`，而末尾统一那条
+>   `total -= n-1; top -= n-1`（n=2）已经减过。参考 lvm.c:728 只在末尾减。
+>   症状是长链拼接在第一个 `__concat` 处提前收工（`0.."a".."b"..c..d.."e".."f"..8.."g"`
+>   只剩 `"0a"`）。同时 `tryconcat_tm` 要**还原 top**：`call_tmres` 把 top 留在
+>   抬顶后的位置，而 concat 的调用方拿 top 做算术。
+> * 转换器：新增**函数返回值形状**分析（`local function Set(x) return
+>   setmetatable(...) end` ⇒ `Set{...}` 是表键，不平移）。events.lua:313 的
+>   `t[Set{1,3,5}]` 以前被减一成 `t[(Set{...}) - 1]` ⇒ arithmetic on a table。
+>
+> 负对照：`tm-order-result-before-raise` / `tm-eq-result-before-raise` /
+> `tm-nil-is-false`（两处一起改，否则只改一处仍有别的路可走）/ 
+> `concat-tm-double-count`，探针 `tm-slot` 与 `concat-chain`（失败走
+> `os.exit(1)`，vmdriver 的 Lua 错误不改退出码）。
 
 > **三条流程级教训（都花了时间，都机制化了）**：
 > ① **"通过"必须是可失败的**。第一轮差分报"6 个文件通过"，实测其中 5 个是

@@ -564,11 +564,20 @@ inline void trybini_tm(VM& vm, const Value* p1, std::int64_t i2, int flip,
 
 /// 比较元方法（luaT_callorderTM）：结果非 false 即真
 inline bool callorder_tm(VM& vm, const Value* p1, const Value* p2, int event) {
-  const int res = vm.top();
-  vm.ensure(res + 1);
+  // **先抬顶，再取结果槽**。参考的前提是 `L->top.p` 已经过 savestate 抬到
+  // `ci->top`（luaT_callorderTM 直接把 L->top.p 当结果槽）；本侧的解释器在
+  // 表达式求值期间 top 可以停在活跃寄存器窗口里。取早了的后果不是"结果写错
+  // 地方"而是**写回调用者的活槽**——正好是"等待发起的那个调用"的函数槽：
+  //   local a = setmetatable({}, {__lt = function () return true end})
+  //   print("x", a < 10)   -- 报 attempt to call a boolean value (global 'print')
+  // （events.lua:187 的现场，2026-11-01 实测；`__add` 一族用显式目标槽，不受影响。）
+  raise_top(vm);
+  const int res = vm.top();  // call_tmres 里 func == res，ensure(func+3) 覆盖
   const int tag = callbin_tm(vm, p1, p2, res, event);
   if (tag >= 0) {
-    const bool r = vm.s(res).tt != tt::VFALSE;
+    // **nil 也算假**（l_isfalse：nil / false）。只判 VFALSE 会让
+    // `__eq`/`__lt` 返回 nil 被当成真（events.lua:252 的 `... or nil`）。
+    const bool r = !is_false(&vm.s(res));
     vm.top() = res;
     return r;
   }
@@ -587,9 +596,15 @@ inline bool callorderi_tm(VM& vm, const Value* p1, std::int64_t v2, int flip,
 
 /// __concat 回退（luaT_tryconcatTM）：操作数在 top-2/top-1
 inline void tryconcat_tm(VM& vm) {
-  const int p1 = vm.top() - 2;
+  const int top = vm.top();
+  const int p1 = top - 2;
   if (callbin_tm(vm, &vm.s(p1), &vm.s(p1 + 1), p1, TmConcat) < 0)
     concaterror(vm, &vm.s(p1), &vm.s(p1 + 1));
+  // **还原 top**：call_tmres 的约定是"结果写 res，top 回到抬顶后的位置"，
+  // 而 luaV_concat 这一族调用方是拿 top 做算术的（`top -= 1` 把两个操作数
+  // 并成一个）。不还原会让下一次迭代从帧顶往下读，读到 nil 报
+  // "attempt to concatenate a nil value"（events.lua:372 的十项长链）。
+  vm.top() = top;
 }
 
 /// __call（luaD_tryfuncTM）：元方法插到 func 槽下；参数上移一位

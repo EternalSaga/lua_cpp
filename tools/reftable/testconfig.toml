@@ -384,6 +384,18 @@ per = 0
 vmflags = ["--gc-gen"]
 
 [[negctl.probes]]
+name = "tm-slot"
+kind = "driver"
+corpus = "tm_slot.lua"
+note = "比较/相等元方法的结果槽 + nil-as-false；失败走 os.exit(1)"
+
+[[negctl.probes]]
+name = "concat-chain"
+kind = "driver"
+corpus = "concat_chain.lua"
+note = "长链拼接里的 __concat：total/top 每轮只能减一次"
+
+[[negctl.probes]]
 name = "move-overflow"
 kind = "driver"
 corpus = "move_overflow.lua"

@@ -181,6 +181,73 @@ end
 print("OK")
 """
 
+TM_SLOT = """-- 元方法的结果槽必须在**帧顶之上**。取早了会写回调用者的活槽——正好是
+-- "等待发起的那个调用"的函数槽：`print("x", a < 10)` 报
+-- "attempt to call a boolean value (global 'print')"（events.lua:187）。
+-- 三格分别钉：__lt/__le（callorder_tm）、__eq（equalobj）、"nil 也算假"。
+-- 失败必须体现为退出码：vmdriver 对 Lua 运行错误仍返回 0。
+local function try(tag, f)
+  if not pcall(f) then
+    io.stderr:write("tm-slot " .. tag)
+    os.exit(1)
+  end
+end
+
+local t = {
+  __lt = function () return true end,
+  __le = function () return true end,
+}
+local a = setmetatable({}, t)
+local b = setmetatable({}, t)
+
+try("lt", function () return print("x", a < 10) end)
+try("le", function () return print("x", a <= 10) end)
+try("ge", function () return print("x", 10 <= a) end)
+try("eq", function () return print("x", a == b) end)
+
+-- l_isfalse 包含 nil：__eq / __lt 返回 nil 不能当成真
+local f1 = setmetatable({}, {__lt = function () return nil end,
+                             __eq = function () return nil end})
+local f2 = setmetatable({}, getmetatable(f1))
+if (f1 == f2) ~= false then
+  io.stderr:write("tm-slot eq-nil")
+  os.exit(1)
+end
+if (f1 < f2) ~= false then
+  io.stderr:write("tm-slot lt-nil")
+  os.exit(1)
+end
+print("OK")
+"""
+
+CONCAT_CHAIN = """-- 长链拼接里的元方法：参考 luaV_concat 每轮把 n 个操作数并成 1 个，
+-- `total -= n - 1; top -= n - 1` **只在末尾减一次**（lvm.c:728）。
+-- 元方法分支自己再减一次 ⇒ 长链在第一个元方法处提前收工
+-- （实测 0.."a".."b"..c..d.."e".."f"..8.."g" 只剩 "0a"）。
+local t = {}
+t.__concat = function (x, y)
+  if type(x) == 'table' then x = x.val end
+  if type(y) == 'table' then y = y.val end
+  return x .. y
+end
+local c = setmetatable({val='c'}, t)
+local d = setmetatable({val='d'}, t)
+
+local function check(tag, got, want)
+  if got ~= want then
+    io.stderr:write("concat-chain " .. tag .. ": " .. tostring(got))
+    os.exit(1)
+  end
+end
+
+check("long", 0 .. "a" .. "b" .. c .. d .. "e" .. "f" .. (5 + 3) .. "g",
+      "0abcdef8g")
+check("allsym", c .. d .. c .. d, "cdcd")
+check("mid", 0 .. "a" .. "b" .. c .. d, "0abcd")
+print("OK")
+"""
+
+
 BAR4 = """local t = {}
 t[1] = "x"
 local function put(o, v) o.k = v end
@@ -1679,6 +1746,51 @@ MUTATIONS = [
               "会让 `move({}, 0, maxI-1, 1)` 通过检查后跑 maxI 次",
         probes=["move-overflow"],
     ),
+    # ============ 元方法调用的结果槽 / 拼接的计数（M8 波 12）============
+    dict(
+        name="tm-order-result-before-raise",
+        file="src/ltm/lua.ltm.cppm",
+        old="""  raise_top(vm);
+  const int res = vm.top();  // call_tmres 里 func == res，ensure(func+3) 覆盖""",
+        new="""  const int res = vm.top();  // NEGCTL: 取在抬顶之前""",
+        claim="比较元方法的结果槽必须取在 raise_top **之后**：取早了会写回调用者"
+              "的活槽（events.lua:187 的 print 变成布尔，2026-11-01 实测）",
+        probes=["tm-slot"],
+    ),
+    dict(
+        name="tm-eq-result-before-raise",
+        file="src/vm/lua.vm.cppm",
+        old="""      M::raise_top(vm);
+      const int res = vm.top();""",
+        new="""      const int res = vm.top();  // NEGCTL: 取在抬顶之前""",
+        claim="__eq 的结果槽同理（events.lua:244 的 assert 变成布尔）",
+        probes=["tm-slot"],
+    ),
+    dict(
+        name="tm-nil-is-false",
+        patches=[
+            ("src/ltm/lua.ltm.cppm",
+             "    const bool r = !is_false(&vm.s(res));",
+             "    const bool r = vm.s(res).tt != tt::VFALSE;  // NEGCTL"),
+            ("src/vm/lua.vm.cppm",
+             "      const bool r = !is_false(&vm.s(res));",
+             "      const bool r = tag != tt::VFALSE;  // NEGCTL"),
+        ],
+        claim="l_isfalse 包含 nil：__eq/__lt 返回 nil 是假，不是真"
+              "（events.lua:252 的 `... or nil` 现场）",
+        probes=["tm-slot"],
+    ),
+    dict(
+        name="concat-tm-double-count",
+        file="src/vm/lua.vm.cppm",
+        old="""      M::tryconcat_tm(vm);  // 结果写 p1=top-2；栈可能搬移（索引免疫）""",
+        new="""      M::tryconcat_tm(vm);  // NEGCTL
+      total -= 1;
+      vm.top() -= 1;""",
+        claim="元方法分支不能再自己减一次：末尾已有 `total -= n-1; top -= n-1`"
+              "（参考 lvm.c:728 只在末尾减），多减会让长链提前收工",
+        probes=["concat-chain"],
+    ),
     dict(
         name="table-sort-gate-ge1",
         file="src/lib/lua.libs.impl.cpp",
@@ -3106,7 +3218,9 @@ def main():
                       ("xpcall_msgh.lua", XPCALL_MSGH),
                       ("msgh_lightc.lua", MSGH_LIGHTC),
                       ("table_scratch.lua", TABLE_SCRATCH),
-                      ("move_overflow.lua", MOVE_OVERFLOW)):
+                      ("move_overflow.lua", MOVE_OVERFLOW),
+                      ("tm_slot.lua", TM_SLOT),
+                      ("concat_chain.lua", CONCAT_CHAIN)):
         open(os.path.join(tmp, name), "w").write(src)
 
     # **变异里写的探针名必须真的存在。** 写错一个字母 ⇒ `wanted` 匹配不到任何

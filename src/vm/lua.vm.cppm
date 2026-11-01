@@ -212,10 +212,16 @@ inline bool equalobj(VM& vm, const Value* t1, const Value* t2, bool raw = false)
       if (tm == nullptr)
         tm = M::gettm(vm, obj::gco2t(gc_value(t2))->metatable, M::TmEq);
       if (tm == nullptr) return false;
+      // 同 callorder_tm：结果槽必须在**帧顶之上**。取早了一步，元方法交回的
+      // 布尔就会写进调用者的活槽（events.lua:244 的 `assert(a == a ...)`：
+      // `assert` 槽被上一句的 `__eq` 返回值盖掉）。
+      M::raise_top(vm);
       const int res = vm.top();
-      vm.ensure(res + 1);
       const std::uint8_t tag = M::call_tmres(vm, tm, t1, t2, res);
-      const bool r = tag != tt::VFALSE;
+      // 同 callorder_tm：**nil 也是假**（l_isfalse）。参考 luaV_equalobj 用
+      // `!l_isfalse(s2v(res))`；只判 VFALSE 会让 `__eq` 返回 nil 变成"相等"。
+      const bool r = !is_false(&vm.s(res));
+      (void)tag;
       vm.top() = res;
       return r;
     }
@@ -357,8 +363,10 @@ inline void concat(VM& vm, int total) {
     };
     if (!(is_string(&vm.s(i1)) || is_number(&vm.s(i1))) || !tostring(i2)) {
       M::tryconcat_tm(vm);  // 结果写 p1=top-2；栈可能搬移（索引免疫）
-      total -= 1;           // n=2：n-1 个操作数并成 1 个结果
-      vm.top() -= 1;
+      // **不许在这里再 `total -= 1; top -= 1`**：下面统一有一条
+      // `total -= n - 1; vm.top() -= n - 1`（n 此时仍是 2），参考
+      // lvm.c:728 就只在末尾减一次。多减一次会让长链在第一个元方法处
+      // 提前收工（实测 `0.."a".."b"..c..d.."e".."f"..8.."g"` 只剩 "0a"）。
     } else if (isemptystr(i2)) {
       tostring(i1);  // 结果 = top-2（就地转串）
     } else if (isemptystr(i1)) {
