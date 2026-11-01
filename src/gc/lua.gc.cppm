@@ -1307,6 +1307,16 @@ class Collector {
       case tt::TBOOLEAN:  // hashboolean(t,p) = hashpow2(t, p)，p ∈ {0,1}
         return t->node +
                ((key.tt == tt::VTRUE ? 1u : 0u) & pw2);
+      case tt::TEXTERN: {
+        // 标量外部值按 (type_id, payload) 哈希。**必须带 type_id**：否则
+        // entity(5) 与另一个类型的 5 会撞成同一个键，而 equalkey 只比 payload
+        // 的话它们还会被判成相等——那是一个静默的语义错误，不是性能问题。
+        const std::uint64_t h =
+            static_cast<std::uint64_t>(key.payload.i) *
+                0x9E3779B97F4A7C15ull ^
+            (static_cast<std::uint64_t>(key.type_id) << 32);
+        return t->node + static_cast<std::uint32_t>(h % mod);
+      }
       default: {  // GC 对象键（含 DEADKEY 残影）：hashpointer，地址依赖
         const std::uint64_t p = static_cast<std::uint64_t>(
             reinterpret_cast<std::uintptr_t>(gc_value(&key)) >> 4);
@@ -1336,6 +1346,8 @@ class Collector {
         auto* tb = obj::gco2ts(gc_value(&k2));
         return ta == tb ? true : eqstr_keys(k1, k2);  // 短串指针即内容
       }
+      case tt::TEXTERN:  // 按值相等：payload + 类型身份
+        return k1.payload.i == k2.payload.i && k1.type_id == k2.type_id;
       default:
         return gc_value(&k1) == gc_value(&k2);
     }

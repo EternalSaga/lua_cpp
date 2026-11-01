@@ -30,6 +30,8 @@ module;
 #include <span>
 #include <string>
 #include <string_view>
+#include <typeindex>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -729,9 +731,55 @@ struct VM {
       case tt::TFUNCTION: return "function";
       case tt::TUSERDATA: return "userdata";
       case tt::TTHREAD: return "thread";
+      case tt::TEXTERN: return "extern";  // 无 VM 上下文时的兜底（有 VM 走成员版）
       default: return "no value";  // LUA_TUPVAL 等内部类型不外露
     }
   }
+  // ---------- 外部类型注册表（ADR-0015 决策 6） ----------
+  // 注册表**挂在 VM 实例上**，不是模块级 inline 变量：插件与宿主各有一份
+  // `lua_core` 时，inline 变量会各存一份，插件注册的东西宿主看不见。
+  struct ExternType {
+    std::string name;   ///< 短名（脚本侧 `type()` 返回它，全局唯一）
+    bool scalar = true; ///< 标量可按值做表键；聚合体禁止（决策 2）
+  };
+  std::vector<ExternType> extern_types;
+  std::unordered_map<std::type_index, std::uint32_t> extern_type_ids;
+
+  /// 注册一个外部类型。**重名当场炸**：短名唯一是 ADR-0015 决策 1 的硬要求，
+  /// 而"后注册覆盖先注册"会让行为取决于插件加载顺序。
+  std::uint32_t register_extern_type(std::string_view name, bool scalar) {
+    for (const auto& t : extern_types) {
+      if (t.name == name) {
+        std::fprintf(stderr,
+                     "lua: 外部类型短名重复注册：'%s'（名字必须全局唯一）\n",
+                     std::string(name).c_str());
+        std::abort();
+      }
+    }
+    extern_types.push_back(ExternType{std::string(name), scalar});
+    return static_cast<std::uint32_t>(extern_types.size());  // id 从 1 起
+  }
+  void bind_extern_type(std::type_index ti, std::uint32_t id) {
+    extern_type_ids[ti] = id;
+  }
+  std::uint32_t extern_type_id(std::type_index ti) const {
+    const auto it = extern_type_ids.find(ti);
+    return it == extern_type_ids.end() ? 0u : it->second;
+  }
+  std::string_view extern_type_name(std::uint32_t id) const {
+    if (id == 0 || id > extern_types.size()) return "extern";
+    return extern_types[id - 1].name;
+  }
+
+  /// 值感知的类型名：`TEXTERN` 走注册表，其余委托静态版本。
+  /// 为什么必须替换错误消息里的 `VM::typename_of(v.tt)`：静态版本没有 VM，
+  /// 不可能知道"这个 id 叫什么"，只能回 "extern"——那会让
+  /// `attempt to call a extern value` 这种消息失去全部诊断价值。
+  std::string_view typename_of(const Value& v) const {
+    if (tt::novariant(v.tt) == tt::TEXTERN) return extern_type_name(v.type_id);
+    return typename_of(v.tt);
+  }
+
   /// luaT_objtypename：元表 __name 优先（"attempt to call a X value" 的 X）
   std::string objtypename(const Value& o) {
     obj::Table* m = metatable_of(o);
@@ -741,7 +789,7 @@ struct VM {
       if (const Value* n = gc_.t_get(m, k); n != nullptr && is_string(n))
         return std::string(string_view_of(*n));
     }
-    return std::string(typename_of(o.tt));
+    return std::string(typename_of(o));
   }
   obj::Table* metatable_of(const Value& o) {
     switch (tt::novariant(o.tt)) {

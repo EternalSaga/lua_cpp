@@ -38,6 +38,29 @@ static std::int64_t slen(std::string_view s) {
 static std::string_view greet(std::string_view who) { return who; }
 static void poke(std::int64_t) {}
 
+// ---- 强类型标量：C++ 侧的真实类型，不是"约定成俗的整数" ----
+// EnTT 的 entity 是 uint32_t 的别名；要 FFI "知道它是 entity"，引擎侧必须先有
+// 这个强类型（ADR-0015 上下文 §4）。这一行就是那个代价。
+enum class Entity : std::uint32_t {};
+static Entity make_entity(std::int64_t v) {
+  return static_cast<Entity>(static_cast<std::uint32_t>(v));
+}
+static std::int64_t entity_value(Entity e) {
+  return static_cast<std::int64_t>(e);
+}
+static bool same_entity(Entity a, Entity b) { return a == b; }
+static Entity next_entity(Entity e) {
+  return static_cast<Entity>(static_cast<std::uint32_t>(e) + 1);
+}
+// 第二个标量类型：用来证明"类型身份"真的在比，而不是只看 tag。
+// 没有它的话，摘掉 type_id 比较这个变异不会有任何可观察后果——两个类型
+// 长得一样（都是 TEXTERN + 一个整数），只能靠**互相误用**来暴露。
+enum class Tag : std::uint32_t {};
+static Tag make_tag(std::int64_t v) {
+  return static_cast<Tag>(static_cast<std::uint32_t>(v));
+}
+static std::int64_t tag_value(Tag t) { return static_cast<std::int64_t>(t); }
+
 // ---- 方向对照用的最小回调桥（只在 --bench 下用）----------------------------
 // 宿主侧循环调用一个 Lua 函数 N 次。它刻意**不是** M7 的 API（那是借用/回调
 // 那一刀的事），只为回答一个问题：C++→Lua 与 Lua→C++ 的单次成本差多少。
@@ -79,6 +102,36 @@ local ok3 = pcall(add, 1, 1.5)
 assert(not ok3)
 
 -- boolean 严格：不接 Lua 的假值惯例（0/"" 在 Lua 里是真值，这里必须报错）
+-- 强类型标量：type()/tostring/相等/表键/错误文案五条一起验
+local e = make_entity(7)
+assert(type(e) == "entity", type(e))
+assert(tostring(e) == "entity:7", tostring(e))
+assert(entity_value(e) == 7)
+assert(same_entity(e, make_entity(7)))
+assert(e == make_entity(7))
+assert(e ~= make_entity(8))
+assert(next_entity(e) == make_entity(8))
+
+-- 可以当表键（按值哈希 + 按值相等）
+local seen = {}
+seen[e] = "here"
+assert(seen[make_entity(7)] == "here")
+assert(seen[make_entity(8)] == nil)
+
+-- 类型身份要真的挡住误用，而不是"能跑就行"
+local oke, erre = pcall(entity_value, 7)
+assert(not oke)
+assert(string.find(erre, "entity expected, got number", 0, true), erre)
+local okm, errm = pcall(add, e, 1)
+assert(not okm)
+assert(string.find(errm, "integer expected, got entity", 0, true), errm)
+
+-- 两个外部类型的 payload 都是整数：只有 type_id 能区分它们
+local okt, errt = pcall(tag_value, make_entity(7))
+assert(not okt)
+assert(string.find(errt, "tag expected, got entity", 0, true), errt)
+assert(tag_value(make_tag(7)) == 7)
+
 assert(flip(true) == false and flip(false) == true)
 local ok4, err4 = pcall(flip, "yes")
 assert(not ok4)
@@ -137,6 +190,15 @@ int main(int argc, char** argv) {
   ast::Arena arena;
   load::open(vm);
   libs::open(vm);
+
+  ffi::Scalar<Entity>(vm, "entity");   // 类型必须在用到它之前注册
+  ffi::Extern(vm, "make_entity", &make_entity);
+  ffi::Extern(vm, "entity_value", &entity_value);
+  ffi::Extern(vm, "same_entity", &same_entity);
+  ffi::Extern(vm, "next_entity", &next_entity);
+  ffi::Scalar<Tag>(vm, "tag");
+  ffi::Extern(vm, "make_tag", &make_tag);
+  ffi::Extern(vm, "tag_value", &tag_value);
 
   ffi::Extern(vm, "add", &add);
   ffi::Extern(vm, "scale", &scale);

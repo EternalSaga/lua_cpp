@@ -100,6 +100,9 @@ inline constexpr std::uint8_t VCCL = variant(TFUNCTION, 2);
 inline constexpr std::uint8_t VNIL = variant(TNIL, 0);
 inline constexpr std::uint8_t VEMPTY = variant(TNIL, 1);  // 哈希空槽（lobject.h:186）
 inline constexpr std::uint8_t TDEADKEY = 11;  // LUA_NUMTYPES+2：被清除的弱键
+// 带类型身份的外部值（ADR-0015 决策 2）：payload 里放值，`Value::type_id` 指
+// 向 VM 注册表里的名字。**不可回收**（不带 collectable 位），GC 不标记不扫描。
+inline constexpr std::uint8_t TEXTERN = 12;  // LUA_NUMTYPES+3
 inline constexpr std::uint8_t VFALSE = variant(TBOOLEAN, 0);
 inline constexpr std::uint8_t VTRUE = variant(TBOOLEAN, 1);
 inline constexpr std::uint8_t VNUMINT = variant(TNUMBER, 0);
@@ -142,11 +145,16 @@ struct alignas(16) Value {
     constexpr Payload() : raw{0, 0} {}
   } payload;
   std::uint8_t tt = tt::VNIL;
+  /// 只有 `tt == TEXTERN` 时有意义：VM 注册表里的类型 id（从 1 起，0 = 无）。
+  /// 位置落在 `tt` 之后的 padding 里 —— `sizeof(Value)` 仍是 32，ABI 不变。
+  std::uint32_t type_id = 0;
 
   bool is_collectable() const { return tt & tt::ISCOLLECTABLE; }
   GCObject* gc() const { return payload.gc; }
 };
 static_assert(sizeof(Value) == 32, "Value 尺寸即 ABI（JIT 接缝 + 内联结构体）");
+static_assert(offsetof(Value, type_id) == 20,
+              "type_id 必须落在 tt 之后的 padding 里；挪了它 Value 就长到 32 以外");
 static_assert(std::is_trivially_copyable_v<Value>);
 
 // ---------- 值的 set / 检查（lobject.h 宏的 inline 版）----------
@@ -167,6 +175,14 @@ inline void set_gc(Value* o, GCObject* x) {
   o->payload.gc = x;
   o->tt = tt::ctb(x->tt);
 }
+/// 外部值（ADR-0015）：值放 payload，类型身份放 type_id。标量按 `payload.i`
+/// 存；聚合体（后续）另议。
+inline void set_extern(Value* o, std::uint32_t type_id, std::int64_t bits) {
+  o->payload.i = bits;
+  o->tt = tt::TEXTERN;
+  o->type_id = type_id;
+}
+
 /// setuivalue（lobject.h）：轻 userdata **不带 collectable 位**（它是裸指针，
 /// 收集器不认识它）。`debug.upvalueid` 是本仓第一个造它的地方——之前没有任何
 /// 语言级 API 会产出轻 userdata，所以这条 setter 一直没建。

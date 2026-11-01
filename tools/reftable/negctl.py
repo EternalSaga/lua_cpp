@@ -2934,6 +2934,19 @@ MUTATIONS = [
     # "按签名的布局重新解释 payload"——字符串的 payload 是个指针，直接当整数
     # 读出来就是一个巨大的数，`pcall` 还会返回 true。**值比对型测试对此失明**
     # （内存里确实有个数），所以探针必须是"这条调用必须失败"。
+    # 两个外部标量类型的 payload 都是整数：把它们区分开的**只有 type_id**。
+    # 摘掉这条比较之后 `tag_value(entity)` 会拿着 entity 的 payload 当 tag 用，
+    # 而且 pcall 返回 true——类型系统静默失效，值和内存都没问题，只有语义错。
+    dict(
+        name="extern-scalar-type-id-unchecked",
+        file="src/ffi/lua.ffi.cppm",
+        old="    if (v.tt == tt::TEXTERN && v.type_id == want) return static_cast<T>(v.payload.i);",
+        new="    if (v.tt == tt::TEXTERN) return static_cast<T>(v.payload.i);  // NEGCTL: 不比 type_id",
+        claim="外部标量的类型身份只由 type_id 承担；两个不同的 enum class 在"
+              "内存里长得一模一样（TEXTERN + 整数 payload）。不比较 type_id 就是"
+              "把 entity 当 tag 用而毫无察觉——值比对型测试对此完全失明。",
+        probes=["ffi-host"],
+    ),
     dict(
         name="ffi-skip-arg-type-check",
         file="src/ffi/lua.ffi.cppm",

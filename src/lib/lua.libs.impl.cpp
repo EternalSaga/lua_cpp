@@ -143,7 +143,7 @@ inline void set_str(VM& vm, Value* o, std::string_view s) {
 /// 不是"取到 nil"。
 inline int c_type(VM& vm, int base, int narg) {
   if (narg < 1) err_expected(vm, 1);
-  set_str(vm, &vm.s(base), VM::typename_of(vm.s(base).tt));
+  set_str(vm, &vm.s(base), vm.typename_of(vm.s(base)));
   return 1;
 }
 
@@ -513,13 +513,18 @@ inline Value tostring_value(VM& vm, const Value& v) {
               : std::string(buf, num::float_tostr(v.payload.n, buf, sizeof(buf)));
       break;
     case tt::TSTRING: s = std::string(obj::gco2ts(gc_value(&v))->view()); break;
+    case tt::TEXTERN:
+      // 稳定、不带地址（ADR-0015 开放项 2）：`entity:1024`。
+      // 不带地址是硬要求：地址进输出就不可对拍，也不能进存档/日志。
+      s = std::string(vm.typename_of(v)) + ":" + std::to_string(v.payload.i);
+      break;
     default: {
       // "%s: %p"：glibc 的 %p 自带 0x 前缀，与 vmdiff 的归一化正则同形
       const Value* nm = metafield(vm, v, "__name");
       std::string kind =
           (nm != nullptr && is_string(nm))
               ? std::string(obj::gco2ts(gc_value(nm))->view())
-              : std::string(VM::typename_of(v.tt));
+              : std::string(vm.typename_of(v));
       s = kind + ": " + hex_ptr(v.payload.p);
       break;
     }
@@ -1117,7 +1122,7 @@ inline int c_gsub(VM& vm, int base, int narg) {
   if (!is_str && !is_num && !is_fn && !is_tab)
     argerr(vm, 3,
            "string/function/table expected, got " +
-               std::string(narg >= 3 ? VM::typename_of(repl.tt)
+               std::string(narg >= 3 ? vm.typename_of(repl)
                                      : std::string_view("no value")));
   const std::int64_t max_s =
       opt_int(vm, &vm.s(base + 3), narg >= 4, 4,
@@ -1195,7 +1200,7 @@ inline int c_gsub(VM& vm, int base, int narg) {
     }
     if (!is_string(&rep) && !is_number(&rep))  // lua_isstring 的判据
       vm.error("invalid replacement value (a " +
-                   std::string(VM::typename_of(rep.tt)) + ")",
+                   std::string(vm.typename_of(rep)) + ")",
                /*skip=*/1);
     if (is_string(&rep))
       buf.append(vm.string_view_of(rep).data(),
@@ -2294,7 +2299,7 @@ inline void add_field(VM& vm, const Value& t, std::int64_t i, int scratch,
     out.append(num_as_text(v));
     return;
   }
-  vm.error("invalid value (" + std::string(VM::typename_of(v.tt)) +
+  vm.error("invalid value (" + std::string(vm.typename_of(v)) +
                ") at index " + std::to_string(i) + " in table for 'concat'",
            /*skip=*/1);
 }

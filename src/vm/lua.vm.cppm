@@ -205,6 +205,8 @@ inline bool equalobj(VM& vm, const Value* t1, const Value* t2, bool raw = false)
     case tt::ctb(tt::VLNGSTR):
       return obj::gco2ts(gc_value(t1))->view() ==
              obj::gco2ts(gc_value(t2))->view();
+    case tt::TEXTERN:  // 标量外部值：payload + 类型身份（同 equalkey）
+      return t1->payload.i == t2->payload.i && t1->type_id == t2->type_id;
     case tt::ctb(tt::VTABLE): {
       if (gc_value(t1) == gc_value(t2)) return true;
       if (raw) return false;
@@ -256,6 +258,8 @@ inline bool rawequalobj(const Value* t1, const Value* t2) {
     case tt::TSTRING:
       return obj::gco2ts(gc_value(t1))->view() ==
              obj::gco2ts(gc_value(t2))->view();
+    case tt::TEXTERN:
+      return t1->payload.i == t2->payload.i && t1->type_id == t2->type_id;
     default:
       return gc_value(t1) == gc_value(t2);
   }
