@@ -34,9 +34,11 @@ VACUOUS 判据**不是输出字节数**：零输出（`_soft` 提前 return / �
 用法：m8diff.py [--only a,b] [--per=N] [--keep] [--report]
 """
 import argparse
+import atexit
 import os
 import re
 import resource
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -72,8 +74,25 @@ def limits(cpu_s):
     return apply
 
 
+# 浮点 I/O 钉死 C locale 是**有意的方言收紧**（DIALECT §2）：参考的
+# tonumber/tostring/%g 随进程 locale 漂移，本方言恒用 '.'。官方 literals.lua
+# 会主动 `os.setlocale("pt_BR")` 去测 locale 小数点——那是差异的来源，不是
+# 待修 bug。做法是把非 C locale **从两侧一起拿走**（LOCPATH 指向空目录，
+# glibc 因此只能提供 C/POSIX），块走它自带的 "locale not available" 分支，
+# 两侧输出仍逐字节可比。别在归一化里掩这一块：那会把块内 locale 无关的
+# 断言（`load("a = (3,4)")` 等）也一起藏掉。
+def _empty_localedir():
+    d = tempfile.mkdtemp(prefix="m8loc.")
+    atexit.register(shutil.rmtree, d, True)
+    return d
+
+
+LOCPATH_DIR = _empty_localedir()
+
+
 def run(cmd, lua_path, timeout=TIMEOUT):
-    env = dict(os.environ, LUA_PATH=lua_path, LUA_CPATH=";;")
+    env = dict(os.environ, LUA_PATH=lua_path, LUA_CPATH=";;",
+               LOCPATH=LOCPATH_DIR)
     try:
         p = subprocess.run(cmd, capture_output=True, timeout=timeout, env=env,
                            preexec_fn=limits(timeout), stdin=subprocess.DEVNULL)

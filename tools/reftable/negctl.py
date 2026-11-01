@@ -414,6 +414,45 @@ print("OK")
 """
 
 
+LONGSTR_DEDUP = """-- 同一个 chunk 里的**长串字面量**只留一份（参考 llex.c:135 anchorstr
+-- 查 ls->h；dump/load 那条路是 lundump.c:145 的 S->h）。漏了它，同一个字面量
+-- 写在两个函数里就是两个对象——literals.lua:228 的
+-- `getadd(s1) == getadd(foo2())` 实测不成立。
+-- 反向那一半同样承重：**运行期拼接出来的长串不许被归一到字面量**
+-- （literals.lua:233 的 getadd(sd) ~= a1），而且池子是**每个 chunk 一份**——
+-- 两次 load 出来的同一字面量必须仍是两个对象（参考的 h 跟着 LexState 走）。
+local L = "01234567890123456789012345678901234567890123456789"
+local function f () return "01234567890123456789012345678901234567890123456789" end
+local function g () return L end
+local function add (s) return string.format("%p", s) end
+local function bad (tag)
+  io.stderr:write("longstr-dedup " .. tag)
+  os.exit(1)
+end
+
+if add(L) ~= add(f()) then bad("nested-literal") end
+if add(L) ~= add(g()) then bad("function-return") end
+
+local sd = "0123456789" .. "0123456789012345678901234567890123456789"
+if sd ~= L then bad("concat-value") end
+if add(sd) == add(L) then bad("runtime-concat-shared") end
+
+local a = load("return " .. string.format("%q", L))
+local b = load("return " .. string.format("%q", L))
+if add(a()) == add(b()) then bad("pool-leaked-across-chunks") end
+
+-- 同一个 chunk 里经 dump/load 往返也必须仍然是一份（S->h 与 ls->h 同构）
+local d = string.dump(load([==[
+local L = "01234567890123456789012345678901234567890123456789"
+local function f () return "01234567890123456789012345678901234567890123456789" end
+return L, f()
+]==]))
+local x, y = load(d)()
+if add(x) ~= add(y) then bad("dump-reload") end
+print("OK")
+"""
+
+
 BAR4 = """local t = {}
 t[1] = "x"
 local function put(o, v) o.k = v end
@@ -1911,6 +1950,16 @@ MUTATIONS = [
         claim="目的地末端上限在方言里是 maxinteger−1（参考 maxinteger）。多留一格"
               "会让 `move({}, 0, maxI-1, 1)` 通过检查后跑 maxI 次",
         probes=["move-overflow"],
+    ),
+    # ============ chunk 内的长串字号（M8 波 16）============
+    dict(
+        name="loadproto-no-longstr-pool",
+        file="src/load/lua.load.cppm",
+        old="        if (c.s.size() > kMaxShortLen && strpool != nullptr) {",
+        new="        if (false) {  // NEGCTL: 不查 chunk 串池",
+        claim="加载期长串常量必须在一个 chunk 内归一（参考 llex.c:135 的 ls->h）；"
+              "不归一 ⇒ 同一字面量写在两个函数里是两个对象（literals.lua:228）",
+        probes=["longstr-dedup"],
     ),
     # ============ 错误展开关了哪些东西（M8 波 15）============
     dict(
@@ -3493,7 +3542,8 @@ def main():
                       ("io_absent.lua", IO_ABSENT),
                       ("global_close.lua", GLOBAL_CLOSE),
                       ("upval_unwind.lua", UPVAL_UNWIND),
-                      ("upval_unlink.lua", UPVAL_UNLINK)):
+                      ("upval_unlink.lua", UPVAL_UNLINK),
+                      ("longstr_dedup.lua", LONGSTR_DEDUP)):
         open(os.path.join(tmp, name), "w").write(src)
 
     # **变异里写的探针名必须真的存在。** 写错一个字母 ⇒ `wanted` 匹配不到任何

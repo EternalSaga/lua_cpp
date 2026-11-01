@@ -33,6 +33,7 @@ module;
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 export module lua.load;
@@ -54,10 +55,16 @@ using state::RProto;
 using state::UpVal;
 using state::VM;
 
+/// LUAI_MAXSHORTLEN（luaconf.h:64，= 40）。**短串不需要池**：它们由
+/// internshrstr 全局归一，天然同一份对象。
+inline constexpr std::size_t kMaxShortLen = 40;
+
 /// 递归建 RProto：**返回的 proto 仍然锚着**，由调用方（父 proto 或 load_main）
 /// 把它挂上一个已有根的对象之后解锚。这个"不自己解锚"的约定是刻意的——
 /// 在本函数末尾解锚等于"交出去的那一格还没接上就松手"。
-inline const RProto* load_proto(VM& vm, const proto::Proto& p) {
+inline const RProto* load_proto(
+    VM& vm, const proto::Proto& p,
+    std::unordered_map<std::string, Value>* strpool = nullptr) {
   gc::Collector& g = vm.gc_;
   RProto* rp = vm.new_rproto();  // 可回收：常量表里的串靠它被标（M5b-2a）
   g.anchor_obj(reinterpret_cast<GCObject*>(rp));  // 锚：此刻只活在 C++ 局部里
@@ -71,7 +78,25 @@ inline const RProto* load_proto(VM& vm, const proto::Proto& p) {
       case proto::Constant::True: set_bool(&v, true); break;
       case proto::Constant::Int: set_int(&v, c.i); break;
       case proto::Constant::Flt: set_flt(&v, c.n); break;
-      case proto::Constant::Str: vm.set_str(&v, c.s); break;
+      case proto::Constant::Str: {
+        // **长串在一个 chunk 内只留一份**（参考 llex.c:135 anchorstr，空格
+        // 是查 `ls->h`；lundump.c:145 loadString 的 S->h 是同一件事的两条路）。
+        // 短串本来就被 internshrstr 归一，这里只管长串。少了它，同一个字面量
+        // 写在两个函数里就是两个对象：literals.lua:228 的
+        // `getadd(s1) == getadd(foo2())` 实测不成立。
+        // 池子只借用**已挂上 rp->k 的第一份**：那些串随已锚的 proto 可达，
+        // 所以池里存裸 Value 不会变成悬垂引用（与参考把串压栈锚住同构）。
+        if (c.s.size() > kMaxShortLen && strpool != nullptr) {
+          if (const auto it = strpool->find(c.s); it != strpool->end()) {
+            v = it->second;
+            break;
+          }
+        }
+        vm.set_str(&v, c.s);
+        if (c.s.size() > kMaxShortLen && strpool != nullptr)
+          strpool->emplace(c.s, v);
+        break;
+      }
     }
     rp->k.push_back(v);
     // **屏障，不是可选项**（lundump.c:160-176 / lparser.c:780 每个常量都上
@@ -91,7 +116,7 @@ inline const RProto* load_proto(VM& vm, const proto::Proto& p) {
     g.load_safety_point();
   }
   for (const auto& sub : p.p) {
-    const RProto* child = load_proto(vm, *sub);  // 子返回时仍锚着
+    const RProto* child = load_proto(vm, *sub, strpool);  // 子返回时仍锚着
     rp->p.push_back(child);                      // 挂上：rp 有锚 → 子可达
     g.barrier_gc(reinterpret_cast<GCObject*>(rp),
                  reinterpret_cast<GCObject*>(const_cast<RProto*>(child)));
@@ -117,7 +142,10 @@ inline int load_main(VM& vm, std::unique_ptr<proto::Proto> p,
   gc::Collector& g = vm.gc_;
   if (env == nullptr) env = vm.globals;
   vm.protos.push_back(std::move(p));  // 宿主内存，非 GC 对象
-  const RProto* rp = load_proto(vm, *vm.protos.back());  // rp 有锚
+  // 串池是**每个 chunk 一份**（参考的 LexState::h / LoadState::h 都是这个
+  // 生命周期）。放在这里而不是 load_proto 里，嵌套 proto 才会共用它。
+  std::unordered_map<std::string, Value> strpool;
+  const RProto* rp = load_proto(vm, *vm.protos.back(), &strpool);  // rp 有锚
   Closure* cl = vm.new_lua_closure(rp);  // 可失败分配：rp 有锚，死不了
   g.anchor_obj(reinterpret_cast<GCObject*>(cl));
   g.unanchor_obj(

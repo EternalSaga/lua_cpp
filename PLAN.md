@@ -2409,6 +2409,27 @@ lua.cli    解释器主程序
 >   改成 `{1, 3}`。
 >
 > 负对照：`pcall-unwind-keeps-upvals-open` + 探针 `upval-unwind`。
+>
+> **M8 波 16（2026-11-02）：chunk 内的长串字号 —— `literals` 转绿（16/34）**
+>
+> * **长串常量要在一个 chunk 内归一**。参考在词法层做（`llex.c:135 anchorstr`
+>   查 `ls->h`），dump/load 那条路是同一件事的另一份实现（`lundump.c:145` 的
+>   `S->h`，5.5 的 dump 格式给串编了号）。本侧 Proto 常量是 `std::string`，
+>   加载期逐个 `set_str` 新建对象 ⇒ 同一个字面量写在两个函数里是两个对象：
+>   `literals.lua:228` 的 `getadd(s1) == getadd(foo2())` 实测不成立。
+>   修法在 `load_proto`：一个 chunk 一份 `unordered_map<string, Value>`，只收
+>   **长串**（短串本来就被 `internshrstr` 归一到全局同一份）。池里存裸 Value
+>   是安全的——第一份已经挂进某个已锚 proto 的 `rp->k`，随锚可达。
+>   三条反向约束同时钉住：运行期拼接出来的长串**不**归一（literals.lua:233）、
+>   池子**不**跨 chunk（两次 `load` 各自一份）、dump/load 往返**仍**归一。
+> * **locale 块不是 bug，是方言收紧**。`literals.lua` 会主动
+>   `os.setlocale("pt_BR")` 测 locale 小数点；DIALECT §2 把浮点 I/O 钉死 C
+>   locale，这条差异是**有意**的。m8diff 不再假装它不存在：给两侧的
+>   `LOCPATH` 指一个空目录（glibc 于是只有 C/POSIX），块走它自带的
+>   "locale not available" 分支，两侧输出仍逐字节可比。**不**在归一化里掩这
+>   一块——那会把块内与 locale 无关的断言（`load("a = (3,4)")`）一起藏掉。
+>
+> 负对照：`loadproto-no-longstr-pool` + 探针 `longstr-dedup`。
 
 > **三条流程级教训（都花了时间，都机制化了）**：
 > ① **"通过"必须是可失败的**。第一轮差分报"6 个文件通过"，实测其中 5 个是

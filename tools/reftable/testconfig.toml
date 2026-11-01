@@ -384,6 +384,12 @@ per = 0
 vmflags = ["--gc-gen"]
 
 [[negctl.probes]]
+name = "longstr-dedup"
+kind = "driver"
+corpus = "longstr_dedup.lua"
+note = "长串字面量按 chunk 归一；运行期拼接与跨 chunk 不归一"
+
+[[negctl.probes]]
 name = "upval-unlink-asan"
 kind = "driver"
 corpus = "upval_unlink.lua"
