@@ -1,0 +1,8 @@
+{
+  "name": "lua-cpp",
+  "version-string": "0.0.0",
+  "description": "0-based Lua dialect; EnTT is only used by the M7 ECS spike (LUACPP_WITH_ENTT=ON)",
+  "dependencies": [
+    "entt"
+  ]
+}

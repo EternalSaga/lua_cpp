@@ -184,6 +184,12 @@ C++ 用类型系统禁止存储 `Borrowed<T>`；Lua 没有类型系统，`cached
 3. **不采用"Lua 遍历 + 逐元素调 C++"**：实测 `cpp->lua 76.8ns`、`lua->cpp
    117.9ns`、`lua->lua 73.6ns`——方向对称，逐元素跨界就是 10^4 元素 1ms 起步。
 
+**实测（2026-11-02，`spikes/m7/ecs_host.cpp`，-O2）**：10^4 个 entity，
+`integrate`（Transform += Velocity·dt）+ `expire`（Lifetime 到期销毁）两趟，
+每帧 **0.018–0.024 ms**（60 帧取平均）。对照：同一件事若逐实体调 Lua，按
+0.83 µs/entity 算是 ~8 ms/帧——**差两个数量级**。这就是"跨界次数是 O(系统数)
+而不是 O(entity 数)"的全部意义。
+
 ### 10. 诊断三件同源
 
 注册表 dump、离线校验器、错误消息里的类型名，全部读同一张生成表。ADR-0008

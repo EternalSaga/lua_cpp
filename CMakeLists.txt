@@ -53,6 +53,18 @@ target_link_libraries(m5_spike PRIVATE lua_core)
 add_executable(ffi_host spikes/m7/ffi_host.cpp)
 target_link_libraries(ffi_host PRIVATE lua_core)
 
+# M7 spike：加速通道（Lua 编排 + C++ 批量）。**默认关**：主构建不依赖任何外部库，
+# 所以 ./test.sh 不需要 vcpkg。需要时用 vcpkg 的 toolchain 打开：
+#   cmake -S . -B build-entt -G Ninja -DCMAKE_CXX_COMPILER=clang++ \
+#     -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLUACPP_WITH_ENTT=ON \
+#     -DCMAKE_TOOLCHAIN_FILE=$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake
+option(LUACPP_WITH_ENTT "构建 ECS 加速通道 spike（需要 EnTT，经 vcpkg）" OFF)
+if(LUACPP_WITH_ENTT)
+  find_package(EnTT CONFIG REQUIRED)
+  add_executable(ecs_host spikes/m7/ecs_host.cpp)
+  target_link_libraries(ecs_host PRIVATE lua_core EnTT::EnTT)
+endif()
+
 # 单元测试（自研最小 harness，无外部依赖，PLAN §5）
 add_executable(gc_tests tests/unit/gc_test.cpp)
 target_link_libraries(gc_tests PRIVATE lua_core)

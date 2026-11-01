@@ -8,3 +8,4 @@ __pycache__/
 # 负对照的 id 表：由 tools/reftable/negctl_instrument.py 生成，内容取决于
 # 当前插桩了哪些站点。入库必然与 src/ 状态漂移（AGENTS §4"推导值不落盘"同一条）。
 src/core/lua.negctl_gen.h
+build-entt/
