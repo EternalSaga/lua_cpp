@@ -2658,6 +2658,38 @@ lua.cli    解释器主程序
 >   所以"单条超时"比"多开两个分片"重要。
 >   所以"单条超时"比"多开两个分片"重要。
 
+> **m8diff 一直在**降门**档跑，而账上没写（2026-11-02）**
+>
+> 官方 `all.lua:25-29` 的默认是 `_soft = _port = _nomsg = false`（全测）；三个
+> 都置 true 是官方自己的**降门模式**（`_U`）。我们的 PRELUDE 写死了
+> `true, true, true`，于是"25/34 PASS"的真实含义是"25 个文件在降门档下逐字节
+> 同形"。把三门全开实测：**25 → 20**，掉下来的 5 个：
+>
+> | 文件 | 掉下来的原因 | 性质 |
+> |---|---|---|
+> | `coroutine` | `coroutine.lua:835` 的 `if not _soft` 一节：参考 rc=0 通过，本侧 `ERR stack overflow` | ★ **真的产品偏差** |
+> | `verybig` | `verybig.lua:50` 的 `if _soft then return 10`：参考 rc=0 通过，本侧 `assertion failed` | ★ **真的产品偏差** |
+> | `errors` | `errors.lua:539` 的"打爆 Lua 栈"一节会打印 `(expected stack overflow after N calls)` | 撞上已登记的 C 栈深度 +3 偏移 ⇒ **AGENTS §7 那句"官方 errors.lua 不受影响"只在降门下成立**，已更正 |
+> | `attrib` | 要 `libs/names.lua`（官方 makefile 生成的资产） | 资产缺口 |
+> | `files` | `files.lua:771-776` 用 progname 扫描 + `io.popen`/`os.execute` 跑**真的解释器二进制**，需要 `arg` 与 CLI 当宿主 | 宿主缺口 |
+>
+> **与 VACUOUS/MODULE 同族**：判据比它的标签弱。现在 `m8diff` 的汇总行会把档位
+> 打出来（`25/34 … [降门(_soft/_port/_nomsg=true)]`），因为这条区别只写在注释里
+> 等于没写。
+>
+> **顺带一条 M8 特例清单的订正**：我上一轮写 progname 下界扫描"官方套件就这一处
+> （main.lua）"——**错了**，`files.lua:771-776` 是第二处，同一个惯用法
+> （`local i = 0; while arg[i] do i = i - 1 end; arg[i+1]`）。命中面不是 1 处。
+>
+> **由这个实验排出来的真活（按价值）**：
+>   1. `coroutine` 的 stack overflow —— 降门档掩盖的一条产品偏差，优先查；
+>   2. `verybig` 的断言失败 —— 同上；
+>   3. 生成 `libs/`（`names.lua` + 测试 C 模块）→ `attrib` 可开全门；
+>   4. 让 harness 能以 CLI 当宿主跑 `files.lua` 的 popen 段（第十二/十三刀的
+>      CLI 能力正好是它的前提）；
+>   5. 三门全开是 M8 真正的终点线，`--require-all` 之外还该有一个
+>      "全门 + 全 PASS"的收尾判据。
+>
 > **`ltests` 到底值不值得移植：先量化（2026-11-02，用户定"只量化不决定"）**
 >
 > `api`/`code`/`memerr` 三个文件卡在 `if not T then return end` 后面。要不要移植

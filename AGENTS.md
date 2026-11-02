@@ -540,7 +540,13 @@ src/core obj gc state vm ltm load lex parse ast proto code num str err lib
   非表就返回"没有钩子"）。**不 emulate 崩溃**：参考在这里没有定义行为，跟着崩
   只会把一次误用变成不可诊断的现场。要接宿主钩子（M7/M9 FFI）时再一起定。
 - "C stack overflow" 的触发深度两侧恒定偏移 +3（每级 C++ 帧数不同）。消息与级联
-  形状逐字节同形，官方 `errors.lua` 只卡 170<n<300 的窗口，不受影响。
+  形状逐字节同形。**"官方 `errors.lua` 只卡 170<n<300 的窗口，不受影响"这句
+  只在降门档成立**（2026-11-02 实测）：`errors.lua:539` 是 `if not _soft then`
+  包着的"把 Lua 栈打爆"一节，它会打印 `(expected stack overflow after N calls)`，
+  而 m8diff 的 PRELUDE 把 `_soft` 设成 true ⇒ 这一节**从来没跑过**。
+  三门全开时 `errors` 从 PASS 掉成 DIFF，就是这个偏移可见了。同一个实验还掉出
+  `coroutine`（参考过、本侧 `ERR stack overflow`）与 `verybig`（参考过、本侧
+  断言失败）两条**真的产品偏差**。
 - `collectgarbage("count")` 的**绝对值不可对拍**（本侧只统计走 Collector 的字节）。
   语料只断言量级与单调性。
 - 独立解释器启动即 `LUA_GCRESTART + LUA_GCGEN`（`lua.c:753`）：库默认增量、

@@ -60,6 +60,32 @@ TIMEOUT = int(os.environ.get("M8_TIMEOUT", "90"))
 # （与 triage 同一档），T 取 nil = 两侧一起跳过 ltests 门后的段落（gaps.json 的
 # ltests-T 登记）。**不许**在这里写 `global`：声明是逐 chunk 的，对本侧那个
 # 严格 chunk 无效，反而会把非严格的 chunk 变严格。
+# ---------------------------------------------------------------- 门（gate）
+#
+# 官方 all.lua:25-29 的默认是 **_soft = _port = _nomsg = false**（全测）。
+# 三个都置 true 是官方自己的**降门模式**（`_U`，"跑别人的测试时快一点"）：
+#   _soft  跳过慢的（big 整个文件、verybig、coroutine:835、errors:539 的
+#          "把 Lua 栈打爆"那一节……）
+#   _port  跳过不便携的（files 的 popen/execute 要用**真的解释器二进制** +
+#          arg 表；attrib 要 libs/ 与生成的 names.lua）
+#   _nomsg 跳过"没测到"的提示
+#
+# **本表用的是降门档，所以 "25 PASS" 的意思是"25 个文件在降门档下逐字节同形"，
+# 不是"25 个文件测完了"。** 这个区别不能只写在注释里，所以它打在输出行上。
+#
+# 实测（2026-11-02，把三个门全开）：25 → **20**，掉下来的 5 个是
+#   · `coroutine`  参考 rc=0 通过，本侧 `ERR stack overflow` ⇒ **真的产品偏差**
+#   · `verybig`    参考 rc=0 通过，本侧 `assertion failed` ⇒ **真的产品偏差**
+#   · `errors`     撞上 errors.lua:539 的"打爆 Lua 栈"那一节（`if not _soft`）。
+#                  **AGENTS §7 说"官方 errors.lua 只卡 170<n<300 的窗口，不受
+#                  C 栈深度 +3 偏移影响"——那句只在 _soft=true 时成立**，全门下
+#                  这一节会跑，偏移就可见了。
+#   · `attrib`     要 libs/names.lua（官方 makefile 生成的资产）
+#   · `files`      要 arg 表 + popen/execute 真跑解释器（需要 CLI 当宿主）
+# 也就是说：**我们自己把门拧小了，而账上没写。** 与 VACUOUS/MODULE 同族——
+# 判据比它的标签弱。开全门的三条真差异已记进 PLAN 的工作清单。
+GATE_MODE = "降门(_soft/_port/_nomsg=true)"
+
 PRELUDE = "_soft, _port, _nomsg, T = true, true, true, nil\n" \
           "function Message(m) end\n"
 
@@ -406,7 +432,8 @@ def main():
     rows = rows2
     nmod = sum(1 for _, st, _ in rows if st == "MODULE")
     ngate = sum(1 for _, st, _ in rows if st == "GATED")
-    print(f"\n== m8diff: {npass}/{len(files)} 个文件逐字节对拍通过 ==")
+    print(f"\n== m8diff: {npass}/{len(files)} 个文件逐字节对拍通过 "
+          f"[{GATE_MODE}] ==")
     print(f"   另有 {nmod} 个模块文件由 PASS 文件加载（MODULE，已覆盖）、"
           f"{ngate} 个卡在显式例外后面（GATED）")
     if unclassified:
