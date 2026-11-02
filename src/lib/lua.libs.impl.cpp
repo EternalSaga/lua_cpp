@@ -520,7 +520,7 @@ inline Value tostring_value(VM& vm, const Value& v) {
       // 但它稳定、可对拍、且不含地址。
       const std::string n(vm.typename_of(v));
       if (v.tt == tt::VEXTERN_BORROW) {
-        // 不打地址（地址进输出就不可对拍），也不打纪元（跨运行不稳定）。
+        // 不打地址（地址进输出就不可对拍），也不打 epoch（跨运行不稳定）。
         // 借用值目前没有可读字段（字段访问那一刀之后才有），所以只能说
         // "这是一个借来的 Transform"。
         s = n + "(borrowed)";

@@ -13,7 +13,7 @@
 //
 // 本刀支持：integer / number / boolean / string_view，以及**强类型标量**
 // （`enum class`；值存在 payload 里，类型身份存在 `Value::type_id`）。聚合体、
-// 借用句柄 + 纪元、类型表生成器是后面几刀，见 ADR-0015 决策 2/4/5。
+// 借用句柄 + epoch、类型表生成器是后面几刀，见 ADR-0015 决策 2/4/5。
 //
 // **注册必须显式拿 VM**（不是全局 API）：ADR-0015 决策 6 —— 注册表挂在 VM 实例
 // 上，模块里的 inline/static 变量在插件里会各有一份，插件注册的东西宿主看不见。
@@ -41,7 +41,7 @@ export namespace lua::ffi {
 
 /// 借用句柄（ADR-0008 §2 / ADR-0015 决策 4）：**C++ 拥有对象，脚本只是引用**。
 /// 与 `Borrowed<T>` 在 C++ 侧的含义一致（活不过本次宿主调用），区别在于 Lua 没有
-/// 类型系统能阻止你把它存下来——那一半由**纪元**在运行期补上。
+/// 类型系统能阻止你把它存下来——那一半由**epoch**在运行期补上。
 template <class T>
 struct Borrowed {
   T* p = nullptr;
@@ -87,7 +87,7 @@ inline std::string bad_arg_message(VM& vm, std::string_view want,
   vm.error(std::move(m), 1);  // skip=1：位置取调用点（luaL_error level 1）
 }
 
-/// 纪元过期：**不是"类型不对"，是"这个引用已经死了"**。分开报是因为两者的
+/// epoch 过期：**不是"类型不对"，是"这个引用已经死了"**。分开报是因为两者的
 /// 修法完全不同——类型不对改调用，过期是"别把它存下来，每次重新取"。
 [[noreturn]] inline void bad_stale(VM& vm, std::string_view want, int idx,
                                    std::string_view name) {
@@ -139,7 +139,7 @@ struct Arg<Borrowed<T>> {
                          std::uint32_t want) {
     const Value& v = vm.s(slot);
     if (v.tt == tt::VEXTERN_BORROW && v.type_id == want) {
-      // 纪元检查。摘掉它，"存下来下一帧再用"就变成读已释放的对象——
+      // epoch 检查。摘掉它，"存下来下一帧再用"就变成读已释放的对象——
       // 而 asan 未必抓得到（宿主池子可能还活着），值也常常还是旧值。
       if (v.payload.raw[1] == vm.borrow_epoch)
         return Borrowed<T>{reinterpret_cast<T*>(v.payload.raw[0])};
@@ -195,7 +195,7 @@ struct Arg<std::string_view> {
                               std::uint32_t = 0) {
     const Value& v = vm.s(slot);
     // 字节视图直指 interned 串：GC 非移动（ADR-0003），调用期内指针稳定 ⇒
-    // 零拷贝。调用期之外它自然失效（借用纪元那一刀再管可存储的情形）。
+    // 零拷贝。调用期之外它自然失效（借用 epoch 那一刀再管可存储的情形）。
     if (tt::novariant(v.tt) == tt::TSTRING) return VM::string_view_of(v);
     bad_type(vm, bad_arg_message(vm, "string", v, idx, name));
   }
@@ -223,7 +223,7 @@ struct Ret {
 template <class T>
 struct Ret<Borrowed<T>> {
   static int put(VM& vm, int slot, Borrowed<T> x, std::uint32_t want) {
-    // 创建时的纪元 = **当前**纪元：它只在本次宿主调用内有效。
+    // 创建时的 epoch = **当前**epoch：它只在本次宿主调用内有效。
     set_extern_borrow(
         &vm.s(slot), want,
         static_cast<void*>(const_cast<std::remove_const_t<T>*>(x.p)),

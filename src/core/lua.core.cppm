@@ -110,8 +110,8 @@ inline constexpr std::uint8_t TEXTERN = 12;  // LUA_NUMTYPES+3
 inline constexpr std::uint8_t VEXTERN = variant(TEXTERN, 0);       ///< 强类型标量
 inline constexpr std::uint8_t VEXTERN_AGG = variant(TEXTERN, 1);   ///< ≤16B 平凡聚合
 /// 借用句柄（ADR-0015 决策 4）：payload.raw[0] = 裸指针，payload.raw[1] =
-/// 创建时的**纪元**。类别必须编进 tag：gc 要在拿不到 VM 注册表的情况下
-/// 拒绝它当表键，ffi 要在那里做纪元检查。
+/// 创建时的**epoch**。类别必须编进 tag：gc 要在拿不到 VM 注册表的情况下
+/// 拒绝它当表键，ffi 要在那里做 epoch 检查。
 inline constexpr std::uint8_t VEXTERN_BORROW = variant(TEXTERN, 2);
 inline constexpr std::uint8_t VFALSE = variant(TBOOLEAN, 0);
 inline constexpr std::uint8_t VTRUE = variant(TBOOLEAN, 1);
@@ -185,9 +185,9 @@ inline void set_gc(Value* o, GCObject* x) {
   o->payload.gc = x;
   o->tt = tt::ctb(x->tt);
 }
-/// 借用句柄：指针 + 创建时的纪元。**纪元不是可选的装饰**——C++ 用类型系统
+/// 借用句柄：指针 + 创建时的 epoch。**epoch 不是可选的装饰**——C++ 用类型系统
 /// 禁止把借用存下来，Lua 没有类型系统，`cached = world.transform(e)` 一行就存了，
-/// 下一次宿主调用就是悬垂。有了纪元，它变成"解引用时报错"而不是"读垃圾"。
+/// 下一次宿主调用就是悬垂。有了 epoch，它变成"解引用时报错"而不是"读垃圾"。
 inline void set_extern_borrow(Value* o, std::uint32_t type_id, void* p,
                               std::uint32_t epoch) {
   o->payload.raw[0] = reinterpret_cast<std::uintptr_t>(p);

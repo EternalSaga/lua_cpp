@@ -171,7 +171,7 @@ assert(pos_x(t) == 5)
 assert(t == transform_of(make_entity(3)))
 assert(t ~= transform_of(make_entity(4)))
 -- 同一帧内嵌套调用必须合法（`apply(world.transform(e))` 的形状）：
--- 纪元只在**回到宿主**时推进，不是每次 extern 返回都推进
+-- epoch 只在**回到宿主**时推进，不是每次 extern 返回都推进
 assert(pos_x(transform_of(make_entity(3))) == 5)
 local okc, errc = pcall(pos_x, 7)
 assert(not okc)
@@ -245,7 +245,7 @@ print(string.format("lua->lua %6.1f ns   cpp->lua %6.1f ns   lua->cpp %6.1f ns",
 )LUA";
 
 static const char* kStaleScript = R"LUA(
--- `saved` 是上一帧存进全局的借用句柄。宿主已经返回过一次 ⇒ 纪元已推进 ⇒
+-- `saved` 是上一帧存进全局的借用句柄。宿主已经返回过一次 ⇒ epoch 已推进 ⇒
 -- 解引用必须报错。**不报错就是假对照**：值可能还是对的（池子还活着），
 -- 但那是已释放/已复用的引用，下一次宿主改动池子就是 UAF。
 assert(type(saved) == "Transform")
@@ -320,7 +320,7 @@ int main(int argc, char** argv) {
   }
   if (run_chunk(vm, arena, kScript, "@ffi_host") != 0) return 1;
   // 第二个 chunk = "下一帧"。宿主返回过一次之后，上一帧存下来的借用句柄
-  // 必须已经过期（纪元推进）。这是借用纪元唯一能被验到的形状——同一个
+  // 必须已经过期（epoch 推进）。这是借用 epoch 唯一能被验到的形状——同一个
   // chunk 里造不出"回到宿主再进来"。
   return run_chunk(vm, arena, kStaleScript, "@ffi_stale");
 }

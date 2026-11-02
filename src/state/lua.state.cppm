@@ -746,14 +746,14 @@ struct VM {
   std::vector<ExternType> extern_types;
   std::unordered_map<std::type_index, std::uint32_t> extern_type_ids;
 
-  /// 借用纪元（ADR-0015 决策 4）。**每次从宿主进入一次顶层 Lua 执行就 +1**：
-  /// 借用值记着创建时的纪元，解引用时比一次整数。于是"脚本把借用存下来、
+  /// 借用 epoch（ADR-0015 决策 4）。**每次从宿主进入一次顶层 Lua 执行就 +1**：
+  /// 借用值记着创建时的 epoch，解引用时比一次整数。于是"脚本把借用存下来、
   /// 下一帧再用"变成报错，而不是读垃圾；同一帧内 `apply(world.transform(e))`
   /// 这种写法完全正常（中间没有回到宿主）。
   /// 为什么不是"每次 extern 返回都 +1"：那样 `apply(world.transform(e))` 里
   /// 内层刚造出来的句柄，在外层取参数时就已经过期了——机制会废掉用法。
   std::uint32_t borrow_epoch = 1;
-  /// 顶层进入时推纪元。判据是"当前线程没有活的 CallInfo"：库函数里的
+  /// 顶层进入时推 epoch。判据是"当前线程没有活的 CallInfo"：库函数里的
   /// pcall/元方法回调都在帧内，不会误推。
   void bump_borrow_epoch_if_top() {
     if (cur->thread.cis.empty()) ++borrow_epoch;

@@ -60,7 +60,7 @@ lua::Extern("load_asset", &load_asset)
 > **2026-11-02 更新：本节已由 ADR-0015 定案。** 三档寿命不再按「字节数」划分，
 > 而是按**签名声明**（`T` / `T&` / `Borrowed<T&>`）划分；`value` 的适用条件收窄为
 > `trivially_copyable && trivially_destructible`；`borrowed` 的可存储形态用**全局
-> 借用纪元**（每次从宿主返回 `epoch++`，解引用比一次整数），不建世代句柄表；
+> 借用 epoch**（每次从宿主返回 `epoch++`，解引用比一次整数），不建世代句柄表；
 > 「≤64B 允许拷贝」这一档不采纳。另：类型身份来自 C++ 类型，类型表由 libclang
 > 的 AST 生成，注册表挂在 VM 实例上、由插件自注册。详见 ADR-0015。
 >
