@@ -315,6 +315,17 @@ python3 tools/reftable/negctl.py --full-build   # 退回每条全量重建：A/B
 叫不动；SIGTERM 能杀但不走 `finally` ⇒ 树里留一条变异，得先确认那段 diff 里有
 `NEGCTL` 标记再 `git checkout -- src`，然后手工全量重建。
 
+**超时/杀进程必须杀整个进程组**（这条漏过一次，代价是"跑几次 negctl 之后微信被
+OOM 杀掉"）：探针是 `python3 tablediff.py`，它再 fork `vmdriver`；外层 30s 超时
+先 SIGKILL 掉中间那层 python，**内层那个 180s 定时器随它一起消失**，vmdriver 变
+孤儿一直转圈吃内存（实测攒下 11 条 / 12GB）。所以 `run()` 用
+`start_new_session=True` + `killpg`，并在每次运行**开头和结尾**各扫一遍孤儿
+（开头那份兜住"SIGKILL 不走 atexit"）。判据在
+`tools/reftable/procreap_selftest.py`（已进 `./test.sh selftest`，四格里两格是
+负对照：旧写法必须真的漏、清扫器必须不杀活的后代）。分片树的构建并发同样
+**按当下可用内存夹**（`mem_jobs_per_tree`），不写死——锚在常量上的并发度会把
+机器推到 OOM 边缘，而那时内核挑的受害者是不相干的程序，dmesg 里看不到凶手。
+
 **探针"抓到了"不等于"按登记的道理抓到了"**（同批）：那条变异登记为盲区，negctl 报
 "没变瞎"，第一眼像机制被别的格子抓了；手工复现（常规 + asan 各一遍）才发现是污染。
 **登记盲区之前先手工跑一次变异**，别拿工具的红色当结论。
