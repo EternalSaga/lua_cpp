@@ -910,9 +910,19 @@ CI_CHAIN = """-- `coroutine.close()` 关自己会清掉**当前线程整条 CI �
 -- 调用帧上写 `cont_err` 并挂续延 —— CI 链是 `std::deque<CallInfo>`，`clear()`
 -- 连节点一起 free，于是那是一次**释放后使用**。
 --
--- **值比对看不见它**：摘掉机制时下面每一格的输出照样全对（写进去的字节落在
--- 刚 free、暂时还没被复用的内存里）。判据是"要么显式 abort、要么 asan 报"，
--- 同 `upval-unlink-asan` 那一族（AGENTS §4.2）。
+-- **判据不是值**（实测）：常规构建（无 asan）下把 xpcall 那处的两道保护都摘掉，
+-- 本探针照样打 `OK` —— 写进去的字节落在刚 free、暂时没被复用的内存里，一个
+-- 字节都没改变结果。AGENTS §4.2："值比对型测试对 use-after-free 天生失明"。
+-- 同族的先例是 `upval-unlink-asan`。
+--
+-- 两条负对照**响的方式不同**（都实测过，不是推的）：
+--   · `pcall-catch-touches-dead-frame`（只摘 guard、留 backstop）
+--       → `CI chain lost at pcall` + abort，**非 asan 构建也响**（rc 134）；
+--   · `xpcall-catch-touches-dead-frame`（guard 与 backstop 一起摘）
+--       → asan 报 heap-use-after-free（写点 `c_xpcall`，释放点 `c_close` 里
+--         `deque::clear()`），只在 asan 构建响（rc 1）。
+-- 所以 negctl 的 driver 探针跑在 asan 构建上是**必须**的；pcall 那一格是这一族
+-- 里唯一在 release 构建也有声音的。
 --
 -- 为什么形状要**三层** pcall：CI 链的 deque 一个节点装 4 个 CallInfo（libstdc++
 -- 节点 512 字节，`sizeof(CallInfo)` = 0x80 = 128，llvm-dwarfdump 量的），元素

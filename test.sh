@@ -308,10 +308,16 @@ case "$MODE" in
     # 下面那句"asan 不改变语义，双档跑是把墙钟花在重复上"**只对了一半**，
     # 而错的那一半已经付过钱（2026-11-02）：asan 不改变语义，但它改变
     # **看得见什么**。跑官方 coroutine.lua（全门）+ asan 当场掉出一个
-    # `c_pcall` 跨 `coroutine.close` 的 heap-use-after-free，而这一档此前
-    # 从来没有 asan —— AGENTS §4.2 写的"值比对对 UAF 天生失明"在这里复发。
-    # 复现命令与修法见 PLAN 同日子条目。**修好 UAF 之后要补 asan 档**，
-    # 顺序不能反（先加档会当场红，而"永远红的判据"正是这一轮拆掉的东西）。
+    # `c_pcall`/`c_xpcall` 跨 `coroutine.close` 的 heap-use-after-free，
+    # 而这一档此前从来没有 asan —— AGENTS §4.2 写的"值比对对 UAF 天生失明"
+    # 在这里复发。UAF 已修（提交 d8ad168，两条负对照在册）。
+    #
+    # **但 asan 档仍然没加**，卡在一个没想到的地方：本工具的内存帽是
+    # `RLIMIT_AS = 2048MB`，而 asan 启动要 reserve ~14TB 影子地址空间
+    # （`RLIMIT_AS` 卡的正是 reserve）⇒ 直接换构建会让 34 格全灭在启动期，
+    # 而 m8diff 只报"本侧无输出"。三条出路（cgroup MemoryMax / RSS 看门狗 /
+    # 只跑子集）与它们各自的坑记在 PLAN 同日子条目。**现状**：官方 34 个文件
+    # 只在非 asan 下逐字节对拍，asan 侧只有 vmdiff/clidiff 等自家语料。
     step "m8diff" $PY tools/m8/m8diff.py
     ;;
   negctl)
