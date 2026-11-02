@@ -3,6 +3,7 @@ module;
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <type_traits>
 
 export module lua.core;
@@ -103,6 +104,11 @@ inline constexpr std::uint8_t TDEADKEY = 11;  // LUA_NUMTYPES+2：被清除的�
 // 带类型身份的外部值（ADR-0015 决策 2）：payload 里放值，`Value::type_id` 指
 // 向 VM 注册表里的名字。**不可回收**（不带 collectable 位），GC 不标记不扫描。
 inline constexpr std::uint8_t TEXTERN = 12;  // LUA_NUMTYPES+3
+// 变体区分"标量"与"聚合体"：**gc 认得 tt 常量但认不得 VM 的注册表**（依赖方向
+// core←obj←gc←state），而"聚合体不能当表键"这条判据住在 gc，所以类别必须编码
+// 进 tag 本身，不能只放在注册表里（ADR-0015 决策 2）。
+inline constexpr std::uint8_t VEXTERN = variant(TEXTERN, 0);       ///< 强类型标量
+inline constexpr std::uint8_t VEXTERN_AGG = variant(TEXTERN, 1);   ///< ≤16B 平凡聚合
 inline constexpr std::uint8_t VFALSE = variant(TBOOLEAN, 0);
 inline constexpr std::uint8_t VTRUE = variant(TBOOLEAN, 1);
 inline constexpr std::uint8_t VNUMINT = variant(TNUMBER, 0);
@@ -175,12 +181,38 @@ inline void set_gc(Value* o, GCObject* x) {
   o->payload.gc = x;
   o->tt = tt::ctb(x->tt);
 }
-/// 外部值（ADR-0015）：值放 payload，类型身份放 type_id。标量按 `payload.i`
-/// 存；聚合体（后续）另议。
+/// 外部值（ADR-0015）：值放 payload，类型身份放 type_id。标量按 `payload.i` 存。
 inline void set_extern(Value* o, std::uint32_t type_id, std::int64_t bits) {
   o->payload.i = bits;
-  o->tt = tt::TEXTERN;
+  o->tt = tt::VEXTERN;
   o->type_id = type_id;
+}
+/// 聚合体（≤16B）整块内联进 payload。**必须先把 16 字节清零**再拷：结构体尾部
+/// 的 padding 字节是未初始化的，而相等判据比的是整个 payload——不清零就会
+/// "两个字段完全相同的值不相等"，且随栈上残留而抖动。
+inline void set_extern_agg(Value* o, std::uint32_t type_id, const void* data,
+                           std::size_t n) {
+  o->payload.raw[0] = 0;
+  o->payload.raw[1] = 0;
+  std::memcpy(o->payload.raw, data, n);
+  o->tt = tt::VEXTERN_AGG;
+  o->type_id = type_id;
+}
+
+/// 外部值的相等与哈希：**只有这一份实现**（gc 的表键与 vm 的 `==` 共用）。
+/// 两处各写一遍迟早漂移，而漂移的后果是"能当键但 `==` 说不相等"。
+inline bool extern_equal(const Value& a, const Value& b) {
+  if (a.type_id != b.type_id) return false;
+  if (a.tt == tt::VEXTERN_AGG)
+    return a.payload.raw[0] == b.payload.raw[0] &&
+           a.payload.raw[1] == b.payload.raw[1];
+  return a.payload.i == b.payload.i;
+}
+inline std::uint64_t extern_hash(const Value& k) {
+  if (k.tt == tt::VEXTERN_AGG)
+    return (k.payload.raw[0] * 0x9E3779B97F4A7C15ull) ^
+           ((k.payload.raw[1] + 0x9E3779B97F4A7C15ull) << 1);
+  return static_cast<std::uint64_t>(k.payload.i) * 0x9E3779B97F4A7C15ull;
 }
 
 /// setuivalue（lobject.h）：轻 userdata **不带 collectable 位**（它是裸指针，

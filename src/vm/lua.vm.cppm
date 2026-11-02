@@ -205,8 +205,9 @@ inline bool equalobj(VM& vm, const Value* t1, const Value* t2, bool raw = false)
     case tt::ctb(tt::VLNGSTR):
       return obj::gco2ts(gc_value(t1))->view() ==
              obj::gco2ts(gc_value(t2))->view();
-    case tt::TEXTERN:  // 标量外部值：payload + 类型身份（同 equalkey）
-      return t1->payload.i == t2->payload.i && t1->type_id == t2->type_id;
+    case tt::VEXTERN:      // 外部值：payload + 类型身份（同 equalkey，同一实现）
+    case tt::VEXTERN_AGG:
+      return extern_equal(*t1, *t2);
     case tt::ctb(tt::VTABLE): {
       if (gc_value(t1) == gc_value(t2)) return true;
       if (raw) return false;
@@ -258,8 +259,8 @@ inline bool rawequalobj(const Value* t1, const Value* t2) {
     case tt::TSTRING:
       return obj::gco2ts(gc_value(t1))->view() ==
              obj::gco2ts(gc_value(t2))->view();
-    case tt::TEXTERN:
-      return t1->payload.i == t2->payload.i && t1->type_id == t2->type_id;
+    case tt::TEXTERN:  // 标量与聚合体都走这一条（novariant 已合并两者）
+      return extern_equal(*t1, *t2);
     default:
       return gc_value(t1) == gc_value(t2);
   }
@@ -2920,6 +2921,8 @@ inline void setup(VM& vm) {
   // 必须在任何分配之前装好——没装钩子的对象进了 allgc，收集器既标不了也放不掉。
   state::current_vm = &vm;  // 钩子回调要靠它找回 VM（见 error_fn 同款注释）
   state::install_gc_hooks(vm.gc_);
+  vm.gc_.set_extern_name_fn(
+      [&vm](std::uint32_t id) { return std::string(vm.extern_type_name(id)); });
   vm.gc_.set_error_fn([](gc::Collector& c, const char* msg) {
     // error_fn 只从 VM 路径触发（Collector 由 VM 驱动）；找回 VM 靠
     // 线程局指针 state::current_vm（setup 置位；多 VM 并发随 M5e 改）

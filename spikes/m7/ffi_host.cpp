@@ -61,6 +61,19 @@ static Tag make_tag(std::int64_t v) {
 }
 static std::int64_t tag_value(Tag t) { return static_cast<std::int64_t>(t); }
 
+// ---- 聚合体（≤16B 平凡类型）：整块内联进 payload，按值进出、零分配 ----
+struct Vec3 { float x, y, z; };
+static Vec3 make_vec3(double x, double y, double z) {
+  return Vec3{static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)};
+}
+static double vec3_len2(Vec3 v) {
+  return static_cast<double>(v.x * v.x + v.y * v.y + v.z * v.z);
+}
+static Vec3 vec3_scale(Vec3 v, double k) {
+  return Vec3{v.x * static_cast<float>(k), v.y * static_cast<float>(k),
+              v.z * static_cast<float>(k)};
+}
+
 // ---- 方向对照用的最小回调桥（只在 --bench 下用）----------------------------
 // 宿主侧循环调用一个 Lua 函数 N 次。它刻意**不是** M7 的 API（那是借用/回调
 // 那一刀的事），只为回答一个问题：C++→Lua 与 Lua→C++ 的单次成本差多少。
@@ -132,6 +145,34 @@ assert(not okt)
 assert(string.find(errt, "tag expected, got entity", 0, true), errt)
 assert(tag_value(make_tag(7)) == 7)
 
+-- 聚合体：按值进出、按值相等，但**不能当表键**（ADR-0015 决策 2）
+local v = make_vec3(1, 2, 3)
+assert(type(v) == "Vec3", type(v))
+assert(vec3_len2(v) == 14)
+assert(v == make_vec3(1, 2, 3))
+assert(v ~= make_vec3(1, 2, 4))
+local scaled = vec3_scale(v, 2)
+assert(scaled == make_vec3(2, 4, 6))
+
+local seen2 = {}
+local okk, errk = pcall(function() seen2[v] = 1 end)
+assert(not okk)
+assert(string.find(errk, "table index is a 'Vec3' value", 0, true), errk)
+assert(seen2[v] == nil)          -- 读不报错，只是取不到（与参考对表键一致）
+
+-- 类型身份要双向挡住：Vec3 不是 entity，entity 也不是 Vec3
+local okv, errv = pcall(entity_value, v)
+assert(not okv)
+assert(string.find(errv, "entity expected, got Vec3", 0, true), errv)
+local okw, errw = pcall(vec3_len2, make_entity(1))
+assert(not okw)
+assert(string.find(errw, "Vec3 expected, got entity", 0, true), errw)
+
+-- tostring 稳定、不含地址（字段访问那一刀之前只能打字节）
+local sv = tostring(v)
+assert(string.find(sv, "Vec3:", 0, true), sv)
+assert(sv == tostring(make_vec3(1, 2, 3)), sv)
+
 assert(flip(true) == false and flip(false) == true)
 local ok4, err4 = pcall(flip, "yes")
 assert(not ok4)
@@ -196,6 +237,10 @@ int main(int argc, char** argv) {
   ffi::Extern(vm, "entity_value", &entity_value);
   ffi::Extern(vm, "same_entity", &same_entity);
   ffi::Extern(vm, "next_entity", &next_entity);
+  ffi::Aggregate<Vec3>(vm, "Vec3");
+  ffi::Extern(vm, "make_vec3", &make_vec3);
+  ffi::Extern(vm, "vec3_len2", &vec3_len2);
+  ffi::Extern(vm, "vec3_scale", &vec3_scale);
   ffi::Scalar<Tag>(vm, "tag");
   ffi::Extern(vm, "make_tag", &make_tag);
   ffi::Extern(vm, "tag_value", &tag_value);

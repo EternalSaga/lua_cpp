@@ -19,6 +19,9 @@
 // 上，模块里的 inline/static 变量在插件里会各有一份，插件注册的东西宿主看不见。
 module;
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <span>
 #include <string>
 #include <string_view>
@@ -74,15 +77,29 @@ inline std::string bad_arg_message(VM& vm, std::string_view want,
 template <class T>
 struct Arg;
 
-/// 强类型标量：tag 必须是 TEXTERN 且 type_id 与注册时一致。
+/// 外部值（标量或聚合体）：tag 的**变体**必须与注册时的类别一致，且 type_id
+/// 必须是注册时那一个。变体也要查：把 `Vec3` 传给要 `entity` 的参数，两者
+/// 都是 TEXTERN + 一个整数 payload，只有 (变体, type_id) 能区分。
 template <class T>
 struct Arg {
   static T get(VM& vm, int slot, int idx, std::string_view name,
                std::uint32_t want) {
-    static_assert(std::is_enum_v<T>,
-                  "only enum types are supported as extern scalars (M7)");
     const Value& v = vm.s(slot);
-    if (v.tt == tt::TEXTERN && v.type_id == want) return static_cast<T>(v.payload.i);
+    if constexpr (std::is_enum_v<T>) {
+      if (v.tt == tt::VEXTERN && v.type_id == want)
+        return static_cast<T>(v.payload.i);
+    } else {
+      static_assert(std::is_trivially_copyable_v<T> &&
+                        std::is_trivially_destructible_v<T> &&
+                        sizeof(T) <= 16,
+                    "外部聚合体必须 trivially copyable + destructible 且 <=16B"
+                    "（ADR-0015 决策 3：门槛是类型性质，不是字节数）");
+      T out{};
+      if (v.tt == tt::VEXTERN_AGG && v.type_id == want) {
+        std::memcpy(&out, v.payload.raw, sizeof(T));
+        return out;
+      }
+    }
     bad_type(vm, bad_arg_message(vm, vm.extern_type_name(want), v, idx, name));
   }
 };
@@ -147,9 +164,14 @@ struct Ret;
 template <class T>
 struct Ret {
   static int put(VM& vm, int slot, T x, std::uint32_t want) {
-    static_assert(std::is_enum_v<T>,
-                  "only enum types are supported as extern scalars (M7)");
-    set_extern(&vm.s(slot), want, static_cast<std::int64_t>(x));
+    if constexpr (std::is_enum_v<T>) {
+      set_extern(&vm.s(slot), want, static_cast<std::int64_t>(x));
+    } else {
+      static_assert(std::is_trivially_copyable_v<T> &&
+                        std::is_trivially_destructible_v<T> && sizeof(T) <= 16,
+                    "外部聚合体必须 trivially copyable + destructible 且 <=16B");
+      set_extern_agg(&vm.s(slot), want, &x, sizeof(T));
+    }
     return 1;
   }
 };
@@ -184,13 +206,51 @@ struct Ret<std::string_view> {
   }
 };
 
+/// 四个原始值：它们**不需要注册**，类型身份由 Lua 自己的 tag 承担。
 template <class T>
-inline constexpr bool is_supported_v =
+inline constexpr bool is_primitive_v =
     std::is_same_v<std::decay_t<T>, std::int64_t> ||
     std::is_same_v<std::decay_t<T>, double> ||
     std::is_same_v<std::decay_t<T>, bool> ||
-    std::is_same_v<std::decay_t<T>, std::string_view> ||
-    std::is_enum_v<std::decay_t<T>>;
+    std::is_same_v<std::decay_t<T>, std::string_view>;
+
+// `if constexpr` 是必要的：`void` 也走这条（返回值可以是 void），而
+// `sizeof(std::decay_t<void>)` 在模板实参里就会炸。
+template <class T>
+consteval bool supported_impl() {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_void_v<D>) {
+    return false;
+  } else {
+    return is_primitive_v<T> || std::is_enum_v<D> ||
+           (std::is_trivially_copyable_v<D> &&
+            std::is_trivially_destructible_v<D> && sizeof(D) <= 16);
+  }
+}
+
+template <class T>
+inline constexpr bool is_supported_v = supported_impl<T>();
+
+/// 注册时解析类型 id。**未注册就当场炸**：签名里出现一个没注册的外部类型，
+/// 静默退化成"任何外部值都能过"比编译不过更糟（那正是本仓反复强调的
+/// "不可能失败的检查比没有检查更糟"）。
+template <class T>
+std::int64_t registered_id(VM& vm) {
+  if constexpr (is_primitive_v<T>) {
+    return 0;
+  } else {
+    const std::uint32_t id =
+        vm.extern_type_id(std::type_index(typeid(std::decay_t<T>)));
+    if (id == 0) {
+      std::fprintf(stderr,
+                   "lua.ffi: extern 签名里的类型未注册（typeid=%s）；"
+                   "先调用 ffi::Scalar<T> 或 ffi::Aggregate<T>\n",
+                   std::type_index(typeid(std::decay_t<T>)).name());
+      std::abort();
+    }
+    return static_cast<std::int64_t>(id);
+  }
+}
 
 }  // namespace detail
 
@@ -203,6 +263,29 @@ void Scalar(state::VM& vm, std::string_view name) {
   static_assert(std::is_enum_v<T>,
                 "ffi::Scalar<T> 只接受 enum class（强类型标量）");
   const std::uint32_t id = vm.register_extern_type(name, /*scalar=*/true);
+  vm.bind_extern_type(std::type_index(typeid(T)), id);
+}
+
+/// 注册一个**聚合体**（≤16B 平凡类型）：整块内联进 `Value::payload`，
+/// 按值进出、零分配。门槛是**类型性质**而不是字节数（ADR-0015 决策 3）：
+/// 一个 24B 但含 `std::string` 的结构体被拷进来是"GC 永不释放 + 与原对象别名"
+/// 的双重灾难，而 12B 的 Vec3 完全无害。
+///
+/// 本刀刻意**不给字段访问**：没有字段表就不知道 `x` 在哪、是什么类型。
+/// 聚合体目前是"不透明但可比较、可传递"的值。
+template <class T>
+void Aggregate(state::VM& vm, std::string_view name) {
+  static_assert(!std::is_enum_v<T>, "enum class 请用 ffi::Scalar 注册");
+  static_assert(std::is_trivially_copyable_v<T>,
+                "外部聚合体必须 trivially copyable（ADR-0015 决策 3）");
+  static_assert(std::is_trivially_destructible_v<T>,
+                "有析构器的类型不能按值拷进 VM：GC 不会替它跑析构");
+  static_assert(sizeof(T) >= 1 && sizeof(T) <= 16,
+                "外部聚合体必须放得进 Value 的 16B payload");
+  static_assert(alignof(T) <= 16, "对齐超过 16 放不进 payload");
+  const std::uint32_t id =
+      vm.register_extern_type(name, /*scalar=*/false,
+                              static_cast<std::uint32_t>(sizeof(T)));
   vm.bind_extern_type(std::type_index(typeid(T)), id);
 }
 
@@ -279,16 +362,12 @@ void Extern(state::VM& vm, std::string_view name, R (*fn)(A...)) {
   // 运行期再做 type_index 查表就是一次哈希查找，白白摊在热路径上。
   auto put_arg_ids = [&]<std::size_t... I>(std::index_sequence<I...>) {
     ((set_int(&ups[detail::kUpArgBase + I],
-              static_cast<std::int64_t>(vm.extern_type_id(
-                  std::type_index(typeid(std::decay_t<A>)))))),
+              detail::registered_id<std::decay_t<A>>(vm))),
      ...);
   };
   put_arg_ids(std::index_sequence_for<A...>{});
   std::int64_t ret_id = 0;
-  if constexpr (!std::is_void_v<R>) {
-    ret_id = static_cast<std::int64_t>(vm.extern_type_id(
-        std::type_index(typeid(std::decay_t<R>))));
-  }
+  if constexpr (!std::is_void_v<R>) ret_id = detail::registered_id<R>(vm);
   set_int(&ups[detail::kUpArgBase + sizeof...(A)], ret_id);
 
   state::Closure* cl =

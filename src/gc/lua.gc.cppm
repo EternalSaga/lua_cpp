@@ -8,6 +8,7 @@ module;
 #include <cstring>
 #include <climits>
 #include <functional>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -494,6 +495,10 @@ class Collector {
     resize(t, newasize, nhsize);
   }
   /// lerr 接线：VM 装配错误消息回调（raise_error 经此构造错误值）
+  /// 外部类型 id → 短名（装配期注入，见下面的同名私有成员）
+  void set_extern_name_fn(std::function<std::string(std::uint32_t)> f) {
+    extern_name_fn = std::move(f);
+  }
   void set_error_fn(std::function<void(Collector&, const char*)> f) {
     error_fn = std::move(f);
   }
@@ -502,6 +507,14 @@ class Collector {
   void t_set(obj::Table* t, const Value& key0, const Value& v) {
     Value key = normkey(key0, /*forset=*/true);
     if (key.tt == tt::VNIL) raise_error("table index is nil");  // nil 键
+    if (key.tt == tt::VEXTERN_AGG) {
+      // 聚合体不能当表键（ADR-0015 决策 2）：按值哈希要求它与 `==` 完全一致
+      // （含浮点 NaN 那类边角），按身份又会出现"a == b 但占两个键"。
+      // 名字要问 VM 的注册表——gc 在 state 之下，拿不到，所以走装配期注入。
+      const std::string n =
+          extern_name_fn != nullptr ? extern_name_fn(key.type_id) : "external";
+      raise_error(("table index is a '" + n + "' value").c_str());
+    }
     if (key.tt == tt::VNUMINT) {
       const auto k = key.payload.i;
       if (k >= 0 && static_cast<std::uint64_t>(k) < t->asize) {
@@ -1255,6 +1268,9 @@ class Collector {
   /// lerr 接线（M5a）：收集器只报事件，错误值的构造（intern + 压栈 +
   /// Raise{真实槽}）归上层 VM。未接线时兜底抛槽 0（gc_tests 语义不变）。
   std::function<void(Collector&, const char* msg)> error_fn;
+  /// 外部类型 id → 短名。gc 认得 tt 常量但认不得 VM 的注册表（依赖方向），
+  /// 所以经装配期注入（同 `Collector::Ext` 的裸函数指针那套理由）。
+  std::function<std::string(std::uint32_t)> extern_name_fn;
   [[noreturn]] void raise_error(const char* msg) {
     if (error_fn) error_fn(*this, msg);  // 必抛
     throw lua::Raise{lua::SlotIndex{0}, lua::DeoptReason::Error};
@@ -1308,14 +1324,12 @@ class Collector {
         return t->node +
                ((key.tt == tt::VTRUE ? 1u : 0u) & pw2);
       case tt::TEXTERN: {
-        // 标量外部值按 (type_id, payload) 哈希。**必须带 type_id**：否则
-        // entity(5) 与另一个类型的 5 会撞成同一个键，而 equalkey 只比 payload
-        // 的话它们还会被判成相等——那是一个静默的语义错误，不是性能问题。
-        const std::uint64_t h =
-            static_cast<std::uint64_t>(key.payload.i) *
-                0x9E3779B97F4A7C15ull ^
-            (static_cast<std::uint64_t>(key.type_id) << 32);
-        return t->node + static_cast<std::uint32_t>(h % mod);
+        // 外部值按 (类型身份, 值) 哈希。**必须带 type_id**：否则 entity(5) 与
+        // 另一个类型的 5 会撞成同一个键——那是静默的语义错误，不是性能问题。
+        // 聚合体在这里是**读**路径（`t[v]` 取不到就返回 nil，与参考对表键的
+        // 处理一致）；写路径由 t_set 拒绝。
+        return t->node +
+               static_cast<std::uint32_t>(extern_hash(key) % mod);
       }
       default: {  // GC 对象键（含 DEADKEY 残影）：hashpointer，地址依赖
         const std::uint64_t p = static_cast<std::uint64_t>(
@@ -1346,8 +1360,8 @@ class Collector {
         auto* tb = obj::gco2ts(gc_value(&k2));
         return ta == tb ? true : eqstr_keys(k1, k2);  // 短串指针即内容
       }
-      case tt::TEXTERN:  // 按值相等：payload + 类型身份
-        return k1.payload.i == k2.payload.i && k1.type_id == k2.type_id;
+      case tt::TEXTERN:  // 按值相等：payload + 类型身份（与 vm 的 == 同一实现）
+        return extern_equal(k1, k2);
       default:
         return gc_value(&k1) == gc_value(&k2);
     }

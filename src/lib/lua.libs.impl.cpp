@@ -513,11 +513,26 @@ inline Value tostring_value(VM& vm, const Value& v) {
               : std::string(buf, num::float_tostr(v.payload.n, buf, sizeof(buf)));
       break;
     case tt::TSTRING: s = std::string(obj::gco2ts(gc_value(&v))->view()); break;
-    case tt::TEXTERN:
-      // 稳定、不带地址（ADR-0015 开放项 2）：`entity:1024`。
-      // 不带地址是硬要求：地址进输出就不可对拍，也不能进存档/日志。
-      s = std::string(vm.typename_of(v)) + ":" + std::to_string(v.payload.i);
+    case tt::TEXTERN: {
+      // 稳定、不带地址（ADR-0015 开放项 2）。标量：`entity:1024`。
+      // 聚合体：`Vec3:cdcc2c40...`——**字段访问那一刀之前只能打字节**，
+      // 因为没有字段表就不知道 `float x` 在哪、是什么类型。这不是最终形态，
+      // 但它稳定、可对拍、且不含地址。
+      const std::string n(vm.typename_of(v));
+      if (v.tt == tt::VEXTERN_AGG) {
+        static constexpr char kHex[] = "0123456789abcdef";
+        const auto* p = reinterpret_cast<const unsigned char*>(&v.payload);
+        const std::size_t bytes = vm.extern_type_size(v.type_id);
+        s = n + ":";
+        for (std::size_t i = 0; i < bytes; i++) {
+          s += kHex[p[i] >> 4];
+          s += kHex[p[i] & 0xF];
+        }
+      } else {
+        s = n + ":" + std::to_string(v.payload.i);
+      }
       break;
+    }
     default: {
       // "%s: %p"：glibc 的 %p 自带 0x 前缀，与 vmdiff 的归一化正则同形
       const Value* nm = metafield(vm, v, "__name");

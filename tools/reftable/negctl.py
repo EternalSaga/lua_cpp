@@ -2940,11 +2940,24 @@ MUTATIONS = [
     dict(
         name="extern-scalar-type-id-unchecked",
         file="src/ffi/lua.ffi.cppm",
-        old="    if (v.tt == tt::TEXTERN && v.type_id == want) return static_cast<T>(v.payload.i);",
-        new="    if (v.tt == tt::TEXTERN) return static_cast<T>(v.payload.i);  // NEGCTL: 不比 type_id",
+        old="      if (v.tt == tt::VEXTERN && v.type_id == want)",
+        new="      if (v.tt == tt::VEXTERN /* NEGCTL: 不比 type_id */)",
         claim="外部标量的类型身份只由 type_id 承担；两个不同的 enum class 在"
               "内存里长得一模一样（TEXTERN + 整数 payload）。不比较 type_id 就是"
               "把 entity 当 tag 用而毫无察觉——值比对型测试对此完全失明。",
+        probes=["ffi-host"],
+    ),
+    # 聚合体不能当表键（ADR-0015 决策 2）。摘掉这条拒绝之后 `t[v] = 1` 会
+    # **静默成功**：哈希路径本身能算出一个位置，所以既不崩也不报错，只是
+    # "按值哈希"与 `==` 的一致性从此没有保证（浮点 padding、NaN 之类）。
+    dict(
+        name="extern-agg-table-key-allowed",
+        file="src/gc/lua.gc.cppm",
+        old="    if (key.tt == tt::VEXTERN_AGG) {",
+        new="    if (false) {",
+        claim="聚合体做表键必须报错：按值哈希要求它与 `==` 完全一致，按身份又会"
+              "出现 a == b 却占两个键。摘掉之后写入静默成功，判据是宿主脚本里"
+              "`pcall(function() t[v] = 1 end)` 必须失败。",
         probes=["ffi-host"],
     ),
     dict(

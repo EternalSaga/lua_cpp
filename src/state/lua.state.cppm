@@ -741,13 +741,15 @@ struct VM {
   struct ExternType {
     std::string name;   ///< 短名（脚本侧 `type()` 返回它，全局唯一）
     bool scalar = true; ///< 标量可按值做表键；聚合体禁止（决策 2）
+    std::uint32_t size = 0;  ///< 聚合体的字节数（tostring 只打有效字节）
   };
   std::vector<ExternType> extern_types;
   std::unordered_map<std::type_index, std::uint32_t> extern_type_ids;
 
   /// 注册一个外部类型。**重名当场炸**：短名唯一是 ADR-0015 决策 1 的硬要求，
   /// 而"后注册覆盖先注册"会让行为取决于插件加载顺序。
-  std::uint32_t register_extern_type(std::string_view name, bool scalar) {
+  std::uint32_t register_extern_type(std::string_view name, bool scalar,
+                                     std::uint32_t size = 0) {
     for (const auto& t : extern_types) {
       if (t.name == name) {
         std::fprintf(stderr,
@@ -756,7 +758,7 @@ struct VM {
         std::abort();
       }
     }
-    extern_types.push_back(ExternType{std::string(name), scalar});
+    extern_types.push_back(ExternType{std::string(name), scalar, size});
     return static_cast<std::uint32_t>(extern_types.size());  // id 从 1 起
   }
   void bind_extern_type(std::type_index ti, std::uint32_t id) {
@@ -765,6 +767,10 @@ struct VM {
   std::uint32_t extern_type_id(std::type_index ti) const {
     const auto it = extern_type_ids.find(ti);
     return it == extern_type_ids.end() ? 0u : it->second;
+  }
+  std::uint32_t extern_type_size(std::uint32_t id) const {
+    if (id == 0 || id > extern_types.size()) return 0;
+    return extern_types[id - 1].size;
   }
   std::string_view extern_type_name(std::uint32_t id) const {
     if (id == 0 || id > extern_types.size()) return "extern";
@@ -777,6 +783,7 @@ struct VM {
   /// `attempt to call a extern value` 这种消息失去全部诊断价值。
   std::string_view typename_of(const Value& v) const {
     if (tt::novariant(v.tt) == tt::TEXTERN) return extern_type_name(v.type_id);
+    // 变体（标量/聚合体）不影响类型名，所以判 novariant 而不是 ==
     return typename_of(v.tt);
   }
 
