@@ -303,8 +303,15 @@ case "$MODE" in
       step "$n [asan]" env LUACPP_BUILD=build-asan $PY "tools/reftable/$n.py"
     done
     # **m8diff 也在 full 里**：full 是提交门槛（AGENTS §1.4），M8 的验收预言机
-    # 不在门槛里就等于"提交可以带着 M8 回归过关"。只跑常规档一次：它比的是
-    # 逐字节输出语义，asan 不改变语义，双档跑是把墙钟花在重复上。
+    # 不在门槛里就等于"提交可以带着 M8 回归过关"。
+    #
+    # 下面那句"asan 不改变语义，双档跑是把墙钟花在重复上"**只对了一半**，
+    # 而错的那一半已经付过钱（2026-11-02）：asan 不改变语义，但它改变
+    # **看得见什么**。跑官方 coroutine.lua（全门）+ asan 当场掉出一个
+    # `c_pcall` 跨 `coroutine.close` 的 heap-use-after-free，而这一档此前
+    # 从来没有 asan —— AGENTS §4.2 写的"值比对对 UAF 天生失明"在这里复发。
+    # 复现命令与修法见 PLAN 同日子条目。**修好 UAF 之后要补 asan 档**，
+    # 顺序不能反（先加档会当场红，而"永远红的判据"正是这一轮拆掉的东西）。
     step "m8diff" $PY tools/m8/m8diff.py
     ;;
   negctl)

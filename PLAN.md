@@ -2728,6 +2728,53 @@ lua.cli    解释器主程序
 > 定位要靠**切+扫**，不要靠"把这段抄出来试试"：抄出来的那段，恰好就是
 > 我以为是出事那段的那一段。
 >
+> **跑官方 coroutine.lua（全门、asan）掉出一个真 UAF：而 m8diff 从来不在 asan 下跑（2026-11-02）**
+>
+> 复现（本侧，无需变异）：
+>
+> ```bash
+> python3 tools/m8/dialect_trans.py $TESTSDIR/coroutine.lua -o /tmp/co.lua
+> ASAN_OPTIONS=detect_leaks=0 ./build-asan/vmdriver --m8 -e "$PRELUDE_FULLGATE" /tmp/co.lua
+> ```
+>
+> `ERROR: AddressSanitizer: heap-use-after-free`，写在
+> `c_pcall`（`lua.vm.cppm:2219` 的 `self->cont_err = false`），释放在
+> `c_close`（`lua.vm.cppm:2660` 的 `vm.cis().clear()`）。
+>
+> **形状**：`c_pcall` 在入口取 `CallInfo* self = &vm.cis().back()` 并**跨调用**
+> 持有它；`coroutine.close()` 关自己时走 `resetCI` 等价物 `cis().clear()`，而
+> `std::deque::clear()` **连节点一起释放** ⇒ 那个指针悬空，catch 路径一写就是 UAF。
+> 2204 行上面那句注释"deque 端插不失效引用（标准保证），故 self 跨 call 有效"
+> **只对 `push_back` 成立**，`clear` 是另一回事——一条正确的引理被用在了它管不到的地方。
+>
+> **参考为什么没有这一格**：它的 CallInfo 是**链表**，`resetCI`（lstate.c）只把
+> `L->ci` 挪回 `base_ci`、`nci = 0`，**不释放节点**（释放由 `luaE_shrinkCI` 慢慢做）。
+> 所以参考里跨 resetCI 的 `CallInfo*` 一直是活的。本侧换成 deque 之后，这条
+> 隐含前提没人继承过来。
+>
+> **不是本次改动引入的**：本次 diff 只碰 `resume_into` / `c_resume` /
+> `c_wrap_call` / `Kind`，`c_pcall` 与 `c_close` 一行未动（`git show` 可核）。
+>
+> **真正值得记的是它为什么现在才被发现**：`test.sh full` 里 m8diff 只跑常规档，
+> 注释写的是"asan 不改变语义，双档跑是把墙钟花在重复上"。**前半句对，后半句
+> 错**——asan 不改变语义，但它改变**看得见什么**：AGENTS §4.2 早就写过
+> "值比对型测试对 use-after-free 天生失明，判据是 asan 不是 CHECK"。于是
+> "M8 的验收预言机"这条路上**从来没有 asan**，官方 34 个文件里最碰内存的
+> 协程/`<close>`/错误展开那一片，只被值比对扫过。
+>
+> **待办**（下一步，两条一起才成立）：
+>   1. 修 UAF。方向不是"给 self 加判空"，是**把"resetCI 不释放存储"这条参考
+>      前提显式化**——要么 CI 容器改成 clear 时不 dealloc（vector + 逻辑长度），
+>      要么让 `c_pcall` 不跨调用持指针（存下标 + 每次重取，且注意 `cur` 可能已切走）。
+>      两条都要先回答"链被清掉之后，这一帧的续延还挂不挂"——这是语义问题不是内存问题。
+>   2. 给 `full` 加一档 `m8diff [asan]`。**顺序不能反**：先加档会当场红，
+>      而"永远红的判据"正是这一轮刚拆掉的东西。
+>      加档时顺手把"asan 不改变语义"那句注释改对。
+>
+> **教训**：一条"两个构建比的是同一件事，所以只跑一遍"的省时间理由，听起来和
+> "值对上了就说明没问题"是**同一句话**。它俩都只在"判据要看的东西 = 被比的东西"
+> 时才成立。
+>
 > **m8diff 一直在**降门**档跑，而账上没写（2026-11-02）**
 >
 > 官方 `all.lua:25-29` 的默认是 `_soft = _port = _nomsg = false`（全测）；三个

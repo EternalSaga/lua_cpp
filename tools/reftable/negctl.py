@@ -912,56 +912,80 @@ RESUME_CAP = """-- auxresume 的**结果侧 checkstack**（lcorolib.c:41-45）�
 -- 就不同（一个程序占几格栈是实现细节，同 AGENTS §7 的 C 栈 +3 偏移那一族），
 -- 钉死 n 会造出一条"一改帧布局就假红"的格子。这里两侧各有 10 万格余量。
 --
--- 摘掉机制后错的**不是文案，是错误的性质**：近一百万个值真的被写进调用者栈，
--- 越限后从"协程结果太多"变成逃到顶层的 `stack overflow`——官方 coroutine.lua
--- 那节 `if not _soft`（835 行）在全门下的现场就是这里。所以每一格都钉到
--- 具体的消息串，不写"报错就行"。
+-- **两条从失败里长出来的结构约束**（第一版两条都踩了，报的是假盲区）：
+--   1) 摘掉机制后逃出来的是 `stack overflow`，而 vmdriver 对 Lua 运行错误
+--      **仍返回 0**（它是对拍驱动）⇒ 必须有人接住它并 `os.exit(1)`，否则
+--      断言整条没跑、退出码 0、negctl 判"探针没响应"。
+--   2) 接的地方**不能在深栈里**：栈已经耗尽，连 `io.stderr:write` 都会再溢出
+--      一次（实测 `ERR vm:21: stack overflow`，21 行正是那句 write）。所以每格
+--      跑在自己的协程里（深栈属于它），**判分与退出都在浅栈的外层**。
 local CALLER = 600000   -- 调用者栈基抬到约 60 万格
 local NRES = 500000     -- 协程交回 50 万个值：它自己放得下，调用者放不下
 
-local function bad(tag, ...)
-  io.stderr:write(tag .. ": " .. table.concat({...}, " / ") .. "\\n")
-  os.exit(1)
+local function body() return table.unpack({}, 1, NRES) end
+
+-- 每格返回"错就返回一句描述、对就返回 nil"；外层负责写与退出。
+-- 摘掉机制时这一格根本回不来（错误逃出去），由外层协程的 resume 接住。
+local function deep(tag, f)
+  local co = coroutine.create(function ()
+    return f(table.unpack({}, 1, CALLER))
+  end)
+  local ok, res = coroutine.resume(co)
+  if not ok then
+    io.stderr:write(tag .. " 逃出了错误（机制被摘掉的样子）: "
+      .. tostring(res) .. "\\n")
+    os.exit(1)
+  end
+  if res then
+    io.stderr:write(tag .. ": " .. res .. "\\n")
+    os.exit(1)
+  end
+end
+local function shallow(tag, f)
+  local ok, res = pcall(f)
+  if not ok then
+    io.stderr:write(tag .. " 逃出了错误: " .. tostring(res) .. "\\n")
+    os.exit(1)
+  end
+  if res then
+    io.stderr:write(tag .. ": " .. res .. "\\n")
+    os.exit(1)
+  end
 end
 
 -- ① resume 拒收，且消息**逐字**是这一句、不带位置前缀（参考走 lua_pushliteral，
---    不是 luaG_runerror）。写成 `msg == 那一句` 而不是 find：加前缀要响。
-local function deep_resume(...)
-  return coroutine.resume(coroutine.create(function ()
-    return table.unpack({}, 1, NRES)
-  end))
-end
-local st, msg = deep_resume(table.unpack({}, 1, CALLER))
-if st ~= false then bad("cap-1: resume 竟然成功了", tostring(st)) end
-if msg ~= "too many results to resume" then bad("cap-1:", tostring(msg)) end
+--    不是 luaG_runerror）。写成 `==` 而不是 find：加前缀要响。
+deep("cap-1", function (...)
+  local st, msg = coroutine.resume(coroutine.create(body))
+  if st ~= false then return "resume 竟然成功了 " .. tostring(st) end
+  if msg ~= "too many results to resume" then return tostring(msg) end
+end)
 
 -- ② 同样 50 万个值、调用者栈不深 ⇒ **不许**拒收（防"阈值被改成 0"这种反向坏法）
-local ok2, r2 = coroutine.resume(coroutine.create(function ()
-  return table.unpack({}, 1, NRES)
-end))
-if not ok2 then bad("cap-2: 不该拒收", tostring(r2)) end
-if r2 ~= nil then bad("cap-2: 首个值应是 nil", tostring(r2)) end
+shallow("cap-2", function ()
+  local ok, first = coroutine.resume(coroutine.create(body))
+  if not ok then return "不该拒收 " .. tostring(first) end
+  if first ~= nil then return "首个值应是 nil，得到 " .. tostring(first) end
+end)
 
 -- ③ wrap 走同一条 auxresume：错误照抛（auxwrap 的 `return lua_error(L)`），
---    但它是字符串错误对象 ⇒ luaL_where 加前缀，所以这里用 find。
-local function deep_wrap(...)
-  return coroutine.wrap(function ()
-    return table.unpack({}, 1, NRES)
-  end)()
-end
-local ok3, err3 = pcall(deep_wrap, table.unpack({}, 1, CALLER))
-if ok3 then bad("cap-3: wrap 竟然成功了") end
-if not string.find(err3, "too many results to resume") then
-  bad("cap-3:", tostring(err3))
-end
+--    且它是字符串错误对象 ⇒ luaL_where 加前缀，所以这里只能 find。
+deep("cap-3", function (...)
+  local ok, err = pcall(coroutine.wrap(body))
+  if ok then return "wrap 竟然成功了" end
+  if not string.find(err, "too many results to resume") then
+    return tostring(err)
+  end
+end)
 
 -- ④ **协程没报错**这一条怎么才看得见？参考的 `lua_closethread` 只在
 --    `stat != LUA_OK && stat != LUA_YIELD` 时跑。用 yield 的形状照出来：
 --    协程停在 yield 处，`<close>` 变量还挂着 ⇒ 走 NoSpace 时它**不许被关**
 --    （关了 = 我们把它当成了错死），status 必须留在 suspended。
---    （return 的形状照不出来：函数正常返回时 OP_CLOSE 本来就要关。）
+--    （return 的形状照不出来：函数正常返回时 OP_CLOSE 本来就要关，两侧都关，
+--     那一格是空的。）
 local closed = false
-local function deep_yield(...)
+deep("cap-4", function (...)
   local co = coroutine.create(function ()
     local _ <close> = setmetatable({}, {__close = function ()
       closed = true
@@ -969,14 +993,12 @@ local function deep_yield(...)
     coroutine.yield(table.unpack({}, 1, NRES))
   end)
   local ok, m = coroutine.resume(co)
-  return ok, m, co
-end
-local ok4, m4, co4 = deep_yield(table.unpack({}, 1, CALLER))
-if ok4 ~= false then bad("cap-4: 期望 false") end
-if m4 ~= "too many results to resume" then bad("cap-4:", tostring(m4)) end
-if closed then bad("cap-4: 把没报错的协程当成错死了（跑了 tbc 关闭）") end
-local st4 = coroutine.status(co4)
-if st4 ~= "suspended" then bad("cap-4: status=", st4) end
+  if ok ~= false then return "期望 false" end
+  if m ~= "too many results to resume" then return tostring(m) end
+  if closed then return "把没报错的协程当成错死了（跑了 tbc 关闭）" end
+  local st = coroutine.status(co)
+  if st ~= "suspended" then return "status=" .. st end
+end)
 
 print("OK")
 """
