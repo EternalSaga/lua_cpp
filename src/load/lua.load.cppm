@@ -212,8 +212,8 @@ inline void set_cfn(VM& vm, std::string_view name, state::CFn f) {
 ///   undump 并报 `c: bad binary format (truncated chunk)`）。本侧此前判的是
 ///   `starts_with("\x1bLua")`，两字节输入会被误当文本 —— 波 3 实测改掉的偏差。
 inline int load_chunk(VM& vm, std::string src, const std::string& chunkname,
-                      const char* mode, bool file_semantics,
-                      std::string& err) {
+                      const char* mode, bool file_semantics, std::string& err,
+                      bool default_strict = false) {
   // **chunkname 在参考里走的是 C 串 API**：lua_load 用 `luaS_new(chunkname)`
   // （strlen），luaL_loadfilex 用 `lua_pushfstring("@%s", filename)`（也停在 NUL）。
   // 于是名字里带 NUL 时后面全丢，而**源文本本身不丢**（luaL_loadbufferx 是带长度
@@ -249,6 +249,9 @@ inline int load_chunk(VM& vm, std::string src, const std::string& chunkname,
   } else {
     ast::Arena arena;  // 只在解析期间需要；Proto 交出去时自带所有权
     parse::Parser::Options o;
+    // 默认 false = 参考语义（差分网跑这个）。CLI 的**顶层 chunk** 传 true
+    // （ADR-0011：方言默认严格），`--lua55-compat` 才退回 false。
+    o.default_strict = default_strict;
     parse::Parser ps(src, name, arena, o);
     auto chunk = ps.parse_chunk();
     if (!chunk) {
@@ -292,7 +295,8 @@ inline bool read_stream(std::FILE* f, std::string& src, std::string& err,
 /// **同一条**加载链，差别只在 chunkname 是 "@path"（参考同判据），以及失败要把
 /// 消息交回调用方而不是打印。
 inline int load_file_chunk(VM& vm, const std::string& path, std::string& err,
-                           const char* mode = nullptr) {
+                           const char* mode = nullptr,
+                           bool default_strict = false) {
   std::FILE* f = std::fopen(path.c_str(), "r");
   if (f == nullptr) {
     const int en = errno;  // 参考：calls to the Lua API may change errno
@@ -305,26 +309,28 @@ inline int load_file_chunk(VM& vm, const std::string& path, std::string& err,
   std::fclose(f);
   if (!ok) return -1;
   return load_chunk(vm, std::move(src), "@" + path, mode,
-                    /*file_semantics=*/true, err);
+                    /*file_semantics=*/true, err, default_strict);
 }
 
 /// luaL_loadfilex(L, NULL, mode)：参考读 **stdin**，chunkname 是 "=stdin"
 /// （lauxlib.c:828-831），于是 errfile 里的文件名是剥掉前缀的 "stdin"。
 /// 官方套件没有零实参的 loadfile/dofile（实测 grep 过 *.lua），但 `loadfile()`
 /// 与 `dofile()` 这两个写法在用户脚本里合法，照抄而不是报错。
-inline int load_stdin_chunk(VM& vm, std::string& err, const char* mode = nullptr) {
+inline int load_stdin_chunk(VM& vm, std::string& err, const char* mode = nullptr,
+                            bool default_strict = false) {
   std::string src;
   if (!read_stream(stdin, src, err, "stdin")) return -1;
   return load_chunk(vm, std::move(src), "=stdin", mode, /*file_semantics=*/true,
-                    err);
+                    err, default_strict);
 }
 
 /// luaL_loadbufferx(L, s, len, name, mode) 的对应物：`load(串或数字, ...)`。
 /// **不走 file_semantics**（BOM/shebang 只在读文件时跳，实测）。
 inline int load_text_chunk(VM& vm, std::string src, const std::string& chunkname,
-                           const char* mode, std::string& err) {
+                           const char* mode, std::string& err,
+                           bool default_strict = false) {
   return load_chunk(vm, std::move(src), chunkname, mode,
-                    /*file_semantics=*/false, err);
+                    /*file_semantics=*/false, err, default_strict);
 }
 
 /// lua_dump 的对应物（lundump.c:905 luaU_dump）。**不需要第二份 dumper**：
@@ -342,9 +348,19 @@ inline void open(VM& vm) {
   vm::setup(vm);
   // 钩子在装配期装：require 的 Lua searcher 用它加载文件，而 lua.libs 在
   // lua.load 之下（模块依赖方向），拿不到 load_file_chunk 本体。
-  vm.load_file_fn = &load_file_chunk;
-  vm.load_stdin_fn = &load_stdin_chunk;
-  vm.load_text_fn = &load_text_chunk;
+  // 无捕获 lambda 而不是函数指针：CLI 那一刀给这三个入口加了 `default_strict`
+  // 尾参（有默认值），签名就不再匹配那几个钩子的类型了。这里**一律走默认值
+  // false = 参考语义**——`load`/`loadfile`/`require` 的严格性不跟 CLI 旗标走，
+  // 差分网钉的就是这个（改了会让 basediff 变红）。
+  vm.load_file_fn = [](VM& v, const std::string& path, std::string& e,
+                       const char* m) { return load_file_chunk(v, path, e, m); };
+  vm.load_stdin_fn = [](VM& v, std::string& e, const char* m) {
+    return load_stdin_chunk(v, e, m);
+  };
+  vm.load_text_fn = [](VM& v, std::string src, const std::string& name,
+                       const char* m, std::string& e) {
+    return load_text_chunk(v, std::move(src), name, m, e);
+  };
   vm.dump_fn = &dump_chunk;
 }
 
