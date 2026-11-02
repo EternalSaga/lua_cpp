@@ -5420,27 +5420,58 @@ def main():
     import time as _time
     _t_pf = _time.time()
     blind0 = 0
+    flaky0 = []
     if a.skip_preflight:
         print("\n=== 预检：跳过（由父进程统一跑过一次）===")
     else:
         print("\n=== 预检：干净构建上探针必须全部安静 ===")
+
+        def once(nm, cd):
+            if cd[0] == "caps":
+                return run_caps(os.path.join(ASAN, "vmdriver"), cd[1],
+                                cd[2] if len(cd) > 2 else None)
+            return run(cd, env=probe_env(nm), timeout=PROBE_TIMEOUT)
+
         for name, cmd, _ in probes(tmp):
             # 语料类（cmd is None 的、以及 corpus-*/gen-corpus）跑一遍太贵，预检跳过
             if cmd is None or name.startswith("corpus-") or name == "gen-corpus":
                 continue
-            if cmd[0] == "caps":
-                rc, out = run_caps(os.path.join(ASAN, "vmdriver"), cmd[1],
-                                   cmd[2] if len(cmd) > 2 else None)
-            else:
-                rc, out = run(cmd, env=probe_env(name), timeout=PROBE_TIMEOUT)
-            ok = rc == 0
-            print(f"  {'✓' if ok else '✗ 探针自己就在响'}  {name}"
-                  + ("" if ok else "：" + out.strip()[-140:]))
-            if not ok:
+            rc, out = once(name, cmd)
+            if rc == 0:
+                print(f"  ✓  {name}")
+                continue
+            # **失败必须复跑。** 预检的结论是"这条探针坏了"，而它会直接终止整档
+            # ——一个抖动的预检与一个真坏的预检，在"整档红"上完全一样，但处置
+            # 完全不同（前者要查并发/内存，后者要修探针）。复跑只在失败时发生，
+            # happy path 零成本。这与变异判定那条"判漏就复跑"是同一条规矩
+            # （AGENTS §5：不可复现绝不记成结论）。
+            rc2, out2 = once(name, cmd)
+            if rc2 == 0:
+                print(f"  ⚠  {name}：首跑失败、复跑通过 ⇒ **不可复现**")
+                print("     首跑输出尾部: " + out.strip()[-400:].replace("\n", " / "))
+                flaky0.append(name)
                 blind0 += 1
+                continue
+            # **打全量，不打 140 字符。** 预检失败会终止整档，是这套工具里最
+            # 需要"当场就能看出是哪个断言"的一处；截断的代价是事后只能看到
+            # "vm_tests 367/368"而不知道是哪一条（现场：2026-11-02 查一次
+            # 插桩档预检抖动，日志里根本没有失败用例名）。
+            print(f"  ✗ 探针自己就在响  {name}（退出 {rc2}）")
+            print("     ---- 完整输出（尾部 4000 字节）----")
+            for line in out2.strip()[-4000:].splitlines():
+                print("     " + line)
+            blind0 += 1
         print(f"（预检耗时 {_time.time() - _t_pf:.1f}s）")
     if blind0:
-        print(f"{blind0} 个探针在干净构建上就失败——先修探针，再谈负对照")
+        # 措辞必须分开：**"探针坏了"与"探针会抖"是两种病，处置不同**。
+        # 前者要改用例，后者要查并发/内存/构建是否最新（历史上这个签名出现过
+        # 一次，根因是预检跑在了错误的构建上——见上面 set_asan 的注释）。
+        if flaky0:
+            print(f"预检不可复现：{flaky0} —— 首跑失败、复跑通过。"
+                  f"**不要**据此改探针：先查这一档跑在哪份构建上、机器当时多忙。")
+        if blind0 != len(flaky0):
+            print(f"{blind0 - len(flaky0)} 个探针在干净构建上稳定失败——"
+                  f"先修探针，再谈负对照")
         return 1
     if a.preflight_only:
         return 1 if blind0 else 0
