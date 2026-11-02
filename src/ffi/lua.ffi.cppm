@@ -312,6 +312,256 @@ std::int64_t registered_id(VM& vm) {
 
 }  // namespace detail
 
+// ---------------------------------------------------------------------------
+// 字段访问（ADR-0015 决策 8 的第一档：元方法）
+// ---------------------------------------------------------------------------
+
+using VM = state::VM;
+using FieldInfo = state::VM::ExternField;
+
+inline std::uint32_t field_bytes(VM& vm, const FieldInfo& f) {
+  using K = FieldInfo::Kind;
+  switch (f.kind) {
+    case K::Integer: return 8;
+    case K::Number:  return 8;
+    case K::Float:   return 4;
+    case K::Boolean: return 1;
+    default:         return vm.extern_type_size(f.type_id);
+  }
+}
+
+/// 取字段读写的**基址**。借用在这里做 epoch 检查——`t.x` 比 `pos_x(t)` 写得
+/// 多得多，只在函数参数上检查等于漏掉大半。
+/// 返回 const 指针：写路径自己 cast（借用才可写，聚合体在调用处已拒绝）。
+inline const unsigned char* field_base(VM& vm, const Value& o,
+                                       std::uint32_t off,
+                                       const char* action) {
+  if (o.tt == tt::VEXTERN_AGG)
+    return reinterpret_cast<const unsigned char*>(&o.payload) + off;
+  if (o.tt == tt::VEXTERN_BORROW) {
+    if (o.payload.raw[1] != vm.borrow_epoch)
+      vm.error(std::string("attempt to ") + action + " a stale '" +
+                   std::string(vm.extern_type_name(o.type_id)) + "' borrow",
+               /*skip=*/2);
+    return reinterpret_cast<const unsigned char*>(
+               static_cast<std::uintptr_t>(o.payload.raw[0])) +
+           off;
+  }
+  vm.error(std::string("a '") + std::string(vm.typename_of(o)) +
+               "' value has no fields",
+           /*skip=*/2);
+}
+
+/// `t.<name>`：未知字段回 nil（与表一致，不报错）。
+inline int c_extern_index(VM& vm, int base, int narg) {
+  const Value o = vm.s(base);  // **先拷贝**：结果就写在 base
+  if (narg < 2) {
+    set_nil(&vm.s(base));
+    return 1;
+  }
+  const Value& k = vm.s(base + 1);
+  if (tt::novariant(k.tt) != tt::TSTRING) {
+    set_nil(&vm.s(base));
+    return 1;
+  }
+  const FieldInfo* f = vm.find_extern_field(o.type_id, VM::string_view_of(k));
+  if (f == nullptr) {
+    set_nil(&vm.s(base));
+    return 1;
+  }
+  // 先 memcpy 到对齐的临时量再解释：字段在宿主结构里的对齐不保证满足
+  // （packed / 位域边界），直接 reinterpret_cast 读是 UB。
+  unsigned char tmp[16] = {};
+  std::memcpy(tmp, field_base(vm, o, f->offset, "read"), field_bytes(vm, *f));
+  using K = FieldInfo::Kind;
+  switch (f->kind) {
+    case K::Integer: {
+      std::int64_t v;
+      std::memcpy(&v, tmp, 8);
+      set_int(&vm.s(base), v);
+      break;
+    }
+    case K::Number: {
+      double v;
+      std::memcpy(&v, tmp, 8);
+      set_flt(&vm.s(base), v);
+      break;
+    }
+    case K::Float: {
+      float v;
+      std::memcpy(&v, tmp, 4);
+      set_flt(&vm.s(base), static_cast<double>(v));
+      break;
+    }
+    case K::Boolean:
+      set_bool(&vm.s(base), tmp[0] != 0);
+      break;
+    default: {
+      const std::uint32_t tid = f->type_id;
+      set_extern_agg(&vm.s(base), tid, tmp, vm.extern_type_size(tid));
+      break;
+    }
+  }
+  return 1;
+}
+
+/// 按值副本不可写。单独一个函数是为了让**负对照有唯一锚点**：这段 if 里的
+/// 条件形状（`o.tt == tt::VEXTERN_AGG`）在文件里出现两次，直接改条件会命中
+/// 两处或零处，而"删掉一处"等于测了半个变异。
+[[noreturn]] inline void reject_copy_assign(VM& vm, std::string_view name,
+                                            const Value& o) {
+  vm.error("cannot assign to field '" + std::string(name) + "' of a '" +
+               std::string(vm.typename_of(o)) +
+               "' value (it is a copy; take a borrow or use set_*)",
+           /*skip=*/2);
+}
+
+/// `t.<name> = v`：**只有借用可写**。按值副本改了没人看见——它可能躺在局部槽
+/// 里（看得见），也可能刚从表字段拷出来（看不见），同一个表达式两种结果。
+/// 这和 C++ 是同一条规则：`get_vec3().x = 5` 在 C++ 里也编译不过（prvalue
+/// 不能当左值）。
+inline int c_extern_newindex(VM& vm, int base, int narg) {
+  const Value o = vm.s(base);
+  if (narg < 3) vm.error("bad argument count to '__newindex'", /*skip=*/2);
+  const Value& k = vm.s(base + 1);
+  if (tt::novariant(k.tt) != tt::TSTRING)
+    vm.error("external field name must be a string", /*skip=*/2);
+  const std::string_view name = VM::string_view_of(k);
+  const FieldInfo* f = vm.find_extern_field(o.type_id, name);
+  if (f == nullptr)
+    vm.error("cannot assign to undeclared field '" + std::string(name) +
+                 "' of a '" + std::string(vm.typename_of(o)) + "' value",
+             /*skip=*/2);
+  if (o.tt == tt::VEXTERN_AGG) reject_copy_assign(vm, name, o);
+  if (o.tt != tt::VEXTERN_BORROW)
+    vm.error("cannot assign to a '" + std::string(vm.typename_of(o)) +
+                 "' value (it has no fields)",
+             /*skip=*/2);
+  if (o.payload.raw[1] != vm.borrow_epoch)
+    vm.error("attempt to write a stale '" +
+                 std::string(vm.extern_type_name(o.type_id)) + "' borrow",
+             /*skip=*/2);
+
+  const Value& v = vm.s(base + 2);
+  unsigned char tmp[16] = {};
+  using K = FieldInfo::Kind;
+  switch (f->kind) {
+    case K::Integer:
+      if (v.tt != tt::VNUMINT)
+        vm.error("integer expected for field '" + std::string(name) + "'",
+                 /*skip=*/2);
+      std::memcpy(tmp, &v.payload.i, 8);
+      break;
+    case K::Number: {
+      double d = 0.0;
+      if (v.tt == tt::VNUMFLT) d = v.payload.n;
+      else if (v.tt == tt::VNUMINT) d = static_cast<double>(v.payload.i);
+      else vm.error("number expected for field '" + std::string(name) + "'",
+                    /*skip=*/2);
+      std::memcpy(tmp, &d, 8);
+      break;
+    }
+    case K::Float: {
+      double d = 0.0;
+      if (v.tt == tt::VNUMFLT) d = v.payload.n;
+      else if (v.tt == tt::VNUMINT) d = static_cast<double>(v.payload.i);
+      else vm.error("number expected for field '" + std::string(name) + "'",
+                    /*skip=*/2);
+      // **float 字段会被舍入**：Lua 的 number 是 double。这是宿主布局的事实，
+      // 不是方言的错，但脚本必须知道（`b.hp = 0.1` 存进去就不是 0.1）。
+      const float f32 = static_cast<float>(d);
+      std::memcpy(tmp, &f32, 4);
+      break;
+    }
+    case K::Boolean:
+      if (v.tt != tt::VTRUE && v.tt != tt::VFALSE)
+        vm.error("boolean expected for field '" + std::string(name) + "'",
+                 /*skip=*/2);
+      tmp[0] = (v.tt == tt::VTRUE) ? 1 : 0;
+      break;
+    default: {
+      if (v.tt != tt::VEXTERN_AGG || v.type_id != f->type_id)
+        vm.error("cannot store a '" + std::string(vm.typename_of(v)) +
+                     "' into field '" + std::string(name) + "'",
+                 /*skip=*/2);
+      const std::uint32_t n = vm.extern_type_size(f->type_id);
+      std::memcpy(tmp, &v.payload, n);
+      break;
+    }
+  }
+  // 借用可写：直接落进宿主对象（这就是借用存在的理由）
+  std::memcpy(const_cast<unsigned char*>(field_base(vm, o, f->offset, "write")),
+              tmp, field_bytes(vm, *f));
+  return 0;
+}
+
+/// 建该类型的共享元表并**立刻存进注册表**（存进去的那一刻起它才是根，
+/// 之后才允许再分配——`set_str` 要 intern 两个名字）。
+inline void ensure_meta(VM& vm, std::uint32_t id) {
+  if (vm.extern_meta(id) != nullptr) return;
+  obj::Table* t = vm.gc_.new_table(0, 2);
+  vm.set_extern_meta(id, t);
+  Value k, v;
+  vm.set_str(&k, "__index");
+  state::set_cfunction(&v, &c_extern_index);
+  vm.gc_.t_set(t, k, v);
+  vm.set_str(&k, "__newindex");
+  state::set_cfunction(&v, &c_extern_newindex);
+  vm.gc_.t_set(t, k, v);
+}
+
+/// 注册之后拿到的 builder：`.Field("x", &T::x)` 声明可访问的字段。
+/// **偏移由成员指针在编译期给出**，手抄的只有名字——那正是将来 AST 生成器
+/// 接管并对账的那一份。
+template <class T>
+class TypeBuilder {
+ public:
+  TypeBuilder(VM& vm, std::uint32_t id) : vm_(&vm), id_(id) {}
+
+  template <class F>
+  TypeBuilder& Field(std::string_view name, F T::*member) {
+    static_assert(std::is_standard_layout_v<T>,
+                  "字段偏移要求 standard layout（成员指针算偏移）");
+    FieldInfo f;
+    f.name = std::string(name);
+    // 偏移：成员指针 → 字节偏移。**不能用 nullptr 当基址**——那是经典
+    // offsetof 杂技，在 ubsan 下会报 "member access within null pointer"
+    // （而我们的 asan 构建真的跑这段：注册发生在启动期）。放一块本地存储
+    // 当基址，只算地址、从不读内容。
+    alignas(T) unsigned char storage[sizeof(T)] = {};
+    const T* base = reinterpret_cast<const T*>(storage);
+    f.offset = static_cast<std::uint32_t>(
+        reinterpret_cast<std::uintptr_t>(&(base->*member)) -
+        reinterpret_cast<std::uintptr_t>(base));
+    using D = std::decay_t<F>;
+    if constexpr (std::is_same_v<D, std::int64_t>) {
+      f.kind = FieldInfo::Integer;
+    } else if constexpr (std::is_same_v<D, double>) {
+      f.kind = FieldInfo::Number;
+    } else if constexpr (std::is_same_v<D, float>) {
+      f.kind = FieldInfo::Float;
+    } else if constexpr (std::is_same_v<D, bool>) {
+      f.kind = FieldInfo::Boolean;
+    } else {
+      static_assert(sizeof(D) <= 16, "字段是聚合体时必须也放得进 16B payload");
+      f.kind = FieldInfo::Extern;
+      // 字段类型没注册 → 当场炸（registered_id 负责）。静默当成未知类型
+      // 等于 `t.pos` 返回一个没有身份的值。
+      f.type_id = static_cast<std::uint32_t>(detail::registered_id<D>(*vm_));
+    }
+    vm_->add_extern_field(id_, std::move(f));
+    return *this;
+  }
+
+  TypeBuilder(const TypeBuilder&) = delete;
+  TypeBuilder& operator=(const TypeBuilder&) = delete;
+  TypeBuilder(TypeBuilder&&) = default;
+
+ private:
+  VM* vm_;
+  std::uint32_t id_;
+};
+
 /// 注册一个**强类型标量**（`enum class`）。短名进 VM 的注册表，`type()` 返回它。
 /// 为什么门槛是 enum 而不是"任意 <=16B"：`enum class` 是 C++ 侧唯一能保证
 /// "没有构造器/析构器、布局就是整型"的强类型；聚合体要走另一条（ADR-0015
@@ -335,7 +585,7 @@ void Scalar(state::VM& vm, std::string_view name) {
 /// 决定（GC 不标记、不回收，ADR-0015 决策 2）。名字是**被借的那个类型**
 /// （`type(t) == "Transform"`），不是"Transform&"。
 template <class T>
-void Borrowable(state::VM& vm, std::string_view name) {
+TypeBuilder<T> Borrowable(state::VM& vm, std::string_view name) {
   static_assert(std::is_class_v<std::remove_const_t<T>> ||
                     std::is_union_v<std::remove_const_t<T>>,
                 "ffi::Borrowable<T> 的 T 是宿主拥有的对象类型");
@@ -343,10 +593,12 @@ void Borrowable(state::VM& vm, std::string_view name) {
   // 键是**包装类型**：Borrowed<Transform> 与 Borrowed<const Transform> 是两个
   // 不同的注册项，签名里出现哪个就查哪个。
   vm.bind_extern_type(std::type_index(typeid(Borrowed<T>)), id);
+  ensure_meta(vm, id);
+  return TypeBuilder<T>(vm, id);
 }
 
 template <class T>
-void Aggregate(state::VM& vm, std::string_view name) {
+TypeBuilder<T> Aggregate(state::VM& vm, std::string_view name) {
   static_assert(!std::is_enum_v<T>, "enum class 请用 ffi::Scalar 注册");
   static_assert(std::is_trivially_copyable_v<T>,
                 "外部聚合体必须 trivially copyable（ADR-0015 决策 3）");
@@ -359,6 +611,8 @@ void Aggregate(state::VM& vm, std::string_view name) {
       vm.register_extern_type(name, /*scalar=*/false,
                               static_cast<std::uint32_t>(sizeof(T)));
   vm.bind_extern_type(std::type_index(typeid(T)), id);
+  ensure_meta(vm, id);
+  return TypeBuilder<T>(vm, id);
 }
 
 /// 一个 extern 的运行体。模板参数来自注册时那个 C++ 函数指针的真实签名，

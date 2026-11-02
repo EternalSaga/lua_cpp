@@ -100,6 +100,15 @@ static Borrowed<Transform> rebind(Entity e) {
 // 没有这一条，"每次 extern 都推"也能让上面的报错断言通过——那是假对照。
 static void noop_touch() {}
 
+// ---- 字段访问：偏移来自成员指针，只有名字是手抄的 ----
+struct Body { Vec3 pos; double hp; std::int64_t shots; bool alive; };
+static std::vector<Body> g_bodies(8);
+static Borrowed<Body> body_of(Entity e) {
+  const auto i = static_cast<std::size_t>(static_cast<std::uint32_t>(e));
+  return i < g_bodies.size() ? Borrowed<Body>{&g_bodies[i]}
+                             : Borrowed<Body>{nullptr};
+}
+
 static Vec3 make_vec3(double x, double y, double z) {
   return Vec3{static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)};
 }
@@ -264,6 +273,60 @@ print(string.format("lua->lua %6.1f ns   cpp->lua %6.1f ns   lua->cpp %6.1f ns",
                     d1, d2, d3))
 )LUA";
 
+// 第四个 chunk：字段访问。
+static const char* kFields = R"LUA(
+-- 外部类型的元表是 C++ 侧的裸指针，GC 只靠 VM 的根钩子看得见它。
+-- 不标根的话：这一轮全量回收把元表收掉，后面的 `b.hp` 就找不到 __index
+-- （asan 构建下是直接 UAF 报告）。所以**先收一轮再用字段**。
+collectgarbage("collect")
+collectgarbage("collect")
+
+local b = body_of(make_entity(1))
+assert(type(b) == "Body", type(b))
+
+b.hp = 100
+b.shots = 7
+b.alive = true
+b.pos = make_vec3(1, 2, 3)
+assert(b.hp == 100)
+assert(b.shots == 7)
+assert(b.alive == true)
+
+-- 聚合体字段读出来是**副本**
+local p = b.pos
+assert(type(p) == "Vec3", type(p))
+assert(p.x == 1 and p.y == 2 and p.z == 3)
+assert(b.pos.x == 8 - 7)          -- 嵌套读
+
+-- 按值副本不可写（C++ 同规：get_vec3().x = 5 也编译不过）
+local ok, err = pcall(function() p.x = 9 end)
+assert(not ok)
+assert(string.find(err, "it is a copy", 0, true), err)
+-- 改了副本不影响原对象
+assert(b.pos.x == 1)
+
+-- 未知字段 = nil（与表一致，不报错）
+assert(b.missing == nil)
+-- 未知字段不可写（写是改宿主对象，静默新增字段等于把布局事实丢掉）
+local oku, erru = pcall(function() b.nope = 1 end)
+assert(not oku)
+assert(string.find(erru, "undeclared field", 0, true), erru)
+
+-- 整体写回是合法的（换整个值，不是改副本）
+b.pos = make_vec3(8, 8, 8)
+assert(b.pos.x == 8 and b.pos.z == 8)
+
+-- 字段类型不符：integer 字段不收非整值浮点
+local okt, errt = pcall(function() b.shots = 1.5 end)
+assert(not okt)
+assert(string.find(errt, "integer expected for field 'shots'", 0, true), errt)
+local okb, errb = pcall(function() b.alive = 1 end)
+assert(not okb)
+assert(string.find(errb, "boolean expected for field 'alive'", 0, true), errb)
+
+print("ffi_host: field access ok")
+)LUA";
+
 // 第三个 chunk：契约 B。放在最后是因为它会搬动池子，前面的断言都依赖原索引。
 static const char* kContractB = R"LUA(
 local t5 = transform_of(make_entity(5))
@@ -345,7 +408,19 @@ int main(int argc, char** argv) {
               {.invalidates_borrows = true});
   ffi::Extern(vm, "rebind", &rebind, {.invalidates_borrows = true});
   ffi::Extern(vm, "noop_touch", &noop_touch);
-  ffi::Aggregate<Vec3>(vm, "Vec3");
+  // 顺序承重：Body 的 pos 字段类型是 Vec3，注册 Body 时 Vec3 必须已经注册
+  // （否则 registered_id 当场炸——这是刻意的，静默当成未知类型等于
+  // `b.pos` 返回一个没有身份的值）。
+  ffi::Aggregate<Vec3>(vm, "Vec3")
+      .Field("x", &Vec3::x)
+      .Field("y", &Vec3::y)
+      .Field("z", &Vec3::z);
+  ffi::Borrowable<Body>(vm, "Body")
+      .Field("pos", &Body::pos)
+      .Field("hp", &Body::hp)
+      .Field("shots", &Body::shots)
+      .Field("alive", &Body::alive);
+  ffi::Extern(vm, "body_of", &body_of);
   ffi::Extern(vm, "make_vec3", &make_vec3);
   ffi::Extern(vm, "vec3_len2", &vec3_len2);
   ffi::Extern(vm, "vec3_scale", &vec3_scale);
@@ -371,5 +446,6 @@ int main(int argc, char** argv) {
   // 必须已经过期（epoch 推进）。这是借用 epoch 唯一能被验到的形状——同一个
   // chunk 里造不出"回到宿主再进来"。
   if (run_chunk(vm, arena, kStaleScript, "@ffi_stale") != 0) return 1;
+  if (run_chunk(vm, arena, kFields, "@ffi_fields") != 0) return 1;
   return run_chunk(vm, arena, kContractB, "@ffi_contract_b");
 }

@@ -2958,6 +2958,28 @@ MUTATIONS = [
     # 语句——推送有两处（void / 非 void 分支），删一处等于测了半个变异。
     # 摘掉之后 `compact_pool` 搬了池子而借用继续有效，脚本读到的是**另一个实体**
     # 的组件：不崩、值也像个 Transform，只有"这里必须报错"那条断言能抓。
+    # 按值副本不可写字段（ADR-0015 决策 2 的连带规则，也是"和 C++ 同规"那条：
+    # `get_vec3().x = 5` 在 C++ 里也编译不过）。摘掉拒绝之后赋值**静默成功**：
+    # 它改的是栈上的临时副本，原对象纹丝不动——脚本读到旧值，没有任何报错。
+    dict(
+        name="extern-agg-field-assign-allowed",
+        file="src/ffi/lua.ffi.cppm",
+        old="  if (o.tt == tt::VEXTERN_AGG) reject_copy_assign(vm, name, o);",
+        new="  if (false) reject_copy_assign(vm, name, o);",
+        claim="按值副本改了没人看见（可能躺在局部槽里看得见，也可能刚从表字段"
+              "拷出来看不见），同一个表达式两种结果。必须拒绝。",
+        probes=["ffi-host"],
+    ),
+    # 外部类型的共享元表必须进 mark_roots_vm：C++ 侧只存裸指针。
+    dict(
+        name="extern-meta-not-rooted",
+        file="src/state/lua.state.cppm",
+        old="  for (const auto& et : vm->extern_types) c.mark(et.meta);",
+        new="  // NEGCTL: 不标根",
+        claim="外部类型的共享元表是 C++ 侧的裸指针，GC 只能靠根钩子看见它。"
+              "不标根 ⇒ 一轮全量回收之后字段访问拿到的是已释放对象。",
+        probes=["ffi-host"],
+    ),
     dict(
         name="extern-invalidates-flag-ignored",
         file="src/ffi/lua.ffi.cppm",

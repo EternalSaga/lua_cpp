@@ -738,11 +738,27 @@ struct VM {
   // ---------- 外部类型注册表（ADR-0015 决策 6） ----------
   // 注册表**挂在 VM 实例上**，不是模块级 inline 变量：插件与宿主各有一份
   // `lua_core` 时，inline 变量会各存一份，插件注册的东西宿主看不见。
+  /// 外部类型的一个字段。`offset` 由**成员指针**在编译期给出，不是手抄的；
+  /// 手抄的只有 `name`——那正是将来 AST 生成器要接管并对账的那一份。
+  struct FieldInfo {
+    enum Kind : std::uint8_t { Integer = 0, Number, Float, Boolean, Extern };
+    std::string name;
+    std::uint32_t offset = 0;
+    std::uint8_t kind = Integer;
+    std::uint32_t type_id = 0;  ///< kind == Extern 时是字段类型的 id
+  };
+
   struct ExternType {
     std::string name;   ///< 短名（脚本侧 `type()` 返回它，全局唯一）
     bool scalar = true; ///< 标量可按值做表键；聚合体禁止（决策 2）
     std::uint32_t size = 0;  ///< 聚合体的字节数（tostring 只打有效字节）
+    std::vector<FieldInfo> fields;
+    /// 该类型的共享元表（只装 `__index` / `__newindex` 两个轻 C 函数）。
+    /// **必须进 `mark_roots_vm`**：C++ 侧这个裸指针 GC 看不见，不标根就是
+    /// "回收元表 → 字段访问静默失效或 UAF"。
+    obj::Table* meta = nullptr;
   };
+  using ExternField = FieldInfo;
   std::vector<ExternType> extern_types;
   std::unordered_map<std::type_index, std::uint32_t> extern_type_ids;
 
@@ -780,6 +796,25 @@ struct VM {
   std::uint32_t extern_type_id(std::type_index ti) const {
     const auto it = extern_type_ids.find(ti);
     return it == extern_type_ids.end() ? 0u : it->second;
+  }
+  const FieldInfo* find_extern_field(std::uint32_t id,
+                                     std::string_view name) const {
+    if (id == 0 || id > extern_types.size()) return nullptr;
+    for (const auto& f : extern_types[id - 1].fields)
+      if (f.name == name) return &f;
+    return nullptr;
+  }
+  void add_extern_field(std::uint32_t id, FieldInfo f) {
+    extern_types[id - 1].fields.push_back(std::move(f));
+  }
+  /// 元表由 lua.ffi 建（它才知道 __index/__newindex 是哪两个函数），
+  /// 建好立刻存进注册表 ⇒ 从这一刻起它就是根。
+  void set_extern_meta(std::uint32_t id, obj::Table* t) {
+    extern_types[id - 1].meta = t;
+  }
+  obj::Table* extern_meta(std::uint32_t id) const {
+    if (id == 0 || id > extern_types.size()) return nullptr;
+    return extern_types[id - 1].meta;
   }
   std::uint32_t extern_type_size(std::uint32_t id) const {
     if (id == 0 || id > extern_types.size()) return 0;
@@ -823,6 +858,11 @@ struct VM {
         // 而 `debug.setmetatable(ud, mt)` 会给**所有** userdata 装上同一张元表。
         return obj::gco2u(gc_value(&o))->metatable;
       case tt::TSTRING: return mt[tt::TSTRING];  // 字符串共享元表
+      case tt::TEXTERN:
+        // 外部值按**类型 id** 共享元表（同字符串按类型共享那张的思路）。
+        // 没有这一格它会掉进 default 去读 `mt[12]`——那是个恒空的槽，
+        // 后果不是崩，是 `t.x` 安静地报 "attempt to index a Transform value"。
+        return extern_meta(o.type_id);
       default: return mt[tt::novariant(o.tt)];
     }
   }
@@ -1213,6 +1253,9 @@ inline void mark_roots_vm(gc::Collector& c) {
   c.mark(vm->package);  // require 的 searchers 要从这里读 package.path/cpath
   c.mark(vm->preload);
   for (obj::Table* t : vm->mt) c.mark(t);
+  // 外部类型的共享元表：C++ 侧只存裸指针，不标根就会被回收（负对照
+  // extern-meta-not-rooted）。
+  for (const auto& et : vm->extern_types) c.mark(et.meta);
   // 参考用 luaC_fix 让这 25 个元方法名永不被回收（ltm.c:51）；本侧的等价
   // 做法是当根——效果同为"永不回收"，代价是每轮多标一次。
   for (obj::TString* s : vm->tmname) c.mark(s);
