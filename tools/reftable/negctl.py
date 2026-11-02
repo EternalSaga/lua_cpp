@@ -1236,6 +1236,24 @@ RETRY_RE = re.compile(r"^RETRY\t(\d+)", re.MULTILINE)
 OOM_RE = re.compile(r"^OOM\t(\d+)", re.MULTILINE)
 
 
+def probe_env(name):
+    """跑一条探针该用的环境变量。
+
+    `tool` 类（跑仓库里的 Python 判据工具）与语料类网必须指到 **asan 那一棵树**：
+    negctl 只重建 `build-asan`，而工具自己读 `LUACPP_BUILD` 找要跑的可执行文件，
+    默认值是 `build`。两边不一致的后果不是报错而是**静默跑旧二进制**——分片树里
+    根本没有 `build/`，工具就退化成"找不到文件"（预检当场响），而在主树里跑则
+    会读到上一轮变异留下的产物，把"没抓到"写成结论。
+
+    **预检与变异循环共用这一个函数**：两处各写一份 env，改一处忘另一处，
+    预检验证的就是另一个二进制，等于没验。
+    """
+    p = CFG.probe(name)
+    if p.get("kind") in ("tool", "net"):
+        return dict(os.environ, LUACPP_BUILD=ASAN)
+    return None
+
+
 def run(cmd, env=None, timeout=None):
     """跑一条命令，返回 (退出码, stdout+stderr)。
 
@@ -5311,7 +5329,7 @@ def main():
                 rc, out = run_caps(os.path.join(ASAN, "vmdriver"), cmd[1],
                                    cmd[2] if len(cmd) > 2 else None)
             else:
-                rc, out = run(cmd, timeout=PROBE_TIMEOUT)
+                rc, out = run(cmd, env=probe_env(name), timeout=PROBE_TIMEOUT)
             ok = rc == 0
             print(f"  {'✓' if ok else '✗ 探针自己就在响'}  {name}"
                   + ("" if ok else "：" + out.strip()[-140:]))
@@ -5386,28 +5404,23 @@ def main():
                             net = p["net"] + ".py"
                             seeds = p.get("seeds", a.seeds)
                             per = p.get("per", a.per)
-                            env = dict(os.environ, LUACPP_BUILD=ASAN)
+                            env = probe_env(name)
                             if p.get("vmflags"):
                                 env["VMFLAGS"] = " ".join(p["vmflags"])
                             env.update(p.get("env", {}))
                             cmd = [sys.executable, os.path.join(HERE, net),
                                    f"--seeds={seeds}", f"--per={per}"]
                             rc, out = run(cmd, env=env, timeout=PROBE_TIMEOUT)
-                        elif CFG.probe(name).get("kind") == "tool":
-                            # tool 探针跑的是仓库里的 Python 判据工具，它自己去读
-                            # LUACPP_BUILD 找要跑的可执行文件。negctl 只重建 asan
-                            # 那一棵树 ⇒ **必须**把它指过去，否则工具跑的是上一轮
-                            # 变异留下的旧二进制（AGENTS §5："宁可慢，不可让探针
-                            # 跑上一轮变异留下的旧二进制"——那会把"没抓到"记成结论）。
-                            rc, out = run(cmd, env=dict(os.environ,
-                                                        LUACPP_BUILD=ASAN),
-                                          timeout=PROBE_TIMEOUT)
                         elif cmd[0] == "caps":
                             rc, out = run_caps(
                                 os.path.join(ASAN, "vmdriver"), cmd[1],
                                 cmd[2] if len(cmd) > 2 else None)
                         else:
-                            rc, out = run(cmd, timeout=PROBE_TIMEOUT)
+                            # tool 类探针（跑仓库里的 Python 判据工具）由 probe_env
+                            # 指到 asan 树；其余探针的 cmd 本身就是 build-asan 里的
+                            # 可执行文件，env 为 None（继承当前环境）。
+                            rc, out = run(cmd, env=probe_env(name),
+                                          timeout=PROBE_TIMEOUT)
                         want = ("blind" not in m
                                 or name not in m.get("blind", []))
                         # miss_why：报名"这张探针本来就抓不到这个机制"（附原因）。
