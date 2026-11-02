@@ -490,23 +490,44 @@ inline std::uint32_t field_bytes(VM& vm, const FieldInfo& f) {
 /// 取字段读写的**基址**。借用在这里做 epoch 检查——`t.x` 比 `pos_x(t)` 写得
 /// 多得多，只在函数参数上检查等于漏掉大半。
 /// 返回 const 指针：写路径自己 cast（借用才可写，聚合体在调用处已拒绝）。
+///
+/// **空借用必须在这里拦住**（写这一段之前它直接解引用 `nullptr` ⇒ SIGSEGV，
+/// 259 条负对照没有一条照得到；是**写 FFI 文档**时探出来的，见
+/// `docs/FFI-方言手册.md` §6.1）。`Borrowed<T>{nullptr}` 是宿主表达"这里没有
+/// 对象"的**合法**方式，而它到了 Lua 侧不是 nil（实测 `of(99) == nil` 是 false、
+/// `type(of(99))` 就是那个类型名），所以脚本没有任何理由预期 `.字段` 会崩。
+///
+/// **边界在哪**：本层只保证"FFI 不替宿主解引用空指针"。把空借用**当参数传给**
+/// 宿主函数是**宿主的契约**（它自己返回过 nullptr 就知道会有；签名收
+/// `Borrowed<T>` 就能 `if (!b)`）。在参数边界一律拒绝反而更糟——那会让"宿主
+/// 函数自己判空"这条路彻底走不了。
 inline const unsigned char* field_base(VM& vm, const Value& o,
-                                       std::uint32_t off,
-                                       const char* action) {
+                                       std::uint32_t off, const char* action,
+                                       std::string_view fname) {
   if (o.tt == tt::VEXTERN_AGG)
     return reinterpret_cast<const unsigned char*>(&o.payload) + off;
   if (o.tt == tt::VEXTERN_BORROW) {
     if (o.payload.raw[1] != vm.borrow_epoch)
       vm.error(std::string("attempt to ") + action + " a stale '" +
                    std::string(vm.extern_type_name(o.type_id)) + "' borrow",
-               /*skip=*/2);
+               /*skip=*/1);
+    if (o.payload.raw[0] == 0)
+      // 文案带字段名：调用点只有 `b.x`，不带名字的话"哪个字段"要人猜。
+      // skip=1 与相邻两条同：pos_prefix 数 CallInfo，栈顶是 __index/__newindex
+      // 那个 **C 帧**（is_c ⇒ 返回空串），skip=1 才是触发元方法的 Lua 那一行。
+      // 这一片以前全写 skip=2，于是 14 条字段错误**统统没有位置前缀**。
+      vm.error(std::string("attempt to ") + action + " field '" +
+                   std::string(fname) + "' of a null '" +
+                   std::string(vm.extern_type_name(o.type_id)) +
+                   "' borrow (the host returned no object)",
+               /*skip=*/1);
     return reinterpret_cast<const unsigned char*>(
                static_cast<std::uintptr_t>(o.payload.raw[0])) +
            off;
   }
   vm.error(std::string("a '") + std::string(vm.typename_of(o)) +
                "' value has no fields",
-           /*skip=*/2);
+           /*skip=*/1);
 }
 
 /// `t.<name>`：未知字段回 nil（与表一致，不报错）。
@@ -529,7 +550,8 @@ inline int c_extern_index(VM& vm, int base, int narg) {
   // 先 memcpy 到对齐的临时量再解释：字段在宿主结构里的对齐不保证满足
   // （packed / 位域边界），直接 reinterpret_cast 读是 UB。
   unsigned char tmp[16] = {};
-  std::memcpy(tmp, field_base(vm, o, f->offset, "read"), field_bytes(vm, *f));
+  std::memcpy(tmp, field_base(vm, o, f->offset, "read", f->name),
+            field_bytes(vm, *f));
   using K = FieldInfo::Kind;
   switch (f->kind) {
     case K::Integer: {
@@ -570,7 +592,7 @@ inline int c_extern_index(VM& vm, int base, int narg) {
   vm.error("cannot assign to field '" + std::string(name) + "' of a '" +
                std::string(vm.typename_of(o)) +
                "' value (it is a copy; take a borrow or use set_*)",
-           /*skip=*/2);
+           /*skip=*/1);
 }
 
 /// `t.<name> = v`：**只有借用可写**。按值副本改了没人看见——它可能躺在局部槽
@@ -579,25 +601,25 @@ inline int c_extern_index(VM& vm, int base, int narg) {
 /// 不能当左值）。
 inline int c_extern_newindex(VM& vm, int base, int narg) {
   const Value o = vm.s(base);
-  if (narg < 3) vm.error("bad argument count to '__newindex'", /*skip=*/2);
+  if (narg < 3) vm.error("bad argument count to '__newindex'", /*skip=*/1);
   const Value& k = vm.s(base + 1);
   if (tt::novariant(k.tt) != tt::TSTRING)
-    vm.error("external field name must be a string", /*skip=*/2);
+    vm.error("external field name must be a string", /*skip=*/1);
   const std::string_view name = VM::string_view_of(k);
   const FieldInfo* f = vm.find_extern_field(o.type_id, name);
   if (f == nullptr)
     vm.error("cannot assign to undeclared field '" + std::string(name) +
                  "' of a '" + std::string(vm.typename_of(o)) + "' value",
-             /*skip=*/2);
+             /*skip=*/1);
   if (o.tt == tt::VEXTERN_AGG) reject_copy_assign(vm, name, o);
   if (o.tt != tt::VEXTERN_BORROW)
     vm.error("cannot assign to a '" + std::string(vm.typename_of(o)) +
                  "' value (it has no fields)",
-             /*skip=*/2);
+             /*skip=*/1);
   if (o.payload.raw[1] != vm.borrow_epoch)
     vm.error("attempt to write a stale '" +
                  std::string(vm.extern_type_name(o.type_id)) + "' borrow",
-             /*skip=*/2);
+             /*skip=*/1);
 
   const Value& v = vm.s(base + 2);
   unsigned char tmp[16] = {};
@@ -606,7 +628,7 @@ inline int c_extern_newindex(VM& vm, int base, int narg) {
     case K::Integer:
       if (v.tt != tt::VNUMINT)
         vm.error("integer expected for field '" + std::string(name) + "'",
-                 /*skip=*/2);
+                 /*skip=*/1);
       std::memcpy(tmp, &v.payload.i, 8);
       break;
     case K::Number: {
@@ -614,7 +636,7 @@ inline int c_extern_newindex(VM& vm, int base, int narg) {
       if (v.tt == tt::VNUMFLT) d = v.payload.n;
       else if (v.tt == tt::VNUMINT) d = static_cast<double>(v.payload.i);
       else vm.error("number expected for field '" + std::string(name) + "'",
-                    /*skip=*/2);
+                    /*skip=*/1);
       std::memcpy(tmp, &d, 8);
       break;
     }
@@ -623,7 +645,7 @@ inline int c_extern_newindex(VM& vm, int base, int narg) {
       if (v.tt == tt::VNUMFLT) d = v.payload.n;
       else if (v.tt == tt::VNUMINT) d = static_cast<double>(v.payload.i);
       else vm.error("number expected for field '" + std::string(name) + "'",
-                    /*skip=*/2);
+                    /*skip=*/1);
       // **float 字段会被舍入**：Lua 的 number 是 double。这是宿主布局的事实，
       // 不是方言的错，但脚本必须知道（`b.hp = 0.1` 存进去就不是 0.1）。
       const float f32 = static_cast<float>(d);
@@ -633,21 +655,22 @@ inline int c_extern_newindex(VM& vm, int base, int narg) {
     case K::Boolean:
       if (v.tt != tt::VTRUE && v.tt != tt::VFALSE)
         vm.error("boolean expected for field '" + std::string(name) + "'",
-                 /*skip=*/2);
+                 /*skip=*/1);
       tmp[0] = (v.tt == tt::VTRUE) ? 1 : 0;
       break;
     default: {
       if (v.tt != tt::VEXTERN_AGG || v.type_id != f->type_id)
         vm.error("cannot store a '" + std::string(vm.typename_of(v)) +
                      "' into field '" + std::string(name) + "'",
-                 /*skip=*/2);
+                 /*skip=*/1);
       const std::uint32_t n = vm.extern_type_size(f->type_id);
       std::memcpy(tmp, &v.payload, n);
       break;
     }
   }
   // 借用可写：直接落进宿主对象（这就是借用存在的理由）
-  std::memcpy(const_cast<unsigned char*>(field_base(vm, o, f->offset, "write")),
+  std::memcpy(const_cast<unsigned char*>(
+                  field_base(vm, o, f->offset, "write", name)),
               tmp, field_bytes(vm, *f));
   return 0;
 }

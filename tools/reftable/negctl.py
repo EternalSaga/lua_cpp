@@ -4105,6 +4105,45 @@ MUTATIONS = [
         probes=["base-plain", "vm_tests"],
     ),
 
+    # ================= M7：外部值字段访问的两条 =================
+    # 这两条都是**写 FFI 文档时探出来的**（docs/FFI-方言手册.md §6.1、§8），
+    # 不是从代码评审里长出来的——259 条负对照在册，空借用这一条照样没人照得到，
+    # 因为**没有任何探针走过"宿主返回 nullptr"这条路**。
+    dict(
+        name="extern-null-borrow-deref",
+        file="src/ffi/lua.ffi.cppm",
+        old="""    if (o.payload.raw[0] == 0)
+      // 文案带字段名：调用点只有 `b.x`，不带名字的话"哪个字段"要人猜。
+      // skip=1 与相邻两条同：pos_prefix 数 CallInfo，栈顶是 __index/__newindex
+      // 那个 **C 帧**（is_c ⇒ 返回空串），skip=1 才是触发元方法的 Lua 那一行。
+      // 这一片以前全写 skip=2，于是 14 条字段错误**统统没有位置前缀**。
+      vm.error(std::string("attempt to ") + action + " field '" +
+                   std::string(fname) + "' of a null '" +
+                   std::string(vm.extern_type_name(o.type_id)) +
+                   "' borrow (the host returned no object)",
+               /*skip=*/1);""",
+        new="    // NEGCTL: 不判空，直接解引用",
+        claim="`Borrowed<T>{nullptr}` 是宿主表达\u0022没有这个对象\u0022的合法方式，"
+              "而它在 Lua 侧不是 nil（`== nil` 为假、type() 就是那个类型名）。"
+              "摘掉判空 ⇒ `nb.hp` 解引用空指针，实测 SIGSEGV（不是报错）。",
+        probes=["ffi-host"],
+    ),
+    # 位置前缀这条看着像"只是诊断信息"，但**错误位置是方言的可观测面**
+    # （DIALECT §3：行号 0-based）。它丢了不会让任何一条 find 型断言变红——
+    # 所以必须有一条**精确相等**的断言，而这条变异证明那条断言真的承重。
+    dict(
+        name="extern-field-error-loses-position",
+        file="src/ffi/lua.ffi.cppm",
+        old="""                   "' borrow (the host returned no object)",
+               /*skip=*/1);""",
+        new="""                   "' borrow (the host returned no object)",
+               /*skip=*/2);  // NEGCTL: 落到 C 帧 ⇒ 没有位置前缀""",
+        claim="字段路径的错误必须带 `chunk:行: ` 前缀。skip=2 时 pos_prefix 取到"
+              "的是 __index 那个 C 帧（is_c ⇒ 返回空串），整条消息退化成裸文案；"
+              "ffi_host 用**精确相等**钉它，所以\u0022位置又丢了\u0022会当场红。",
+        probes=["ffi-host"],
+    ),
+
     # ================= M6 波 5：utf8 库 + string.pack 三件套 =================
     # 这一批的机制几乎全是"差一格 / 差一个掩码位"级别的语义，**不会崩、不会报错，
     # 只是安静地给出另一个数**——正是 AGENTS §1.3 说的"一个不可能失败的检查比

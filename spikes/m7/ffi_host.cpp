@@ -505,7 +505,11 @@ assert(not oks, "格⑥ 改一半就抛之后借用竟然还能用")
 -- （"a stale 'Body' borrow"），与参数路径的 ("got a stale borrow") 不是一个串。
 -- 上一版拿参数路径的子串去匹配字段路径，匹配不到 ⇒ assert 把 errs 当消息抛出，
 -- 看起来像"借用读取的错误逃出了 pcall"，其实是断言自己红了。
-assert(errs == "attempt to read a stale 'Body' borrow", errs)
+-- 前缀 `ffi_err:45: ` 是**位置**：字段路径的 14 条错误以前传 skip=2，落到
+-- CallInfo 的 C 帧上 ⇒ 整条消息没有位置前缀（`bad argument #N to 'f'` 一直是
+-- 有的，说明这是漏了不是刻意）。改成 skip=1 之后才有。写进精确相等里，
+-- 这样"位置又丢了"会当场红，而不是悄悄退回旧行为。
+assert(errs == "ffi_err:45: attempt to read a stale 'Body' borrow", errs)
 
 -- ⑦ 一轮全量回收：脏帧会让 GC 沿帧把**死栈槽**当根（槽被复用时还会标到
 --    半写的 Value）。asan 构建下这一步顺带是 UAF 探测器。
@@ -559,6 +563,29 @@ assert(string.find(erru, "undeclared field", 0, true), erru)
 -- 整体写回是合法的（换整个值，不是改副本）
 b.pos = make_vec3(8, 8, 8)
 assert(b.pos.x == 8 and b.pos.z == 8)
+
+-- **空借用**：宿主用 `Borrowed<T>{nullptr}` 表达"这里没有对象"。它在 Lua 侧
+-- **不是 nil**（实测事实，不是疏忽：`nb ~= nil` 为真、`type(nb)` 就是那个类型
+-- 名），所以脚本没有任何理由预期 `.字段` 会崩。写这一段之前它是 **SIGSEGV**，
+-- 259 条负对照一条都没照到——是**写 FFI 文档**时探出来的
+-- （docs/FFI-方言手册.md §6.1）。
+local nb = body_of(make_entity(999))
+assert(nb ~= nil, "空借用竟然等于 nil")
+assert(type(nb) == "Body", type(nb))
+local okn, errn = pcall(function() return nb.hp end)
+assert(not okn, "空借用读字段竟然成功了")
+assert(errn == "ffi_fields:50: attempt to read field 'hp' of a null 'Body' borrow (the host returned no object)", errn)
+local okw, errw = pcall(function() nb.hp = 1 end)
+assert(not okw, "空借用写字段竟然成功了")
+assert(errw == "ffi_fields:53: attempt to write field 'hp' of a null 'Body' borrow (the host returned no object)", errw)
+-- 读**未知**字段不碰基址，所以空借用也照表的样子回 nil（不是漏检：写路径
+-- 先查字段表再查基址，未知字段在查基址之前就拒绝了）
+assert(nb.missing == nil)
+-- 空借用**当参数**传给宿主函数是宿主的契约（它自己返回过 nullptr 就知道会有），
+-- 不在这里拦。类型不符仍然是类型不符。
+local okp, errp = pcall(function() return entity_value(nb) end)
+assert(not okp)
+assert(string.find(errp, "entity expected, got Body", 0, true), errp)
 
 -- 字段类型不符：integer 字段不收非整值浮点
 local okt, errt = pcall(function() b.shots = 1.5 end)
