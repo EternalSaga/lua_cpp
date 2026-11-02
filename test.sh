@@ -255,9 +255,12 @@ case "$MODE" in
   check)
     say "完整性 + 资产预检"
     gate
+    # 宿主侧只许碰窄接口（ADR-0015 决策 11）。纯静态扫描，不建不跑。
+    step "hostsurface" $PY tools/hostsurface.py
     ;;
   quick)
     say "完整性 + 资产预检";            gate
+    step "hostsurface" $PY tools/hostsurface.py
     say "常规构建";                     step "build (regular)" build_dir build
     say "八网（常规）"
     for t in $UNIT_NETS; do step "$t" "./build/$t"; done
@@ -271,6 +274,7 @@ case "$MODE" in
     for n in $NETS; do step "$n" $PY "tools/reftable/$n.py"; done
     ;;
   full)    say "完整性 + 资产预检";            gate
+    step "hostsurface" $PY tools/hostsurface.py
     say "双构建"
     step "build (regular)" build_dir build
     step "build (asan)"    build_dir build-asan

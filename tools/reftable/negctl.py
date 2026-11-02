@@ -3124,7 +3124,9 @@ MUTATIONS = [
         new="    throw;  // NEGCTL: 不转成 Lua 错误，让宿主异常穿出去",
         claim="宿主抛出的 C++ 异常必须在边界转成 Lua 错误。放它穿出去会留下"
               "脏调用帧与脏栈顶，而解释器看起来还在正常工作。",
-        probes=["ffi-host"],
+        # ffi-host 报"按道理的"证据（帧数 0→3）；vm_tests 是第二张网（V137b
+        # 的宿主函数没有 try/catch，异常直接掀掉进程）。
+        probes=["ffi-host", "vm_tests"],
     ),
     # 摘掉 Raise 那一支 ⇒ 嵌套 Lua 调用报的错被换成"宿主函数出错"，
     # 脚本自己的错误消息被吞。探针验的是消息**内容**，不是有没有报错。
@@ -3137,7 +3139,8 @@ MUTATIONS = [
         new="""  } catch (...) {  // NEGCTL: 没有 Raise 那一支，一切异常都当宿主错误""",
         claim="Raise 必须原样上抛。把它转成宿主异常，脚本里 error() 的消息就"
               "被 'error in host function' 覆盖掉了。",
-        probes=["ffi-host"],
+        # 判据在 vm_tests（V137a）：宿主验收程序只许窄接口，构造不了 Raise。
+        probes=["vm_tests"],
     ),
     # 抛出路径也要推 epoch（契约 B 的补集）：改了一半的池子比改完的更危险。
     dict(
@@ -3164,7 +3167,8 @@ MUTATIONS = [
         new='  vm.error("error in host function", 1);  // NEGCTL: 抛出点分配',
         claim="宿主异常的消息必须是注册期 intern 好的固定串：在抛出点分配，"
               "遇到 OOM 型异常就是无限递归。",
-        probes=["ffi-host"],
+        # 两条网都是**精确匹配消息**：现拼的那版带位置前缀、且没有函数名。
+        probes=["ffi-host", "vm_tests"],
     ),
     dict(
         name="extern-invalidates-flag-ignored",

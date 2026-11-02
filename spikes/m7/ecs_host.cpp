@@ -20,18 +20,7 @@
 
 #include <entt/entt.hpp>
 
-import lua.core;
-import lua.err;
-import lua.obj;
-import lua.state;
-import lua.gc;
-import lua.load;
-import lua.libs;
-import lua.parse;
-import lua.ast;
-import lua.proto;
-import lua.vm;
-import lua.ffi;
+import lua.embed;
 
 using namespace lua;
 
@@ -113,34 +102,16 @@ print(string.format("ecs_host: %d entities, %.3f ms/frame (integrate+expire, 2 c
 )LUA";
 
 int main() {
-  gc::RootTable roots;
-  gc::Collector collector{roots};
-  state::VM vm{collector};
-  ast::Arena arena;
-  load::open(vm);
-  libs::open(vm);
+  embed::State st;
+  st.Extern("spawn", &spawn);
+  st.Extern("integrate", &integrate);
+  st.Extern("expire", &expire);
+  st.Extern("alive", &alive);
+  st.Extern("sum_x", &sum_x);
 
-  ffi::Extern(vm, "spawn", &spawn);
-  ffi::Extern(vm, "integrate", &integrate);
-  ffi::Extern(vm, "expire", &expire);
-  ffi::Extern(vm, "alive", &alive);
-  ffi::Extern(vm, "sum_x", &sum_x);
-
-  parse::Parser::Options o;
-  parse::Parser p(kScript, "@ecs_host", arena, o);
-  auto chunk = p.parse_chunk();
-  if (!chunk) {
-    std::fprintf(stderr, "ecs_host: compile error: %s\n",
-                 chunk.error().body.c_str());
-    return 1;
-  }
-  const int func = load::load_main(vm, p.take_proto());
-  auto r = vm.try_call(func, 0, state::kMultRet);
-  if (!r) {
-    const Value& e = vm.s(static_cast<int>(r.error().value.raw()));
-    std::fprintf(stderr, "ecs_host: error: %s\n",
-                 is_string(&e) ? std::string(vm.string_view_of(e)).c_str()
-                               : "<non-string error>");
+  const auto r = st.run(kScript, "@ecs_host");
+  if (!r.ok) {
+    std::fprintf(stderr, "ecs_host: error: %s\n", r.message.c_str());
     return 1;
   }
   return 0;

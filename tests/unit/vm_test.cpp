@@ -22,6 +22,7 @@ import lua.gc;
 import lua.parse;
 import lua.ast;
 import lua.proto;
+import lua.ffi;
 
 static int g_total = 0, g_passed = 0;
 #define CHECK(name, cond)                                      \
@@ -34,6 +35,22 @@ static int g_total = 0, g_passed = 0;
 using namespace lua;
 using state::VM;
 using state::kMultRet;
+
+// ---- V137：宿主异常边界（ADR-0015 决策 11）----
+static VM* g_ffi_vm = nullptr;
+/// 模拟"宿主回调 Lua、Lua 里报了错"——那正是 VM 自己抛的形状。
+/// **为什么这一格在单测而不是宿主验收程序里**：它要构造 `Raise`，而宿主拿不到
+/// 异常通道正是决策 11 的内容（`ffi_host` 只许 import lua.embed）。这一格验的
+/// 是 thunk 里 **catch 的次序**，不是谁抛的。
+static std::int64_t ffi_raise_through(std::int64_t) {
+  Value v;
+  g_ffi_vm->set_str(&v, "raise 原样上抛");
+  g_ffi_vm->push(v);
+  throw Raise{SlotIndex{g_ffi_vm->cur->thread.top - 1}, DeoptReason::Error};
+}
+/// 对照：抛**外来**异常，必须被换成宿主异常那条固定文案。
+static std::int64_t ffi_foreign(std::int64_t) { throw 42; }
+
 
 namespace {
 
@@ -4591,6 +4608,29 @@ int main() {
             // 反面对照："light" 这个词不许漏到别的类型上
             has_err(run(f, "return debug.setuservalue(3, {})"),
                     "(userdata expected, got number)"));
+
+  // V137 宿主异常边界的两支（负对照 extern-raise-converted-as-host-error /
+  // extern-no-catch-all 的行为面）。**两支必须一起看**：只留前一支，"一切异常都
+  // 当宿主错误"也能过；只留后一支，"什么都不转"也能过。
+  g_ffi_vm = &f.vm;
+  ffi::Extern(f.vm, "ffi_raise_through", &ffi_raise_through);
+  ffi::Extern(f.vm, "ffi_foreign", &ffi_foreign);
+  CHECK("V137a 方言的 Raise 原样上抛（不被换成宿主异常文案）",
+        has_err(run(f, "return ffi_raise_through(0)"), "raise 原样上抛") &&
+        !has_err(run(f, "return ffi_raise_through(0)"), "host function"));
+  // 外来异常被转成宿主异常之后是**一条正常的 Lua 错误**：pcall 接得住，所以
+  // run() 本身成功，要验的是**返回的值**而不是 run 的错误。
+  CHECK("V137b 外来异常转成宿主异常文案（带函数名，且 pcall 接得住）",
+        is_s(run(f, "local ok, e = pcall(ffi_foreign, 0) return ok and 'yes' or e"),
+             0, "error in host function 'ffi_foreign'"));
+  // V137c 两次异常之后解释器必须还能用：错误位置仍取自**当前** chunk。
+  // 脏帧的症状就是位置取自"最上面那帧"，于是指向别的函数/chunk。
+  // （`nil.x` 不是合法语法，必须经由一个变量去索引。）
+  {
+    const auto r = run(f, "local t; return t.x", "v137c");
+    CHECK("V137c 宿主异常之后错误位置仍正确（帧表没被脏）",
+          has_err(r, "v137c:") && !has_err(r, "vmtest:"));
+  }
 
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);
   return g_passed == g_total ? 0 : 1;

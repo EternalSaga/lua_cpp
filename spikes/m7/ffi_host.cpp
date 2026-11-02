@@ -1,11 +1,21 @@
 // ffi_host —— M7 的**宿主侧验收程序**（不是引擎，不是 RGL）。
 //
-// 它扮演"嵌入本方言的游戏引擎"：装配 VM、按真实 C++ 签名注册几个 extern、
-// 跑一段脚本，脚本自己用 assert 验语义。为什么先写宿主而不是先写库：
-// FFI 的每一条性质（类型检查、错误文案、返回值落点、零拷贝参数）都只有在
+// 它扮演"嵌入本方言的游戏引擎"：装配解释器、按真实 C++ 签名注册几个 extern、
+// 跑几段脚本，脚本自己用 assert 验语义。为什么先写宿主而不是先写库：FFI 的每一
+// 条性质（类型检查、错误文案、返回值落点、零拷贝参数、异常边界）都只有在
 // **宿主真实调用**的形状下才成立，内部单测很容易测到一半就自洽了。
 //
-// 运行：./build/ffi_host        退出码 0 = 全部断言通过。
+// **本文件只许 `import lua.embed`**（ADR-0015 决策 11）。这条限制本身就是一条
+// 判据：它编得过 = 窄接口够用；编不过 = 窄接口漏了东西。所以这里**不许**出现
+// `state::VM`、`import lua.state`、`vm.cis()` 这类内部名字——机器检查在
+// `tools/hostsurface.py`，它的负对照在同一个脚本里。
+//
+// 两个刻意留下的形状：
+//   · 下面 `escaped` 那段 try/catch —— 它要**接住逃逸的宿主异常**，才能在摘掉
+//     FFI 边界时按登记的道理报红（而不是 std::terminate）。
+//   · 基准测试与"Raise 原样上抛"那一格不在这里：前者要拿 VM 直接搭回调桥，
+//     后者要构造 `Raise`，都不是窄接口能（也不该）做的事。分别去 `ffi_bench`
+//     与 `vm_tests`。
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
@@ -13,18 +23,7 @@
 #include <string_view>
 #include <vector>
 
-import lua.core;
-import lua.err;
-import lua.obj;
-import lua.state;
-import lua.gc;
-import lua.load;
-import lua.libs;
-import lua.parse;
-import lua.ast;
-import lua.proto;
-import lua.vm;
-import lua.ffi;
+import lua.embed;
 
 using namespace lua;
 using ffi::Borrowed;
@@ -119,22 +118,6 @@ static double vec3_len2(Vec3 v) {
 static Vec3 vec3_scale(Vec3 v, double k) {
   return Vec3{v.x * static_cast<float>(k), v.y * static_cast<float>(k),
               v.z * static_cast<float>(k)};
-}
-
-// ---- 方向对照用的最小回调桥（只在 --bench 下用）----------------------------
-// 宿主侧循环调用一个 Lua 函数 N 次。它刻意**不是** M7 的 API（那是借用/回调
-// 那一刀的事），只为回答一个问题：C++→Lua 与 Lua→C++ 的单次成本差多少。
-static int c_call_n(state::VM& vm, int base, int narg) {
-  if (narg < 2) return 0;
-  const Value f = vm.s(base);
-  const std::int64_t n = vm.s(base + 1).payload.i;
-  for (std::int64_t i = 0; i < n; i++) {
-    vm.ensure(base + 2);
-    vm.s(base) = f;
-    vm.top() = base + 1;
-    vm.call(base, 0, 0);
-  }
-  return 0;
 }
 
 static const char* kScript = R"LUA(
@@ -253,30 +236,7 @@ assert(string.find(err4, "boolean expected, got string", 0, true), err4)
 print("ffi_host: ok")
 )LUA";
 
-static const char* kBench = R"LUA(
-local N = 1000000
-local body = function(x) return x end
-local s = 0
-
-local t0 = os.clock()
-for i = 0, N - 1 do s = body(s) end
-local d1 = (os.clock() - t0) / N * 1e9
-
-local t1 = os.clock()
-call_n(body, N)
-local d2 = (os.clock() - t1) / N * 1e9
-
-local t2 = os.clock()
-for i = 0, N - 1 do s = add(s, 1) end
-local d3 = (os.clock() - t2) / N * 1e9
-
-print(string.format("lua->lua %6.1f ns   cpp->lua %6.1f ns   lua->cpp %6.1f ns",
-                    d1, d2, d3))
-)LUA";
-
 // ---- 宿主异常（C++ → Lua 的方向，ADR-0015 决策 9）----
-static state::VM* g_vm = nullptr;
-
 static std::int64_t boom(std::int64_t v) {
   if (v == 6) throw std::runtime_error("宿主内部炸了：细节只进 stderr");
   return v;
@@ -287,17 +247,6 @@ static std::int64_t boom_invalidating(std::int64_t v) {
 }
 /// 没声明 invalidates_borrows 却抛异常：**不能**让借用失效（对照组）。
 static void noop_boom() { throw 42; }  // 顺带盖 catch(...) 那一支
-/// 模拟"宿主回调 Lua、Lua 里报了错"——那正是 VM 自己抛的形状。
-/// 直接构造 Raise 而不是真去回调 Lua：异常通道的 public 入口马上要收掉
-/// （决策 10），而这一支要验的是 **catch 的次序**，不是谁抛的。
-static std::int64_t raise_through(std::int64_t) {
-  Value v;
-  g_vm->set_str(&v, "raise 原样上抛 不该被换成宿主异常");
-  g_vm->push(v);
-  throw Raise{SlotIndex{g_vm->cur->thread.top - 1}, DeoptReason::Error};
-}
-
-// 第五个 chunk：宿主异常。
 static const char* kHostErr = R"LUA(
 -- ① 宿主抛的 C++ 异常必须变成一条**Lua 错误**，pcall 接得住。
 --    没有边界那道 catch 时它直接穿到宿主，而实测 VM 会留下脏帧却"还能跑"。
@@ -322,11 +271,9 @@ local ok2, err2 = pcall(noop_boom)
 assert(not ok2 and string.find(err2, "error in host function 'noop_boom'", 0, true),
        err2)
 
--- ④ Raise 必须**原样上抛**：那是脚本自己的错误，换成宿主异常就是把消息吞掉
-local okr, errr = pcall(raise_through, 0)
-assert(not okr, "Raise 没穿过来")
-assert(string.find(errr, "原样上抛", 0, true), errr)
-assert(not string.find(errr, "host function", 0, true), errr)
+-- ④（Raise 必须原样上抛，否则脚本自己的错误消息被吞）**挪进 vm_tests**：
+--    它要构造 Raise，不是窄接口能做的事。编号留空位，与负对照
+--    extern-raise-converted-as-host-error 的登记一一对应。
 
 -- ⑤ 对照组：**没声明** invalidating 的函数抛异常，借用不能失效
 local b1 = body_of(make_entity(2))
@@ -455,109 +402,83 @@ assert(pos_x(fresh) == 5)
 print("ffi_host: stale borrow rejected")
 )LUA";
 
-static int run_chunk(state::VM& vm, ast::Arena& arena, const char* src,
-                     const char* name) {
-  parse::Parser::Options o;
-  parse::Parser p(src, name, arena, o);
-  auto chunk = p.parse_chunk();
-  if (!chunk) {
-    std::fprintf(stderr, "ffi_host: compile error: %s\n",
-                 chunk.error().body.c_str());
-    return 1;
-  }
-  const int func = load::load_main(vm, p.take_proto());
-  auto r = vm.try_call(func, 0, state::kMultRet);
-  if (!r) {
-    const Value& e = vm.s(static_cast<int>(r.error().value.raw()));
-    std::fprintf(stderr, "ffi_host: error: %s\n",
-                 is_string(&e) ? std::string(vm.string_view_of(e)).c_str()
-                               : "<non-string error>");
+static int run_chunk(embed::State& st, std::string_view src,
+                     std::string_view name) {
+  const auto r = st.run(src, name);
+  if (!r.ok) {
+    std::fprintf(stderr, "ffi_host: error: %s\n", r.message.c_str());
     return 1;
   }
   return 0;
 }
 
-int main(int argc, char** argv) {
-  gc::RootTable roots;
-  gc::Collector collector{roots};
-  state::VM vm{collector};
-  ast::Arena arena;
-  load::open(vm);
-  libs::open(vm);
+int main() {
+  embed::State st;   // 装配 + 标准库都在里面
 
-  ffi::Scalar<Entity>(vm, "entity");   // 类型必须在用到它之前注册
-  ffi::Extern(vm, "make_entity", &make_entity);
-  ffi::Extern(vm, "entity_value", &entity_value);
-  ffi::Extern(vm, "same_entity", &same_entity);
-  ffi::Extern(vm, "next_entity", &next_entity);
-  ffi::Borrowable<Transform>(vm, "Transform");
-  ffi::Extern(vm, "transform_of", &transform_of);
-  ffi::Extern(vm, "pos_x", &pos_x);
-  ffi::Extern(vm, "set_pos_x", &set_pos_x);
-  ffi::Extern(vm, "compact_pool", &compact_pool,
-              {.invalidates_borrows = true});
-  ffi::Extern(vm, "rebind", &rebind, {.invalidates_borrows = true});
-  ffi::Extern(vm, "noop_touch", &noop_touch);
-  g_vm = &vm;
-  ffi::Extern(vm, "boom", &boom);
-  ffi::Extern(vm, "boom_invalidating", &boom_invalidating,
-              {.invalidates_borrows = true});
-  ffi::Extern(vm, "noop_boom", &noop_boom);
-  ffi::Extern(vm, "raise_through", &raise_through);
+  st.Scalar<Entity>("entity");   // 类型必须在用到它之前注册
+  st.Extern("make_entity", &make_entity);
+  st.Extern("entity_value", &entity_value);
+  st.Extern("same_entity", &same_entity);
+  st.Extern("next_entity", &next_entity);
+  st.Borrowable<Transform>("Transform");
+  st.Extern("transform_of", &transform_of);
+  st.Extern("pos_x", &pos_x);
+  st.Extern("set_pos_x", &set_pos_x);
+  st.Extern("compact_pool", &compact_pool, {.invalidates_borrows = true});
+  st.Extern("rebind", &rebind, {.invalidates_borrows = true});
+  st.Extern("noop_touch", &noop_touch);
+  st.Extern("boom", &boom);
+  st.Extern("boom_invalidating", &boom_invalidating,
+            {.invalidates_borrows = true});
+  st.Extern("noop_boom", &noop_boom);
   // 顺序承重：Body 的 pos 字段类型是 Vec3，注册 Body 时 Vec3 必须已经注册
   // （否则 registered_id 当场炸——这是刻意的，静默当成未知类型等于
   // `b.pos` 返回一个没有身份的值）。
-  ffi::Aggregate<Vec3>(vm, "Vec3")
+  st.Aggregate<Vec3>("Vec3")
       .Field("x", &Vec3::x)
       .Field("y", &Vec3::y)
       .Field("z", &Vec3::z);
-  ffi::Borrowable<Body>(vm, "Body")
+  st.Borrowable<Body>("Body")
       .Field("pos", &Body::pos)
       .Field("hp", &Body::hp)
       .Field("shots", &Body::shots)
       .Field("alive", &Body::alive);
-  ffi::Extern(vm, "body_of", &body_of);
-  ffi::Extern(vm, "make_vec3", &make_vec3);
-  ffi::Extern(vm, "vec3_len2", &vec3_len2);
-  ffi::Extern(vm, "vec3_scale", &vec3_scale);
-  ffi::Scalar<Tag>(vm, "tag");
-  ffi::Extern(vm, "make_tag", &make_tag);
-  ffi::Extern(vm, "tag_value", &tag_value);
+  st.Extern("body_of", &body_of);
+  st.Extern("make_vec3", &make_vec3);
+  st.Extern("vec3_len2", &vec3_len2);
+  st.Extern("vec3_scale", &vec3_scale);
+  st.Scalar<Tag>("tag");
+  st.Extern("make_tag", &make_tag);
+  st.Extern("tag_value", &tag_value);
+  st.Extern("add", &add);
+  st.Extern("scale", &scale);
+  st.Extern("is_positive", &is_positive);
+  st.Extern("flip", &flip);
+  st.Extern("slen", &slen);
+  st.Extern("greet", &greet);
+  st.Extern("poke", &poke);
 
-  ffi::Extern(vm, "add", &add);
-  ffi::Extern(vm, "scale", &scale);
-  ffi::Extern(vm, "is_positive", &is_positive);
-  ffi::Extern(vm, "flip", &flip);
-  ffi::Extern(vm, "slen", &slen);
-  ffi::Extern(vm, "greet", &greet);
-  ffi::Extern(vm, "poke", &poke);
-
-  load::set_cfn(vm, "call_n", c_call_n);
-
-  if (argc > 1 && std::string_view(argv[1]) == "--bench") {
-    return run_chunk(vm, arena, kBench, "@ffi_bench");
-  }
-  if (run_chunk(vm, arena, kScript, "@ffi_host") != 0) return 1;
+  if (run_chunk(st, kScript, "@ffi_host") != 0) return 1;
   // 第二个 chunk = "下一帧"。宿主返回过一次之后，上一帧存下来的借用句柄
   // 必须已经过期（epoch 推进）。这是借用 epoch 唯一能被验到的形状——同一个
   // chunk 里造不出"回到宿主再进来"。
-  if (run_chunk(vm, arena, kStaleScript, "@ffi_stale") != 0) return 1;
-  if (run_chunk(vm, arena, kFields, "@ffi_fields") != 0) return 1;
-  if (run_chunk(vm, arena, kContractB, "@ffi_contract_b") != 0) return 1;
+  if (run_chunk(st, kStaleScript, "@ffi_stale") != 0) return 1;
+  if (run_chunk(st, kFields, "@ffi_fields") != 0) return 1;
+  if (run_chunk(st, kContractB, "@ffi_contract_b") != 0) return 1;
 
-  // 第五个 chunk + **帧表必须回到静止值**。这条判据直接钉在被修的东西上：
-  // 实测没有边界 catch 时，宿主异常穿过 VM 之后调用帧从 0 涨到 3、top 不回零，
-  // 而**下一个 chunk 照样能跑**（脏帧的代价是延迟发作的：错误位置、GC 标根、
-  // `<close>` 不跑）。所以"没崩"不是判据，"帧表清空"才是。
-  const std::size_t frames_before = vm.cis().size();
-  const int top_before = vm.cur->thread.top;
+  // 第五个 chunk + **必须回到静止态**。这条判据直接钉在被修的东西上：实测没有
+  // 边界 catch 时，宿主异常穿过 VM 之后调用帧从 0 涨到 3、栈顶不回零，而
+  // **下一个 chunk 照样能跑**（脏帧的代价是延迟发作的：错误位置、GC 标根、
+  // `<close>` 不跑）。所以"没崩"不是判据，"回到静止值"才是。
+  const embed::Idle before = st.idle();
   // **这里必须自己接住逃逸的异常**，否则摘掉边界之后进程直接 std::terminate：
   // 探针照样变红，但红的理由是"没人接异常"，而不是登记的那条"留下脏帧"。
   // 本仓的规矩是"抓到了"还要"按登记的道理抓到"（AGENTS §5）。接住之后先查
   // 帧表与栈顶，让脏帧的证据先打出来，再报逃逸。
   bool escaped = false;
+  int rc = 0;
   try {
-    if (run_chunk(vm, arena, kHostErr, "@ffi_err") != 0) return 1;
+    rc = run_chunk(st, kHostErr, "@ffi_err");
   } catch (const std::exception& e) {
     escaped = true;
     std::fprintf(stderr, "ffi_host: 宿主异常穿到了宿主侧：%s\n", e.what());
@@ -565,17 +486,17 @@ int main(int argc, char** argv) {
     escaped = true;
     std::fprintf(stderr, "ffi_host: 宿主异常穿到了宿主侧（非 std::exception）\n");
   }
-  if (vm.cis().size() != frames_before) {
-    std::fprintf(stderr,
-                 "ffi_host: 宿主异常之后调用帧没清空：%zu → %zu\n",
-                 frames_before, vm.cis().size());
+  const embed::Idle after = st.idle();
+  if (after.frames != before.frames) {
+    std::fprintf(stderr, "ffi_host: 宿主异常之后调用帧没清空：%zu → %zu\n",
+                 before.frames, after.frames);
     return 1;
   }
-  if (vm.cur->thread.top != top_before) {
+  if (after.top != before.top) {
     std::fprintf(stderr, "ffi_host: 宿主异常之后栈顶没收回：%d → %d\n",
-                 top_before, vm.cur->thread.top);
+                 before.top, after.top);
     return 1;
   }
-  if (escaped) return 1;  // 帧表干净却逃逸了：边界没接住，也是红
-  return 0;
+  if (escaped) return 1;  // 静止态没变却逃逸了：边界没接住，也是红
+  return rc;
 }

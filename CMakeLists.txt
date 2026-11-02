@@ -35,6 +35,7 @@ target_sources(lua_core PUBLIC FILE_SET CXX_MODULES FILES
   src/load/lua.load.cppm
   src/lib/lua.libs.cppm
   src/ffi/lua.ffi.cppm
+  src/embed/lua.embed.cppm
 )
 
 # lua.libs 的实现（ADR-0013）：模块实现单元，按普通源文件登记。
@@ -52,6 +53,12 @@ target_link_libraries(m5_spike PRIVATE lua_core)
 # M7 spike：FFI 的宿主侧验收（ADR-0015）。脚本自带断言，退出码即判据。
 add_executable(ffi_host spikes/m7/ffi_host.cpp)
 target_link_libraries(ffi_host PRIVATE lua_core)
+
+# 三个方向的单次成本（**测量装置，不进 ./test.sh**：会漂的判据比没有判据更糟）。
+# 它要直接拿 VM 搭回调桥，所以**不能**和宿主验收程序同一个文件——否则
+# "窄接口够不够用"这条判据会被一次 import lua.state 悄悄废掉。
+add_executable(ffi_bench spikes/m7/ffi_bench.cpp)
+target_link_libraries(ffi_bench PRIVATE lua_core)
 
 # M7 spike：加速通道（Lua 编排 + C++ 批量）。**默认关**：主构建不依赖任何外部库，
 # 所以 ./test.sh 不需要 vcpkg。需要时用 vcpkg 的 toolchain 打开：
