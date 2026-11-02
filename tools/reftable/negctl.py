@@ -3351,7 +3351,10 @@ MUTATIONS = [
         old="  ci.trap = th.hookmask != 0 || vm.budget_armed;",
         new="  ci.trap = th.hookmask != 0;  // NEGCTL: 预算不进 trap 闸门",
         claim="预算复用钩子的逐指令闸门进场。摘掉 ⇒ 新开的 Lua 帧根本不计数 ⇒"
-              "死循环跑不完 ⇒ 探针超时。这条变异的表现是**挂死**，不是报错",
+              "① 那格的量级判据先红（消耗量塌到 0），fail-fast 直接退出，"
+              "**不用**走到 ② 的死循环去撞超时。同族另一条 "
+              "budget-cleanup-uncounted 才是真挂死：它前面每一格都过，只有 ⑥"
+              "能抓，而 ⑥ 的表现就是跑不完",
         probes=["ffi-host"],
     ),
     dict(
@@ -3360,10 +3363,10 @@ MUTATIONS = [
         old="  if (!vm.budget_armed && (mask & (kMaskLine | kMaskCount)) == 0) {",
         new="  if ((mask & (kMaskLine | kMaskCount)) == 0) {  // NEGCTL",
         claim="参考的优化（只剩 call/ret 钩子就把 trap 关掉）会把预算一起关掉 ⇒ 每帧"
-              "只数到一条指令。**实测判据落在两处**：① 那格先红（消耗量从 206 塌到"
-              " 1），然后 ② 的死循环永远跑不完 ⇒ 进程挂住，探针最终看到的是超时"
-              "124 而不是 1。方向与 budget-trap-not-armed 相反（那个是完全不计数，"
-              "这个是每帧只计 1 条），而 ① 的量级判据是**唯一能便宜分开两者的东西**",
+              "只数到一条指令。判据是 ① 的**消耗量量级**（实测 206 塌到 1），"
+              "fail-fast 之后 12.4s 退出 1。方向与 budget-trap-not-armed 相反"
+              "（那个完全不计数、消耗量是 0，这个每帧计 1 条），而量级判据是"
+              "**唯一能便宜分开两者的东西**——只判'有没有超限'时两者都表现为挂死",
         probes=["ffi-host"],
     ),
     dict(

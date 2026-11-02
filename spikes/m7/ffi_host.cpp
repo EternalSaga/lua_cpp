@@ -17,6 +17,7 @@
 //     后者要构造 `Raise`，都不是窄接口能（也不该）做的事。分别去 `ffi_bench`
 //     与 `vm_tests`。
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -654,6 +655,22 @@ static int run_chunk(embed::State& st, std::string_view src,
 // 写断言。每格都配一句"摘掉哪个机制这一格会怎么错"，写在格子旁边。
 // ============================================================
 static int g_fail = 0;
+/// 判据失败**立刻退出**。这不是偷懒，是为了避开一类特定的诊断灾难：
+/// budget 族里 ②⑥ 两格在机制被摘掉之后是**故意跑不完**的（死循环不再被计数
+/// ⇒ 永远转圈）。若 ① 已经报红还继续往下走，就会撞进那个死循环，探针最终由
+/// 30s 超时收掉 —— 于是"便宜且精确的红"被换成"昂贵且含糊的 124"。
+/// 实测：`budget-trap-not-armed` 与 `budget-count-stops-after-first-insn` 从
+/// 44s/124 降到 12.4s/1。**而 `budget-cleanup-uncounted` 仍然挂死**（46s/124）：
+/// 它前面每一格都过，只有 ⑥ 能抓，而 ⑥ 的表现就是跑不完 —— 那是诚实的代价，
+/// 不是可以修的 bug。
+static void expect(bool ok, const char* what) {
+  std::printf("  %s %s\n", ok ? "✓" : "✗", what);
+  std::fflush(stdout);
+  if (ok) return;
+  g_fail++;
+  std::fflush(stderr);
+  std::exit(1);
+}
 /// ⑤ 的记账：`__close` 里调它，宿主数次数。**为什么不让脚本自己写全局**：
 /// 读 VM 内部槽要把 `embed` 的窄接口打穿，而这份测试的存在理由之一就是
 /// "宿主只用窄接口也能验到一切"。
@@ -661,11 +678,6 @@ static int g_close_count = 0;
 /// `run_with` 那一格实际烧掉的指令数（0 = 计数没跑）。
 static std::int64_t g_budget_used = 0;
 static void note_close() { g_close_count++; }
-static void expect(bool ok, const char* what) {
-  std::printf("  %s %s\n", ok ? "✓" : "✗", what);
-  if (!ok) g_fail++;
-}
-
 static embed::Outcome run_with(embed::State& st, std::int64_t budget,
                                std::string_view src, const char* name) {
   st.set_budget(budget);
