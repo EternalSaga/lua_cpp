@@ -247,6 +247,213 @@ static std::int64_t boom_invalidating(std::int64_t v) {
 }
 /// 没声明 invalidates_borrows 却抛异常：**不能**让借用失效（对照组）。
 static void noop_boom() { throw 42; }  // 顺带盖 catch(...) 那一支
+// ---- 声明可失败：ffi::Result<T, E>（ADR-0015 决策 11 第 2 种失败）----
+enum class Err : std::int32_t { none = 0, not_found = 1, pool_full = 2, bad_arg = 3 };
+/// 与 Err **底层值相同、类型不同**的那一个：专门用来验"类型身份参与相等与表键"。
+enum class Other : std::int32_t { none = 0, not_found = 1 };
+
+using RInt = ffi::Result<std::int64_t, Err>;
+using RVec = ffi::Result<Vec3, Err>;
+using RBor = ffi::Result<Borrowed<Transform>, Err>;
+using RVoid = ffi::Result<void, Err>;
+using ROth = ffi::Result<std::int64_t, Other>;
+
+static RInt maybe(std::int64_t v) {
+  if (v == 0) return RInt::fail(Err::not_found);
+  return RInt::ok(v * 2);
+}
+/// 两个**不同函数**返回同一个错误码：验"不是全局单槽"。
+static RInt nf1() { return RInt::fail(Err::not_found); }
+static RInt nf2() { return RInt::fail(Err::not_found); }
+static RInt fail_with(std::int64_t c) { return RInt::fail(static_cast<Err>(c)); }
+static ROth other_fail() { return ROth::fail(Other::not_found); }
+static RVoid maybe_void(std::int64_t v) {
+  if (v == 0) return RVoid::fail(Err::pool_full);
+  return RVoid::ok();
+}
+static RVec vec3_try(std::int64_t k) {
+  if (k < 0) return RVec::fail(Err::bad_arg);
+  return RVec::ok(Vec3{1.f, 2.f, 3.f});
+}
+static RBor transform_try(Entity e) {
+  const auto i = static_cast<std::size_t>(static_cast<std::uint32_t>(e));
+  if (i >= g_pool.size()) return RBor::fail(Err::not_found);
+  return RBor::ok(Borrowed<Transform>{&g_pool[i]});
+}
+/// 把错误码传回宿主：类型身份参与参数检查（别的枚举传进来必须报错）。
+static std::int64_t err_code(Err e) { return static_cast<std::int64_t>(e); }
+static std::int64_t other_code(Other o) { return static_cast<std::int64_t>(o); }
+static Err err_at(std::int64_t i) { return static_cast<Err>(i); }
+static Other other_at(std::int64_t i) { return static_cast<Other>(i); }
+
+// 第六个 chunk：Result 的生命周期矩阵。
+//
+// **为什么测得这么密**（用户 2026-11-02 原话："到时候找点不同生命周期的玩法多
+// 测测。不然光靠脑子想不通"）：错误码是一个**跨语言边界的值**，而且它的失败
+// 路径 arity 和成功路径不一样（1 个 vs 2 个）。这类东西的坑全在"谁在什么时候
+// 还看得见它"，那是想不出来的——只能把玩法列全了跑。
+static const char* kResult = R"LUA(
+local ERR_NOT_FOUND, ERR_POOL_FULL, ERR_BAD_ARG = err_at(1), err_at(2), err_at(3)
+local OTH_NOT_FOUND = other_at(1)
+
+-- ===== A 组：错误码作为**值**的生命周期 =====
+-- A1 基线
+local v1, e1 = maybe(0)
+assert(v1 == nil)
+assert(e1 == ERR_NOT_FOUND, tostring(e1))
+assert(type(e1) == "err", type(e1))
+
+-- A2 丢掉错误码之后再失败一次：互不影响
+local v2 = maybe(0)
+assert(v2 == nil)
+local _, e2 = maybe(0)
+assert(e2 == ERR_NOT_FOUND)
+
+-- A4 闭包捕获
+local saved = function() return e1 end
+assert(saved() == ERR_NOT_FOUND)
+
+-- A5 **两个不同函数各失败一次，两个变量各自独立**。
+--    这一条就是"为什么不用 last_error()"的判据：全局单槽的话 c1 会被 c2 覆盖，
+--    而脚本看起来完全正常——它读的是"上一次失败"，不是"这一次"。
+local _, c1 = nf1()
+local _, c2 = fail_with(2)
+assert(c1 == ERR_NOT_FOUND, "c1 被后面的失败覆盖了")
+assert(c2 == ERR_POOL_FULL, "c2")
+local _, c3 = nf2()
+assert(c1 == c3 and c3 ~= c2)
+
+-- A3 存进表（跨 chunk 读，见第七个 chunk）
+g_store = {code = c1, bykey = {}}
+g_store.bykey[c1] = "not_found"
+g_store.bykey[ERR_POOL_FULL] = "pool_full"
+
+-- A7 两轮全量回收之后 type() 仍对：类型身份住在 **VM 的注册表**里，
+--    注册表不被标根就会被回收（extern-meta-not-rooted 的同族）。
+collectgarbage("collect")
+collectgarbage("collect")
+assert(type(c1) == "err", type(c1))
+
+-- ===== B 组：返回值个数（成功 1 个 / 失败 2 个）=====
+assert(select('#', maybe(3)) == 1)
+assert(select('#', maybe(0)) == 2)
+local b1, b2, b3 = maybe(0)
+assert(b1 == nil and b2 == ERR_NOT_FOUND and b3 == nil)
+-- 尾调用展开所有返回值
+local function tail() return maybe(0) end
+local t1a, t1b, t1c = tail()
+assert(t1a == nil and t1b == ERR_NOT_FOUND and t1c == nil)
+-- table.pack：注意**本方言 0-based**，第一个返回值在 [0]
+local pk = table.pack(maybe(0))
+assert(pk.n == 2 and pk[0] == nil and pk[1] == ERR_NOT_FOUND)
+local pk2 = table.pack(maybe(3))
+assert(pk2.n == 1 and pk2[0] == 6)
+-- `or` 只取第一个值 ⇒ 失败时走默认值（脚本最常见的写法）
+assert(((maybe(0) or "d")) == "d")
+assert(((maybe(3) or "d")) == 6)
+-- B6 丢弃全部返回值之后一切照常
+maybe(0); maybe(3)
+assert(maybe(3) == 6)
+
+-- **B5 两个方向都要测**。`Result<void,E>` 成功若返回 0 个值，"成功"在条件里
+-- 就是 nil ⇒ 假，于是 `if not f() then` 在成功时也进分支——能潜伏几个月、
+-- 评审也看不出来的那种 bug。只测"失败时不成立"这一半，那个错误实现也能过。
+local function branch(x) if maybe_void(x) then return "yes" else return "no" end end
+assert(branch(1) == "yes", "Result<void> 成功时被判成失败（返回了 0 个值）")
+assert(branch(0) == "no")
+assert(maybe_void(1) == true)
+local _, ve = maybe_void(0)
+assert(ve == ERR_POOL_FULL, tostring(ve))
+
+-- ===== C 组：身份与比较（它是强类型标量，继承全部规则）=====
+assert(c1 ~= c2)
+assert(c1 == ERR_NOT_FOUND)
+-- 不同类型、同底层值：**必须不等**（否则类型身份就是装饰）
+local _, o1 = other_fail()
+assert(type(o1) == "other", type(o1))
+assert(o1 ~= c1, "不同类型同底层值竟然相等：类型身份没参与相等")
+-- 外部值 vs 普通数字
+assert(c1 ~= 1)
+-- 表键：不同类型同值是**不同键**
+local tk = {}
+tk[c1] = "err"
+tk[o1] = "other"
+assert(tk[c1] == "err" and tk[o1] == "other")
+-- 传回宿主：同类型过，别的枚举必须被参数检查拦下
+assert(err_code(c1) == 1)
+assert(other_code(o1) == 1)
+local okw, errw = pcall(err_code, o1)
+assert(not okw)
+assert(string.find(errw, "err expected", 0, true), errw)
+assert(string.find(errw, "other", 0, true), errw)
+
+-- ===== D 组：与错误通道的交叉 =====
+-- D1 声明可失败是**正常控制流**：pcall 必须成功，且把两个返回值一起带出来
+local p0, p1, p2 = pcall(maybe, 0)
+assert(p0 == true, "声明可失败的函数被 pcall 当成报错了")
+assert(p1 == nil and p2 == ERR_NOT_FOUND)
+assert(select('#', pcall(maybe, 0)) == 3)   -- true, nil, code
+-- D2 错误码不是可关的值（它没有 __close，也不该有）。
+-- **先跑对照组**：`<close>` 本身必须能用。否则"错误码不能被 close"这条断言
+-- 可能只是"<close> 在这个构建里根本不工作"——一次全绿的断言里最危险的就是
+-- 这种（它不会变红，所以没人怀疑它）。
+local closed_ok = false
+do
+  local c <close> = setmetatable({}, {__close = function() closed_ok = true end})
+end
+assert(closed_ok, "对照组不成立：<close> 本身没跑，那 D2 是空判据")
+local okc, errc = pcall(function() local x <close> = c1 return 1 end)
+assert(not okc, "错误码竟然可以被 <close>")
+-- 文案与参考逐字同（lfunc.c:133 `variable '%s' got a non-closable value`）。
+-- 官方 locals.lua:548 那一段覆盖了普通值，但**外部值**这一格只有这里有
+-- （参考没有外部类型，测不到）。
+assert(string.find(errc, "'x' got a non-closable value", 0, true), errc)
+-- D3 经 varargs 转一手：arity 必须保住（varargs 会把值物化进变参表，
+--    是"错误码被复制走"的最常见路径）
+local function pass(...) return ... end
+local pv, pe, px = pass(maybe(0))
+assert(pv == nil and pe == ERR_NOT_FOUND and px == nil)
+local pv2 = pass(maybe(3))
+assert(pv2 == 6)
+-- D4 抛异常（未声明）与返回失败（声明过）是两条通道
+local oka, erra = pcall(boom, 6)
+assert(not oka and string.find(erra, "host function", 0, true), erra)
+local okb, codeb = maybe(0)
+assert(okb == nil and codeb == ERR_NOT_FOUND)
+
+-- ===== E 组：Result 带借用 / 带聚合体 =====
+-- 实测过：空借用在 Lua 侧**不是 nil**（它是个正常的借用值），所以
+-- `v == nil` 严格等于"失败"，这里没有歧义——我原先担心有。
+local bt = transform_try(make_entity(0))
+assert(type(bt) == "Transform", type(bt))
+local nb, nbe = transform_try(make_entity(99999))
+assert(nb == nil and nbe == ERR_NOT_FOUND)
+local vg = vec3_try(1)
+assert(type(vg) == "Vec3", type(vg))
+local nv, nve = vec3_try(-1)
+assert(nv == nil and nve == ERR_BAD_ARG)
+
+-- 留给第七个 chunk：跨宿主调用之后，错误码还在、借用必须已过期
+g_borrow = bt
+g_code = c1
+print("ffi_host: Result lifetimes ok")
+)LUA";
+
+// 第七个 chunk：跨帧之后。单独一个 chunk 是因为"跨帧"这个形状在同一个 chunk
+// 里造不出来——必须真的回宿主一次再进来。
+static const char* kResultCross = R"LUA(
+-- A6 的另一半：**错误码跨帧不失效，借用跨帧必须失效**。
+-- 两者都是"宿主发出去的值"，但只有借用是引用（对象由宿主拥有）。
+-- 哪天有人"顺手"给强类型标量也加上 epoch，这条会当场红。
+assert(type(g_code) == "err", type(g_code))
+local okb, errb = pcall(pos_x, g_borrow)
+assert(not okb, "借用跨帧竟然还能用")
+assert(string.find(errb, "stale", 0, true), errb)
+-- 表里存的键跨帧也还在（GC 已经跑过好几轮了）
+assert(g_store.bykey[g_store.code] == "not_found")
+print("ffi_host: Result crosses frames")
+)LUA";
+
 static const char* kHostErr = R"LUA(
 -- ① 宿主抛的 C++ 异常必须变成一条**Lua 错误**，pcall 接得住。
 --    没有边界那道 catch 时它直接穿到宿主，而实测 VM 会留下脏帧却"还能跑"。
@@ -457,6 +664,20 @@ int main() {
   st.Extern("slen", &slen);
   st.Extern("greet", &greet);
   st.Extern("poke", &poke);
+  st.Scalar<Err>("err");
+  st.Scalar<Other>("other");
+  st.Extern("maybe", &maybe);
+  st.Extern("nf1", &nf1);
+  st.Extern("nf2", &nf2);
+  st.Extern("fail_with", &fail_with);
+  st.Extern("other_fail", &other_fail);
+  st.Extern("maybe_void", &maybe_void);
+  st.Extern("vec3_try", &vec3_try);
+  st.Extern("transform_try", &transform_try);
+  st.Extern("err_code", &err_code);
+  st.Extern("other_code", &other_code);
+  st.Extern("err_at", &err_at);
+  st.Extern("other_at", &other_at);
 
   if (run_chunk(st, kScript, "@ffi_host") != 0) return 1;
   // 第二个 chunk = "下一帧"。宿主返回过一次之后，上一帧存下来的借用句柄
@@ -470,6 +691,9 @@ int main() {
   // 边界 catch 时，宿主异常穿过 VM 之后调用帧从 0 涨到 3、栈顶不回零，而
   // **下一个 chunk 照样能跑**（脏帧的代价是延迟发作的：错误位置、GC 标根、
   // `<close>` 不跑）。所以"没崩"不是判据，"回到静止值"才是。
+  if (run_chunk(st, kResult, "@ffi_result") != 0) return 1;
+  if (run_chunk(st, kResultCross, "@ffi_result_x") != 0) return 1;
+
   const embed::Idle before = st.idle();
   // **这里必须自己接住逃逸的异常**，否则摘掉边界之后进程直接 std::terminate：
   // 探针照样变红，但红的理由是"没人接异常"，而不是登记的那条"留下脏帧"。

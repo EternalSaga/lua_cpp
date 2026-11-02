@@ -3170,6 +3170,64 @@ MUTATIONS = [
         # 两条网都是**精确匹配消息**：现拼的那版带位置前缀、且没有函数名。
         probes=["ffi-host", "vm_tests"],
     ),
+    # ---- ffi::Result（ADR-0015 决策 11 第 2 种失败）----
+    # 失败必须带**两个**返回值。退化成 1 个（只给 nil）之后脚本拿不到码，
+    # 而 `if v == nil then` 这类写法照样工作 —— 那是"错误被静默吞掉"的形状。
+    dict(
+        name="result-fail-returns-one-value",
+        file="src/ffi/lua.ffi.cppm",
+        old="""    set_nil(&vm.s(slot));
+    set_extern(&vm.s(slot + 1), static_cast<std::uint32_t>(ids.err),
+               static_cast<std::int64_t>(r.error()));
+    return 2;""",
+        new="""    set_nil(&vm.s(slot));
+    return 1;  // NEGCTL: 只给 nil，错误码丢了""",
+        claim="声明可失败的函数，失败必须返回 (nil, code) 两个值：只给 nil 的话"
+              "脚本知道失败了但不知道为什么，而所有 `if v == nil` 的写法照常工作。",
+        probes=["ffi-host"],
+    ),
+    # `Result<void,E>` 成功返回 true，**不是 0 个值**。摘掉之后
+    # `if not f() then` 在成功时也进分支 —— 只测"失败时不成立"那一半的探针
+    # 会被这条躲过去，所以宿主脚本 B5 那格两个方向都测。
+    dict(
+        name="result-void-returns-nothing",
+        file="src/ffi/lua.ffi.cppm",
+        old="""    set_bool(&vm.s(slot), true);  // **不是 0 个值**，见 Result<void,E> 的注释
+    return 1;""",
+        new="""    return 0;  // NEGCTL: 成功返回 0 个值（条件里就是 nil ⇒ 假）""",
+        claim="Result<void,E> 成功必须返回 true：返回 0 个值时 `if not f() then`"
+              "在成功时也成立，那是能潜伏几个月、评审也看不出来的静默 bug。",
+        probes=["ffi-host"],
+    ),
+    # 错误码必须带**类型身份**写进槽。写成普通整数之后 type() 变 number、
+    # `e == ERR.x` 恒假、表键也串了 —— 而脚本看起来"拿到了一个值"。
+    dict(
+        name="result-err-code-loses-type-id",
+        file="src/ffi/lua.ffi.cppm",
+        old="""    set_extern(&vm.s(slot + 1), static_cast<std::uint32_t>(ids.err),
+               static_cast<std::int64_t>(r.error()));""",
+        new="""    set_int(&vm.s(slot + 1),
+            static_cast<std::int64_t>(r.error()));  // NEGCTL: 丢掉类型身份""",
+        claim="错误码是强类型标量：丢掉 type_id 之后它退化成裸整数，与另一个枚举"
+              "的同值不再可分（`type()` 说 number、跨类型相等判真、表键串位）。",
+        probes=["ffi-host"],
+    ),
+    # 失败路径上那句 ensure(slot + 2) 是**按调用方契约**写的，压不出差别：
+    # 调用方 vmcall 只保证 ensure(func + narg + 2)，narg=0 时 base+1 并不在
+    # 保证范围内；但 thread.stack 是 std::vector，尺寸按倍增增长，实际几乎
+    # 总有富余 ⇒ asan 也追不到。登记下来，别让它假装"测过了"。
+    dict(
+        name="result-fail-second-slot-unensured",
+        file="src/ffi/lua.ffi.cppm",
+        old="    vm.ensure(slot + 2);",
+        new="    // NEGCTL: 不 ensure 第二个结果槽",
+        claim="失败写两个槽，第二个可能越过调用方保证的范围（vmcall 只 ensure"
+              "到 func + narg + 2，narg=0 时 base+1 不在其中）。",
+        uncatchable="std::vector 的倍增容量几乎总给得到富余，asan 追不到越界；"
+                    "要压出来得让栈恰好停在 size()，而 Lua 侧没有那个旋钮"
+                    "（与债-6b『必须第 N 次分配恰好失败』同族）。**契约上"
+                    "承重，照抄参考的边界纪律，判据缺席时先怀疑探针而不是删实现**",
+    ),
     dict(
         name="extern-invalidates-flag-ignored",
         file="src/ffi/lua.ffi.cppm",

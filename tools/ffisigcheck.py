@@ -91,6 +91,30 @@ CASES = [
      "Agg f(Agg a) { return a; }\n"
      "void use(state::VM& vm) { ffi::Extern(vm, \"f\", &f); }",
      True, ""),
+    ("Result<int64, 枚举> 返回（基线：必须编过）",
+     "ffi::Result<std::int64_t, Col> f(std::int64_t a)\n"
+     "  { return ffi::Result<std::int64_t, Col>::ok(a); }\n"
+     "void use(state::VM& vm) { ffi::Extern(vm, \"f\", &f); }",
+     True, ""),
+    ("Result<void, 枚举>（基线：必须编过）",
+     "ffi::Result<void, Col> f() { return ffi::Result<void, Col>::ok(); }\n"
+     "void use(state::VM& vm) { ffi::Extern(vm, \"f\", &f); }",
+     True, ""),
+    ("Result 的错误载荷是 std::string（该拦：失败路径不许分配）",
+     "ffi::Result<std::int64_t, std::string> f(std::int64_t a)\n"
+     "  { return ffi::Result<std::int64_t, std::string>::ok(a); }\n"
+     "void use(state::VM& vm) { ffi::Extern(vm, \"f\", &f); }",
+     False, "的错误载荷必须是枚举"),
+    ("Result 的值类型是 std::string（该拦：递归到普通判据）",
+     "ffi::Result<std::string, Col> f(std::string a)\n"
+     "  { return ffi::Result<std::string, Col>::ok(a); }\n"
+     "void use(state::VM& vm) { ffi::Extern(vm, \"f\", &f); }",
+     False, "unsupported return type"),
+    ("Result 套 Result（该拦）",
+     "using R = ffi::Result<std::int64_t, Col>;\n"
+     "ffi::Result<R, Col> f(std::int64_t a) { return ffi::Result<R, Col>::ok(R::ok(a)); }\n"
+     "void use(state::VM& vm) { ffi::Extern(vm, \"f\", &f); }",
+     False, "Result 不能套 Result"),
     ("std::string（该拦：非平凡类型）",
      "std::string f(std::string a) { return a; }\n"
      "void use(state::VM& vm) { ffi::Extern(vm, \"f\", &f); }",

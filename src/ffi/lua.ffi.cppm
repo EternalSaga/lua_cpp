@@ -40,6 +40,96 @@ import lua.state;
 
 export namespace lua::ffi {
 
+template <class T, class E>
+class Result;
+/// 是不是 `Result<...>`（签名分派用）。
+template <class T>
+struct is_result : std::false_type {};
+template <class T, class E>
+struct is_result<Result<T, E>> : std::true_type {};
+template <class T>
+inline constexpr bool is_result_v = is_result<std::decay_t<T>>::value;
+
+/// **声明可失败**的宿主函数返回值（ADR-0015 决策 11 的第 2 种失败）。
+///
+/// 映射：成功 → 一个返回值；失败 → **`(nil, code)` 两个返回值**。
+///
+/// 为什么是第二个返回值而不是 `last_error()` 那样的侧通道：侧通道必然带一个
+/// "什么时候失效"的问题（粘住会读到上一次的、每次清就只能在刚失败后读），
+/// 而那个问题在"值就是返回值"的设计里**根本不存在**——它的生命周期就是那个
+/// Lua 变量的生命周期。附带好处：错误码不再是全局单槽，于是能嵌套、能在表里
+/// 存、能跨帧带着走（宿主脚本第六个 chunk 的 A 组就是这些玩法）。
+///
+/// 为什么错误载荷**只能是枚举**：失败路径不许分配（异常源可能就是内存不足，
+/// 而 `std::string` 要分配）。引擎要的是分支不是文案，文案由脚本按码查表。
+///
+/// `Result<void, E>` 成功返回 **`true`**，不是 0 个值。这条不是风格问题：
+/// 返回 0 个值时 `if not f() then` 在**成功**时也成立（0 个值在条件里是 nil），
+/// 那是能潜伏几个月、评审也看不出来的静默 bug。就是 `os.remove`/`io.close`
+/// 的形状。
+template <class T, class E>
+class Result {
+ public:
+  static_assert(std::is_enum_v<E>,
+                "ffi::Result 的错误载荷必须是枚举：失败路径不许分配（ADR-0015"
+                " 决策 11）；要带详情就另注册一个 extern 去查文案");
+  // 查 **T 不是 Result**（第一版写成查 E，于是"Result 套 Result"照样编过——
+  // 是 ffisigcheck 的"必须编不过"那格抓的）。套一层的话失败要返回
+  // (nil, code)，而 code 是个 Result，脚本没法同时知道"外层失败"和"内层结果"。
+  static_assert(!is_result_v<T>, "Result 不能套 Result");
+
+  using value_type = T;
+  using error_type = E;
+
+  static Result ok(T v) {
+    Result r;
+    r.ok_ = true;
+    r.v_ = std::move(v);
+    return r;
+  }
+  static Result fail(E c) {
+    Result r;
+    r.err_ = c;
+    return r;
+  }
+  bool is_ok() const { return ok_; }
+  const T& value() const { return v_; }
+  T take() { return std::move(v_); }
+  E error() const { return err_; }
+
+ private:
+  T v_{};
+  E err_{};
+  bool ok_ = false;
+};
+
+/// `Result<void, E>`：成功没有值可带，只带一个 `true`（见上面的理由）。
+template <class E>
+class Result<void, E> {
+ public:
+  static_assert(std::is_enum_v<E>,
+                "ffi::Result 的错误载荷必须是枚举（ADR-0015 决策 11）");
+  using value_type = void;
+  using error_type = E;
+
+  static Result ok() {
+    Result r;
+    r.ok_ = true;
+    return r;
+  }
+  static Result fail(E c) {
+    Result r;
+    r.err_ = c;
+    return r;
+  }
+  bool is_ok() const { return ok_; }
+  E error() const { return err_; }
+
+ private:
+  E err_{};
+  bool ok_ = false;
+};
+
 /// 借用句柄（ADR-0008 §2 / ADR-0015 决策 4）：**C++ 拥有对象，脚本只是引用**。
 /// 与 `Borrowed<T>` 在 C++ 侧的含义一致（活不过本次宿主调用），区别在于 Lua 没有
 /// 类型系统能阻止你把它存下来——那一半由**epoch**在运行期补上。
@@ -283,6 +373,12 @@ consteval bool supported_impl() {
   } else {
     if constexpr (is_primitive_v<T> || std::is_enum_v<D> || is_borrowed_v<T>) {
       return true;
+    } else if constexpr (is_result_v<D>) {
+      // `Result<T,E>` 合法 ⟺ E 是枚举（Result 里已经 static_assert）且 T 本身
+      // 是合法返回值（void 也算）。递归而不是放行一切：`Result<std::string,E>`
+      // 必须在**编译期**就编不过，否则错误在运行期注册时才炸。
+      return std::is_void_v<typename D::value_type> ||
+             supported_impl<typename D::value_type>();  // 递归：同一个 constexpr 函数
     } else {
       // 最后这一支是**聚合体**（Vec3 那一类）。它必须把算术类型与指针**排除
       // 在外**：`int`/`float`/`char`/裸指针全都"平凡可复制且 ≤16B"，光看那三条
@@ -321,6 +417,53 @@ std::int64_t registered_id(VM& vm) {
       std::abort();
     }
     return static_cast<std::int64_t>(id);
+  }
+}
+
+/// 返回值要几个类型 id：普通值 1 个，`Result` 2 个（值类型 + 错误码类型）。
+/// 注册期解析并缓存进 upvalue——运行期查 type_index 就是一次哈希，白摊在热路径。
+struct RetIds {
+  std::int64_t main = 0;  ///< 值类型 id（原始类型 / void ⇒ 0）
+  std::int64_t err = 0;   ///< 错误码类型 id（非 Result ⇒ 0）
+};
+
+template <class R>
+RetIds ret_ids(VM& vm) {
+  if constexpr (std::is_void_v<R>) {
+    return {};
+  } else if constexpr (is_result_v<R>) {
+    RetIds r;
+    if constexpr (!std::is_void_v<typename R::value_type>)
+      r.main = registered_id<typename R::value_type>(vm);
+    r.err = registered_id<typename R::error_type>(vm);
+    return r;
+  } else {
+    return RetIds{registered_id<R>(vm), 0};
+  }
+}
+
+/// `Result` 的落点：成功 1 个值，失败 **2 个**（`nil` + 错误码）。
+///
+/// **`ensure(base + 2)` 是承重的**：`base` 是第一个实参所在槽，第二个结果写在
+/// 实参之后，而调用方只保证过 `func + narg + 2`——narg=0 时 `base+1` 正好是
+/// 那个"+2"给的，但**钩子路径**（run_c 里按参考落点重摆结果那段）会写到
+/// `base + narg + n`，两处都得够。少一次 ensure 的症状不是崩，是踩掉栈顶之上
+/// 那个还没被任何帧拥有的槽——通常没人立刻读它。
+template <class T, class E>
+int put_result(VM& vm, int slot, Result<T, E>&& r, const RetIds& ids) {
+  if (!r.is_ok()) {
+    vm.ensure(slot + 2);
+    set_nil(&vm.s(slot));
+    set_extern(&vm.s(slot + 1), static_cast<std::uint32_t>(ids.err),
+               static_cast<std::int64_t>(r.error()));
+    return 2;
+  }
+  if constexpr (std::is_void_v<T>) {
+    set_bool(&vm.s(slot), true);  // **不是 0 个值**，见 Result<void,E> 的注释
+    return 1;
+  } else {
+    return Ret<T>::put(vm, slot, r.take(),
+                       static_cast<std::uint32_t>(ids.main));
   }
 }
 
@@ -680,10 +823,11 @@ int extern_thunk(state::VM& vm, int base, int narg) {
   }(std::index_sequence_for<A...>{});
 
   constexpr std::size_t kUpRetId = detail::kUpArgBase + sizeof...(A);
-  constexpr std::size_t kUpAttrs = kUpRetId + 1;
+  constexpr std::size_t kUpRetErr = kUpRetId + 1;
+  constexpr std::size_t kUpAttrs = kUpRetErr + 1;
   constexpr std::size_t kUpHostErr = kUpAttrs + 1;
-  const auto ret_id =
-      static_cast<std::uint32_t>(cl->upvalues[kUpRetId].payload.i);
+  const detail::RetIds ids{
+      cl->upvalues[kUpRetId].payload.i, cl->upvalues[kUpRetErr].payload.i};
   const bool invalidates = cl->upvalues[kUpAttrs].payload.i != 0;
 
   // **顺序是承重的**（ADR-0015 契约 B）：调用 → 推 epoch → 写返回值。
@@ -734,7 +878,12 @@ int extern_thunk(state::VM& vm, int base, int narg) {
       //  · 现在这个：调用期间对象状态已稳定，推 epoch 把**之前**发出去的全部
       //    作废，而**这次**的返回值盖新 epoch，当场可用。
       bump();
-      return Ret<std::decay_t<R>>::put(vm, base, std::move(r), ret_id);
+      if constexpr (is_result_v<R>) {
+        return detail::put_result(vm, base, std::move(r), ids);
+      } else {
+        return Ret<std::decay_t<R>>::put(vm, base, std::move(r),
+                                         static_cast<std::uint32_t>(ids.main));
+      }
     }
   } catch (const Raise&) {
     throw;  // 方言自己的错误：原样走，不当宿主异常、也不推 epoch
@@ -784,7 +933,8 @@ void Extern(state::VM& vm, std::string_view name, R (*fn)(A...),
                 "unsupported return type in extern signature (M7)");
 
   constexpr std::size_t kUpRetId = detail::kUpArgBase + sizeof...(A);
-  constexpr std::size_t kUpAttrs = kUpRetId + 1;
+  constexpr std::size_t kUpRetErr = kUpRetId + 1;
+  constexpr std::size_t kUpAttrs = kUpRetErr + 1;
   constexpr std::size_t kUpHostErr = kUpAttrs + 1;
   constexpr std::size_t kUp = kUpHostErr + 1;
 
@@ -808,9 +958,11 @@ void Extern(state::VM& vm, std::string_view name, R (*fn)(A...),
      ...);
   };
   put_arg_ids(std::index_sequence_for<A...>{});
-  std::int64_t ret_id = 0;
-  if constexpr (!std::is_void_v<R>) ret_id = detail::registered_id<R>(vm);
-  set_int(&ups[kUpRetId], ret_id);
+  // 返回值的类型 id 在**注册期**解析并缓存（`Result` 要两个：值类型 + 错误码）。
+  // 未注册的类型在这里当场炸，不留到第一次调用。
+  const detail::RetIds ids = detail::ret_ids<R>(vm);
+  set_int(&ups[kUpRetId], ids.main);
+  set_int(&ups[kUpRetErr], ids.err);
   set_int(&ups[kUpAttrs], attrs.invalidates_borrows ? 1 : 0);
   // 宿主异常的消息**在注册期 intern**（运行期抛出点不许分配，见 host_failed）。
   // 这里可以随便分配：还在装配期，且栈上已有 kslot 当根。
