@@ -6,16 +6,24 @@
 // **模式判定**：出现 `-l` / `-ll` / `-o` 就是编译模式（`codediff`/`dumpdiff` 依赖
 // 它，一字不改）；否则是运行模式。`--run` 强制运行模式，`--compile` 强制编译模式。
 //
-// **一个已知的旗标撞车**：参考 `lua -l mod` 是"require 一个模块"，而本程序的
-// `-l` 是"列字节码"。运行模式**不支持** `-l`（要加载模块写
-// `--run -e "require 'x'"`）。撞车的代价是 `luacpp -l socket foo.lua` 会进编译
-// 模式并报 "cannot open socket" —— 至少不会安静地产出错的东西。
+// **旗标撞车已经解决**（第十二刀）：`-l` 归**运行模式**（参考的 `lua -l mod`
+// 是 require，官方 main.lua 有 5 格用它），编译模式改由 `-ll` 或 `-o` 选定。
+// `-ll` 是我们自己的旗标（参考 luac 写 `-l -l`），没有冲突。实测 codediff /
+// dumpdiff 每一次编译模式调用都带 `-ll` 或 `-o`，所以**两个网一字未改**。
+// 代价：`luacpp -l foo.lua` 现在是"require 模块 foo.lua 然后跑 stdin"，
+// 与参考的 `lua -l foo.lua` 同形 —— 撞车的另一方（旧写法）会去 require 一个
+// 不存在的模块，报错明确，不会安静产出错的东西。
 //
-// 运行模式刻意**还没做**的四件事（做了的都在下面的判据网里）：
-//   · `-E`（忽略环境变量）与 `LUA_INIT`/`LUA_PATH` 那一组 —— 环境单独一刀；
-//   · `-i` 与交互式 REPL（`=` 前缀、`LUA_NO_EDITOR`、提示符、EOF 语义）；
-//   · `-l`（见上）；
+// 运行模式刻意**还没做**的两件事（做了的都在 `clidiff` 那张网里）：
+//   · `-i` 的 REPL 本体（`=` 前缀、`LUA_NO_EDITOR`、提示符、EOF 语义）。
+//     旗标本身已接：`-i` 按参考的顺序在**脚本跑完之后**才报错，且参考的
+//     `-i` 蕴含 `-v`（lua.c:331 那个 FALLTHROUGH），这条也照了。
 //   · SIGINT → "interrupted!"（要装信号处理器 + 钩子）。
+//
+// 已经做完的（第十二刀）：`-E`（registry 的 LUA_NOENV，**只**拦 loadlib 取路径
+// 那一处，`os.getenv` 不受影响 —— 参考同规）、`LUA_INIT`/`LUA_INIT_5_5`
+// （含 `@file`）、`LUA_PATH`/`LUA_CPATH` 及其 `_5_5` 变体与 `;;` 展开、
+// `-l mod` 与 `-l g=mod`（含 `LUA_IGMARK` 的 `-` 后缀规则）。
 //
 // 错误渲染：`<argv[0]>: <消息>`，消息由 msghandler 换成带栈回溯的形式 —— 与参考
 // `lua.c` 的 `msghandler` + `handle_message` 同构。行号 0-based（方言）。
@@ -60,10 +68,41 @@ void message(const char* what) {
     std::fprintf(stderr, "%s\n", what);
 }
 
-int usage(const char* why) {
+/// 参考 `print_usage`（lua.c:90）：**先报 badoption，再打 usage 块**，两段都在
+/// stderr，退出码 1（参考 main:792 的 `result && status == LUA_OK` 这里走
+/// `args == has_error` 分支返回 0 ⇒ EXIT_FAILURE）。
+/// badoption 的判据是 `badoption[1]`（第二个字符）：`-e`/`-l` 说"需要实参"，
+/// 其余说"无法识别"。所以 `-Ex` 走"无法识别"（第二个字符是 E，但它合法，
+/// 是第三个字符多了）——参考的判据把这两种都塞进同一个 badoption 串里，
+/// 于是文案里带的是**整个选项串** `-Ex`。实测逐字照抄。
+int usage(const char* badoption) {
+  if (g_prog != nullptr) std::fprintf(stderr, "%s: ", g_prog);
+  if (badoption != nullptr && (badoption[1] == 'e' || badoption[1] == 'l'))
+    std::fprintf(stderr, "'%s' needs argument\n", badoption);
+  else
+    std::fprintf(stderr, "unrecognized option '%s'\n",
+                 badoption != nullptr ? badoption : "");
   std::fprintf(stderr,
-               "usage: luacpp [-p] [-l|-ll] [-o out] [--lua55-compat] file...\n"
-               "       luacpp [--run] [-v] [-W] [-e stat] [--] [script [args]]\n");
+               "usage: %s [options] [script [args]]\n"
+               "Available options are:\n"
+               "  -e stat   execute string 'stat'\n"
+               "  -i        enter interactive mode after executing 'script'\n"
+               "  -l mod    require library 'mod' into global 'mod'\n"
+               "  -l g=mod  require library 'mod' into global 'g'\n"
+               "  -v        show version information\n"
+               "  -E        ignore environment variables\n"
+               "  -W        turn warnings on\n"
+               "  --        stop handling options\n"
+               "  -         stop handling options and execute stdin\n",
+               g_prog != nullptr ? g_prog : "luacpp");
+  return 1;
+}
+
+/// 编译模式（luac 形状）自己的用法。与参考 lua 的 usage 是两份文本：
+/// 这个二进制有两个模式，旗标含义还有一处冲突（-l），所以分开写。
+int compile_usage(const char* why) {
+  std::fprintf(stderr,
+               "usage: luacpp [-p] [-l|-ll] [-o out] [--lua55-compat] file...\n");
   message(why);
   return 2;
 }
@@ -84,21 +123,21 @@ int compile_main(int argc, char** argv) {
       listing = true;
       full = true;
     } else if (a == "-o") {
-      if (++i == argc) return usage("missing argument to -o");
+      if (++i == argc) return compile_usage("missing argument to -o");
       out = argv[i];
     } else if (a == "--lua55-compat") {
       compat = true;
     } else if (a == "--strict") {
       compat = false;  // 方言默认，显式亦可
     } else if (a == "--run") {
-      return usage("--run cannot be combined with -l/-ll/-o");
+      return compile_usage("--run cannot be combined with -l/-ll/-o");
     } else if (!a.empty() && a[0] == '-' && a != "-") {
-      return usage("unknown option");
+      return compile_usage("unknown option");
     } else {
       files.emplace_back(a);
     }
   }
-  if (files.empty()) return usage("no input files");
+  if (files.empty()) return compile_usage("no input files");
   if (!out.empty() && files.size() > 1) {
     std::fprintf(stderr, "luacpp: cannot output a file from multiple inputs\n");
     return 1;
@@ -156,6 +195,9 @@ struct Args {
   bool version = false;
   bool compat = false;   ///< --lua55-compat（默认严格，ADR-0011）
   bool warn_on = false;  ///< -W
+  bool no_env = false;   ///< -E（忽略环境变量，含 LUA_INIT）
+  bool interactive = false;  ///< -i（参考：还蕴含 -v）
+  bool has_e = false;        ///< 出现过 -e（参考 lua.c:765 的那个条件要用）
   bool bad = false;      ///< 非法选项 / 本程序不支持
   bool ddash = false;    ///< 见过 `--`
   const char* why = nullptr;
@@ -163,6 +205,10 @@ struct Args {
 
 /// 照抄参考 `collectargs`（lua.c:293）的扫描规则：第一个非选项就是脚本；
 /// `--` 之后才是脚本名；单独的 `-` 是脚本名（stdin）。
+/// 照抄参考 `collectargs`（lua.c:293）的扫描规则：第一个非选项就是脚本；
+/// `--` 之后才是脚本名；单独的 `-` 是脚本名（stdin）。
+/// `-e`/`-l` 的实参可以贴着写（`-e'print(1)'`）也可以是下一个 argv；下一个是
+/// 选项或没有 ⇒ 报错（参考 `argv[i][0] == '-'` 那一判）。
 Args collectargs(int argc, char** argv) {
   Args a;
   a.optlim = argc;
@@ -170,7 +216,15 @@ Args collectargs(int argc, char** argv) {
   for (int i = 1; i < argc; i++) {
     const char* o = argv[i];
     a.script = i;
-    if (o[0] != '-') return a;  // 第一个非选项就是脚本，停止扫选项
+    if (o[0] != '-') {  // 第一个非选项就是脚本，停止扫选项
+      // **optlim 必须在这里定**（参考 pmain:735 `optlim = (script > 0) ? script
+      // : argc`）。漏了它 ⇒ 后面处理 -e/-l 的循环会一路扫过脚本名，把**脚本
+      // 参数当解释器选项执行**：`luacpp f.lua -e 'print(1)'` 会多跑一句
+      // print（参考不跑），而 `f.lua -l` 会走到 `argv[argc]`（NULL）去构造
+      // std::string ⇒ std::logic_error 直接 abort。实测三个症状同一个根。
+      a.optlim = i;
+      return a;
+    }
     if (o[1] == '-') {          // 长选项：`--` 或本方言自己的 --xxx
       if (o[2] == '\0') {        // 单独的 "--"：之后才是脚本名
         a.script = (i + 1 < argc) ? i + 1 : 0;
@@ -182,43 +236,43 @@ Args collectargs(int argc, char** argv) {
       if (std::strcmp(o, "--strict") == 0) { a.compat = false; continue; }
       if (std::strcmp(o, "--run") == 0) continue;  // main 已经拿它分过流
       a.bad = true;
-      a.why = "unknown option";
+      a.why = o;
       return a;
     }
     if (o[1] == '\0') return a;  // 单独的 "-" 就是脚本名（读 stdin）
     switch (o[1]) {
       case 'v':
-        if (o[2] != '\0') { a.bad = true; a.why = "unknown option"; return a; }
+        if (o[2] != '\0') { a.bad = true; a.why = o; return a; }
         a.version = true;
         break;
       case 'W':
-        if (o[2] != '\0') { a.bad = true; a.why = "unknown option"; return a; }
+        if (o[2] != '\0') { a.bad = true; a.why = o; return a; }
         a.warn_on = true;
         break;
-      case 'e':  // 需要一个实参：可以贴着写（-e'print(1)'）也可以是下一个 argv
+      case 'E':  // 忽略环境变量（含 LUA_INIT —— 参考把 l_getenv 换成 no_getenv）
+        if (o[2] != '\0') { a.bad = true; a.why = o; return a; }
+        a.no_env = true;
+        break;
+      case 'i':  // 参考：-i 蕴含 -v（case 'i' FALLTHROUGH 到 case 'v'）
+        if (o[2] != '\0') { a.bad = true; a.why = o; return a; }
+        a.interactive = true;
+        a.version = true;
+        break;
+      case 'e':
+        a.has_e = true;
+        [[fallthrough]];
+      case 'l':  // 两个都要一个实参（参考同规）
         if (o[2] == '\0') {
           if (++i == argc || argv[i][0] == '-') {
             a.bad = true;
-            a.why = "missing argument to -e";
+            a.why = o;  // 参考打的是 badoption，即 "-e"/"-l" 本身
             return a;
           }
         }
         break;
-      case 'l':
-        a.bad = true;
-        a.why = "option -l is 'list bytecode' here; use --run -e \"require 'x'\"";
-        return a;
-      case 'E':
-        a.bad = true;
-        a.why = "option -E not implemented (environment handling)";
-        return a;
-      case 'i':
-        a.bad = true;
-        a.why = "option -i not implemented (interactive mode)";
-        return a;
       default:
         a.bad = true;
-        a.why = "unknown option";
+        a.why = o;
         return a;
     }
   }
@@ -226,6 +280,7 @@ Args collectargs(int argc, char** argv) {
   a.optlim = argc;
   return a;
 }
+
 
 // ---------------------------------------------------------------------------
 // msghandler：参考 lua.c:141 的三条分支，逐条实测过
@@ -384,6 +439,25 @@ int report(state::VM& vm, const Value& err) {
 /// **索引**，所以处理器必须放在被调函数下面；本侧 `try_call` 的 errfunc 是一个
 /// **槽号**，`raise_value` 在抛出的那一刻把它拷到栈顶再调用（ldebug.c:840 的
 /// 同构）。放哪儿效果一样，少一次搬栈。
+/// 把 msghandler 插到 `[func]` 之下并保护调用。参考 `docall`（lua.c:161）的
+/// 同构物 —— **所有**跑 Lua 代码的入口都要走它，包括 `-l` 的 `require`：
+/// 参考的 `dolibrary` 用的也是 `docall`，所以 `lua -l nosuchmod` 的报错
+/// **带栈回溯**；本侧若直接 `try_call`（不带 errfunc）就少整段回溯。
+Expected<void> call_with_msgh(state::VM& vm, int func, int narg, int nres) {
+  vm.ensure(func + narg + 2);
+  for (int i = narg; i >= 0; i--) vm.s(func + 1 + i) = vm.s(func + i);
+  state::set_cfunction(&vm.s(func), &cli_msghandler);
+  vm.top() = func + narg + 2;
+  auto r = vm.try_call(func + 1, narg, nres, nullptr, func);
+  if (r) {  // 成功：把结果挪到 func 处，top 收成 func+nres
+    for (int i = 0; i < nres; i++) vm.s(func + i) = vm.s(func + 1 + i);
+    vm.top() = func + nres;
+  } else {
+    vm.top() = func + 1;  // 错误值留在 func
+  }
+  return r;
+}
+
 int run_loaded(state::VM& vm, int func, int narg) {
   // **msgh 必须插在函数之下**（参考 lua.c:165 的 `lua_insert(L, base)`）。
   // 我第一版以为"本侧 errfunc 只是个槽号，放哪儿都行，少搬一次栈"——**错了**：
@@ -391,11 +465,7 @@ int run_loaded(state::VM& vm, int func, int narg) {
   // 赋值踩掉，于是 `raise_value` 读 errfunc 读到一个局部变量并把它当函数调，
   // 症状是错误直接变成 "error in error handling"（而不是"少了回溯"）。
   // 参考那个 lua_insert 不是 `lua_pcall` 的索引要求，是**存活性**要求。
-  vm.ensure(func + narg + 2);
-  for (int i = narg; i >= 0; i--) vm.s(func + 1 + i) = vm.s(func + i);
-  state::set_cfunction(&vm.s(func), &cli_msghandler);
-  vm.top() = func + narg + 2;
-  const auto r = vm.try_call(func + 1, narg, 0, nullptr, func);
+  const auto r = call_with_msgh(vm, func, narg, 0);
   vm.top() = func;
   if (r) return 0;
   return report(vm, vm.s(static_cast<int>(r.error().value.raw())));
@@ -436,6 +506,72 @@ int do_script(state::VM& vm, const char* name, bool after_ddash,
   return run_loaded(vm, func, n);
 }
 
+/// 参考 `dofile`（lua.c:170）+ `handle_luainit` 的 `@file` 那一支：
+/// LUA_INIT="@path" 加载并运行那个文件。chunkname 用 **@path**（与脚本同规），
+/// mode 是 "bt"（参考 dofile 走 luaL_loadfilex 的默认 mode）。
+int do_file_as_init(state::VM& vm, const char* path) {
+  std::string err;
+  const int func = load::load_file_chunk(vm, path, err, "bt", false, &g_globals);
+  if (func < 0) {
+    message(err.c_str());
+    return 1;
+  }
+  return run_loaded(vm, func, 0);
+}
+
+/// 参考 `dolibrary`（lua.c:224）：`-l mod` 与 `-l g=mod`。
+/// · 有 `=` ⇒ 全局名取 `=` 之前、模块名取之后；
+/// · 没有 `=` ⇒ 两者都是整个串，但**全局名要砍掉 `LUA_IGMARK`（"-"）之后的
+///   后缀**：`-l lib2-v2` require 模块 `lib2-v2`、写进全局 `lib2`
+///   （官方 main.lua:251 那格钉的就是这个后缀规则）。
+/// 参考是直接原地改 argv 的字符（`*modname = '\0'`）。这里不改：`arg` 表在
+/// runargs **之前**就拷完了（lua.c:752 早于 757），所以改不改都观察不到，
+/// 但改别人的 argv 是白送的坑。
+int do_library(state::VM& vm, const char* spec) {
+  const std::string all(spec);
+  std::string globname, modname;
+  const std::size_t eq = all.find('=');
+  if (eq == std::string::npos) {
+    globname = modname = all;
+    const std::size_t dash = globname.find('-');  // LUA_IGMARK
+    if (dash != std::string::npos) globname.erase(dash);
+  } else {
+    globname = all.substr(0, eq);
+    modname = all.substr(eq + 1);
+  }
+  // require(modname)：**走 Lua 调用**，所以它自己报错时由 msghandler 渲染
+  // （参考 dolibrary 也是 docall ⇒ 带回溯）。
+  const int f = vm.top();
+  vm.ensure(f + 2);
+  Value k;
+  vm.set_str(&k, "require");
+  const Value* req = vm.gc_.t_get(vm.globals, k);
+  if (req == nullptr) {
+    vm.top() = f;
+    message("require is not available (package library not open?)");
+    return 1;
+  }
+  vm.s(f) = *req;
+  vm.set_str(&vm.s(f + 1), modname);
+  vm.top() = f + 2;
+  const auto r = call_with_msgh(vm, f, 1, 1);
+  if (!r) {
+    const Value& e = vm.s(static_cast<int>(r.error().value.raw()));
+    vm.top() = f;
+    return report(vm, e);
+  }
+  const Value result = vm.s(f);
+  vm.top() = f;
+  Value gk;
+  vm.set_str(&gk, globname);
+  vm.gc_.t_set(vm.globals, gk, result);
+  // **新全局要进免声明名单**：`-l str=string` 之后脚本里就能写 `str.upper(...)`
+  // （官方 main.lua:246）。名单是推导的，所以这里重新收一次即可。
+  g_globals.clear();
+  vm.collect_global_names(g_globals);
+  return 0;
+}
+
 /// 参考 `pmain`（lua.c:731）里除 REPL/环境之外的全部动作。
 /// 返回 1 = 一切正常，0 = 出过错（参考把它当布尔交回 `main`）。
 /// **它现在跑在 `cli_pmain` 那个 C 帧里面**，见下面那段。
@@ -465,12 +601,46 @@ int real_run(state::VM& vm, int argc, char** argv, const Args& a) {
   // 参考 lua.c:358：独立解释器**默认关警告**，`-W` 才开。
   g_warn_on = a.warn_on;
 
-  // -e 语句按顺序跑（参考 runargs）
+  // 参考 lua.c:755：`handle_luainit` 在 openlibs / createargtable / GCRESTART
+  // 之后、`runargs`（-e/-l/-W）**之前**。所以 LUA_INIT 里能看见 arg 表
+  // （官方 main.lua:157 那格就是 `LUA_INIT="X=tonumber(arg[1])"`）。
+  // `-E` 已经把它整个关掉（参考把 l_getenv 换成 no_getenv）。
+  if (!a.no_env) {
+    const char* init = nullptr;
+    if (const char* v = std::getenv("LUA_INIT_5_5"))
+      init = v;
+    else if (const char* v = std::getenv("LUA_INIT"))
+      init = v;
+    if (init != nullptr) {
+      if (init[0] == '@') {  // @file：加载并运行那个文件（参考同规）
+        if (do_file_as_init(vm, init + 1) != 0) return 0;
+      } else if (do_string(vm, init, false) != 0) {
+        return 0;
+      }
+    }
+  }
+
+  // 参考 `runargs`（lua.c:356）：**按 argv 顺序**处理 -e / -l / -W，
+  // 不是按类别。顺序可观察（官方 main.lua:246 就是 `-l 'str=string' -e ...`，
+  // 那条 -e 看得见前面 -l 装好的全局）。
   for (int i = 1; i < a.optlim && i < argc; i++) {
-    if (argv[i][0] != '-' || argv[i][1] != 'e') continue;
+    if (argv[i][0] != '-') continue;
+    const char extra0 = argv[i][1];
+    if (extra0 != 'e' && extra0 != 'l') continue;
     const char* extra = argv[i] + 2;
-    if (*extra == '\0') extra = argv[++i];
-    if (do_string(vm, extra, !a.compat) != 0) return 0;
+    if (*extra == '\0') {
+      // 到这里 collectargs 已经保证"实参存在且不是选项"，但**别依赖上游**：
+      // argv[argc] 是空指针，拿它构造 std::string 是 abort 而不是报错。
+      if (i + 1 >= argc || argv[i + 1] == nullptr) {
+        return usage(argv[i]);
+      }
+      extra = argv[++i];
+    }
+    if (extra0 == 'e') {
+      if (do_string(vm, extra, !a.compat) != 0) return 0;
+    } else if (do_library(vm, extra) != 0) {
+      return 0;
+    }
   }
 
   int rc = 1;
@@ -479,8 +649,11 @@ int real_run(state::VM& vm, int argc, char** argv, const Args& a) {
     const bool after_ddash = a.ddash && a.script > 0 &&
                              std::strcmp(argv[a.script - 1], "--") == 0;
     if (do_script(vm, argv[a.script], after_ddash, !a.compat) != 0) rc = 0;
-  } else if (!a.version) {
-    // 参考：tty ⇒ REPL（本刀未做），非 tty ⇒ 把 stdin 当文件跑
+  } else if (!a.version && !a.has_e) {
+    // 参考 lua.c:765：`else if (script < 1 && !(args & (has_e | has_v)))`。
+    // **`-e` 也算"有活跃选项"** —— 我第一版漏了它，于是 `lua -e 'print(1)'`
+    // 配管道 stdin 会**再跑一遍 stdin**（参考不跑）。tty ⇒ REPL（本刀未做）；
+    // 非 tty ⇒ 把 stdin 当文件跑。
     if (isatty(fileno(stdin))) {
       message("interactive mode is not implemented; pipe a script or give a file");
       return 0;
@@ -498,6 +671,15 @@ int real_run(state::VM& vm, int argc, char** argv, const Args& a) {
       return 0;
     }
     if (run_loaded(vm, func, n) != 0) rc = 0;
+  }
+  // 参考 lua.c:763：`-i` 在**脚本跑完之后**才进 REPL。所以这里的位置也必须在
+  // 脚本之后 —— 在选项解析阶段就报错，会让 `lua -W -i script.lua`（官方
+  // main.lua:205 那格）连脚本都不跑，形状与参考差得远。
+  if (a.interactive) {
+    if (rc == 1) {
+      message("interactive mode is not implemented; drop -i or pipe a script");
+      rc = 0;
+    }
   }
   return rc;
 }
@@ -546,6 +728,23 @@ int run_state(int argc, char** argv, const Args& a) {
   // 参考 main:783：`lua_gc(L, LUA_GCSTOP)` 在**建状态期间**停 GC（本侧的装配
   // 不走分配重试路径，但照抄语义，也让 `collectgarbage("isrunning")` 初值对得上）。
   collector.set_internal_stop(true);
+  // 参考 lua.c:744-748：`-E` 先压一个 true 进 registry 的 LUA_NOENV，**然后**
+  // 才 luaL_openlibs。顺序承重：loadlib.c 的 setpath 是在 openlibs 里跑的，
+  // 标记晚一步 LUA_PATH 就已经读进 package.path 了。
+  // 范围也只在这一处：参考的 os.getenv **不看**这个标记（实测 -E 之后
+  // os.getenv("LUA_PATH") 仍返回真值），所以库侧只在 set_path 里拦。
+  if (a.no_env) {
+    Value k, v;
+    vm.set_str(&k, "LUA_NOENV");
+    set_bool(&v, true);
+    if (vm.registry == nullptr) {
+      obj::Table* r = vm.gc_.new_table(0, 4);
+      vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(r));
+      vm.registry = r;
+      vm.gc_.unanchor_obj(reinterpret_cast<GCObject*>(r));
+    }
+    vm.gc_.t_set(vm.registry, k, v);
+  }
   // **装配必须在进入 pmain 之前**：`call_fn` 这些跨模块函数指针是 `load::open`
   // 装的（state→vm→ltm→state 的环靠它在装配期接起来），而 `try_call` 直接读它。
   // 放进 pmain 里的话第一次调用就是调一个空指针 —— 实测 SEGV。
@@ -583,7 +782,11 @@ int main(int argc, char** argv) {
     const std::string a = argv[i];
     if (a == "--run") force_run = true;
     else if (a == "--compile") force_compile = true;
-    else if (a == "-l" || a == "-ll" || a == "-o") has_compile_flag = true;
+    // **-l 不再选编译模式**（参考的 `lua -l mod` 是 require 一个模块，官方
+    // main.lua 有 5 格用它）。`-ll` 是我们自己的（参考 luac 写 `-l -l`），
+    // 没有冲突；`-o` 也是 luac 侧独有。所以靠这两个 + 显式 --compile 分流，
+    // codediff/dumpdiff 的调用一字不改（实测它们每次都带 -ll 或 -o）。
+    else if (a == "-ll" || a == "-o") has_compile_flag = true;
     else if (a == "--") break;
   }
   if (force_run && force_compile) return usage("cannot combine --run and --compile");

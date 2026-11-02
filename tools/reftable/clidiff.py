@@ -61,7 +61,7 @@ TIMEOUT_S = 20
 # 每格 = (名字, 源码, 传给脚本的参数)。两侧跑**同一份文件**，所以不需要
 # 任何"两侧各写一份"的镜像——这是这张网最值钱的地方：CLI 的行为面就是
 # "给定这份文件与这些参数，进程输出是什么"。
-CORPUS: list[tuple[str, str, list[str]]] = [
+CORPUS: list[tuple] = [
     # ---- 顶层错误的消息面（参考 lua.c:141 msghandler 的三条分支）----
     ("err-string", 'error("boom")\n', []),
     ("err-number", "error(42)\n", []),
@@ -107,6 +107,60 @@ CORPUS: list[tuple[str, str, list[str]]] = [
     # ---- 脚本参数（只比 #arg 与"有没有收到"，索引基不同是规格，见模块头）----
     ("args-count", "print(#{...})\n", ["a", "b", "c"]),
     ("varargs", "local a, b = ...\nprint(a == nil, b == nil)\n", []),
+    # ---- CLI 的环境与加载旗标（M7 第十二刀；官方 main.lua 的 5 格靠它）----
+    # 每格都可以带第 4 元 env（覆盖进程环境）。两侧跑**同一份文件 + 同一份
+    # 环境**，所以这些格不需要任何映射。
+    ("init-string", 'print("hi", _G.X)\n', [], {"LUA_INIT": "X=42"}),
+    ("init-empty", 'print("hi", _G.X)\n', [], {"LUA_INIT": ""}),
+    # -E 必须**整个忽略** LUA_INIT（参考把 l_getenv 换成 no_getenv）
+    ("init-E", 'print("hi", _G.X)\n', [], {"LUA_INIT": "X=42", "-E": ""}),
+    # -E 的范围只在一处：os.getenv **仍然**看得见（参考只有 loadlib 的取路径
+    # 看 LUA_NOENV）。这一格钉的就是"别把 -E 做成全局屏蔽"。
+    ("E-getenv", 'print(os.getenv("LUA_PATH"))\n', [],
+     {"LUA_PATH": "zzz-marker", "-E": ""}),
+    # ★★ 这一组格子上连两个"跨侧语料别用跟着索引基变的形状"（AGENTS §6），
+    # 而且**两个都是我这一刀里现犯的**：
+    #   ① 标记串里不能有 `-`：`string.find` 默认按 **Lua 模式**匹配，`-` 是
+    #      "前一个字符零或多次"的量词，于是 `find("zzz-marker")` 找的是
+    #      `zz`+任意个`z`+`marker` ⇒ 两侧恒 false，这三格一度是**空检查**
+    #      （把 `-E` 的实现整个摘掉，clidiff 照样全绿，实测过）。
+    #   ② 更不能给 `find` 传 **init**：`find(x, 1, true)` 的第二个参数是
+    #      **位置**，方言 0-based ⇒ 本侧从第 2 个字符开始找，参考从第 1 个。
+    #      表现是"参考 true / 本侧 false"，长得像一个 LUA_PATH 的产品 bug，
+    #      差点去改 set_path。AGENTS §6 明列 `s:sub(a, b)` 是这一族，我照样踩了。
+    # ⇒ 一律用**不含模式元字符的标记 + 不传 init** 的模式匹配（无元字符时
+    #    模式匹配与纯文本匹配等价）。
+    ("E-path", 'print(package.path:find("zzzmarker") ~= nil)\n', [],
+     {"LUA_PATH": "zzzmarker", "-E": ""}),
+    ("path", 'print(package.path:find("zzzmarker") ~= nil)\n', [],
+     {"LUA_PATH": "zzzmarker"}),
+    ("path-ver", 'print(package.path:find("vermarker") ~= nil)\n', [],
+     {"LUA_PATH": "ignoredmarker", "LUA_PATH_5_5": "vermarker;?.lua"}),
+    # LUA_PATH 的 `;;` 展开只在环境里**有**这个变量时才走得到（参考 setpath）。
+    # 判据用"标记在不在"与"默认路径的 .so 片段在不在"，两边都不带位置参数。
+    ("path-semi", 'print(package.path:find("semimarker") ~= nil, '
+     'package.path:find("so") ~= nil)\n', [],
+     {"LUA_PATH": "semimarker;?.lua;;"}),
+
+    # -l 的两档：`-l mod` 与 `-l g=mod`（官方 main.lua:241-251）
+    ("dash-l", 'print(type(string), type(math))\n', [], None,
+     ["-l", "string", "-l", "math"]),
+    ("dash-l-alias", 'print(str.upper("ab"), m.max(10, 20))\n', [], None,
+     ["-l", "str=string", "-lm=math"]),
+    # 顺序可观察：-e 看得见**它之前**那个 -l 装好的全局（参考 runargs 按 argv 序）
+    ("l-then-e", 'print(str.upper("ok"))\n', [], None,
+     ["-l", "str=string", "-e", 'print("from -e")']),
+    # 坏选项（参考 print_usage 的两条文案 + usage 块）
+    ("bad-Ex", 'print(1)\n', [], None, ["-Ex"]),
+    ("bad-l", 'print(1)\n', [], None, ["-l"]),
+    ("bad-e", 'print(1)\n', [], None, ["-e"]),
+    # `-e` 也算"有活跃选项"：参考 lua.c:765 的 `!(args & (has_e|has_v))`。
+    # 漏了这一条，`-e` 配管道 stdin 会**再跑一遍 stdin**。
+    ("e-no-stdin", 'print(1)\n', [], None, ["-e", "print('from -e')"]),
+    # 脚本名**之后**的 `-e`/`-l` 是脚本参数，不是解释器选项（参考 collectargs
+    # 走到第一个非选项就 return）。这一格钉 optlim：漏了它，本侧会多跑一句
+    # print，而 `f.lua -l` 会去读 argv[argc]（NULL）⇒ std::logic_error abort。
+    ("args-not-options", 'print(#{...})\n', ["-e", "print('MUST NOT RUN')"]),
     # ---- 第 0 行：方言里第 0 行是**真行**（哨兵是 -1）。参考 1-based 时
     #      lauxlib 用 `currentline <= 0` 判"没有行信息"，抄过来会把 `:0` 吃掉。
     ("line0", "error(\"on line zero\")\n", []),
@@ -151,7 +205,9 @@ def run(path: str, args: list[str], env: dict) -> tuple[str, int]:
 
 
 def one(tmp: str, name: str, src: str, script_args: list[str],
-        shift: bool = True, strict: bool = False) -> tuple[bool, str]:
+        shift: bool = True, strict: bool = False,
+        env_over: dict | None = None,
+        cli_flags: list[str] | None = None) -> tuple[bool, str]:
     """跑一格。返回 (是否一致, 给人看的说明)。
 
     **两档都跑**（`strict=False` 是 compat 档，`strict=True` 是方言默认严格档）：
@@ -165,11 +221,21 @@ def one(tmp: str, name: str, src: str, script_args: list[str],
         fh.write(src)
     env = dict(os.environ)
     env["LC_ALL"] = "C"
-    a_out, a_rc = run(REF_CLI, [f] + script_args, env)
+    # 第 4 元 = 环境变量（值 None ⇒ 从环境里删掉）；键以 `-` 开头的是旗标
+    # （给 `-E` 这种无参旗标用）。第 5 元 = 需要放在**脚本名之前**的旗标。
+    flags: list[str] = list(cli_flags or [])
+    for k, v in (env_over or {}).items():
+        if k.startswith("-"):
+            flags.append(k)
+        elif v is None:
+            env.pop(k, None)
+        else:
+            env[k] = v
+    a_out, a_rc = run(REF_CLI, flags + [f] + script_args, env)
     # 参考侧的 chunk 名是**绝对路径**，本侧也是同一个路径（同一份文件），
     # 所以 short_src 里的文件名两侧同形，只有 progname 不同。
     our_prefix = [] if strict else ["--lua55-compat"]
-    b_out, b_rc = run(OUR_CLI, our_prefix + [f] + script_args, env)
+    b_out, b_rc = run(OUR_CLI, our_prefix + flags + [f] + script_args, env)
     ao = norm_ref(a_out) if shift else a_out.replace(REF_CLI, "PRG")
     bo = norm_our(b_out)
     if ao == bo and a_rc == b_rc:
@@ -197,10 +263,14 @@ def main() -> int:
         if negctl:
             return do_negctl(tmp)
         bad, tb_lines = 0, 0
-        for name, src, sargs in CORPUS:
+        for cell in CORPUS:
+            name, src, sargs = cell[0], cell[1], cell[2]
+            env_over = cell[3] if len(cell) > 3 else None
+            cli_flags = cell[4] if len(cell) > 4 else None
             for strict in (False, True):
                 tag = name + ("/strict" if strict else "/compat")
-                ok, why = one(tmp, name, src, sargs, strict=strict)
+                ok, why = one(tmp, name, src, sargs, strict=strict,
+                              env_over=env_over, cli_flags=cli_flags)
                 if ok:
                     print(f"  ok  {tag}")
                 else:
@@ -245,7 +315,7 @@ def do_negctl(tmp: str) -> int:
            "nc-b", 'error("boom")\n', [])
     # C 语料里必须有栈回溯。跑"空语料"的等价物：只留一格不产生 traceback 的。
     tb = 0
-    for name, src, _ in CORPUS:
+    for name, src, *_ in CORPUS:
         f = os.path.join(tmp, name + ".lua")
         with open(f, "w", encoding="utf-8") as fh:
             fh.write(src)

@@ -470,6 +470,13 @@ src/core obj gc state vm ltm load lex parse ast proto code num str err lib
   或 `select('#', …)`（计数不受基影响）。否则你测到的是方言，不是被测的库。
   多返回值当尾参会**摊开**（`show(dbg.getupvalue(f, 0))` 把 name 和 value 都塞进
   `show`），所以取单个返回值要么位置赋值、要么 `one(...)`。
+  **同一条规则的两种新形状（2026-11-02 现犯，都是 `clidiff` 的格子）**：
+  ① `string.find(x, init, plain)` 的第二个参数是**位置**，写 `find(m, 1, true)`
+  就等于让本侧从第 2 个字符开始找 ⇒ 报出"参考 true / 本侧 false"，长得像产品
+  bug（这次差点去改 `set_path`）。② 标记串本身**不能含模式元字符**：`-` 是量词，
+  `find("zzz-marker")` 两侧恒 false ⇒ 那一格成了空检查，把 `-E` 的实现整个摘掉
+  网照样全绿。**定则：跨侧格子里标记串不含模式元字符、且不传位置参数。**
+  两条都是"跑一遍变异"抓到的，不是读代码抓到的——**格子写完了不等于格子有用**。
 
 ---
 

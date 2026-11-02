@@ -3056,14 +3056,30 @@ inline int c_loadlib(VM& vm, int base, int narg) {
   return 3;
 }
 
+/// registry 里有没有 `LUA_NOENV`（参考 `-E` 的实现位：loadlib.c 的 `getenv`
+/// 先看这个标记，非零就**完全不查环境**，直接给默认路径）。
+/// 注意范围：参考只有 loadlib 的取路径这一处看它，`os.getenv` **不受影响**
+/// （`-E` 之后 `os.getenv("LUA_PATH")` 仍返回真值）。所以这里也只拦这一处。
+inline bool noenv(VM& vm) {
+  if (vm.registry == nullptr) return false;
+  Value k;
+  set_str(vm, &k, "LUA_NOENV");
+  const Value* v = vm.gc_.t_get(vm.registry, k);
+  return v != nullptr && !(is_false(v) || is_nil(v));
+}
+
 /// setpath（loadlib.c:274）：环境变量 LUA_PATH_5_5 → LUA_PATH → 默认值，
-/// 其中 ";;" 处换成默认路径。**POSIX 下 setprogdir 是空操作**（'!' 不替换），
-/// 参考的 noenv（`-E`）本侧两个驱动都不设，因此不实现。
+/// 其中 ";;" 处换成默认路径。**POSIX 下 setprogdir 是空操作**（'!' 不替换）。
+/// `-E` 的 `LUA_NOENV` 在 M7 之前"两个驱动都不设，因此不实现"；CLI 的运行模式
+/// 要支持 `-E`，所以这一条现在实现了（官方 main.lua:180 那格钉它）。
 inline void set_path(VM& vm, obj::Table* pkg, std::string_view field,
                      std::string_view envname, std::string_view dft) {
   const std::string ver = std::string(envname) + "_5_5";  // LUA_VERSUFFIX
-  const char* e = std::getenv(ver.c_str());
-  if (e == nullptr) e = std::getenv(std::string(envname).c_str());
+  const char* e = nullptr;
+  if (!noenv(vm)) {  // ← 参考：lua_getfield(REGISTRY, LUA_NOENV) 非零则不查环境
+    e = std::getenv(ver.c_str());
+    if (e == nullptr) e = std::getenv(std::string(envname).c_str());
+  }
   std::string val;
   if (e == nullptr) {
     val = std::string(dft);
