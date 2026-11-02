@@ -29,6 +29,7 @@ module;
 #include <optional>
 #include <span>
 #include <string>
+#include <set>
 #include <string_view>
 #include <typeindex>
 #include <unordered_map>
@@ -773,6 +774,32 @@ struct VM {
   /// pcall/元方法回调都在帧内，不会误推。
   void bump_borrow_epoch_if_top() {
     if (cur->thread.cis.empty()) ++borrow_epoch;
+  }
+
+  /// 把 `globals` 表里**当前存在的**字符串键全部收进 `out`。
+  ///
+  /// 这是严格模式"预声明名单"的**唯一来源**（ADR-0011 §91 说"名单是方言规格，
+  /// 启动时与 openlibs 一致性断言"——**推导比断言更强：根本没有第二份名单可以
+  /// 漂移**，AGENTS §4"推导值不落盘"的同一条）。
+  ///
+  /// 三个后果都是刻意的：
+  ///   · 开了哪些库 ⇒ 能免声明用哪些名字。将来 `libs::open` 做逐库裁剪
+  ///     （M6 追加项 ①，外部脚本档不给 io/os/debug）时**这里自动跟上**，
+  ///     不会出现"类型检查放过 `io.open`、运行时没有 io"。
+  ///   · CLI 建完 `arg` 再调它 ⇒ `arg` 自然在名单里（DIALECT §2.4 / §6 要的
+  ///     "`arg` 在主 chunk 预声明"，此前**根本没实现**，实测严格模式下
+  ///     `arg` 直接 not declared，而 DIALECT 与 ADR-0011 都写着它有）。
+  ///   · `require` 出来的模块名**不在**名单里（那是运行期写全局，不是声明）。
+  ///     脚本要免声明用它得写 `global foo`——与参考的 `_ENV` 语义无冲突，
+  ///     因为名单只影响**编译期**的报错，不改任何运行期可观测行为。
+  void collect_global_names(std::set<std::string>& out) const {
+    Value key;  // key = nil ⇒ 取第一个
+    Value nk, nv;
+    while (gc_.t_next(globals, key, nk, nv)) {
+      if (is_string(&nk))
+        out.insert(std::string(obj::gco2ts(gc_value(&nk))->view()));
+      key = nk;
+    }
   }
 
   /// 注册一个外部类型。**重名当场炸**：短名唯一是 ADR-0015 决策 1 的硬要求，

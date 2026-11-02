@@ -24,6 +24,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <set>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -314,6 +315,11 @@ void cli_warn(state::VM&, const std::string& msg, bool tocont) {
   std::fprintf(stderr, "Lua warning: %s%s", msg.c_str(), tocont ? "" : "\n");
 }
 
+/// 严格模式的**免声明名单**：从"此刻真的装上了哪些全局"推导，不是手写清单。
+/// 必须在 `libs::open` **和** `create_arg_table` 之后收（`arg` 是 CLI 建的，
+/// 不是库建的），见 DIALECT §2.4 / §6 与 VM::collect_global_names 的注释。
+std::set<std::string> g_globals;
+
 /// 参考 `createargtable`（lua.c:191）的**方言平移版**：索引整体 −1。
 ///
 /// 参考：`arg[0]` = 脚本名、`arg[1..n]` = 脚本参数、`arg[-1..]` = 更早的参数。
@@ -400,7 +406,8 @@ int run_loaded(state::VM& vm, int func, int narg) {
 int do_string(state::VM& vm, const char* src, bool strict) {
   std::string err;
   const int func =
-      load::load_text_chunk(vm, src, "=(command line)", "t", err, strict);
+      load::load_text_chunk(vm, src, "=(command line)", "t", err, strict,
+                                &g_globals);
   if (func < 0) {
     message(err.c_str());
     return 1;
@@ -415,8 +422,8 @@ int do_script(state::VM& vm, const char* name, bool after_ddash,
   const bool stdin_mode =
       std::strcmp(name, "-") == 0 && !(after_ddash && name[-1] == '-');
   const int func =
-      stdin_mode ? load::load_stdin_chunk(vm, err, "bt", strict)
-                 : load::load_file_chunk(vm, name, err, "bt", strict);
+      stdin_mode ? load::load_stdin_chunk(vm, err, "bt", strict, &g_globals)
+                 : load::load_file_chunk(vm, name, err, "bt", strict, &g_globals);
   if (func < 0) {
     message(err.c_str());
     return 1;
@@ -449,6 +456,11 @@ int real_run(state::VM& vm, int argc, char** argv, const Args& a) {
   vm.gc_.set_generational(true);
 
   create_arg_table(vm, argc, argv, a.script);
+  // **在 arg 建好之后**才收名单，否则严格模式下 `arg` 会 not declared
+  // （DIALECT §2.4 与 ADR-0011 §92 都写着"`arg` 在主 chunk 预声明"，而
+  //  这一条此前**根本没实现**：实测默认严格档下任何脚本都用不了）。
+  g_globals.clear();
+  vm.collect_global_names(g_globals);
 
   // 参考 lua.c:358：独立解释器**默认关警告**，`-W` 才开。
   g_warn_on = a.warn_on;
@@ -474,7 +486,8 @@ int real_run(state::VM& vm, int argc, char** argv, const Args& a) {
       return 0;
     }
     std::string err;
-    const int func = load::load_stdin_chunk(vm, err, "bt", !a.compat);
+    const int func =
+        load::load_stdin_chunk(vm, err, "bt", !a.compat, &g_globals);
     if (func < 0) {
       message(err.c_str());
       return 0;

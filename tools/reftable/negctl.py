@@ -3926,9 +3926,12 @@ MUTATIONS = [
     dict(
         name="load-file-chunkname-no-at",
         file="src/load/lua.load.cppm",
-        # 锚点必须到分号：半条语句净开一个 `(`，任何模板都包不了。
-        old="  return load_chunk(vm, std::move(src), \"@\" + path, mode,\n                    /*file_semantics=*/true, err, default_strict);",
-        new="  return load_chunk(vm, std::move(src), path, mode,\n                    /*file_semantics=*/true, err, default_strict);  // NEGCTL: 少 @ 前缀",
+        # 锚点**只到参数名，不含尾部参数**：这一串签名一天里长了两次
+        # （default_strict、predeclared），锚到行尾就得每次跟着改（两次都是
+        # 静态预检当场报的——机制是对的，但锚点选得太脆）。短锚点仍然唯一
+        # （实测 count==1），且不受"往后追加参数"影响。
+        old="\"@\" + path, mode,",
+        new="path, mode,  // NEGCTL: 少 @ 前缀",
         claim="luaL_loadfilex 推的是 lua_pushfstring(\"@%s\", filename)。少了 '@'，"
               "luaO_chunkid 就走\"字符串源\"那一支 ⇒ 文件里的语法错从 "
               "\"path.lua:0: unexpected symbol\" 变成 \"[string \\\"path.lua\\\"]:0: ...\"",
@@ -3937,8 +3940,12 @@ MUTATIONS = [
     dict(
         name="load-stdin-chunkname-plain",
         file="src/load/lua.load.cppm",
-        old="  return load_chunk(vm, std::move(src), \"=stdin\", mode, /*file_semantics=*/true,\n                    err, default_strict);",
-        new="  return load_chunk(vm, std::move(src), \"stdin\", mode, /*file_semantics=*/true,\n                    err, default_strict);  // NEGCTL",
+        # **注释必须用 /* */ 不能用 //**：锚点不到行尾时，`//` 会把同一行剩下的
+        # 实参一起吞掉（实测：`mode, // NEGCTL` 吞掉了后面的
+        # `/*file_semantics=*/true,`，于是 err 被当 bool 传进去，构建失败）。
+        # 构建失败是**假对照**，比记成盲区更糟（AGENTS §5 债-6e）。
+        old="\"=stdin\", mode,",
+        new="\"stdin\", mode, /* NEGCTL: 少 = 前缀 */",
         claim="参考读 stdin 时 chunkname 是 \"=stdin\"（lauxlib.c:829）。'=' 是\"字面名\""
               "前缀，渲染成 stdin；丢了它就被当字符串源渲染成 [string \"stdin\"]。"
               "判据是 fl-stdin-source 那格（getinfo 的 source 字段）。"
@@ -4096,8 +4103,8 @@ MUTATIONS = [
     dict(
         name="load-text-applies-file-semantics",
         file="src/load/lua.load.cppm",
-        old="  return load_chunk(vm, std::move(src), chunkname, mode,\n                    /*file_semantics=*/false, err, default_strict);",
-        new="  return load_chunk(vm, std::move(src), chunkname, mode,\n                    /*file_semantics=*/true, err, default_strict);  // NEGCTL",
+        old="/*file_semantics=*/false,",
+        new="/*file_semantics=*/true, /* NEGCTL */",
         claim="skipcomment（BOM + shebang）只在 luaL_loadfilex 里做，luaL_loadbufferx "
               "不做。实测 load(\"\\xEF\\xBB\\xBFreturn 1\",\"c\") 参考报 "
               "\"[string \\\"c\\\"]:1: unexpected symbol near '<\\239>'\"；"
@@ -4119,6 +4126,31 @@ MUTATIONS = [
         claim="栈回溯里第 0 行的帧必须带 `:0`。用参考的 `<= 0` 判\u0022没有行信息\u0022"
               "会把方言里真实存在的第 0 行当成缺信息，整段位置前缀消失。",
         probes=["dbg-plain", "dbg-stress"],
+    ),
+
+    # ============ M7：严格模式的预声明名单（ADR-0011 §91-92）============
+    # 这一组机制此前**根本不存在**：DIALECT §6 与 ADR-0011 都写着 stdlib 预声明
+    # 名单 / `arg` 在主 chunk 预声明，而实测默认严格档下连 `print` 都报
+    # not declared。CLI 的默认档就是严格档 ⇒ 跑不了任何普通脚本，而 compat 档
+    # 的差分全绿。两条变异各自打"名单参与判定"与"名单是推导出来的"。
+    dict(
+        name="strict-predeclared-list-ignored",
+        file="src/parse/lua.parse.cppm",
+        old="      if (info == -2 && !predeclared && !opts_.collect_undeclared)",
+        new="      if (info == -2 && !opts_.collect_undeclared)  // NEGCTL: 名单不生效",
+        claim="严格模式必须让**已装上的全局**免声明。名单不参与判定 ⇒ 默认严格档"
+              "下 `print`/`pcall`/`arg` 全部 not declared，任何普通脚本编不过。",
+        probes=["vm_tests"],
+    ),
+    dict(
+        name="strict-predeclared-derivation-empty",
+        file="src/state/lua.state.cppm",
+        old="""      if (is_string(&nk))
+        out.insert(std::string(obj::gco2ts(gc_value(&nk))->view()));""",
+        new="      // NEGCTL: 什么都不收（模拟名单是另一份手写清单且已过期）",
+        claim="名单必须从 `globals` 表**推导**。推导失效 ⇒ 名单为空，严格模式退回"
+              "什么都不让用。这一条证明判据锚的是推导，不是恰好存在的字面量。",
+        probes=["vm_tests"],
     ),
 
     # ================= M7：外部值字段访问的两条 =================

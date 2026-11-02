@@ -122,8 +122,13 @@ chunk 名都短）；有了 `load(src, chunkname)` 就能从 Lua 侧造任意名
 `ERR\t<值>`，`refrun` 打 `消息\nstack traceback:` 然后**一帧都没有**（它在
 `lua_pcall` 返回之后才调 `luaL_traceback`，那时 Lua 帧全没了），所以"顶层错误怎么
 渲染"整面是盲区。**映射只有两条**（progname→`PRG`、行号整体 −1），语料是**写死的
-静态格**不是随机撒（每格钉一条规格）。三条负对照在 `clidiff.py --negctl`，其中
-A 格"关掉行号映射必须判红"专门防这张网退化成比两坨空输出。
+静态格**不是随机撒（每格钉一条规格）。**每格跑两档**（`--lua55-compat` 与方言
+默认严格档），两档都必须与参考逐字同形——语料只用免声明的名字，所以严格档没有
+理由不同。**只比 compat 档 = 把 shipped 的那一档留在盲区**：`arg` 免声明没实现
+那一次，compat 档 26 格全绿，而默认档让所有脚本报 `variable 'arg' not declared`
+（2026-11-02 实测）。摘掉名单 ⇒ 22 格 strict 红、0 格 compat 红，就是那个签名。
+三条负对照在 `clidiff.py --negctl`，其中 A 格"关掉行号映射必须判红"专门防这张网
+退化成比两坨空输出。
 **不进这张网**（每条都是"比出来的是别的东西"）：`-v` 版本行（本侧刻意不逐字同）、
 `-E`/`LUA_INIT`/`LUA_PATH`、`-i`/REPL、`arg` 表内容（索引基不同是 DIALECT §2.4
 的**规格**不是偏差）、SIGINT、深递归（"C stack overflow" 的深度两侧差 +3）。

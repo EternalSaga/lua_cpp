@@ -103,6 +103,10 @@ class Parser {
   struct Options {
     // 方言默认严格（ADR-0011）；false = 参考 5.5 默认（preambular 宽松）
     bool default_strict = false;
+    /// 严格模式下**免声明**的名字集合。nullptr = 没有名单（只有 `global` 语句
+    /// 声明过的名字可用）。**必须由驱动从"实际装上的全局"推导**，不要手写
+    /// 一份名单——见 VM::collect_global_names 的注释。
+    const std::set<std::string>* predeclared_globals = nullptr;
     // 收集全部未声明名（不报错）——M8 dialect_trans.py 的输入
     bool collect_undeclared = false;
   };
@@ -486,9 +490,20 @@ class Parser {
     singlevaraux(fs, varname, var, true);
     if (var.k == ExpKind::VGLOBAL) {
       const int info = var.u.info;
-      if (info == -2 && !opts_.collect_undeclared)
+      // 预声明名单命中 ⇒ 当成一个普通（可写、非 const）全局放过。
+      // **读与写都走这一条**（primaryexp 的赋值目标也调 buildvar），所以
+      // `print = nil` 这类"参考允许、方言要拦"的判断口径与读一致。
+      const bool predeclared =
+          opts_.predeclared_globals != nullptr &&
+          opts_.predeclared_globals->find(std::string(varname)) !=
+              opts_.predeclared_globals->end();
+      if (info == -2 && !predeclared && !opts_.collect_undeclared)
         return semerror("variable '" + std::string(varname) +
                         "' not declared");
+      if (info == -2 && predeclared) {
+        LUA_TRYV(buildglobal(varname, var));
+        return {};
+      }
       if (info == -2) undeclared_.insert(std::string(varname));
       LUA_TRYV(buildglobal(varname, var));
       if (info != -1 && info != -2 && actvar_[info].kind == code::kGdkConst)

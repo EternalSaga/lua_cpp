@@ -31,6 +31,7 @@ module;
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -213,7 +214,8 @@ inline void set_cfn(VM& vm, std::string_view name, state::CFn f) {
 ///   `starts_with("\x1bLua")`，两字节输入会被误当文本 —— 波 3 实测改掉的偏差。
 inline int load_chunk(VM& vm, std::string src, const std::string& chunkname,
                       const char* mode, bool file_semantics, std::string& err,
-                      bool default_strict = false) {
+                      bool default_strict = false,
+                      const std::set<std::string>* predeclared = nullptr) {
   // **chunkname 在参考里走的是 C 串 API**：lua_load 用 `luaS_new(chunkname)`
   // （strlen），luaL_loadfilex 用 `lua_pushfstring("@%s", filename)`（也停在 NUL）。
   // 于是名字里带 NUL 时后面全丢，而**源文本本身不丢**（luaL_loadbufferx 是带长度
@@ -252,6 +254,10 @@ inline int load_chunk(VM& vm, std::string src, const std::string& chunkname,
     // 默认 false = 参考语义（差分网跑这个）。CLI 的**顶层 chunk** 传 true
     // （ADR-0011：方言默认严格），`--lua55-compat` 才退回 false。
     o.default_strict = default_strict;
+    // 严格模式的免声明名单。默认 nullptr ⇒ 只有 `global` 语句声明过的名字可用
+    // （差分网就是这个口径，它们语料里都写了 global）。CLI 传"实际装上的全局"
+    // 推导出来的那一份，见 VM::collect_global_names。
+    o.predeclared_globals = predeclared;
     parse::Parser ps(src, name, arena, o);
     auto chunk = ps.parse_chunk();
     if (!chunk) {
@@ -296,7 +302,8 @@ inline bool read_stream(std::FILE* f, std::string& src, std::string& err,
 /// 消息交回调用方而不是打印。
 inline int load_file_chunk(VM& vm, const std::string& path, std::string& err,
                            const char* mode = nullptr,
-                           bool default_strict = false) {
+                           bool default_strict = false,
+                           const std::set<std::string>* predeclared = nullptr) {
   std::FILE* f = std::fopen(path.c_str(), "r");
   if (f == nullptr) {
     const int en = errno;  // 参考：calls to the Lua API may change errno
@@ -309,7 +316,7 @@ inline int load_file_chunk(VM& vm, const std::string& path, std::string& err,
   std::fclose(f);
   if (!ok) return -1;
   return load_chunk(vm, std::move(src), "@" + path, mode,
-                    /*file_semantics=*/true, err, default_strict);
+                    /*file_semantics=*/true, err, default_strict, predeclared);
 }
 
 /// luaL_loadfilex(L, NULL, mode)：参考读 **stdin**，chunkname 是 "=stdin"
@@ -317,20 +324,22 @@ inline int load_file_chunk(VM& vm, const std::string& path, std::string& err,
 /// 官方套件没有零实参的 loadfile/dofile（实测 grep 过 *.lua），但 `loadfile()`
 /// 与 `dofile()` 这两个写法在用户脚本里合法，照抄而不是报错。
 inline int load_stdin_chunk(VM& vm, std::string& err, const char* mode = nullptr,
-                            bool default_strict = false) {
+                            bool default_strict = false,
+                            const std::set<std::string>* predeclared = nullptr) {
   std::string src;
   if (!read_stream(stdin, src, err, "stdin")) return -1;
   return load_chunk(vm, std::move(src), "=stdin", mode, /*file_semantics=*/true,
-                    err, default_strict);
+                    err, default_strict, predeclared);
 }
 
 /// luaL_loadbufferx(L, s, len, name, mode) 的对应物：`load(串或数字, ...)`。
 /// **不走 file_semantics**（BOM/shebang 只在读文件时跳，实测）。
 inline int load_text_chunk(VM& vm, std::string src, const std::string& chunkname,
                            const char* mode, std::string& err,
-                           bool default_strict = false) {
+                           bool default_strict = false,
+                           const std::set<std::string>* predeclared = nullptr) {
   return load_chunk(vm, std::move(src), chunkname, mode,
-                    /*file_semantics=*/false, err, default_strict);
+                    /*file_semantics=*/false, err, default_strict, predeclared);
 }
 
 /// lua_dump 的对应物（lundump.c:905 luaU_dump）。**不需要第二份 dumper**：

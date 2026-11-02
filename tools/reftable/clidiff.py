@@ -151,8 +151,15 @@ def run(path: str, args: list[str], env: dict) -> tuple[str, int]:
 
 
 def one(tmp: str, name: str, src: str, script_args: list[str],
-        shift: bool = True) -> tuple[bool, str]:
-    """跑一格。返回 (是否一致, 给人看的说明)。"""
+        shift: bool = True, strict: bool = False) -> tuple[bool, str]:
+    """跑一格。返回 (是否一致, 给人看的说明)。
+
+    **两档都跑**（`strict=False` 是 compat 档，`strict=True` 是方言默认严格档）：
+    语料里每格都只用"预声明名单上的名字"，所以严格档**必须**与参考逐字同形。
+    这条不变式不是凑数——`arg` 的预声明没实现那一次，compat 档 26 格全绿，
+    而方言的**默认档**让所有脚本都报 `variable 'arg' not declared`。
+    只比 compat 档 = 把 shipped 的那一档留在盲区（2026-11-02 实测踩过）。
+    """
     f = os.path.join(tmp, name + ".lua")
     with open(f, "w", encoding="utf-8") as fh:
         fh.write(src)
@@ -161,7 +168,8 @@ def one(tmp: str, name: str, src: str, script_args: list[str],
     a_out, a_rc = run(REF_CLI, [f] + script_args, env)
     # 参考侧的 chunk 名是**绝对路径**，本侧也是同一个路径（同一份文件），
     # 所以 short_src 里的文件名两侧同形，只有 progname 不同。
-    b_out, b_rc = run(OUR_CLI, ["--lua55-compat", f] + script_args, env)
+    our_prefix = [] if strict else ["--lua55-compat"]
+    b_out, b_rc = run(OUR_CLI, our_prefix + [f] + script_args, env)
     ao = norm_ref(a_out) if shift else a_out.replace(REF_CLI, "PRG")
     bo = norm_our(b_out)
     if ao == bo and a_rc == b_rc:
@@ -190,20 +198,22 @@ def main() -> int:
             return do_negctl(tmp)
         bad, tb_lines = 0, 0
         for name, src, sargs in CORPUS:
-            ok, why = one(tmp, name, src, sargs)
-            if ok:
-                print(f"  ok  {name}")
-            else:
-                bad += 1
-                print(f"  DIFF {name}")
-                for l in why.splitlines():
-                    print("      " + l)
+            for strict in (False, True):
+                tag = name + ("/strict" if strict else "/compat")
+                ok, why = one(tmp, name, src, sargs, strict=strict)
+                if ok:
+                    print(f"  ok  {tag}")
+                else:
+                    bad += 1
+                    print(f"  DIFF {tag}")
+                    for l in why.splitlines():
+                        print("      " + l)
             # 统计"这张网真的比过栈回溯"的证据（负对照 C 的判据）
             f = os.path.join(tmp, name + ".lua")
             r = subprocess.run([REF_CLI, f], capture_output=True, text=True,
                                timeout=TIMEOUT_S)
             tb_lines += (r.stdout + r.stderr).count("stack traceback:")
-        print(f"\nclidiff: {len(CORPUS)} 格，{bad} 处差异")
+        print(f"\nclidiff: {len(CORPUS)} 格 × 两档（compat/strict），{bad} 处差异")
         if tb_lines < 8:
             print(f"语料里只有 {tb_lines} 段栈回溯（要 >= 8）⇒ 这张网在比空东西")
             return 1

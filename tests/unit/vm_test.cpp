@@ -7,6 +7,7 @@
 #include <expected>
 #include <limits>
 #include <print>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -82,9 +83,11 @@ struct Run_ok {
 using Run_result = std::expected<Run_ok, std::string>;
 
 Run_result run(Fixture& f, std::string_view src,
-               std::string_view name = "vmtest", bool strict = false) {
+               std::string_view name = "vmtest", bool strict = false,
+               const std::set<std::string>* predeclared = nullptr) {
   parse::Parser::Options o;
   o.default_strict = strict;
+  o.predeclared_globals = predeclared;
   parse::Parser p(src, "@" + std::string(name), f.arena, o);
   auto chunk = p.parse_chunk();
   if (!chunk) return std::unexpected("COMPILE: " + chunk.error().body);
@@ -4615,6 +4618,43 @@ int main() {
   g_ffi_vm = &f.vm;
   ffi::Extern(f.vm, "ffi_raise_through", &ffi_raise_through);
   ffi::Extern(f.vm, "ffi_foreign", &ffi_foreign);
+  // ---- V138：严格模式的**预声明名单**（ADR-0011 §91-92）----
+  // 这一组此前不存在，因为**机制本身没实现**：DIALECT §6 与 ADR-0011 都写着
+  // "stdlib 预声明 / `arg` 在主 chunk 预声明"，而实测默认严格档下连 `print`
+  // 都报 not declared（2026-11-02）。CLI 的默认档就是严格档 ⇒ shipped 的档位
+  // 跑不了任何普通脚本，而 compat 档的 26 格差分全绿。
+  {
+    // 名单**从实际装上的全局推导**，所以这里不写任何字面量名单——写了就等于
+    // 造出第二份可以漂移的真相（AGENTS §4"推导值不落盘"）。
+    std::set<std::string> names;
+    f.vm.collect_global_names(names);
+    CHECK("V138a 名单非空且含 base 库的名字（推导，不是手写）",
+          names.size() > 20 && names.count("print") == 1 &&
+              names.count("pcall") == 1 && names.count("string") == 1);
+    CHECK("V138b 名单里**没有**没装的名字（否则严格模式形同虚设）",
+          names.count("definitely_not_a_global") == 0);
+    CHECK("V138c 严格档 + 名单 ⇒ 普通脚本编得过、跑得对",
+          truthy(run(f, "return print ~= nil", "v138c", true, &names), 0, true));
+    CHECK("V138d 严格档 + 名单 ⇒ 名单外的名字仍然报错",
+          has_err(run(f, "return nosuchname", "v138d", true, &names),
+                  "not declared"));
+    CHECK("V138e 名单**不放过赋值**（读写同一条判据）",
+          has_err(run(f, "nosuchname = 1", "v138e", true, &names),
+                  "not declared"));
+    CHECK("V138f 名单不覆盖局部遮蔽（局部仍然优先，且不报错）",
+          is_i(run(f, "local print = 7 return print", "v138f", true, &names),
+               0, 7));
+    CHECK("V138g `global` 语句与名单并存：声明过的自由名字可用",
+          is_i(run(f, "global counter\ncounter = 3 return counter",
+                   "v138g", true, &names), 0, 3));
+    CHECK("V138h 没有名单时严格档退回旧行为（差分网的口径不受影响）",
+          has_err(run(f, "return print", "v138h", true, nullptr),
+                  "not declared"));
+    // 名单必须**跟着开了哪些库**走。alias_flat 会把库字段复制成扁平全局，
+    // 复制出来的名字因此也该免声明——这是"推导"而非"手写"的直接收益。
+    CHECK("V138i 装配期之后新增的全局，重新推导就进名单",
+          names.count("coroutine") == 1 && names.count("create") == 1);
+  }
   CHECK("V137a 方言的 Raise 原样上抛（不被换成宿主异常文案）",
         has_err(run(f, "return ffi_raise_through(0)"), "raise 原样上抛") &&
         !has_err(run(f, "return ffi_raise_through(0)"), "host function"));
