@@ -184,6 +184,13 @@ C++ 用类型系统禁止存储 `Borrowed<T>`；Lua 没有类型系统，`cached
 3. **不采用"Lua 遍历 + 逐元素调 C++"**：实测 `cpp->lua 76.8ns`、`lua->cpp
    117.9ns`、`lua->lua 73.6ns`——方向对称，逐元素跨界就是 10^4 元素 1ms 起步。
 
+**跨界的准确账是 `1 + N`，不是 2**（用户 2026-11-02 指出）：每帧先有一次
+C++→Lua 进脚本（把 world/view 句柄带进去），然后脚本为每个 kernel 调一次
+Lua→C++。按实测单价 `77ns + N × 118ns`，5 个 kernel ≈ 0.7µs/帧。**结论文
+不变**（对照逐实体 ~8ms），但别把"两次"写进设计文档——第一次跨界的载荷
+（EnTT 上下文）正好就是一个借用句柄，它和 `world.transform(e)` 的返回值是
+同一类东西，所以事件通道和借用纪元天然共用一套机制。
+
 **实测（2026-11-02，`spikes/m7/ecs_host.cpp`，-O2）**：10^4 个 entity，
 `integrate`（Transform += Velocity·dt）+ `expire`（Lifetime 到期销毁）两趟，
 每帧 **0.018–0.024 ms**（60 帧取平均）。对照：同一件事若逐实体调 Lua，按
