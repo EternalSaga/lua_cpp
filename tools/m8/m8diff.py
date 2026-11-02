@@ -42,6 +42,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -201,6 +202,67 @@ def convert(path, tmpdir):
     return conv, json.load(open(hits)), ""
 
 
+# ------------------------------------------------------------------ 账本分类
+#
+# VACUOUS 的原意是对的："这条对拍不可能失败，所以不算通过"（AGENTS §1.3）。
+# 但**作为覆盖率账本它是错的**：它把两种完全不同的东西塞进同一个标签——
+#   · `bwcoercion`/`tracegc` 是**模块文件**，单跑当然没输出，可它们真的被跑过
+#     （`bitwise` require bwcoercion；`cstack`/`locals` 调 tracegc.start/stop，
+#      而这三个文件都在 PASS 列）；
+#   · `api`/`code`/`memerr`/`big`/`main` 是**真的没跑**（各自卡在 ltests、
+#     `_soft`+协程包装、CLI 能力后面）。
+# 混在一起的后果是 **25/34 低报了实际覆盖**，而且没人会去查一个已经写着
+# "没通过"的数字。所以这里把 VACUOUS 拆成三类，并且**只有派生出来的那条边
+# 才算数**：
+#
+#   MODULE        覆盖图里存在一条"某个 PASS 文件加载了它"的边 ⇒ 已覆盖
+#   GATED:<原因>  显式登记的例外（每条写清卡在哪、要什么才能跑）
+#   UNCLASSIFIED  两者都不是 ⇒ **判红**。新增一个"单跑没输出又没人加载"的文件
+#                 会当场响，而不是悄悄多一个 VACUOUS。
+#
+# 覆盖图是**从测试文件里扫出来的**，不是手抄的（AGENTS §4 推导值不落盘）。
+# 于是"bitwise 不再 require bwcoercion"或"bitwise 不过了"都会让 bwcoercion
+# 掉进 UNCLASSIFIED —— 这条覆盖声明自己是有负对照的（见 --negctl）。
+_LOAD_PAT = re.compile(
+    r"""(?:require|dofile|loadfile)\s*\(?\s*(?:\[\[|['"])([\w./-]+)(?:\]\]|['"])""")
+
+
+def coverage_graph(tests_dir):
+    """module 名 → 加载它的文件集合（只统计测试目录里真实存在的名字）。"""
+    names = {f.stem for f in Path(tests_dir).glob("*.lua")}
+    cov = {}
+    for f in sorted(Path(tests_dir).glob("*.lua")):
+        t = f.read_text(encoding="utf-8", errors="replace")
+        for m in _LOAD_PAT.finditer(t):
+            n = m.group(1).split("/")[-1]
+            if n in names and n != f.stem:
+                cov.setdefault(n, set()).add(f.stem)
+    return cov
+
+
+# 显式例外：单跑没输出、且**没有**任何 PASS 文件加载它。每条都要写清"卡在什么
+# 后面"与"要什么才能跑"，否则它就是个逃避分类的洞。
+GATED = {
+    "api": "ltests（T 门后；482 处 T.* 的量化见 PLAN）",
+    "code": "ltests（同上）",
+    "memerr": "ltests（同上）",
+    "big": "_soft 为真时提前 return；且 all.lua:180 用 coroutine.wrap 跑它",
+    "main": "CLI 能力（-i/REPL 未做；其余旗标第十二刀已接）",
+}
+
+
+def classify(name, status, graph, passed):
+    """把 VACUOUS 拆成 MODULE / GATED / UNCLASSIFIED。其余状态原样返回。"""
+    if status != "VACUOUS":
+        return status, ""
+    covers = sorted(c for c in graph.get(name, ()) if c in passed)
+    if covers:
+        return "MODULE", f"  单跑无输出（模块文件），但被 **PASS** 的 {', '.join(covers)} 加载 ⇒ 已覆盖"
+    if name in GATED:
+        return "GATED", f"  没跑：{GATED[name]}"
+    return "UNCLASSIFIED", "  单跑无输出、也没有任何 PASS 文件加载它，且不在例外表里"
+
+
 def one(path, tmpdir, moddir, keep=False):
     name = os.path.basename(path)[:-4]
     # `all.lua` 是官方套件的**总控 harness**（设置全局、dofile 其余文件），
@@ -249,12 +311,67 @@ def one(path, tmpdir, moddir, keep=False):
     return name, "DIFF", diffs
 
 
+def _negctl() -> int:
+    """账本分类自己的负对照。五格，三格必须红、两格必须绿。
+
+    为什么必须有：MODULE 这个类是**新造的免罪通道**——"单跑没输出但别人加载了
+    它"说好听是覆盖，说难听就是"我把 VACUOUS 换个名字继续不算"。唯一让它诚实
+    的东西是**那条边真的会被检查**：覆盖者不过、或者不再加载它，这一格就得掉回
+    UNCLASSIFIED 判红。所以这里逐条钉它。
+    全部走 `classify` 这个纯函数，不重跑差分（整套要几分钟）。
+    """
+    fails = []
+
+    def expect(label, want, graph, passed, name="mod"):
+        got, _ = classify(name, "VACUOUS", graph, passed)
+        if got != want:
+            fails.append(f"{label}: 期望 {want}，实际 {got}")
+        print(f"  {'\u2713' if got == want else '\u2717'} {label} → {got}"
+              f"（期望 {want}）")
+
+    G = {"mod": {"coverer"}}
+    # A 覆盖者在 PASS 列 ⇒ MODULE（绿：这条覆盖声明成立）
+    expect("A 覆盖者 PASS", "MODULE", G, {"coverer"})
+    # B 覆盖者**不过了** ⇒ 必须掉回 UNCLASSIFIED。这一格证明 MODULE 不是
+    #    永久免罪：bitwise 哪天红了，bwcoercion 就得跟着变成一条待办。
+    expect("B 覆盖者不在 PASS 列", "UNCLASSIFIED", G, {"someoneelse"})
+    # C 覆盖边**消失**（不再加载它）⇒ 同样必须判红
+    expect("C 覆盖边消失", "UNCLASSIFIED", {}, {"coverer"})
+    # D 在 GATED 例外表里且没有覆盖边 ⇒ GATED（不判红，但也不是通过）
+    expect("D 显式例外", "GATED", {}, set(), name="api")
+    # E **真实语料**上派生出的边必须含那两条。缺了这一格，A-D 全过也可能
+    #    是 coverage_graph 在真实目录上一个边都没扫到（正则写错的典型症状：
+    #    静默返回空图 ⇒ 所有 MODULE 掉成 GATED/UNCLASSIFIED，而 A-D 照样绿）。
+    real = coverage_graph(TESTS)
+    for mod, need in (("bwcoercion", "bitwise"), ("tracegc", "cstack")):
+        if need not in real.get(mod, set()):
+            fails.append(f"E 真实语料里 {mod} 应被 {need} 加载，实际 {sorted(real.get(mod, set()))}")
+        else:
+            print(f"  \u2713 E 真实语料：{mod} ← {need}")
+    if not real:
+        fails.append("E coverage_graph 在真实目录上扫出空图 ⇒ 正则失效")
+
+    if fails:
+        print("m8diff 账本分类的负对照失败：")
+        for x in fails:
+            print("  " + x)
+        return 1
+    print("m8diff 账本分类负对照：5/5 判定正确")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", help="逗号分隔的文件名（不带 .lua）")
     ap.add_argument("--keep", action="store_true", help="留下转换后的文件")
     ap.add_argument("--report", action="store_true")
+    ap.add_argument("--require-all", action="store_true",
+                    help="额外要求 34 个文件全部 PASS（M8 收尾那天用）")
+    ap.add_argument("--negctl", action="store_true",
+                    help="账本分类（MODULE/GATED）自己的负对照")
     a = ap.parse_args()
+    if a.negctl:
+        return _negctl()
     files = sorted(os.path.join(TESTS, f) for f in os.listdir(TESTS)
                    if f.endswith(".lua"))
     if a.only:
@@ -275,14 +392,54 @@ def main():
             print(f"✗ {name} [{st}]")
             for d in diffs:
                 print(d)
+    # ---- 账本分类：VACUOUS 拆成 MODULE / GATED / UNCLASSIFIED ----
+    graph = coverage_graph(TESTS)
+    passed = {name for name, st, _ in rows if st == "PASS"}
+    rows2, unclassified = [], []
+    for name, st, diffs in rows:
+        st2, note = classify(name, st, graph, passed)
+        if note:
+            diffs = list(diffs) + [note]
+        if st2 == "UNCLASSIFIED":
+            unclassified.append(name)
+        rows2.append((name, st2, diffs))
+    rows = rows2
+    nmod = sum(1 for _, st, _ in rows if st == "MODULE")
+    ngate = sum(1 for _, st, _ in rows if st == "GATED")
     print(f"\n== m8diff: {npass}/{len(files)} 个文件逐字节对拍通过 ==")
+    print(f"   另有 {nmod} 个模块文件由 PASS 文件加载（MODULE，已覆盖）、"
+          f"{ngate} 个卡在显式例外后面（GATED）")
+    if unclassified:
+        print("   ✗ UNCLASSIFIED：" + ", ".join(sorted(unclassified)))
+        print("     单跑没输出、没有 PASS 文件加载它、也不在 GATED 例外表里。"
+              "要么补一条覆盖边、要么写进 GATED 并说明卡在什么后面。")
+        return 1
     if not a.report:
         by = {}
         for name, st, _ in rows:
             by.setdefault(st, []).append(name)
         for st in sorted(by, key=lambda s: -len(by[s])):
             print(f"  {st:<10} {len(by[st]):>2}  {' '.join(sorted(by[st]))}")
-    return 0 if npass == len(files) else 1
+    # **退出码的语义（这一条改过，理由值得留在代码里）**
+    #
+    # 原来是 `0 if npass == len(files) else 1` —— "34 个全过才算绿"。在只有
+    # VACUOUS 的年代它恰好一直为 1，于是**没有任何地方敢把 m8diff 进闸**
+    # （test.sh 里搜不到它）。而"永远红的判据"与"没有判据"在输出上一模一样，
+    # 更糟的是它教会人忽略红。M8 的验收面恰恰是"别再回归"，所以判据应该是
+    # **回归 + 账本完整性**，不是"里程碑做完了没有"：
+    #   红：DIFF（两侧不一致）/ TRANSFAIL（转换器炸）/ UNCLASSIFIED（账本有洞）
+    #   绿：PASS / MODULE / GATED / HARNESS / MEMLIMIT
+    # GATED 从"未完成的耻辱"变成"登记过的例外"，每解决一个只是把一格挪进 PASS，
+    # 闸门本身不用改。要"全做完才算绿"用 --require-all（M8 收尾那天再打开）。
+    bad = [n for n, st, _ in rows
+           if st in ("DIFF", "TRANSFAIL", "UNCLASSIFIED")]
+    if bad:
+        print("   ✗ 需要处理：" + ", ".join(sorted(bad)))
+        return 1
+    if a.require_all and npass != len(files):
+        print(f"   ✗ --require-all：还有 {len(files) - npass} 个文件不是 PASS")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

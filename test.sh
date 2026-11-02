@@ -278,6 +278,13 @@ case "$MODE" in
     step "ffisigcheck" $PY tools/ffisigcheck.py
     say "差分网（常规，$N_NETS 张）"
     for n in $NETS; do step "$n" $PY "tools/reftable/$n.py"; done
+    # **M8 的验收预言机也在闸里**（实测 ~10s）。它此前**不在任何一档里跑**
+    # ——test.sh 里搜不到它，因为它的退出码原语是"34 个全过才绿"，在还有
+    # GATED 文件时永远红，于是没人敢进闸。而"永远红的判据"与"没有判据"输出
+    # 上一模一样，更糟的是它教会人忽略红。现在退出码改成"回归 + 账本完整性"
+    # （DIFF / TRANSFAIL / UNCLASSIFIED 才红），当场就能进闸，且每解决一个
+    # GATED 只是把一格挪进 PASS，闸门不用改。
+    step "m8diff" $PY tools/m8/m8diff.py
     ;;
   full)    say "完整性 + 资产预检";            gate
     step "hostsurface" $PY tools/hostsurface.py
@@ -295,6 +302,10 @@ case "$MODE" in
     for n in $NETS; do
       step "$n [asan]" env LUACPP_BUILD=build-asan $PY "tools/reftable/$n.py"
     done
+    # **m8diff 也在 full 里**：full 是提交门槛（AGENTS §1.4），M8 的验收预言机
+    # 不在门槛里就等于"提交可以带着 M8 回归过关"。只跑常规档一次：它比的是
+    # 逐字节输出语义，asan 不改变语义，双档跑是把墙钟花在重复上。
+    step "m8diff" $PY tools/m8/m8diff.py
     ;;
   negctl)
     # **10 分钟是硬上限**（用户 2026-11-02 定）：negctl 也用它，没有 30 分钟的
@@ -408,6 +419,10 @@ case "$MODE" in
       bad "netcheck 的负对照没过 ⇒ 完整性判据可能是假的"; exit 1
     fi
     ok "netcheck 负对照（清单闭合/资产预检都会响）"
+    if ! $PY tools/m8/m8diff.py --negctl; then
+      bad "m8diff 账本分类的负对照没过 ⇒ MODULE 可能是条免罪通道而不是覆盖声明"; exit 1
+    fi
+    ok "m8diff 账本分类负对照（MODULE 的边真的会被检查）"
     if ! $PY tools/reftable/clidiff.py --negctl; then
       bad "clidiff 的负对照没过 ⇒ 那张网可能在比两坨空输出"; exit 1
     fi
