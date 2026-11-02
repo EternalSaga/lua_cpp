@@ -429,6 +429,12 @@ corpus = "resume_cap.lua"
 note = "auxresume 的 nres+1 checkstack：放不下要拒收，且不许把协程当成错死"
 
 [[negctl.probes]]
+name = "ci-chain"
+kind = "driver"
+corpus = "ci_chain.lua"
+note = "关自己清空 CI 链后，pcall/xpcall 的 catch 不许往已 free 的帧上写（abort/asan）"
+
+[[negctl.probes]]
 name = "load-upvals"
 kind = "driver"
 corpus = "load_upvals.lua"

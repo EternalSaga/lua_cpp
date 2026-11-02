@@ -905,6 +905,81 @@ end
 print(\"OK\")
 """
 
+CI_CHAIN = """-- `coroutine.close()` 关自己会清掉**当前线程整条 CI 链**（参考 resetCI）。
+-- `pcall`/`xpcall` 的 catch 曾经把那条 Raise 当成 yield 处理，往一条已经不存在的
+-- 调用帧上写 `cont_err` 并挂续延 —— CI 链是 `std::deque<CallInfo>`，`clear()`
+-- 连节点一起 free，于是那是一次**释放后使用**。
+--
+-- **值比对看不见它**：摘掉机制时下面每一格的输出照样全对（写进去的字节落在
+-- 刚 free、暂时还没被复用的内存里）。判据是"要么显式 abort、要么 asan 报"，
+-- 同 `upval-unlink-asan` 那一族（AGENTS §4.2）。
+--
+-- 为什么形状要**三层** pcall：CI 链的 deque 一个节点装 4 个 CallInfo（libstdc++
+-- 节点 512 字节，`sizeof(CallInfo)` = 0x80 = 128，llvm-dwarfdump 量的），元素
+-- 不足一个节点时 `clear()` 根本不 free，asan 无从报起（实测两层不响、三层必响，
+-- 与"链长 4 vs 6"对得上）。**这不是"两层就没 bug"**——写进已析构元素的内存
+-- 同样是释放后使用，只是没有页可报。别拿两层的绿当证据。
+local function f2c (f) return setmetatable({}, {__close = f}) end
+
+local function bad(msg)
+  io.stderr:write("ci-chain: " .. msg .. "\\n")
+  os.exit(1)
+end
+
+-- ① 三层 pcall + 关自己：协程就此结束（0 结果），close 之后的语句不执行
+local reached = false
+local co = coroutine.create(function ()
+  pcall(function () pcall(function () pcall(function ()
+    coroutine.close()
+  end) end) end)
+  reached = true
+end)
+local ok, a = coroutine.resume(co)
+if not ok then bad("① resume 报错 " .. tostring(a)) end
+if a ~= nil then bad("① 期望 0 个结果") end
+if reached then bad("① close 之后还继续跑") end
+if coroutine.status(co) ~= "dead" then bad("① status 错") end
+
+-- ② xpcall 那一侧同样漏过（它当时的条件写反了：`if (!raw_unwind(...)) throw;`
+--    而 raw_unwind 含 CoClose）。**每层都要给 msgh**：`xpcall(f)` 少第二个参数
+--    会当场报 "bad argument #2 to 'xpcall'"，那一格根本走不到 close ——
+--    第一版就是把它写成了一格**空检查**（两侧都"通过"，因为 close 从来没跑过）。
+local co2 = coroutine.create(function ()
+  xpcall(function () xpcall(function () xpcall(function ()
+    coroutine.close()
+  end, function () return "M3" end) end, function () return "M2" end)
+  end, function () return "M1" end)
+  reached = true
+end)
+local ok2, b = coroutine.resume(co2)
+if not ok2 then bad("② resume 报错 " .. tostring(b)) end
+if reached then bad("② close 之后还继续跑") end
+if coroutine.status(co2) ~= "dead" then bad("② status 错") end
+
+-- ③ 挂着的 <close> 变量要关（参考 lua_closethread → luaD_closeprotected）
+local closed = false
+local co3 = coroutine.create(function ()
+  local _ <close> = f2c(function () closed = true end)
+  pcall(function () pcall(function () pcall(function ()
+    coroutine.close()
+  end) end) end)
+end)
+local ok3 = coroutine.resume(co3)
+if not ok3 then bad("③ resume 报错 " .. tostring(ok3)) end
+if not closed then bad("③ __close 没跑") end
+
+-- ④ 收尾之后同一个 VM 还得能正常开/关协程（close 把 n_cont 归零，若 catch 又
+--    给它加回去，后面的 resume 收尾会走错分支）。这一格是**代理**：它不直接
+--    读 n_cont，只保证"脏了以后有地方响"。
+for i = 0, 3 do
+  local cok = coroutine.create(function (x) return x + 1 end)
+  local o, v = coroutine.resume(cok, i)
+  if not (o and v == i + 1) then bad("④ 第 " .. i .. " 次 resume 坏了") end
+end
+
+print("OK")
+"""
+
 RESUME_CAP = """-- auxresume 的**结果侧 checkstack**（lcorolib.c:41-45）：调用者的栈放不下
 -- nres+1 时，参考**一个值都不搬**，返回 (false, "too many results to resume")。
 --
@@ -2719,6 +2794,31 @@ MUTATIONS = [
               "放不下协程交回的值时要拒收并报 too many results to resume；"
               "缺它则官方 coroutine.lua:835（全门）炸成顶层 stack overflow",
         probes=["resume-cap"],
+    ),
+    dict(
+        name="pcall-catch-touches-dead-frame",
+        file="src/vm/lua.vm.cppm",
+        old="    if (e.reason != DeoptReason::Yield) throw;\n"
+            "    // 链空 = 上面那句推理断了",
+        new="    if (false) throw;  // NEGCTL: CoClose 也当成 yield 挂续延\n"
+            "    // 链空 = 上面那句推理断了",
+        claim="coroutine.close() 关自己抛的 CoClose 会清掉整条 CI 链（deque 连节点"
+              "一起 free），pcall 的 catch 不许把它当 yield 往帧上写——那是释放后"
+              "使用；参考 luaD_throwbaselevel 直接跳到 base level，不读中间帧状态",
+        probes=["ci-chain"],
+    ),
+    dict(
+        name="xpcall-catch-touches-dead-frame",
+        file="src/lib/lua.libs.impl.cpp",
+        old='    if (e.reason != DeoptReason::Yield) throw;\n'
+            '    if (vm.cis().empty()) state::ci_chain_lost("xpcall");',
+        new='    // NEGCTL: 回到旧形状 `if (!raw_unwind(e.reason)) throw;`（含 CoClose）\n'
+            '    if (false) throw;\n'
+            '    if (false) state::ci_chain_lost("xpcall");',
+        claim="xpcall 与 pcall 是同一个坑的两个出口（它当时的条件写反了："
+              "`if (!raw_unwind(...)) throw;` 而 raw_unwind 含 CoClose）；"
+              "摘掉后往已 free 的 CallInfo 节点写 cont_err",
+        probes=["ci-chain"],
     ),
     dict(
         name="load-no-upvalue-init",
@@ -5073,6 +5173,7 @@ def main():
                       ("errerr.lua", ERRERR),
                       ("close_errfunc.lua", CLOSE_ERRFUNC),
                       ("resume_cap.lua", RESUME_CAP),
+                      ("ci_chain.lua", CI_CHAIN),
                       ("load_upvals.lua", LOAD_UPVALS),
                       ("close_upval.lua", CLOSE_UPVAL),
                       ("tbc_nil_tm.lua", TBC_NIL_TM),

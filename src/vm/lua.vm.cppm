@@ -2210,7 +2210,23 @@ inline int c_pcall(VM& vm, int base, int narg) {
       failed = true;
       eslot = static_cast<int>(r.error().value.raw());
     }
-  } catch (const Raise& e) {  // 只有 Yield 到这（try_call 已改为原样上抛）
+  } catch (const Raise& e) {
+    // **只有 Yield 该走这条路。** 上一版的注释写着"只有 Yield 到这（try_call
+    // 已改为原样上抛）"——那句是**错的**，而错得很安静：try_call 对
+    // `raw_unwind` 的全部取值都原样上抛，而 `raw_unwind` 含 **CoClose**
+    // （`coroutine.close()` 关自己，lua.err.cppm:27）。于是关自己之后
+    // `self->cont_err` 写在一条**已经被清掉的 CI 链**上——`std::deque::clear()`
+    // 是连节点一起 free 的，asan 实测 heap-use-after-free。
+    //
+    // 语义上也不该挂续延：CoClose 意味着本协程已结束、整条 CI 链作废
+    // （`c_close` 刚把 `n_cont` 归零），这个 Raise 要一路穿到 `resume_into`
+    // 的 CoClose 分支去收尾。参考同形：`luaD_throwbaselevel` 直接跳到 base
+    // level，中间那些 `luaD_pcall` 的帧状态它一个都不读。
+    if (e.reason != DeoptReason::Yield) throw;
+    // 链空 = 上面那句推理断了（今天唯一的"清当前线程 CI 链"就是关自己，
+    // 而它抛的是 CoClose）。**这里 abort 而不是继续写**：RelWithDebInfo 两个
+    // 构建都没有 assert，继续写就是一次没人看得见的释放后使用（AGENTS §4.2）。
+    if (vm.cis().empty()) state::ci_chain_lost("pcall");
     // 本帧的 C++ 保护随展开消失，保护点改由 CI 链承担：挂上续延，
     // resume 后 execute 重入本帧时由 run_c 收尾（M5c-2）。
     // 这里恒填 false：yield 本身不是错误。若打断的是**收口关闭**（本帧

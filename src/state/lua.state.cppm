@@ -199,6 +199,32 @@ inline constexpr int kMsghHardDepth = 190;
 inline constexpr int kMaxCCalls = 200;  // LUAI_MAXCCALLS（"C stack overflow"）
 inline constexpr int kMinStack = 20;    // LUA_MINSTACK（钩子/调用点保证的最小余量）
 
+/// CI 链在"跨调用持有的帧指针"还活着的时候被清掉了 —— 这是**结构性**错误，
+/// 不是可以恢复的状态：CI 链是 `std::deque<CallInfo>`，`clear()` 连节点一起
+/// `free`，那个指针当场悬空，再写一次就是释放后使用。
+///
+/// 为什么这里要 abort 而不是 assert：两个构建都是 `RelWithDebInfo -DNDEBUG`，
+/// `assert` 被整个编掉（AGENTS §2），而"写进已 free 的 deque 节点"在 asan 之外
+/// **完全静默**——它不会立刻崩，只会在很久以后以不相干的形状出现。走
+/// "返回值 + 显式 abort"，范例是 `Collector::check_invariant`。
+///
+/// 参考为什么没有这一格：它的 CallInfo 是**链表**，`resetCI`（lstate.c）只把
+/// `L->ci` 挪回 `base_ci`、`nci = 0`，**不释放节点**。本侧换成按值存的 deque
+/// 之后，"重置不释放"这条隐含前提没人继承过来。
+[[noreturn]] inline void ci_chain_lost(const char* site) {
+  // 只用 fputs，不用 fprintf：模块接口里引 libc 的格式化函数会触发
+  // `-WTU-local-entity-exposure`（AGENTS §6，`hex_ptr` 是同一个坑的先例）。
+  std::fputs("CI chain lost at ", stderr);
+  std::fputs(site, stderr);
+  std::fputs(": 调用帧已被清空，而调用方还要往回写。\n"
+             "  唯一会清空**当前线程** CI 链的动作是 coroutine.close() 关自己，\n"
+             "  它抛 DeoptReason::CoClose —— 那条 Raise 不该在 pcall/xpcall 的\n"
+             "  catch 里挂续延（协程已结束、n_cont 刚被归零），必须原样穿到\n"
+             "  resume_into 的 CoClose 分支。\n",
+             stderr);
+  std::abort();
+}
+
 /// 调用信息（lstate.h CallInfo 的数据化）：全部是索引/值，可搬移。
 struct CallInfo {
   int func = 0;              // 函数值所在槽（VARARGPREP 后可右移）

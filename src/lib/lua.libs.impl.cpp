@@ -653,12 +653,20 @@ inline int c_xpcall(VM& vm, int base, int narg) {
       return 2;
     }
   } catch (const Raise& e) {
+    // **只有 Yield 该走这条路**（与 `c_pcall` 同一个坑、同一个修法）：
+    // 上一版写的是 `if (!raw_unwind(e.reason)) throw;`，而 `raw_unwind` 含
+    // **CoClose**（`coroutine.close()` 关自己）。关自己已经把整条 CI 链连同
+    // deque 节点一起 free 了，这里写 `self->` 就是释放后使用（asan 实测），
+    // 且 `arm_cont` 会往 `c_close` 刚归零的 `n_cont` 上加一。CoClose 要原样
+    // 穿到 `resume_into` 的 CoClose 分支（参考：luaD_throwbaselevel 直接跳到
+    // base level，中间那些 luaD_pcall 的帧状态一个都不读）。
+    if (e.reason != DeoptReason::Yield) throw;
+    if (vm.cis().empty()) state::ci_chain_lost("xpcall");
     // yield 穿过 xpcall：本帧的 C++ 栈就要解退了，保护点交给 CI 上的续延
     // （参考 lua_pcallk 的 finishpcall）。**不接管这一条**的后果（实测
     // coroutine.lua:367）：resume 回到本帧时 run_c 只看到 cont == nullptr，
     // 于是把 c_xpcall **从头再跑一遍**——此时栈槽已被复用，第二个实参
     // 变成了 table，报 "function expected, got table"。
-    if (!raw_unwind(e.reason)) throw;
     self->cont_err = false;
     vm.arm_cont(*self, &c_xpcall_cont);
     throw;
