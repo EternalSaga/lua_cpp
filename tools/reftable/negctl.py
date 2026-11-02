@@ -3315,7 +3315,7 @@ MUTATIONS = [
         name="contract-label-drops-borrow-mark",
         file="src/ffi/lua.ffi.cppm",
         old="""               static_cast<std::uint32_t>(registered_id<Borrowed<T>>(vm)))) + "&";""",
-        new="""               static_cast<std::uint32_t>(registered_id<Borrowed<T>>(vm)));""",
+        new="""               static_cast<std::uint32_t>(registered_id<Borrowed<T>>(vm))));""",
         claim="借用与按值聚合体在清单里必须分得开（`Transform&` vs `Vec3`）："
               "两者的脚本用法完全不同（借用不能当表键、活不过本次宿主调用），"
               "而清单的消费者看不见 C++ 类型。少了那个 `&`，两者在清单里同名，"
