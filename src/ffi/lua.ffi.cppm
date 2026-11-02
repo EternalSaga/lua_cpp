@@ -30,6 +30,7 @@ module;
 #include <typeindex>
 #include <typeinfo>
 #include <utility>
+#include <vector>
 
 export module lua.ffi;
 
@@ -440,6 +441,68 @@ RetIds ret_ids(VM& vm) {
   } else {
     return RetIds{registered_id<R>(vm), 0};
   }
+}
+
+/// 类型的**机器可读标签**，与报错消息**同源**（ADR-0015 §10「诊断三件同源」：
+/// 注册表 dump、离线调用点校验器、报错里的类型名读同一张表）。
+/// 原始类型是编译期常量；外部类型走注册表短名——用的就是 `extern_type_name`，
+/// 所以"清单里写的"与"报错里说的"不可能各说一套。哪天名字退化成兜底的那个
+/// `"extern"`，dump 与报错会一起变差，校验工具当场就能抓到（它专门钉
+/// "标签不许是 extern"）。
+template <class T>
+struct Label {
+  static std::string of(VM& vm) {
+    return std::string(vm.extern_type_name(
+        static_cast<std::uint32_t>(registered_id<T>(vm))));
+  }
+};
+/// 四个原始值：它们不进注册表，类型身份由 Lua 自己的 tag 承担，标签写死。
+template <> struct Label<std::int64_t> {
+  static std::string of(VM&) { return "int64"; }
+};
+template <> struct Label<double> {
+  static std::string of(VM&) { return "double"; }
+};
+template <> struct Label<bool> {
+  static std::string of(VM&) { return "bool"; }
+};
+template <> struct Label<std::string_view> {
+  static std::string of(VM&) { return "string"; }
+};
+/// 借用的标签带尾随 `&`（`Transform&`）。**只在清单里出现**，不进报错消息
+/// （那边借用与按值同名单）。校验器要靠它分辨"`transform_of` 交回的是借用
+/// 还是一个可按值存表的 `Transform`"——两者的脚本用法完全不同。
+template <class T>
+struct Label<Borrowed<T>> {
+  static std::string of(VM& vm) {
+    // **`registered_id<Borrowed<T>>` 而不是 `<T>`**：`Borrowable<T>` 把类型绑在
+    // `typeid(Borrowed<T>)` 上（lua.ffi.cppm 的 Borrowable），只可借用的类型
+    // （Transform）在表里根本没有 `typeid(Transform)` 这一项。写成 `<T>` 的
+    // 症状是启动期 abort "类型未注册"——第一版就是这么炸的。
+    return std::string(vm.extern_type_name(
+               static_cast<std::uint32_t>(registered_id<Borrowed<T>>(vm)))) + "&";
+  }
+};
+
+/// 返回值拆成清单要的两样：成功类型列表 + 错误码类型名。
+/// `Result<void,E>` 的 `returns` 是**空**而 `may_fail` 为真——它的成功形态是
+/// 一个 `true`（见 `Result<void,E>` 的注释），校验器按"may_fail 且无返回值 ⇒
+/// 成功给 true"读。
+template <class R>
+inline std::pair<std::vector<std::string>, std::string> ret_label(VM& vm) {
+  std::vector<std::string> r;
+  std::string err;
+  using D = std::decay_t<R>;
+  if constexpr (std::is_void_v<D>) {
+    // 0 个返回值
+  } else if constexpr (is_result_v<D>) {
+    using V = typename D::value_type;
+    if constexpr (!std::is_void_v<V>) r.push_back(Label<V>::of(vm));
+    err = Label<typename D::error_type>::of(vm);
+  } else {
+    r.push_back(Label<R>::of(vm));
+  }
+  return {std::move(r), std::move(err)};
 }
 
 /// `Result` 的落点：成功 1 个值，失败 **2 个**（`nil` + 错误码）。
@@ -1002,6 +1065,26 @@ void Extern(state::VM& vm, std::string_view name, R (*fn)(A...),
 
   vm.gc_.t_set(vm.globals, vm.s(kslot), vm.s(cslot));
   vm.top() = kslot;
+
+  // ---- 契约清单（ADR-0015 §10）----
+  // 放在最后：上面那段"名字进栈当根 → 建闭包 → 立刻进槽 → t_set"是 GC 承重
+  // 的顺序（AGENTS §4.3），中间插任何东西都要重新论证。这里只是往 C++ 的
+  // vector 里塞字符串，不碰 GC，但**顺序上的干净**本身值得保住。
+  {
+    state::VM::ContractFn c;
+    c.name = std::string(name);
+    auto add_param = [&](auto id) {
+      using T = typename decltype(id)::type;
+      c.params.push_back(detail::Label<std::decay_t<T>>::of(vm));
+    };
+    (add_param(std::type_identity<A>{}), ...);
+    auto [r, e] = detail::ret_label<R>(vm);
+    c.returns = std::move(r);
+    c.error = std::move(e);
+    c.may_fail = is_result_v<std::decay_t<R>>;
+    c.invalidates_borrows = attrs.invalidates_borrows;
+    vm.record_contract(std::move(c));
+  }
 }
 
 }  // namespace lua::ffi

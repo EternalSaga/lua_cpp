@@ -646,7 +646,7 @@ static int run_chunk(embed::State& st, std::string_view src,
   return 0;
 }
 
-int main() {
+int main(int argc, char** argv) {
   embed::State st;   // 装配 + 标准库都在里面
 
   st.Scalar<Entity>("entity");   // 类型必须在用到它之前注册
@@ -705,6 +705,42 @@ int main() {
   st.Extern("other_code", &other_code);
   st.Extern("err_at", &err_at);
   st.Extern("other_at", &other_at);
+
+  // `--dump-contract`：把注册表打成 JSON 就走人。**注册表就是唯一真相源**，
+  // 所以清单必须由注册它的这个进程当场生成，而不是由工具去 grep 源码数
+  // `Extern(` 有几处——后者是一份会漂移的手抄名单（AGENTS §4）。
+  // 消费方：`tools/fficontract.py`（校验清单 + 扫脚本调用点）。
+  //
+  // `--run FILE`：跑一份**外部**脚本。M7 的验收项写的是"外部样例脚本跑通"，
+  // 而 ffi_host 其余的块都是内联字符串——内联样例证明不了"仓库外的文件在窄
+  // 接口下够用"这件事。
+  for (int i = 1; i < argc; i++) {
+    const std::string_view arg(argv[i]);
+    if (arg == "--dump-contract") {
+      std::fputs(st.dump_contract().c_str(), stdout);
+      std::fputc('\n', stdout);
+      return 0;
+    }
+    if (arg == "--run" && i + 1 < argc) {
+      std::FILE* f = std::fopen(argv[++i], "rb");
+      if (f == nullptr) {
+        std::fprintf(stderr, "ffi_host: 打不开 %s\n", argv[i]);
+        return 1;
+      }
+      std::string src;
+      char buf[4096];
+      for (std::size_t n = std::fread(buf, 1, sizeof buf, f); n;
+           n = std::fread(buf, 1, sizeof buf, f))
+        src.append(buf, n);
+      std::fclose(f);
+      const embed::Outcome o = st.run(src, std::string("@") + argv[i]);
+      if (!o.ok) {
+        std::fprintf(stderr, "ffi_host: %s\n", o.message.c_str());
+        return 1;
+      }
+      return 0;
+    }
+  }
 
   if (run_chunk(st, kScript, "@ffi_host") != 0) return 1;
   // 第二个 chunk = "下一帧"。宿主返回过一次之后，上一帧存下来的借用句柄

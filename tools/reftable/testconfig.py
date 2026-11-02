@@ -150,9 +150,13 @@ DEFAULTS: dict = {
 # 探针条目的合法字段。多一个字段就是 typo，少一个必需字段就是配置残废。
 PROBE_KEYS = {
     "name", "kind", "target", "corpus", "net", "seeds", "per",
-    "flags", "vmflags", "env", "note",
+    "flags", "vmflags", "env", "note", "path", "args", "targets",
 }
-PROBE_KINDS = {"exe", "driver", "caps", "net"}
+# `tool` = 跑仓库里的一个 Python 判据工具（`path` 相对仓库根）。
+# 为什么要有这一类：契约清单的判据（tools/fficontract.py）不是"跑一段 Lua 看
+# 输出"，而是"读注册表清单 + 扫脚本调用点"——它没有 vmdriver 也没有语料，但它
+# 同样必须能被"摘掉机制 ⇒ 有东西变红"验一遍，否则那条机制就是没测的机制。
+PROBE_KINDS = {"exe", "driver", "caps", "net", "tool"}
 
 
 # ---------------------------------------------------------------------------
@@ -249,6 +253,15 @@ def _validate_probes(cfg: dict) -> None:
             net = p.get("net")
             if net not in cfg["nets"] or net == "default":
                 raise ConfigError(f"{where}.net 不存在：{net!r}")
+        if kind == "tool":
+            tp = p.get("path")
+            if not isinstance(tp, str) or not tp:
+                raise ConfigError(f"{where}（tool）缺 path")
+            if not os.path.isfile(os.path.join(ROOT, tp)):
+                raise ConfigError(f"{where}.path 指向不存在的文件：{tp}")
+        if "args" in p and not (isinstance(p["args"], list)
+                                and all(isinstance(x, str) for x in p["args"])):
+            raise ConfigError(f"{where}.args 必须是字符串数组")
         for key in ("flags", "vmflags"):
             if key in p and not (isinstance(p[key], list)
                                  and all(isinstance(x, str) for x in p[key])):

@@ -789,6 +789,37 @@ struct VM {
   std::vector<ExternType> extern_types;
   std::unordered_map<std::type_index, std::uint32_t> extern_type_ids;
 
+  /// 契约清单项：一个 extern 的**机器可读**描述（ADR-0015 §10「诊断三件同源」：
+  /// 注册表 dump、离线调用点校验器、报错消息里的类型名，读同一张表）。
+  ///
+  /// **为什么类型记字符串而不是 type id**：id 是本次进程的分配序号，跨进程
+  /// 没有意义，而清单要喂给仓库外的工具（校验器、文档生成器）。字符串走
+  /// `extern_type_name` ⇒ 与**报错消息同一个来源**，两边不可能各说一套；
+  /// 哪天名字退化成兜底的 `"extern"`，dump 与报错会一起变差，当场看得见
+  /// （校验工具专门有一格钉"标签不许是 extern"）。
+  struct ContractFn {
+    std::string name;
+    std::vector<std::string> params;   ///< 按位置的类型标签
+    std::vector<std::string> returns;  ///< 0 个（void）或 1 个（成功类型）
+    std::string error;                 ///< may_fail 时是错误码枚举的短名
+    bool may_fail = false;             ///< 返回 `Result<T,E>`
+    bool invalidates_borrows = false;  ///< 契约 B：会让已发出的借用失效
+  };
+  /// **注册顺序**（不是哈希序）⇒ dump 可 diff。
+  std::vector<ContractFn> contract_fns;
+
+  /// 记一条契约。**同名按"后者覆盖前者、位置保持"处理**，因为脚本能调到的
+  /// 就是 `globals[name]` 里那一个——清单必须描述**实际可调用**的东西，
+  /// 而不是历史上注册过几次。
+  void record_contract(ContractFn f) {
+    for (auto& e : contract_fns)
+      if (e.name == f.name) { e = std::move(f); return; }
+    contract_fns.push_back(std::move(f));
+  }
+  /// 契约清单的 JSON（`ffi_host --dump-contract` 的唯一输出）。
+  /// 只用标准库手写：字段顺序固定、无哈希迭代 ⇒ 两次 dump 逐字节相同。
+  std::string contract_json() const;
+
   /// 借用 epoch（ADR-0015 决策 4）。**每次从宿主进入一次顶层 Lua 执行就 +1**：
   /// 借用值记着创建时的 epoch，解引用时比一次整数。于是"脚本把借用存下来、
   /// 下一帧再用"变成报错，而不是读垃圾；同一帧内 `apply(world.transform(e))`
@@ -1102,6 +1133,82 @@ struct VM {
     }
   }
 };
+
+/// 契约清单的 JSON。手写而不用库，是为了**两次 dump 逐字节相同**：字段顺序
+/// 固定、不迭代任何哈希容器（`contract_fns` / `extern_types` 都是 vector，
+/// 按注册序）。清单要进版本库比对、要喂给仓库外的校验器，能 diff 是硬需求。
+inline std::string VM::contract_json() const {
+  // 转义按 JSON 最小集。名字来自 C++ 标识符，但读清单的工具在仓库外，
+  // 不能假设它一定安全。
+  auto esc = [](std::string_view s) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string o;
+    for (const char c : s) {
+      const auto u = static_cast<unsigned char>(c);
+      if (c == '"' || c == '\\') { o += '\\'; o += c; }
+      else if (u == '\n') o += "\\n";
+      else if (u == '\r') o += "\\r";
+      else if (u == '\t') o += "\\t";
+      else if (u < 0x20) { o += "\\u00"; o += kHex[u >> 4]; o += kHex[u & 15]; }
+      else o += c;
+    }
+    return o;
+  };
+  auto strs = [&](const std::vector<std::string>& v) {
+    std::string o = "[";
+    for (std::size_t i = 0; i < v.size(); i++) {
+      if (i) o += ',';
+      o += '"'; o += esc(v[i]); o += '"';
+    }
+    return o + ']';
+  };
+  auto num = [](std::uint64_t n) {
+    std::string o;
+    do { o.insert(o.begin(), static_cast<char>('0' + n % 10)); n /= 10; } while (n);
+    return o;
+  };
+
+  std::string j = "{\"contract\":1,\"types\":[";
+  for (std::size_t i = 0; i < extern_types.size(); i++) {
+    const ExternType& t = extern_types[i];
+    if (i) j += ',';
+    j += "{\"name\":\"" + esc(t.name) + "\",";
+    j += t.scalar ? "\"kind\":\"scalar\"" : "\"kind\":\"aggregate\"";
+    // **`size` 只在按值聚合体上有意义**：`register_extern_type` 只有
+    // `Aggregate<T>` 传 sizeof(T)，标量与"只可借用"的类型（Borrowable）留 0。
+    // 消费方别把 0 读成"零字节对象"——它的意思是"没记"。（要真尺寸就去问 C++，
+    // 那正是将来 libclang 生成器接管的事，见 PLAN 的 FFI 缺口表第 8 条。）
+    j += ",\"size\":" + num(t.size) + ",\"fields\":[";
+    static constexpr const char* kFieldKind[] = {"integer", "number", "float",
+                                                 "boolean", "extern"};
+    for (std::size_t k = 0; k < t.fields.size(); k++) {
+      const FieldInfo& f = t.fields[k];
+      if (k) j += ',';
+      j += "{\"name\":\"" + esc(f.name) + "\",\"kind\":\"";
+      j += f.kind < 5 ? kFieldKind[f.kind] : "?";
+      j += '"';
+      // 字段类型也展开成名字（同一来源）：校验器要能判断 `b.pos.x` 这一路
+      if (f.kind == FieldInfo::Extern)
+        j += ",\"type\":\"" + esc(extern_type_name(f.type_id)) + '"';
+      j += '}';
+    }
+    j += "]}";
+  }
+  j += "],\"functions\":[";
+  for (std::size_t i = 0; i < contract_fns.size(); i++) {
+    const ContractFn& f = contract_fns[i];
+    if (i) j += ',';
+    j += "{\"name\":\"" + esc(f.name) + "\",\"arity\":" + num(f.params.size());
+    j += ",\"params\":" + strs(f.params);
+    j += ",\"returns\":" + strs(f.returns);
+    j += f.may_fail ? ",\"may_fail\":true" : ",\"may_fail\":false";
+    j += ",\"error\":\"" + esc(f.error) + '"';
+    j += f.invalidates_borrows ? ",\"invalidates_borrows\":true"
+                               : ",\"invalidates_borrows\":false";
+    j += '}';
+  }
+  return j + "]}";
+}
 
 // ============================================================
 // 收集器扩展点（M5b-2a）

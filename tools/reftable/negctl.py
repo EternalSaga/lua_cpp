@@ -152,6 +152,9 @@ def probes(tmp):
             cmd = ("caps", os.path.join(tmp, p["corpus"]))
         elif kind == "net":
             cmd = None
+        elif kind == "tool":
+            cmd = [sys.executable, os.path.join(ROOT, p["path"]),
+                   *p.get("args", [])]
         else:  # _validate_probes 已经拦过；这里只是防御
             raise SystemExit(f"testconfig: 探针 {name} 的 kind 不认识：{kind}")
         out.append((name, cmd, "fail"))
@@ -3281,6 +3284,44 @@ MUTATIONS = [
               "table.sort({}, 3) 都**不报错**（实测 F1/F2/F3）",
         probes=["table-plain", "vm_tests"],
     ),
+    # ---- 契约清单（M7 追加项 ①②：注册表 dump + 离线调用点校验）----
+    # 这一族的判据面是 `tools/fficontract.py`（`kind = "tool"` 探针）。**为什么
+    # 不用 Lua 语料**：这条机制的产物不是运行期行为，而是"跑之前能不能发现
+    # 契约破了"——它没有可观察的 Lua 输出可看。三条变异对应清单的三种失效
+    # 方式：空（不记）、撒谎（arity/params 不一致）、不可区分（丢掉借用标记）。
+    # 前两条打 `fficontract`（真实清单 + 真实样例脚本），第三条打
+    # `fficontract --negctl` 的 N9 格（借用与按值必须分得开）。
+    dict(
+        name="contract-not-recorded",
+        file="src/ffi/lua.ffi.cppm",
+        old="    vm.record_contract(std::move(c));",
+        new="    // NEGCTL: 不往清单里记（c 仍被上面的 lambda 使用，不会变未引用）",
+        claim="注册表必须能被机器读。ADR-0008 说\"注册表是契约的唯一真相源\"，"
+              "而\"真相源\"只有在能被机器读的时候才成立。不记 ⇒ 清单为空 ⇒ "
+              "fficontract 一路走到\"✓ 没有静态可判的错\"，那是最危险的绿",
+        probes=["fficontract"],
+    ),
+    dict(
+        name="contract-params-not-recorded",
+        file="src/ffi/lua.ffi.cppm",
+        old="      c.params.push_back(detail::Label<std::decay_t<T>>::of(vm));",
+        new="      if (false) c.params.push_back(  // NEGCTL: 参数不记\n            detail::Label<std::decay_t<T>>::of(vm));",
+        claim="参数表是清单的主体（arity 与逐位类型标签都从它来）。不记参数时"
+              "清单**自洽检查照样过**——arity 与 params 一起变成 0，两边互相"
+              "印证。只有拿真实脚本对调用点才会红，所以探针必须扫真语料",
+        probes=["fficontract"],
+    ),
+    dict(
+        name="contract-label-drops-borrow-mark",
+        file="src/ffi/lua.ffi.cppm",
+        old="""               static_cast<std::uint32_t>(registered_id<Borrowed<T>>(vm)))) + "&";""",
+        new="""               static_cast<std::uint32_t>(registered_id<Borrowed<T>>(vm)));""",
+        claim="借用与按值聚合体在清单里必须分得开（`Transform&` vs `Vec3`）："
+              "两者的脚本用法完全不同（借用不能当表键、活不过本次宿主调用），"
+              "而清单的消费者看不见 C++ 类型。少了那个 `&`，两者在清单里同名，"
+              "校验器就再也问不出\"这个返回值能不能存进表里活过本帧\"",
+        probes=["fficontract-negctl"],
+    ),
     # ---------------- M7 FFI ----------------
     # 参数槽的类型检查是整个 FFI 的地基：少了它，"声明什么就只收什么"变成
     # "按签名的布局重新解释 payload"——字符串的 payload 是个指针，直接当整数
@@ -4830,7 +4871,7 @@ PROBE_TARGETS = {
     "vmdriver", "vm_tests", "gc_tests", "lex_tests", "str_tests", "num_tests",
     "parse_tests", "dump_tests", "code_tests", "vmrun", "luacpp", "ourdriver",
     "ourtok", "ourparse", "ourdump", "ourstr", "ourfloat", "m5_spike",
-    "ffi_host",
+    "ffi_host", "astdump",
 }
 
 
@@ -4841,6 +4882,16 @@ def targets_for(wanted, tmp):
     out = set()
     for name, cmd, _ in probes(tmp):
         if name not in wanted:
+            continue
+        p = CFG.probe(name)
+        if p["kind"] == "tool":
+            # tool 探针的 cmd[0] 是 python3，从它推不出真正要跑的东西。清单里
+            # 声明 `targets`（工具会跑哪些可执行文件），否则**回落全量**——
+            # 猜错 = 探针跑旧二进制 = 把"没抓到"记成结论。
+            ts = p.get("targets")
+            if not ts:
+                return None
+            out.update(ts)
             continue
         if cmd is None or cmd[0] == "caps":
             out.add("vmdriver")     # 语料类网与内存帽档都跑 build/vmdriver
@@ -5099,6 +5150,17 @@ def main():
                  f"要么名字写错，要么 CMakeLists 里删了目标要跟着删表项；"
                  f"要么 asan 构建没建全（./build.sh asan）")
 
+    # tool 探针（跑仓库里的 Python 判据工具）自己声明它要跑哪些可执行文件。
+    # 这张表写错一个名字，`targets_for` 就会让 ninja 报 unknown target ⇒ 那条
+    # 变异记成 build_fail（假对照）。预检拦下，别烧掉一次重建。
+    for p in CFG.get("negctl.probes"):
+        if p["kind"] != "tool":
+            continue
+        bad = [t for t in p.get("targets", []) if t not in PROBE_TARGETS]
+        if bad:
+            sys.exit(f"探针 {p['name']} 的 targets {bad} 不在 PROBE_TARGETS 里"
+                     f"⇒ 按需构建会猜错（宁可回落全量，不可跑旧二进制）")
+
     # **开工前给所有会被改写的文件拍一张权威快照，并检查有没有上一轮的残留。**
     # 第六批现场：某条变异没还原，下一条把"带着上一条变异"的内容当成原始文件存
     # 下来，还原链一路传染，最后工具绿着退出、树里却留着一条被摘掉的机制
@@ -5331,6 +5393,15 @@ def main():
                             cmd = [sys.executable, os.path.join(HERE, net),
                                    f"--seeds={seeds}", f"--per={per}"]
                             rc, out = run(cmd, env=env, timeout=PROBE_TIMEOUT)
+                        elif CFG.probe(name).get("kind") == "tool":
+                            # tool 探针跑的是仓库里的 Python 判据工具，它自己去读
+                            # LUACPP_BUILD 找要跑的可执行文件。negctl 只重建 asan
+                            # 那一棵树 ⇒ **必须**把它指过去，否则工具跑的是上一轮
+                            # 变异留下的旧二进制（AGENTS §5："宁可慢，不可让探针
+                            # 跑上一轮变异留下的旧二进制"——那会把"没抓到"记成结论）。
+                            rc, out = run(cmd, env=dict(os.environ,
+                                                        LUACPP_BUILD=ASAN),
+                                          timeout=PROBE_TIMEOUT)
                         elif cmd[0] == "caps":
                             rc, out = run_caps(
                                 os.path.join(ASAN, "vmdriver"), cmd[1],

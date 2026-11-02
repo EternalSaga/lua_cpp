@@ -276,6 +276,12 @@ case "$MODE" in
     # **必须排在构建之后**：它读的是已构建的 .pcm，源码改了不重建 ⇒ 判据是旧的
     # （实测：把算术类型的排除整段摘掉，工具照样"全过"）。
     step "ffisigcheck" $PY tools/ffisigcheck.py
+    # 契约清单 + 外部样例脚本（M7 追加项 ①②）。与 full 同一份判据，两档都跑：
+    # 它只花 0.3s，而"注册表没被机器读"这种失效越早发现越便宜。
+    step "ffi_host[sample]" sh -c \
+      "./build/ffi_host --run tests/m7/contract_sample.lua \
+        | grep -q '^contract_sample ok\$'"
+    step "fficontract" $PY tools/fficontract.py
     say "差分网（常规，$N_NETS 张）"
     for n in $NETS; do step "$n" $PY "tools/reftable/$n.py"; done
     # **M8 的验收预言机也在闸里**（实测 ~10s）。它此前**不在任何一档里跑**
@@ -295,8 +301,24 @@ case "$MODE" in
     for d in build build-asan; do
       for t in $UNIT_NETS; do step "$d/$t" "./$d/$t"; done
       step "$d/ffi_host" "./$d/ffi_host"
+      # **外部样例脚本要真的跑起来**。ffi_host 其余的块都是内联字符串，
+      # 内联样例证明不了"仓库外的文件在窄接口（只有 embed::State）下够用"。
+      # **必须 grep 那行输出**：`--run` 若退化成"打开文件但不执行"，rc 照样是 0，
+      # 于是这一步会变成一条不可能失败的检查。
+      step "$d/ffi_host[sample]" sh -c \
+        "./$d/ffi_host --run tests/m7/contract_sample.lua \
+          | grep -q '^contract_sample ok\$'"
     done
     step "ffisigcheck" $PY tools/ffisigcheck.py
+    # 契约清单自洽 + 脚本调用点静态校验（M7 追加项 ①②）。**两个构建都跑**：
+    # 清单是宿主进程当场生成的，asan 构建下的注册路径（含 abort 分支、字符串
+    # 生命周期）与常规构建不是同一条代码路径，只验一边会把另一边留在盲区。
+    # **为什么这条不能省**（PLAN §4 原文）："契约破了编不过"是 C++ 才有的性质，
+    # 动态派发下少传一个参数只有跑到才知道。清单从注册表现场生成，
+    # AST 用我们自己的解析器（正则扫 .lua 会漏 `f{1}` / `f"..."` / 遮蔽）。
+    for d in build build-asan; do
+      step "fficontract[$d]" env LUACPP_BUILD=$d $PY tools/fficontract.py
+    done
     say "差分网 × 两个构建（$N_NETS 张 × 2）"
     for n in $NETS; do step "$n" $PY "tools/reftable/$n.py"; done
     for n in $NETS; do
@@ -453,6 +475,13 @@ case "$MODE" in
       bad "clidiff 的负对照没过 ⇒ 那张网可能在比两坨空输出"; exit 1
     fi
     ok "clidiff 负对照（行号映射承重 + 语料含栈回溯）"
+    # 契约校验器的负对照。它比别家多两格**反失明**判据：N7"解析器加了节点类型
+    # 而这里没跟上要响"、N8"那份真实样例脚本确实在被检查（不是 35 个名字一个
+    # 都没匹配上）"。一条静态校验器最坏的失效方式就是"悄悄什么都不查"。
+    if ! $PY tools/fficontract.py --negctl; then
+      bad "fficontract 的负对照没过 ⇒ 调用点校验可能只是看起来在跑"; exit 1
+    fi
+    ok "fficontract 负对照（遮蔽不误报 + 未知节点会响 + 真实语料确实在扫）"
     if ! $PY tools/reftable/procreap_selftest.py; then
       bad "进程回收自测失败 ⇒ 超时或清扫有漏，跑 negctl 会继续泄漏内存"
       exit 1

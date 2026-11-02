@@ -101,6 +101,15 @@ class State {
     ffi::Extern(vm_, name, fn, attrs);
   }
 
+  /// 契约清单（JSON，字段见 `state::VM::contract_json`）。
+  ///
+  /// **为什么这是宿主必须能拿到的东西**：ADR-0008 说"宿主注册表是契约的唯一
+  /// 真相源"，而"真相源"只有在**能被机器读**的时候才成立——否则离线调用点
+  /// 校验器只能读一份手抄名单，而手抄名单一定会过期（AGENTS §4：推导值不落盘、
+  /// 锚在常量上的判据一定会失效）。清单从注册表**当场生成**，没有第二条路可以
+  /// 走，也就没有可以漂移的第二份真相。
+  std::string dump_contract() const { return vm_.contract_json(); }
+
   /// 跑一段脚本（解析 → 加载 → 执行）。**不抛异常**：解析失败与运行期错误
   /// 都进 `Outcome`。
   Outcome run(std::string_view src, std::string_view chunkname);

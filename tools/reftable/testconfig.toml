@@ -435,6 +435,21 @@ corpus = "ci_chain.lua"
 note = "关自己清空 CI 链后，pcall/xpcall 的 catch 不许往已 free 的帧上写（abort/asan）"
 
 [[negctl.probes]]
+name = "fficontract"
+kind = "tool"
+path = "tools/fficontract.py"
+targets = ["ffi_host", "astdump"]
+note = "契约清单自洽 + 外部样例脚本的调用点静态校验（清单空/arity 撒谎都会红）"
+
+[[negctl.probes]]
+name = "fficontract-negctl"
+kind = "tool"
+path = "tools/fficontract.py"
+args = ["--negctl"]
+targets = ["ffi_host", "astdump"]
+note = "上面那把尺子自己的十格，含「借用与按值在清单里可区分」这一格"
+
+[[negctl.probes]]
 name = "load-upvals"
 kind = "driver"
 corpus = "load_upvals.lua"
