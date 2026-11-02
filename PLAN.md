@@ -2658,6 +2658,36 @@ lua.cli    解释器主程序
 >   所以"单条超时"比"多开两个分片"重要。
 >   所以"单条超时"比"多开两个分片"重要。
 
+> **`coroutine` 全门偏差：定位到 `coroutine.lua:291`，但**不是**那个块自己（2026-11-02）**
+>
+> 症状：三门全开时本侧打印完 `coroutines closing itself` 就 `ERR stack overflow`，
+> 参考继续跑完（`+` / `testing yields inside for iterators` / `OK`）。
+>
+> **已经排除的**（三条递进的最小复现，**全部与参考逐字同**）：
+>   · `cl1` 在 `__close` 里 `coroutine.close()` 关自己；
+>   · `cl2` 非可让出（`string.gsub` 里）+ 嵌套 `pcall(pcall, …)` + `coroutine.close()`；
+>   · `cl3` 完整复刻那个块的三档（`ret`/`error`/`yield`），`func2close` 与
+>     `coroutine.lua:144-146` **逐字相同** ⇒ 三档的 `st`/`msg` 类型/`status` 全对。
+> ⇒ **这个块单独拿出来不炸**。触发要靠文件里的**累积状态**（前面几十节留下的
+> 协程 / `track` / `<close>` 挂账），不是这一段本身的形状。
+>
+> 一条**没验的怀疑**（记下来免得下次重新猜，但**别当结论**）：原块里
+> `coroutine.close()` 之后那句是 `os.exit(false)`，注释写着 "not reacheable"
+> ——参考认为 `coroutine.close()` 会先报错。本侧若让它**正常返回**，就会真的
+> 执行 `os.exit`。但 `os.exit` 是退出进程而不是栈溢出，**对不上症状**，
+> 所以这条大概率是岔路，只是它是我和那段代码之间唯一的已知差异。
+>
+> **下一步的正确做法**（别再用最小复现硬撞）：二分 `coroutine.lua` —— 从
+> `_soft=false` 的完整文件开始，成对删掉前面的 `do ... end` 节直到溢出消失，
+> 拿到"哪一节是必要前提"。这比继续猜便宜，而且删完的中间态本身就是线索。
+>
+> **`verybig` 那条同理**：`verybig.lua:50` 的 `if _soft then return 10 end`，
+> 全门下本侧 `assertion failed`（参考 rc=0）。也没做最小复现。
+>
+> **教训**：把降门档打开只花 10 秒，却掉出两条**至今没有最小复现**的产品偏差。
+> 说明"25 PASS"里有多少是真测过的，**取决于门拧到哪一格**，而这件事此前
+> 既没写在账上、也没人问过。
+>
 > **m8diff 一直在**降门**档跑，而账上没写（2026-11-02）**
 >
 > 官方 `all.lua:25-29` 的默认是 `_soft = _port = _nomsg = false`（全测）；三个
