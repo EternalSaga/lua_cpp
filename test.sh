@@ -109,6 +109,12 @@ EXTRA=("$@")
 
 gate() {   # 资产/清单不齐就别跑：在那种树上跑网只会给出假绿
   step "netcheck" $PY tools/reftable/netcheck.py
+  # **变异锚点也属于"清单"**：锚点是源码里的精确文本，源码一改就失配。它此前
+  # 只在 negctl 的 main 里核，而 main 在核它之前要写 40 多个探针文件、在它之后
+  # 才碰昂贵的行为预检 ⇒ 实测一次失配（改 src/load 的签名，三条变异对不上）
+  # 烧掉整条 negctl 流水线的 200 秒——5 棵工作树都建完了才报"锚点对不上"，
+  # 而 quick/full 全程不响。挪到秒级档，0.2s。
+  step "negctl-anchors" $PY tools/reftable/negctl.py --static
   if [ ${#FAILS[@]} -gt 0 ]; then
     echo; echo "!! 完整性/资产预检没过 —— 先修它。在这种树上跑网会给出假绿"
     summary; exit 1
@@ -346,6 +352,13 @@ case "$MODE" in
     # 假的信心（AGENTS §1.3）。这里验三件事——失败被记账、有失败就退出非 0、
     # 全绿才退出 0；外加一条端到端的：资产不齐时 `check` 必须判红。
     say "test.sh 自己的负对照"
+    # 判据的判据：gate 里那条 negctl-anchors 必须真的会响。它自己带四格
+    # （两格故意坏必须红、一格原样必须绿），全在内存里改，不碰工作树。
+    step "negctl 静态预检的负对照" $PY tools/reftable/negctl.py --static-negctl
+    if [ ${#FAILS[@]} -ne 0 ]; then
+      bad "静态预检的负对照没过 ⇒ gate 里那条 anchors 检查可能是假的"; exit 1
+    fi
+    FAILS=(); STEP_LINES=()   # 下面两格按"恰好 2 步"记账，先清零
     step "故意失败（false）" false
     step "故意失败（exit 3）" env sh -c 'exit 3'
     if [ ${#FAILS[@]} -ne 2 ]; then

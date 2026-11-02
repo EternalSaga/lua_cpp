@@ -3927,8 +3927,8 @@ MUTATIONS = [
         name="load-file-chunkname-no-at",
         file="src/load/lua.load.cppm",
         # 锚点必须到分号：半条语句净开一个 `(`，任何模板都包不了。
-        old="  return load_chunk(vm, std::move(src), \"@\" + path, mode,\n                    /*file_semantics=*/true, err);",
-        new="  return load_chunk(vm, std::move(src), path, mode,\n                    /*file_semantics=*/true, err);  // NEGCTL: 少 @ 前缀",
+        old="  return load_chunk(vm, std::move(src), \"@\" + path, mode,\n                    /*file_semantics=*/true, err, default_strict);",
+        new="  return load_chunk(vm, std::move(src), path, mode,\n                    /*file_semantics=*/true, err, default_strict);  // NEGCTL: 少 @ 前缀",
         claim="luaL_loadfilex 推的是 lua_pushfstring(\"@%s\", filename)。少了 '@'，"
               "luaO_chunkid 就走\"字符串源\"那一支 ⇒ 文件里的语法错从 "
               "\"path.lua:0: unexpected symbol\" 变成 \"[string \\\"path.lua\\\"]:0: ...\"",
@@ -3937,8 +3937,8 @@ MUTATIONS = [
     dict(
         name="load-stdin-chunkname-plain",
         file="src/load/lua.load.cppm",
-        old="  return load_chunk(vm, std::move(src), \"=stdin\", mode, /*file_semantics=*/true,\n                    err);",
-        new="  return load_chunk(vm, std::move(src), \"stdin\", mode, /*file_semantics=*/true,\n                    err);  // NEGCTL",
+        old="  return load_chunk(vm, std::move(src), \"=stdin\", mode, /*file_semantics=*/true,\n                    err, default_strict);",
+        new="  return load_chunk(vm, std::move(src), \"stdin\", mode, /*file_semantics=*/true,\n                    err, default_strict);  // NEGCTL",
         claim="参考读 stdin 时 chunkname 是 \"=stdin\"（lauxlib.c:829）。'=' 是\"字面名\""
               "前缀，渲染成 stdin；丢了它就被当字符串源渲染成 [string \"stdin\"]。"
               "判据是 fl-stdin-source 那格（getinfo 的 source 字段）。"
@@ -4096,8 +4096,8 @@ MUTATIONS = [
     dict(
         name="load-text-applies-file-semantics",
         file="src/load/lua.load.cppm",
-        old="  return load_chunk(vm, std::move(src), chunkname, mode,\n                    /*file_semantics=*/false, err);",
-        new="  return load_chunk(vm, std::move(src), chunkname, mode,\n                    /*file_semantics=*/true, err);  // NEGCTL",
+        old="  return load_chunk(vm, std::move(src), chunkname, mode,\n                    /*file_semantics=*/false, err, default_strict);",
+        new="  return load_chunk(vm, std::move(src), chunkname, mode,\n                    /*file_semantics=*/true, err, default_strict);  // NEGCTL",
         claim="skipcomment（BOM + shebang）只在 luaL_loadfilex 里做，luaL_loadbufferx "
               "不做。实测 load(\"\\xEF\\xBB\\xBFreturn 1\",\"c\") 参考报 "
               "\"[string \\\"c\\\"]:1: unexpected symbol near '<\\239>'\"；"
@@ -4555,6 +4555,113 @@ def apply_mut(m, root):
         open(path, "w").write(s.replace(old, new, 1))
 
 
+def _static_negctl():
+    """`static_preflight` 的负对照：四条格子，两格必须红、两格必须绿。
+
+    一个不会为正确的理由变红的检查等于没有检查（AGENTS 宪法 3）。这里四格：
+      A 锚点在源码里**一次都没有** ⇒ 必须判红
+      B 锚点**匹配多处** ⇒ 必须判红（模糊锚点与没有锚点一样危险：apply_mut 的
+        精确替换会把每一处都改掉，变异范围远超那条机制）
+      C 探针名不存在 ⇒ 必须判红
+      D 原样 ⇒ 必须判绿（缺了它，一个恒返回 2 的预检在 A/B/C 上"全过"）
+    全部在**内存里**改 MUTATIONS 的条目，不碰磁盘——这个函数跑的时候工作树
+    可能是干净的 HEAD，写盘会污染并行的分片。
+    """
+    names = {n for n, _, _ in probes("static")}
+    simple = next(i for i, m in enumerate(MUTATIONS) if "old" in m)
+    fails = []
+
+    def expect(label, want_rc, mutate):
+        orig = MUTATIONS[simple]
+        MUTATIONS[simple] = mutate(dict(orig))
+        import contextlib, io
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                rc, _hint = static_preflight(names, instrumented=False)
+        finally:
+            MUTATIONS[simple] = orig
+        if bool(rc) != bool(want_rc):
+            print(buf.getvalue().rstrip())  # 判定错了才需要看诊断
+        got = "红" if rc else "绿"
+        want = "红" if want_rc else "绿"
+        hit = bool(rc) == bool(want_rc)
+        if not hit:
+            fails.append(f"{label}: 期望{want}，实际{got}")
+        print(f"  {'✓' if hit else '✗'} {label} → {got}（期望{want}）")
+
+    expect("A 锚点失配（源码里没有）", True,
+           lambda d: d.update(old=d["old"] + "\n// NEGCTL-NEGCTL-NEGCTL") or d)
+    expect("B 锚点匹配多处", True, lambda d: d.update(old="// ") or d)
+    expect("C 探针名不存在", True,
+           lambda d: d.update(probes=["no-such-probe-xyz"]) or d)
+    expect("D 原样（控制格）", False, lambda d: d)
+
+    if fails:
+        print("静态预检的负对照失败：")
+        for x in fails:
+            print("  " + x)
+        return 1
+    print(f"静态预检负对照：4/4 判定正确（{len(MUTATIONS)} 条变异在册）")
+    return 0
+
+
+def static_preflight(all_probes, instrumented=False):
+    """两条**静态**预检：探针名存在 + 变异锚点恰好一次。0.2 秒，不建不跑。
+
+    为什么单独成函数并给 `--static` 一个入口：这两条此前只在 negctl 的 main 里
+    跑，而 main 在它们之前要写 40 多个探针文件、在它们之后才碰昂贵的行为预检。
+    实测一次锚点失配（改 `src/load` 的签名，三条变异对不上）的代价是**整条
+    negctl 流水线的 200 秒**——5 棵工作树都建完了才报"锚点对不上"，而 `quick`
+    和 `full` 全程不知道。现在它是 `./test.sh check` 的一步（秒级档）。
+    判据的负对照：`--negctl` 会故意改坏一条锚点，验这一步真的变红。
+    """
+    bad = 0
+    for m in MUTATIONS:
+        for key in ("probes", "blind"):
+            missing = set(m.get(key, [])) - all_probes
+            if missing:
+                print(f"变异 {m['name']} 的 {key} 里有不存在的探针：{sorted(missing)}"
+                      f"（可用：{sorted(all_probes)}）")
+                bad += 1
+    if bad:
+        print("探针名写错 = 那条变异从来没被任何网验过，先修名字")
+        return 2, None
+    # **锚点也必须开工前核。** 变异写的是源码里的**精确文本**，源码一改（本批
+    # 摘掉 luaL_check* 的名字参数，一次就改了 125 处）就会让锚点失配；失配本身
+    # 会在 apply_mut 里响，但那要等前面几条变异跑完（每条一次重建），一条一条
+    # 撞过去。放在预检：几秒钟之内把"哪几条已经对不上"全列出来。
+    stale = []
+    for m in MUTATIONS:
+        for rel, old, _new in patches_of(m):
+            path = os.path.join(ROOT, rel)
+            if not os.path.exists(path):
+                stale.append(f"{m['name']}: 没有 {rel}")
+            elif open(path, encoding='utf-8').read().count(old) != 1:
+                stale.append(f"{m['name']}: 锚点在 {rel} 里不是恰好一次")
+    if stale and not instrumented:
+        print(f"{len(stale)} 条变异的锚点已经对不上源码（源码改过，变异要跟着改）：")
+        for x in stale:
+            print("  " + x)
+        return 2, None
+    if stale and instrumented:
+        # 插桩档**不 patch 源码**，锚点早被生成器换成了 `if (MUT(id)) {…} else {…}`
+        # ⇒ 这里报"失配"是必然的，不是问题。它的等价守卫是生成器的
+        # `negctl_instrument.py --check`（核 else 支是否仍逐字等于原始代码），
+        # 那条不在这里做，是因为它需要 git 里的原始版本，语义完全不同。
+        print(f"插桩档：{len(stale)} 条锚点已被插桩替换（预期）；"
+              "等价守卫请跑 negctl_instrument.py --check")
+
+    # 反向提示（不判失败）：没人挂的探针只在预检里响过，抓不到任何东西
+    used = {p for m in MUTATIONS
+            for p in list(m.get("probes", [])) + list(m.get("blind", []))}
+    hint = None
+    if all_probes - used:
+        hint = (f"提示：这些探针没有任何变异挂它（新增机制时记得补变异）："
+                f"{sorted(all_probes - used)}")
+    return 0, hint
+
+
 def main():
     argv = init_config(sys.argv[1:])
     ap = argparse.ArgumentParser()
@@ -4573,6 +4680,12 @@ def main():
     # 只跑预检（干净构建上探针必须安静）然后退出。并行分片时**只跑一次**
     # 就够：各分片用的是同一份构建、同一批探针，重复 N 遍纯属浪费。
     ap.add_argument("--preflight-only", action="store_true")
+    # **只跑静态预检**（探针名 + 锚点），0.2 秒。给 `./test.sh check` 用：锚点失配
+    # 过去要等 5 棵工作树建完才报，而 quick/full 全程不响。
+    ap.add_argument("--static", action="store_true",
+                    help="只跑静态预检（探针名 + 变异锚点），不建不跑")
+    ap.add_argument("--static-negctl", action="store_true",
+                    help="静态预检自己的负对照（两格必须红、两格必须绿）")
     ap.add_argument("--skip-preflight", action="store_true")
     # 插桩档：用**已经编好的** `-DLUACPP_NEGCTL` 构建跑变异，不 patch 源码、不重建。
     # 值是那个构建目录。183 次编译收敛到 1 次就靠它。
@@ -4715,6 +4828,20 @@ def main():
             sys.exit(f"开工前这些文件里就有 NEGCTL 标记（上一轮没还原干净）："
                      f"{residue}\n先手工复原再跑，否则这一轮的结论建立在变异的源码上")
 
+    if a.static_negctl:
+        return _static_negctl()
+
+    if a.static:
+        # 探针注册表来自 testconfig，`probes()` 只要一个目录字符串拼命令，
+        # **不需要文件真的存在**（那是行为预检的事），所以这里不写任何探针。
+        rc, hint = static_preflight({n for n, _, _ in probes("static")},
+                                    instrumented=bool(a.instrumented))
+        if hint:
+            print(hint)
+        if rc == 0:
+            print(f"静态预检：{len(MUTATIONS)} 条变异的锚点与探针名全部有效")
+        return rc
+
     tmp = tempfile.mkdtemp(prefix="negctl.")
     for name, src in (("bar3.lua", BAR3), ("bar4.lua", BAR4),
                       ("bar5.lua", BAR5), ("load1.lua", LOAD1),
@@ -4760,48 +4887,9 @@ def main():
     # 量也算通过"的假绿（前两类：`--only` 筛出空集、参考资产被 /tmp 清掉后探针
     # 起不来）。本工具的全部价值在于"没有检查会白过"，所以它自己要先被检查。
     all_probes = {name for name, _, _ in probes(tmp)}
-    bad = 0
-    for m in MUTATIONS:
-        for key in ("probes", "blind"):
-            missing = set(m.get(key, [])) - all_probes
-            if missing:
-                print(f"变异 {m['name']} 的 {key} 里有不存在的探针：{sorted(missing)}"
-                      f"（可用：{sorted(all_probes)}）")
-                bad += 1
-    if bad:
-        print("探针名写错 = 那条变异从来没被任何网验过，先修名字")
-        return 2
-    # **锚点也必须开工前核。** 变异写的是源码里的**精确文本**，源码一改（本批
-    # 摘掉 luaL_check* 的名字参数，一次就改了 125 处）就会让锚点失配；失配本身
-    # 会在 apply_mut 里响，但那要等前面几条变异跑完（每条一次重建），一条一条
-    # 撞过去。放在预检：几秒钟之内把"哪几条已经对不上"全列出来。
-    stale = []
-    for m in MUTATIONS:
-        for rel, old, _new in patches_of(m):
-            path = os.path.join(ROOT, rel)
-            if not os.path.exists(path):
-                stale.append(f"{m['name']}: 没有 {rel}")
-            elif open(path, encoding='utf-8').read().count(old) != 1:
-                stale.append(f"{m['name']}: 锚点在 {rel} 里不是恰好一次")
-    if stale and not a.instrumented:
-        print("这些变异的锚点已经对不上源码（源码改过，变异要跟着改）：")
-        for x in stale:
-            print("  " + x)
-        return 2
-    if stale and a.instrumented:
-        # 插桩档**不 patch 源码**，锚点早被生成器换成了 `if (MUT(id)) {…} else {…}`
-        # ⇒ 这里报"失配"是必然的，不是问题。它的等价守卫是生成器的
-        # `negctl_instrument.py --check`（核 else 支是否仍逐字等于原始代码），
-        # 那条不在这里做，是因为它需要 git 里的原始版本，语义完全不同。
-        print(f"插桩档：{len(stale)} 条锚点已被插桩替换（预期）；"
-              "等价守卫请跑 negctl_instrument.py --check")
-
-    # 反向提示（不判失败）：没人挂的探针只在预检里响过，抓不到任何东西
-    used = {p for m in MUTATIONS
-            for p in list(m.get("probes", [])) + list(m.get("blind", []))}
-    if all_probes - used:
-        print(f"提示：这些探针没有任何变异挂它（新增机制时记得补变异）："
-              f"{sorted(all_probes - used)}")
+    rc, used_hint = static_preflight(all_probes, instrumented=bool(a.instrumented))
+    if rc:
+        return rc
 
     results, touched = {}, {}
     # build_fail：变异编不过（不是"抓到了"）；partial：某条探针漏了但别的抓到了
