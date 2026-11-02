@@ -64,6 +64,7 @@ inline constexpr bool is_borrowed_v = IsBorrowed<std::decay_t<T>>::value;
 inline constexpr std::size_t kUpFn = 0;
 inline constexpr std::size_t kUpName = 1;
 inline constexpr std::size_t kUpArgBase = 2;
+/// 返回值 id 与属性位的下标依赖参数个数，见 `Extern` 里的 kUpRetId / kUpAttrs。
 
 /// 错误消息的唯一构造点。形状照参考的 luaL_argerror：
 /// `bad argument #N to 'name' (integer expected, got string)`。
@@ -392,30 +393,61 @@ int extern_thunk(state::VM& vm, int base, int narg) {
                 cl->upvalues[detail::kUpArgBase + I].payload.i))...};
   }(std::index_sequence_for<A...>{});
 
-  const auto ret_id = static_cast<std::uint32_t>(
-      cl->upvalues[detail::kUpArgBase + sizeof...(A)].payload.i);
+  constexpr std::size_t kUpRetId = detail::kUpArgBase + sizeof...(A);
+  constexpr std::size_t kUpAttrs = kUpRetId + 1;
+  const auto ret_id =
+      static_cast<std::uint32_t>(cl->upvalues[kUpRetId].payload.i);
 
+  // **顺序是承重的**（ADR-0015 契约 B）：调用 → 推 epoch → 写返回值。
+  //  · 先推再调用：函数内部取的指针是在旧 epoch 下拿的，盖上新 epoch 等于给它
+  //    发了不该有的通行证；
+  //  · 先写再推：刚返回的句柄立刻过期，"既毁对象又返回新引用"的函数没法用；
+  //  · 现在这个：调用期间对象状态已稳定，推 epoch 把**之前**发出去的全部作废，
+  //    而**这次**的返回值盖新 epoch，当场可用。
   if constexpr (std::is_void_v<R>) {
     std::apply(fn, args);
+    if (cl->upvalues[kUpAttrs].payload.i != 0) ++vm.borrow_epoch;
     return 0;
   } else {
-    return Ret<std::decay_t<R>>::put(vm, base, std::apply(fn, args), ret_id);
+    auto r = std::apply(fn, args);
+    if (cl->upvalues[kUpAttrs].payload.i != 0) ++vm.borrow_epoch;
+    return Ret<std::decay_t<R>>::put(vm, base, std::move(r), ret_id);
   }
 }
 
+/// 宿主函数的属性（ADR-0006 的属性系统）。
+///
+/// **只有一条**：`invalidates_borrows`。ADR-0006 里的 `pure` / `nothrow` /
+/// `leaf` 刻意**不接受**——它们现在没有任何可观察行为（没有 JIT 就没人能验证
+/// `pure`），接受进来就是装饰。按本仓的规矩"没有判据的机制不留"，属性一次
+/// 只加一条有判据的。
+struct Attrs {
+  /// 本函数可能让已发出的借用失效（毁实体、池子压缩/搬移……）。
+  /// FFI 在它返回后推进 epoch ⇒ 之前发出去的借用当场作废。
+  /// **为什么由 FFI 推而不是宿主自己推**：extern 签名里刻意没有 VM（纯函数
+  /// 拿不到解释器，才能标 pure、才能单独测）。信息放在声明里还多给一样东西：
+  /// 它可以被静态检查（扫"函数体里有 destroy/erase/remove 却没标"的 extern），
+  /// 而藏在函数体里的 `vm.bump()` 只能靠人眼。
+  bool invalidates_borrows = false;
+};
+
 /// 把一个 C++ 函数接进 Lua 的全局表。
 ///
-/// 支持的签名：参数与返回值 ∈ {int64_t, double, bool, string_view, enum class}，
-/// 返回值另可 void。其余在编译期被 static_assert 拦下——**不是"跑起来再说"**，
-/// 因为类型表生成器要从同一份签名出发，签名里出现不支持的类型等于映射不闭合。
+/// 支持的签名：参数与返回值 ∈ {int64_t, double, bool, string_view, enum class,
+/// Borrowed<T>}，返回值另可 void。其余在编译期被 static_assert 拦下——**不是
+/// "跑起来再说"**，因为类型表生成器要从同一份签名出发，签名里出现不支持的类型
+/// 等于映射不闭合。
 template <class R, class... A>
-void Extern(state::VM& vm, std::string_view name, R (*fn)(A...)) {
+void Extern(state::VM& vm, std::string_view name, R (*fn)(A...),
+            Attrs attrs = {}) {
   static_assert(((detail::is_supported_v<A>) && ...),
                 "unsupported argument type in extern signature (M7)");
   static_assert(std::is_void_v<R> || detail::is_supported_v<R>,
                 "unsupported return type in extern signature (M7)");
 
-  constexpr std::size_t kUp = detail::kUpArgBase + sizeof...(A) + 1;
+  constexpr std::size_t kUpRetId = detail::kUpArgBase + sizeof...(A);
+  constexpr std::size_t kUpAttrs = kUpRetId + 1;
+  constexpr std::size_t kUp = kUpAttrs + 1;
 
   // **顺序是有讲究的**（AGENTS §4 的"新建对象在挂上根之前不会遇到 GC"）：
   //   1. 名字先写进栈槽（分配在前，且立刻有根）；
@@ -439,7 +471,8 @@ void Extern(state::VM& vm, std::string_view name, R (*fn)(A...)) {
   put_arg_ids(std::index_sequence_for<A...>{});
   std::int64_t ret_id = 0;
   if constexpr (!std::is_void_v<R>) ret_id = detail::registered_id<R>(vm);
-  set_int(&ups[detail::kUpArgBase + sizeof...(A)], ret_id);
+  set_int(&ups[kUpRetId], ret_id);
+  set_int(&ups[kUpAttrs], attrs.invalidates_borrows ? 1 : 0);
 
   state::Closure* cl =
       vm.new_c_closure(&extern_thunk<R, A...>, std::span<const Value>(ups, kUp));

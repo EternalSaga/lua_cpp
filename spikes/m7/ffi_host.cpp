@@ -80,6 +80,26 @@ static void set_pos_x(Borrowed<Transform> t, double v) {
   if (t.p != nullptr) t.p->x = static_cast<float>(v);
 }
 
+// ---- 契约 B：会毁掉借用的宿主函数必须声明 invalidates_borrows ----
+// 模拟 EnTT 稠密池的压缩：删掉一个实体，后面的组件**往前搬**。于是之前发出去
+// 的指针还指向合法内存、里面还躺着一个看起来正常的 Transform——只是属于
+// 另一个实体。不崩、值也像，所以它是静默错数据，不是崩溃。
+static void compact_pool(Entity dead) {
+  const auto i = static_cast<std::size_t>(static_cast<std::uint32_t>(dead));
+  if (i < g_pool.size()) g_pool.erase(g_pool.begin() + i);
+}
+// 既毁对象、又返回一个新引用：验证"调用 → 推 epoch → 写返回值"这个顺序。
+static Borrowed<Transform> rebind(Entity e) {
+  const auto i = static_cast<std::size_t>(static_cast<std::uint32_t>(e));
+  if (i < g_pool.size()) g_pool.erase(g_pool.begin());  // 整池前移
+  const auto j = i == 0 ? std::size_t{0} : i - 1;
+  g_pool[j].x = 42.f;
+  return Borrowed<Transform>{&g_pool[j]};
+}
+// 对照组：**没声明** invalidating ⇒ 不推 epoch，借用继续有效。
+// 没有这一条，"每次 extern 都推"也能让上面的报错断言通过——那是假对照。
+static void noop_touch() {}
+
 static Vec3 make_vec3(double x, double y, double z) {
   return Vec3{static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)};
 }
@@ -244,6 +264,30 @@ print(string.format("lua->lua %6.1f ns   cpp->lua %6.1f ns   lua->cpp %6.1f ns",
                     d1, d2, d3))
 )LUA";
 
+// 第三个 chunk：契约 B。放在最后是因为它会搬动池子，前面的断言都依赖原索引。
+static const char* kContractB = R"LUA(
+local t5 = transform_of(make_entity(5))
+set_pos_x(t5, 11)
+assert(pos_x(t5) == 11)
+
+-- 对照组：没声明 invalidating 的函数**不能**让借用失效。
+-- 少了这一条，"每次 extern 返回都推 epoch"也能骗过下面所有断言。
+noop_touch()
+assert(pos_x(t5) == 11)
+
+-- 声明了的：之前发出去的借用当场作废
+compact_pool(make_entity(2))
+local oki, erri = pcall(pos_x, t5)
+assert(not oki)
+assert(string.find(erri, "stale borrow", 0, true), erri)
+
+-- 既毁对象又返回新引用的函数：返回的那个必须当场可用
+-- （这条钉住顺序：调用 → 推 epoch → 写返回值。反过来写就立刻过期）
+local fresh = rebind(make_entity(1))
+assert(pos_x(fresh) == 42, pos_x(fresh))
+print("ffi_host: contract B enforced")
+)LUA";
+
 static const char* kStaleScript = R"LUA(
 -- `saved` 是上一帧存进全局的借用句柄。宿主已经返回过一次 ⇒ epoch 已推进 ⇒
 -- 解引用必须报错。**不报错就是假对照**：值可能还是对的（池子还活着），
@@ -297,6 +341,10 @@ int main(int argc, char** argv) {
   ffi::Extern(vm, "transform_of", &transform_of);
   ffi::Extern(vm, "pos_x", &pos_x);
   ffi::Extern(vm, "set_pos_x", &set_pos_x);
+  ffi::Extern(vm, "compact_pool", &compact_pool,
+              {.invalidates_borrows = true});
+  ffi::Extern(vm, "rebind", &rebind, {.invalidates_borrows = true});
+  ffi::Extern(vm, "noop_touch", &noop_touch);
   ffi::Aggregate<Vec3>(vm, "Vec3");
   ffi::Extern(vm, "make_vec3", &make_vec3);
   ffi::Extern(vm, "vec3_len2", &vec3_len2);
@@ -322,5 +370,6 @@ int main(int argc, char** argv) {
   // 第二个 chunk = "下一帧"。宿主返回过一次之后，上一帧存下来的借用句柄
   // 必须已经过期（epoch 推进）。这是借用 epoch 唯一能被验到的形状——同一个
   // chunk 里造不出"回到宿主再进来"。
-  return run_chunk(vm, arena, kStaleScript, "@ffi_stale");
+  if (run_chunk(vm, arena, kStaleScript, "@ffi_stale") != 0) return 1;
+  return run_chunk(vm, arena, kContractB, "@ffi_contract_b");
 }
