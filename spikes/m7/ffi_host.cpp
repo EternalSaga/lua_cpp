@@ -8,6 +8,7 @@
 // 运行：./build/ffi_host        退出码 0 = 全部断言通过。
 #include <cstdint>
 #include <cstdio>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -273,6 +274,95 @@ print(string.format("lua->lua %6.1f ns   cpp->lua %6.1f ns   lua->cpp %6.1f ns",
                     d1, d2, d3))
 )LUA";
 
+// ---- 宿主异常（C++ → Lua 的方向，ADR-0015 决策 9）----
+static state::VM* g_vm = nullptr;
+
+static std::int64_t boom(std::int64_t v) {
+  if (v == 6) throw std::runtime_error("宿主内部炸了：细节只进 stderr");
+  return v;
+}
+/// 声明了 invalidates_borrows 却抛异常：改了一半的池子比改完的更危险。
+static std::int64_t boom_invalidating(std::int64_t v) {
+  throw std::runtime_error("改了一半就抛");
+}
+/// 没声明 invalidates_borrows 却抛异常：**不能**让借用失效（对照组）。
+static void noop_boom() { throw 42; }  // 顺带盖 catch(...) 那一支
+/// 模拟"宿主回调 Lua、Lua 里报了错"——那正是 VM 自己抛的形状。
+/// 直接构造 Raise 而不是真去回调 Lua：异常通道的 public 入口马上要收掉
+/// （决策 10），而这一支要验的是 **catch 的次序**，不是谁抛的。
+static std::int64_t raise_through(std::int64_t) {
+  Value v;
+  g_vm->set_str(&v, "raise 原样上抛 不该被换成宿主异常");
+  g_vm->push(v);
+  throw Raise{SlotIndex{g_vm->cur->thread.top - 1}, DeoptReason::Error};
+}
+
+// 第五个 chunk：宿主异常。
+static const char* kHostErr = R"LUA(
+-- ① 宿主抛的 C++ 异常必须变成一条**Lua 错误**，pcall 接得住。
+--    没有边界那道 catch 时它直接穿到宿主，而实测 VM 会留下脏帧却"还能跑"。
+local ok, err = pcall(boom, 6)
+assert(not ok, "宿主异常没被 pcall 接住")
+assert(string.find(err, "error in host function 'boom'", 0, true), err)
+-- ② 抛出点不许分配 ⇒ 消息是注册期 intern 的固定串，**没有**位置前缀
+--    （拼前缀要分配，而异常源可能就是内存不足）。位置由消息处理函数补：
+--    下面 xpcall + debug.traceback 那格验的就是"位置仍然拿得到"。
+--    用**精确相等**：多一个前缀就不相等，而 string.find 会放过带前缀的版本。
+assert(err == "error in host function 'boom'", err)
+-- ②b 位置不是没有，而是换了拿法：消息处理函数跑在抛出之后，栈还在 ⇒
+--     traceback 里有宿主函数那一级。
+-- 位置赋值，不用 select(2,…)：本方言的 select 是 0-based，那个取的是第三个值
+local okx, traced = xpcall(boom, debug.traceback, 6)
+assert(not okx)
+assert(string.find(traced, "error in host function", 0, true), traced)
+assert(string.find(traced, "ffi_err", 0, true), traced)
+
+-- ③ 非 std::exception（catch(...) 那一支）也要接住，且带上函数名
+local ok2, err2 = pcall(noop_boom)
+assert(not ok2 and string.find(err2, "error in host function 'noop_boom'", 0, true),
+       err2)
+
+-- ④ Raise 必须**原样上抛**：那是脚本自己的错误，换成宿主异常就是把消息吞掉
+local okr, errr = pcall(raise_through, 0)
+assert(not okr, "Raise 没穿过来")
+assert(string.find(errr, "原样上抛", 0, true), errr)
+assert(not string.find(errr, "host function", 0, true), errr)
+
+-- ⑤ 对照组：**没声明** invalidating 的函数抛异常，借用不能失效
+local b1 = body_of(make_entity(2))
+b1.hp = 55
+local okn = pcall(noop_boom)
+assert(not okn, "格⑤ noop_boom 竟然没抛")
+-- **读要包在 pcall 里**：借用若失效，`b1.hp` 自己就抛了，assert 根本拿不到
+-- 条件值，报出来的是裸的 "attempt to read a stale..."，看不出是哪格判红。
+local ok5, v5 = pcall(function() return b1.hp end)
+assert(ok5, "格⑤ 对照组失效：没声明 invalidating 的函数抛异常，借用竟然过期了")
+assert(v5 == 55, v5)
+
+-- ⑥ 声明了的：抛异常也算毁对象，epoch 必须推进
+--    （"改了一半"之后借用还指向合法内存，里面是别人的组件）
+local b2 = body_of(make_entity(3))
+b2.hp = 66
+local oki = pcall(boom_invalidating, 0)
+assert(not oki)
+local oks, errs = pcall(function() return b2.hp end)
+assert(not oks, "格⑥ 改一半就抛之后借用竟然还能用")
+-- **精确相等**，不是 find "stale borrow"：字段路径的文案带类型名
+-- （"a stale 'Body' borrow"），与参数路径的 ("got a stale borrow") 不是一个串。
+-- 上一版拿参数路径的子串去匹配字段路径，匹配不到 ⇒ assert 把 errs 当消息抛出，
+-- 看起来像"借用读取的错误逃出了 pcall"，其实是断言自己红了。
+assert(errs == "attempt to read a stale 'Body' borrow", errs)
+
+-- ⑦ 一轮全量回收：脏帧会让 GC 沿帧把**死栈槽**当根（槽被复用时还会标到
+--    半写的 Value）。asan 构建下这一步顺带是 UAF 探测器。
+collectgarbage("collect")
+collectgarbage("collect")
+
+-- ⑧ 之后一切正常
+assert(boom(3) == 3)
+print("ffi_host: host exceptions contained")
+)LUA";
+
 // 第四个 chunk：字段访问。
 static const char* kFields = R"LUA(
 -- 外部类型的元表是 C++ 侧的裸指针，GC 只靠 VM 的根钩子看得见它。
@@ -408,6 +498,12 @@ int main(int argc, char** argv) {
               {.invalidates_borrows = true});
   ffi::Extern(vm, "rebind", &rebind, {.invalidates_borrows = true});
   ffi::Extern(vm, "noop_touch", &noop_touch);
+  g_vm = &vm;
+  ffi::Extern(vm, "boom", &boom);
+  ffi::Extern(vm, "boom_invalidating", &boom_invalidating,
+              {.invalidates_borrows = true});
+  ffi::Extern(vm, "noop_boom", &noop_boom);
+  ffi::Extern(vm, "raise_through", &raise_through);
   // 顺序承重：Body 的 pos 字段类型是 Vec3，注册 Body 时 Vec3 必须已经注册
   // （否则 registered_id 当场炸——这是刻意的，静默当成未知类型等于
   // `b.pos` 返回一个没有身份的值）。
@@ -447,5 +543,39 @@ int main(int argc, char** argv) {
   // chunk 里造不出"回到宿主再进来"。
   if (run_chunk(vm, arena, kStaleScript, "@ffi_stale") != 0) return 1;
   if (run_chunk(vm, arena, kFields, "@ffi_fields") != 0) return 1;
-  return run_chunk(vm, arena, kContractB, "@ffi_contract_b");
+  if (run_chunk(vm, arena, kContractB, "@ffi_contract_b") != 0) return 1;
+
+  // 第五个 chunk + **帧表必须回到静止值**。这条判据直接钉在被修的东西上：
+  // 实测没有边界 catch 时，宿主异常穿过 VM 之后调用帧从 0 涨到 3、top 不回零，
+  // 而**下一个 chunk 照样能跑**（脏帧的代价是延迟发作的：错误位置、GC 标根、
+  // `<close>` 不跑）。所以"没崩"不是判据，"帧表清空"才是。
+  const std::size_t frames_before = vm.cis().size();
+  const int top_before = vm.cur->thread.top;
+  // **这里必须自己接住逃逸的异常**，否则摘掉边界之后进程直接 std::terminate：
+  // 探针照样变红，但红的理由是"没人接异常"，而不是登记的那条"留下脏帧"。
+  // 本仓的规矩是"抓到了"还要"按登记的道理抓到"（AGENTS §5）。接住之后先查
+  // 帧表与栈顶，让脏帧的证据先打出来，再报逃逸。
+  bool escaped = false;
+  try {
+    if (run_chunk(vm, arena, kHostErr, "@ffi_err") != 0) return 1;
+  } catch (const std::exception& e) {
+    escaped = true;
+    std::fprintf(stderr, "ffi_host: 宿主异常穿到了宿主侧：%s\n", e.what());
+  } catch (...) {
+    escaped = true;
+    std::fprintf(stderr, "ffi_host: 宿主异常穿到了宿主侧（非 std::exception）\n");
+  }
+  if (vm.cis().size() != frames_before) {
+    std::fprintf(stderr,
+                 "ffi_host: 宿主异常之后调用帧没清空：%zu → %zu\n",
+                 frames_before, vm.cis().size());
+    return 1;
+  }
+  if (vm.cur->thread.top != top_before) {
+    std::fprintf(stderr, "ffi_host: 宿主异常之后栈顶没收回：%d → %d\n",
+                 top_before, vm.cur->thread.top);
+    return 1;
+  }
+  if (escaped) return 1;  // 帧表干净却逃逸了：边界没接住，也是红
+  return 0;
 }

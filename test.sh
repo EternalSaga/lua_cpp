@@ -263,6 +263,10 @@ case "$MODE" in
     for t in $UNIT_NETS; do step "$t" "./build/$t"; done
     # FFI 宿主验收（ADR-0015）：脚本自带断言，退出码即判据。
     step "ffi_host" ./build/ffi_host
+    # extern 签名的**编译期**闭合判据（含 4 格"必须编过"的负对照）。
+    # **必须排在构建之后**：它读的是已构建的 .pcm，源码改了不重建 ⇒ 判据是旧的
+    # （实测：把算术类型的排除整段摘掉，工具照样"全过"）。
+    step "ffisigcheck" $PY tools/ffisigcheck.py
     say "差分网（常规，$N_NETS 张）"
     for n in $NETS; do step "$n" $PY "tools/reftable/$n.py"; done
     ;;
@@ -275,6 +279,7 @@ case "$MODE" in
       for t in $UNIT_NETS; do step "$d/$t" "./$d/$t"; done
       step "$d/ffi_host" "./$d/ffi_host"
     done
+    step "ffisigcheck" $PY tools/ffisigcheck.py
     say "差分网 × 两个构建（$N_NETS 张 × 2）"
     for n in $NETS; do step "$n" $PY "tools/reftable/$n.py"; done
     for n in $NETS; do

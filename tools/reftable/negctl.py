@@ -3112,6 +3112,60 @@ MUTATIONS = [
               "不标根 ⇒ 一轮全量回收之后字段访问拿到的是已释放对象。",
         probes=["ffi-host"],
     ),
+    # ---- 宿主异常 → Lua 错误（ADR-0015 决策 9）----
+    # 实测过没有这道 catch 的现场：宿主抛异常穿过 VM 的 C++ 帧，而调用帧存在
+    # std::vector 里、手工 push/pop（不是 RAII）⇒ 帧数 0→3、top 不回零、
+    # <close> 不跑、上值不关，**而下一个 chunk 照样能跑**。所以探针不能只看
+    # "有没有崩"，宿主脚本跑完之后还要查帧表与栈顶（ffi_host 里那两条 if）。
+    dict(
+        name="extern-no-catch-all",
+        file="src/ffi/lua.ffi.cppm",
+        old="    host_failed(vm, cl->upvalues[kUpHostErr], name);",
+        new="    throw;  // NEGCTL: 不转成 Lua 错误，让宿主异常穿出去",
+        claim="宿主抛出的 C++ 异常必须在边界转成 Lua 错误。放它穿出去会留下"
+              "脏调用帧与脏栈顶，而解释器看起来还在正常工作。",
+        probes=["ffi-host"],
+    ),
+    # 摘掉 Raise 那一支 ⇒ 嵌套 Lua 调用报的错被换成"宿主函数出错"，
+    # 脚本自己的错误消息被吞。探针验的是消息**内容**，不是有没有报错。
+    dict(
+        name="extern-raise-converted-as-host-error",
+        file="src/ffi/lua.ffi.cppm",
+        old="""  } catch (const Raise&) {
+    throw;  // 方言自己的错误：原样走，不当宿主异常、也不推 epoch
+  } catch (...) {""",
+        new="""  } catch (...) {  // NEGCTL: 没有 Raise 那一支，一切异常都当宿主错误""",
+        claim="Raise 必须原样上抛。把它转成宿主异常，脚本里 error() 的消息就"
+              "被 'error in host function' 覆盖掉了。",
+        probes=["ffi-host"],
+    ),
+    # 抛出路径也要推 epoch（契约 B 的补集）：改了一半的池子比改完的更危险。
+    dict(
+        name="extern-throw-skips-epoch",
+        file="src/ffi/lua.ffi.cppm",
+        old="""    if (invalidates && !bumped) {  // 抛出路径的 epoch（负对照锚点）
+      bumped = true;
+      ++vm.borrow_epoch;
+    }""",
+        new="    // NEGCTL: 抛异常不推 epoch（只有正常返回才推）",
+        claim="声明了 invalidates_borrows 的函数抛异常也算毁对象：池子改了"
+              "一半，借用还指向合法内存、里面是别的实体的组件。",
+        probes=["ffi-host"],
+    ),
+    # 消息必须**注册期** intern。改成抛出时现拼（vm.error 会 intern + 拼位置
+    # 前缀），探针那格"精确相等"就红。为什么这条值得钉：异常源可能就是内存
+    # 不足，在 catch 里再分配就是"报错自己还要分配 ⇒ 无限递归"（AGENTS §4.4
+    # 同族）。判据是消息形状，机制是"不在抛出点分配"——**这条是代理判据，
+    # 不是直接判据**，登记清楚。
+    dict(
+        name="extern-host-err-msg-built-at-throw",
+        file="src/ffi/lua.ffi.cppm",
+        old="  vm.raise_value(preinterned);",
+        new='  vm.error("error in host function", 1);  // NEGCTL: 抛出点分配',
+        claim="宿主异常的消息必须是注册期 intern 好的固定串：在抛出点分配，"
+              "遇到 OOM 型异常就是无限递归。",
+        probes=["ffi-host"],
+    ),
     dict(
         name="extern-invalidates-flag-ignored",
         file="src/ffi/lua.ffi.cppm",

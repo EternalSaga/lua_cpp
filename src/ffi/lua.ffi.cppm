@@ -34,6 +34,7 @@ module;
 export module lua.ffi;
 
 import lua.core;
+import lua.err;
 import lua.obj;
 import lua.state;
 
@@ -280,9 +281,22 @@ consteval bool supported_impl() {
   if constexpr (std::is_void_v<D>) {
     return false;
   } else {
-    return is_primitive_v<T> || std::is_enum_v<D> || is_borrowed_v<T> ||
-           (std::is_trivially_copyable_v<D> &&
-            std::is_trivially_destructible_v<D> && sizeof(D) <= 16);
+    if constexpr (is_primitive_v<T> || std::is_enum_v<D> || is_borrowed_v<T>) {
+      return true;
+    } else {
+      // 最后这一支是**聚合体**（Vec3 那一类）。它必须把算术类型与指针**排除
+      // 在外**：`int`/`float`/`char`/裸指针全都"平凡可复制且 ≤16B"，光看那三条
+      // 它们会被当成合法聚合体放过编译期，然后到**运行期注册时**才炸
+      // （实测：`Extern(vm, "f", [](int){...})` 编译过、启动时 abort，
+      //  消息是 mangled 的 `typeid=i`）。而写 `int` 而不是 `int64_t` 恰是
+      // 最容易犯的错——ADR-0015 说类型表生成器要从"签名闭合"出发，闭合判据
+      // 漏掉一整类就不闭合了。
+      // 注意 `bool` 在第一支就返回了，这里排除算术类型不会误伤它。
+      return !std::is_arithmetic_v<D> && !std::is_pointer_v<D> &&
+             !std::is_null_pointer_v<D> && !std::is_member_pointer_v<D> &&
+             std::is_trivially_copyable_v<D> &&
+             std::is_trivially_destructible_v<D> && sizeof(D) <= 16;
+    }
   }
 }
 
@@ -617,6 +631,24 @@ TypeBuilder<T> Aggregate(state::VM& vm, std::string_view name) {
 
 /// 一个 extern 的运行体。模板参数来自注册时那个 C++ 函数指针的真实签名，
 /// 所以每条路径在编译期就定死了；运行期只剩 tag 检查与一次间接 call。
+/// 宿主抛出的外来异常 → 转成方言的 Raise。**不返回**。
+///
+/// 细节只往 stderr 写，**不进 Lua 消息**：这里可能正走在 bad_alloc 的路径上，
+/// 而把 `what()` 拼进消息要分配。Lua 侧拿到的是注册期就 intern 好的固定串。
+[[noreturn]] inline void host_failed(state::VM& vm, const Value& preinterned,
+                                     std::string_view name) {
+  try {
+    throw;  // 取回当前异常只为打印；打印失败也不许再抛
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "lua.ffi: 宿主函数 '%.*s' 抛出 C++ 异常：%s\n",
+                 static_cast<int>(name.size()), name.data(), e.what());
+  } catch (...) {
+    std::fprintf(stderr, "lua.ffi: 宿主函数 '%.*s' 抛出非 std::exception\n",
+                 static_cast<int>(name.size()), name.data());
+  }
+  vm.raise_value(preinterned);
+}
+
 template <class R, class... A>
 int extern_thunk(state::VM& vm, int base, int narg) {
   using detail::Arg;
@@ -649,8 +681,10 @@ int extern_thunk(state::VM& vm, int base, int narg) {
 
   constexpr std::size_t kUpRetId = detail::kUpArgBase + sizeof...(A);
   constexpr std::size_t kUpAttrs = kUpRetId + 1;
+  constexpr std::size_t kUpHostErr = kUpAttrs + 1;
   const auto ret_id =
       static_cast<std::uint32_t>(cl->upvalues[kUpRetId].payload.i);
+  const bool invalidates = cl->upvalues[kUpAttrs].payload.i != 0;
 
   // **顺序是承重的**（ADR-0015 契约 B）：调用 → 推 epoch → 写返回值。
   //  · 先推再调用：函数内部取的指针是在旧 epoch 下拿的，盖上新 epoch 等于给它
@@ -658,14 +692,64 @@ int extern_thunk(state::VM& vm, int base, int narg) {
   //  · 先写再推：刚返回的句柄立刻过期，"既毁对象又返回新引用"的函数没法用；
   //  · 现在这个：调用期间对象状态已稳定，推 epoch 把**之前**发出去的全部作废，
   //    而**这次**的返回值盖新 epoch，当场可用。
-  if constexpr (std::is_void_v<R>) {
-    std::apply(fn, args);
-    if (cl->upvalues[kUpAttrs].payload.i != 0) ++vm.borrow_epoch;
-    return 0;
-  } else {
-    auto r = std::apply(fn, args);
-    if (cl->upvalues[kUpAttrs].payload.i != 0) ++vm.borrow_epoch;
-    return Ret<std::decay_t<R>>::put(vm, base, std::move(r), ret_id);
+  // ---- 宿主异常不许把 VM 弄脏（ADR-0015 决策 9）----
+  // **实测**（2026-11-02，没有这道 catch 时）：宿主抛异常穿过 VM 的 C++ 帧，
+  // 而调用帧存在 `std::vector` 里、**手工 push/pop（不是 RAII）**，于是异常
+  // 穿出去之后帧数从 0 变 3、top 不回零、`<close>` 不跑、上值不关——
+  // **而下一个 chunk 照样能跑**（脏帧的后续代价：每条报错的位置前缀取自
+  // "最上面那帧"，于是指向别的函数；GC 沿帧扫栈，把死栈槽当根，对象永不
+  // 回收，槽被复用时还会标到半写的 Value）。能跑但错，比崩难查一个量级。
+  //
+  // 两条设计约束：
+  //  ① **不自己清理，转成 Raise 重新抛**。既有的保护边界会做全套收尾（关上值
+  //     → 跑 `<close>` → 收回错误额外区 → top 收回函数槽）。手写清理会漏的，
+  //     恰好就是实测脏掉的那几样。
+  //  ② **抛出点不许分配**。异常源可能就是内存不足，而 intern 要分配
+  //     （AGENTS §4.4 同族：报 OOM 的路径自己不许分配）。所以消息串在
+  //     **注册期** intern 好放进 upvalue，这里只 push 现成的 Value。
+  //     代价：这条消息没有 `文件:行: ` 前缀（拼前缀要分配）。位置由消息处理
+  //     函数补——`xpcall(f, debug.traceback)` 拿到的回溯带位置。
+  //
+  // `catch (const Raise&)` 必须排在最前：宿主函数完全可以自己回调 Lua（拿全局
+  // VM），那里报的错是方言的 Raise，**原样上抛**才是对的；转成"宿主异常"就把
+  // 脚本自己的错误消息换掉了。
+  bool bumped = false;
+  const auto bump = [&] {
+    if (invalidates && !bumped) {
+      bumped = true;
+      ++vm.borrow_epoch;
+    }
+  };
+  try {
+    if constexpr (std::is_void_v<R>) {
+      std::apply(fn, args);
+      bump();
+      return 0;
+    } else {
+      auto r = std::apply(fn, args);
+      // **顺序是承重的**（ADR-0015 契约 B）：调用 → 推 epoch → 写返回值。
+      //  · 先推再调用：函数内部取的指针是在旧 epoch 下拿的，盖上新 epoch 等于
+      //    给它发了不该有的通行证；
+      //  · 先写再推：刚返回的句柄立刻过期，"既毁对象又返回新引用"的函数没法用；
+      //  · 现在这个：调用期间对象状态已稳定，推 epoch 把**之前**发出去的全部
+      //    作废，而**这次**的返回值盖新 epoch，当场可用。
+      bump();
+      return Ret<std::decay_t<R>>::put(vm, base, std::move(r), ret_id);
+    }
+  } catch (const Raise&) {
+    throw;  // 方言自己的错误：原样走，不当宿主异常、也不推 epoch
+  } catch (...) {
+    // 抛异常**也算**毁掉了对象——而且"改了一半"比"改完了"更危险：借用还指向
+    // 合法内存，里面是别人的组件。所以这里同样要推 epoch。
+    // 写成展开的形式（而不是复用 bump()）是为了给负对照一个**唯一锚点**：
+    // `bump();` 在两个正常分支里各出现一次，改它等于同时改三处或零处。
+    // 下面这行的行尾注释是锚点的一部分——lambda 体里的同形语句没有它，
+    // 于是"抛出路径推 epoch"这一条有且只有一个可改点。
+    if (invalidates && !bumped) {  // 抛出路径的 epoch（负对照锚点）
+      bumped = true;
+      ++vm.borrow_epoch;
+    }
+    host_failed(vm, cl->upvalues[kUpHostErr], name);
   }
 }
 
@@ -701,7 +785,8 @@ void Extern(state::VM& vm, std::string_view name, R (*fn)(A...),
 
   constexpr std::size_t kUpRetId = detail::kUpArgBase + sizeof...(A);
   constexpr std::size_t kUpAttrs = kUpRetId + 1;
-  constexpr std::size_t kUp = kUpAttrs + 1;
+  constexpr std::size_t kUpHostErr = kUpAttrs + 1;
+  constexpr std::size_t kUp = kUpHostErr + 1;
 
   // **顺序是有讲究的**（AGENTS §4 的"新建对象在挂上根之前不会遇到 GC"）：
   //   1. 名字先写进栈槽（分配在前，且立刻有根）；
@@ -727,6 +812,12 @@ void Extern(state::VM& vm, std::string_view name, R (*fn)(A...),
   if constexpr (!std::is_void_v<R>) ret_id = detail::registered_id<R>(vm);
   set_int(&ups[kUpRetId], ret_id);
   set_int(&ups[kUpAttrs], attrs.invalidates_borrows ? 1 : 0);
+  // 宿主异常的消息**在注册期 intern**（运行期抛出点不许分配，见 host_failed）。
+  // 这里可以随便分配：还在装配期，且栈上已有 kslot 当根。
+  std::string msg = "error in host function '";
+  msg += name;
+  msg += "'";
+  vm.set_str(&ups[kUpHostErr], msg);
 
   state::Closure* cl =
       vm.new_c_closure(&extern_thunk<R, A...>, std::span<const Value>(ups, kUp));
