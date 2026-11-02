@@ -2658,6 +2658,39 @@ lua.cli    解释器主程序
 >   所以"单条超时"比"多开两个分片"重要。
 >   所以"单条超时"比"多开两个分片"重要。
 
+> **`ltests` 到底值不值得移植：先量化（2026-11-02，用户定"只量化不决定"）**
+>
+> `api`/`code`/`memerr` 三个文件卡在 `if not T then return end` 后面。要不要移植
+> `ltests.c`（2247 行）？把官方套件里 **482 处 `T.*` 调用点**按能力分了桶
+> （脚本一次性统计，17 个文件用到 `T`）：
+>
+> | 桶 | 处数 | 占比 | 移植它意味着什么 |
+> |---|---|---|---|
+> | **B** C 栈槽与值栈操作（`testC` 那台小字节码机：`pushvalue R; settop 10; absindex -1`、`makeCfunc`、`doremote`、`stacklevel`） | 208 | **43%** | **就是 `lua_State` 形状的表面**。`embed::State` 存在的理由正是不暴露它（ADR-0015 决策 11）。移植不是"写个 shim"，是**长出一个第二公共 API** |
+> | **A** GC 内省与记账（`totalmem` 33、`alloccount` 24、`gcage` 24、`gcstate` 13、`gccolor` 12、`checkmemory`…） | 109 | 23% | 概念我们**全有**（Collector / `--inv-check` / `--gc-stress` / memcap）。但这块**已经有自己的网**：`gc_tests`、`weakdiff`、`orderdiff`、`memcap`。移植过来是**用参考的字段名重复覆盖**，不是新增覆盖 |
+> | **E** 编译器/VM 内部（`querytab` 9、`listk`/`listcode` 10、`getref` 8、`upvalue` 5、`newstate` 8、`hash` 2、`reallocstack` 2、`resetCI` 2、`externstr`/`externKstr` 9…） | 87 | 18% | 同 B：测的是参考实现细节。`listk`/`listcode` 那一族我们由 `codediff`/`dumpdiff` 从**方言自己的**格式侧覆盖 |
+> | **C** userdata 与 registry 引用（`newuserdata` 31、`pushuserdata` 8、`ref`/`unref`/`deref` 18、`udataval` 9、`makewtable`） | 60 | **12%** | ★ **唯一一处 ltests 能带来我们没有的覆盖**。AGENTS 明记："uservalue 的**写**路径没有产品入口——io 句柄的 `nuvalue` 是 0，Lua 侧造不出带 uservalue 的 userdata，barrier 的判据等 M7 的 FFI" |
+> | **D** 故障注入（`stopsbarrier`/`startbarrier`/`failalloc`/`allocfailnext`） | 18 | 4% | 同一块地 `--max-mem` + `memcap.py` 已经翻过一遍（含 `RETRY` 计数那条判据） |
+>
+> **数据给出的结论（不是决定，决定留给用户）**：61%（B+E）要求我们去建 ADR-0015
+> 明确不要的那个面；23%+4%（A+D）是**用参考的口径重复我们已有的覆盖**；剩下
+> **12% 是真缺口，但它的解法是 M7 计划里本来就有的"FFI 给出 uservalue 的写入口"**，
+> 不是 ltests。
+>
+> 所以三条路各自的代价说清楚了：
+>   · 移植 = 长出第二公共 API + 大量重复覆盖，换 12% 的新覆盖；
+>   · 判超范围 = 把那 12% 单独记成一条待办（FFI uservalue 入口 + 它的 barrier 判据），
+>     它本来就在 M7 清单上；
+>   · 无论哪条，`api`/`code`/`memerr` 都该像 `heavy` 的 MEMLIMIT 那样**显式登记**，
+>     而不是留在 VACUOUS 里让人以为是"还没查的洞"。
+>
+> **顺带一条 m8diff 的账本问题**：`bwcoercion`/`tracegc` 也在 VACUOUS 里，但它们
+> 是**模块文件**，且**真的被覆盖**——`bitwise` require bwcoercion、`cstack`/`locals`
+> 调 `tracegc.start()/stop()`，这三个文件都在 PASS 列。VACUOUS 对"单跑这个文件
+> 不可能失败"是对的，但作为**覆盖率账本**它把已覆盖的与没覆盖的混在一个标签里，
+> 于是 25/34 这个数字**低报**了。该拆一个 MODULE-COVERED 类出来，并把"被谁覆盖"
+> 写成机器可核验的断言（`bitwise` 不再 require 它就要报）。
+>
 > **CLI 的环境与 `-l`：一个 optlim 漏设，三个症状（2026-11-02）**
 >
 > 第十二刀做 `-E`/`LUA_INIT`/`LUA_PATH`/`-l`（官方 `main.lua` 的 5 格靠它，正好
