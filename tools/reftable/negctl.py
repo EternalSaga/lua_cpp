@@ -34,9 +34,11 @@
 `hash-value-barrier` 的 miss_why：`--gc-stress` 会在白对象入表前先把它标了。
 """
 import argparse
+import atexit
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1051,21 +1053,151 @@ OOM_RE = re.compile(r"^OOM\t(\d+)", re.MULTILINE)
 def run(cmd, env=None, timeout=None):
     """跑一条命令，返回 (退出码, stdout+stderr)。
 
+    **超时必须杀整个进程组，不能只杀直接子进程**（实测代价：每跑一次 negctl
+    泄漏几个 GB，几轮下来 21G swap 全满，内核 OOM killer 开始杀微信和 clangd）。
+    机制：探针跑 `python3 tablediff.py`，它再 fork 出 `vmdriver`；变异让 VM 死
+    循环时 vmdriver 卡住，tablediff 本来会在自己的 180s 超时里收掉它——**但
+    negctl 的 30s 先到，SIGKILL 掉的是 tablediff**，那个 180s 定时器随它一起
+    消失，vmdriver 变成孤儿一直转圈并持续吃内存（现场看到跑了 13 小时、RSS
+    2.4G 的）。`subprocess.run(timeout=)` 只杀直接子进程，救不了孙子。所以
+    `start_new_session=True` 让探针自成一个进程组，超时就 `killpg` 整组端掉。
+
     **binary + latin-1，不用 text=True**：语料打印的字段里可能有任意字节
     （`string.char(0)`、非 UTF-8 串、被变异改坏的字符串），utf-8 解码会抛
     UnicodeDecodeError 把**整个 negctl 运行**掀掉（波 1-B 实测：一条变异让
     消息里出现残缺的 UTF-8 序列，跑到第 3 条就崩了）。latin-1 是
     1 字节 ↔ 1 字符的双射，判据只看"退没退出"，不受影响。
     """
-    try:
-        r = subprocess.run(cmd, capture_output=True, env=env,
-                           timeout=RUN_TIMEOUT if timeout is None else timeout)
-        # utf-8 + errors="replace"：**不许用 text=True**（残缺序列会抛，把整个
-        # 运行掀掉），也不许用 latin-1（中文日志全成乱码，读不懂的日志等于没有）。
-        dec = lambda b: b.decode("utf-8", errors="replace")  # noqa: E731
-        return r.returncode, dec(r.stdout) + dec(r.stderr)
-    except subprocess.TimeoutExpired:
-        return 124, "TIMEOUT"
+    lim = RUN_TIMEOUT if timeout is None else timeout
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, env=env,
+                          stdin=subprocess.DEVNULL,
+                          start_new_session=True) as proc:
+        try:
+            out, _ = proc.communicate(timeout=lim)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                proc.kill()
+            try:
+                proc.communicate(timeout=10)  # 管道收干净，别留 fd
+            except Exception:
+                pass
+            return 124, "TIMEOUT"
+    # utf-8 + errors="replace"：**不许用 text=True**（残缺序列会抛，把整个
+    # 运行掀掉），也不许用 latin-1（中文日志全成乱码，读不懂的日志等于没有）。
+    dec = lambda b: b.decode("utf-8", errors="replace")  # noqa: E731
+    return proc.returncode, dec(out)
+
+
+# ---- 孤儿探针清扫 -----------------------------------------------------------
+# 上面的 killpg 管得住"我们主动超时"，管不住 negctl 自己被 SIGKILL 留下的东西
+# （AGENTS.md 记着：后台跑时 SIGINT 叫不动，只能 SIGKILL，而 SIGKILL 不走
+# finally）。所以每次运行**开头和结尾**各扫一遍。判据锚在"可执行文件是我们
+# 编出来的二进制"上——只按命令行匹配会误杀用户手跑的 vmdriver，只按 RSS 匹配
+# 会杀到 clangd。再加"不是本次运行的后代"和"活了 5 分钟以上"两道闸。
+STRAY_MIN_AGE_S = 300
+# main() 解析完参数再补进来的额外构建目录（插桩档的 --instrumented、分片树）。
+STRAY_ROOTS = []
+
+
+# /proc/<pid>/stat 的字段偏移。comm（第 2 项）可以带空格甚至括号，所以只能按
+# **最后一个 ')'** 切，切完之后 tail[0] 是第 3 项 state ⇒ **tail[i] = 第 i+3 项**。
+# 这里数错过一次三位：把 pgrp 当 ppid、把 vsize 当 starttime，结果是"清扫器
+# 一条都找不到"（看起来像没泄漏）。所以偏移写成常量并各配一条断言式注释。
+_F_STATE, _F_PPID, _F_PGRP = 0, 1, 2      # 第 3/4/5 项
+_F_STARTTIME, _F_RSS = 19, 21             # 第 22/24 项
+_HZ = os.sysconf("SC_CLK_TCK")
+_PAGE_KB = os.sysconf("SC_PAGE_SIZE") // 1024
+
+
+def _uptime_s():
+    return float(open("/proc/uptime").read().split()[0])
+
+
+def _procinfo(pid):
+    """返回 (ppid, 已运行秒数, RSS 千字节)，取不到就抛。"""
+    with open(f"/proc/{pid}/stat", "rb") as fh:
+        tail = fh.read().rsplit(b")", 1)[1].split()
+    return (int(tail[_F_PPID]),
+            _uptime_s() - int(tail[_F_STARTTIME]) / _HZ,
+            int(tail[_F_RSS]) * _PAGE_KB)
+
+
+def _descendants():
+    """本进程及其所有后代的 pid。清扫器靠它放行"本次运行正在跑的探针"。"""
+    kids = {}
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            kids.setdefault(_procinfo(int(d))[0], []).append(int(d))
+        except (OSError, IndexError, ValueError):
+            continue
+    seen, stack = set(), [os.getpid()]
+    while stack:
+        for c in kids.get(stack.pop(), ()):
+            if c not in seen:
+                seen.add(c)
+                stack.append(c)
+    return seen
+
+
+def sweep_strays(label, kill=True):
+    """清扫上一轮泄漏的孤儿探针，返回 (条数, KB)。
+
+    四道闸，缺一条就会误杀：① 可执行文件在构建目录里；② **父进程已经是
+    systemd**（孤儿的签名——开发者手跑的进程父进程是 shell，绝不会被扫到）；
+    ③ 不是本次运行的后代；④ 活了 5 分钟以上（另一棵树的构建产物可能正在用）。
+    """
+    roots = [os.path.abspath(os.path.join(ROOT, "build")),
+             os.path.abspath(os.path.join(ROOT, "build-asan"))]
+    roots += [os.path.abspath(r) for r in STRAY_ROOTS]
+    if ASAN:
+        roots.append(os.path.abspath(ASAN))
+    live = _descendants()
+    n, rss_kb = 0, 0
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        pid = int(d)
+        if pid in live:
+            continue
+        try:
+            exe = os.path.realpath(f"/proc/{pid}/exe")
+        except OSError:
+            continue
+        if not any(exe.startswith(r + os.sep) for r in roots):
+            continue
+        try:
+            ppid, age_s, rss_k = _procinfo(pid)
+            pcomm = open(f"/proc/{ppid}/comm", "rb").read().decode()
+        except (OSError, IndexError, ValueError):
+            continue
+        if "systemd" not in pcomm:
+            continue  # 父进程还活着 ⇒ 是别人正在跑的，不是孤儿
+        if age_s < STRAY_MIN_AGE_S:
+            continue
+        try:
+            cmd = open(f"/proc/{pid}/cmdline", "rb").read() \
+                .replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        except OSError:
+            cmd = ""
+        if kill:
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    continue
+        n, rss_kb = n + 1, rss_kb + rss_k
+        print(f"  [{label}] {'杀掉' if kill else '疑似'}孤儿探针 pid={pid} "
+              f"已跑 {age_s}s 占 {rss_k // 1024}MB：{cmd[:80]}")
+    if n:
+        print(f"  [{label}] 共 {n} 条，约 {rss_kb // 1048576}MB")
+    return n, rss_kb
 
 
 def asan_env():
@@ -4338,6 +4470,14 @@ def main():
     ap.add_argument("--chunk", default=None,
                     help="源码档切片：I/N（1-based），例如 2/3")
     a = ap.parse_args(argv)
+    # **孤儿清扫**（见 sweep_strays 的注释）：开头清掉上一轮漏的，退出时再清一次
+    # 本轮的。用 atexit 而不是在 return 前手写——main() 有七八个 return 分支，
+    # 漏掉一个就等于那条路径继续泄漏；而 SIGKILL 本来就不走 atexit，那一种由
+    # **下一次运行的开头清扫**兜住（这正是它放在开头的原因）。
+    if a.instrumented:
+        STRAY_ROOTS.append(os.path.abspath(a.instrumented))
+    sweep_strays("预检")
+    atexit.register(lambda: sweep_strays("收尾"))
 
     # --only 支持逗号分隔多条（以前写成整串子串匹配，`--only=a,b` 静默筛空，
     # 跑完还报"每个被摘掉的机制都有网响应"——0 条变异也算全过，正是本工具

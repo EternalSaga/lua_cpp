@@ -188,6 +188,29 @@ negctl_require_clean() {
 # 建 N 棵树并各自 cmake configure + 并行构建。
 # **脏树拒绝开工**：worktree 来自 HEAD，未提交的改动在分片里不存在——那样
 # 跑出来的"全绿"验的不是你手上的代码。要本地试就跑 NEGCTL_WORKERS=1。
+# **构建并发要按可用内存夹一道**（2026-11-02 OOM 的第二因；第一因是孤儿探针，
+# 见 tools/reftable/procreap_selftest.py）。实测：这台 24 核 / 30G 的机器上
+# `ninja -j8` 编 asan，clang++ 的**峰值合计** 11.5G ⇒ 每路约 1.4G。五棵树各开
+# 两路就是 10 路并发 ≈ 14G，再和插桩档那一段重叠，机器长期贴在 OOM 边缘——
+# 那时任何一点泄漏都会立刻杀掉不相干的程序（实测被杀的是微信和 clangd，
+# 不是我们的进程，于是"negctl 把系统搞坏了"这件事在 dmesg 里根本看不出来）。
+# 并发不写死，按**当下可用内存**算：总路数 = 可用MB / 1792（实测每路 1.4G，
+# 留 25% 余量），平摊到每棵树，至少 1。健康机器上这个夹子基本不咬（可用 19G
+# ⇒ 总 10 路 ⇒ 每树 2 路，与原来写死的值相同）；内存已经紧张时才生效，正是该
+# 退让的时候——**宁可慢，不要把机器推到 OOM 边缘让内核去杀不相干的程序**。
+mem_jobs_per_tree() {
+  local workers="$1" avail_mb total ncpu per
+  avail_mb=$(awk '/MemAvailable/ {print int($2/1024); exit}' /proc/meminfo)
+  [ -z "$avail_mb" ] && { echo 2; return; }
+  ncpu=$(nproc 2>/dev/null || echo 8)
+  total=$(( avail_mb / 1792 ))
+  [ "$total" -lt 1 ] && total=1
+  [ "$total" -gt "$ncpu" ] && total="$ncpu"
+  per=$(( total / workers ))
+  [ "$per" -lt 1 ] && per=1
+  echo "$per"
+}
+
 negctl_prepare_trees() {
   local n="$1" i d pids=()
   git worktree prune
@@ -199,8 +222,10 @@ negctl_prepare_trees() {
       -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=RelWithDebInfo \
       -DLUACPP_SANITIZERS=ON >/dev/null 2>&1 || return 1
   done
+  local j; j=$(mem_jobs_per_tree "$n")
+  echo "  分片树并发：每树 -j$j（$n 棵，按可用内存夹）" >&2
   for i in $(seq 1 "$n"); do
-    ( cmake --build "$NEGCTL_TREES/w$i/build-asan" -j 2 >/dev/null 2>&1 ) &
+    ( cmake --build "$NEGCTL_TREES/w$i/build-asan" -j"$j" >/dev/null 2>&1 ) &
     pids+=($!)
   done
   for p in "${pids[@]}"; do wait "$p" || return 1; done
@@ -348,6 +373,15 @@ case "$MODE" in
     fi
     rmdir "$EMPTY" 2>/dev/null
     ok "空 testsdir 让 netcheck 判红（端到端）"
+    # **超时回收的负对照**（2026-11-02：每跑一次 negctl 泄漏几条 vmdriver，
+    # 攒了 12GB 把 swap 填满，OOM killer 开始杀微信）。机制是"超时杀整个进程组"，
+    # 判据与它自己的负对照都在这个脚本里，四格：修复版不留孤儿 / 旧写法确实留
+    # （证明检测不是空的）/ 清扫器杀孤儿 / 清扫器不杀本次运行的后代。
+    if ! $PY tools/reftable/procreap_selftest.py; then
+      bad "进程回收自测失败 ⇒ 超时或清扫有漏，跑 negctl 会继续泄漏内存"
+      exit 1
+    fi
+    ok "超时杀整组 + 孤儿清扫（含各自负对照）"
     echo "== test.sh selftest: 全过 =="
     exit 0
     ;;
