@@ -70,23 +70,43 @@ TIMEOUT = int(os.environ.get("M8_TIMEOUT", "90"))
 #          arg 表；attrib 要 libs/ 与生成的 names.lua）
 #   _nomsg 跳过"没测到"的提示
 #
-# **本表用的是降门档，所以 "25 PASS" 的意思是"25 个文件在降门档下逐字节同形"，
-# 不是"25 个文件测完了"。** 这个区别不能只写在注释里，所以它打在输出行上。
+# **所以 "N/34" 必须带门档才有意义**，而门档就打在输出行上（`GATE_MODE`）。
 #
-# 实测（2026-11-02，把三个门全开）：25 → **20**，掉下来的 5 个是
-#   · `coroutine`  参考 rc=0 通过，本侧 `ERR stack overflow` ⇒ **真的产品偏差**
-#   · `verybig`    参考 rc=0 通过，本侧 `assertion failed` ⇒ **真的产品偏差**
-#   · `errors`     撞上 errors.lua:539 的"打爆 Lua 栈"那一节（`if not _soft`）。
-#                  **AGENTS §7 说"官方 errors.lua 只卡 170<n<300 的窗口，不受
-#                  C 栈深度 +3 偏移影响"——那句只在 _soft=true 时成立**，全门下
-#                  这一节会跑，偏移就可见了。
-#   · `attrib`     要 libs/names.lua（官方 makefile 生成的资产）
-#   · `files`      要 arg 表 + popen/execute 真跑解释器（需要 CLI 当宿主）
+# 实测（2026-11-02）：**降门 25/34**；**全门 21/34**。全门掉下来的 6 个：
+#   · `verybig`  参考 rc=0 通过，本侧 `assertion failed` ⇒ **真的产品偏差**，未定位
+#   · `errors`   撞上 errors.lua:539 的"打爆 Lua 栈"那一节（`if not _soft`）：
+#                参考打 `(expected stack overflow after 999965 calls)`、本侧
+#                `999966`。**AGENTS §7 说"官方 errors.lua 只卡 170<n<300 的窗口，
+#                不受影响"——那句只在 _soft=true 时成立。**
+#                注意这一格是 **Lua 栈**（差 1），不是 AGENTS §7 那条 **C 栈**
+#                （差 3）；同一个根因（一个程序占几格是实现细节）的两个出口。
+#   · `attrib`   要 libs/names.lua（官方 makefile 生成的资产）
+#   · `files`    要 arg 表 + popen/execute 真跑解释器（需要 CLI 当宿主）
+#   · `main`     要 CLI（降门下它是 VACUOUS，全门下变成 DIFF：参考 rc=1）
+#   · `big`      参考自己 rc=1（全门下），本侧 `assertion failed`——两侧都坏，
+#                但坏法不同，需要 all.lua 当宿主才说得清
 # 也就是说：**我们自己把门拧小了，而账上没写。** 与 VACUOUS/MODULE 同族——
-# 判据比它的标签弱。开全门的三条真差异已记进 PLAN 的工作清单。
-GATE_MODE = "降门(_soft/_port/_nomsg=true)"
+# 判据比它的标签弱。
+#
+# 曾经还有第 7 个：`coroutine` 全门下本侧 `ERR stack overflow`。根因是
+# `auxresume` 少一格 `lua_checkstack(L, nres+1)`（lcorolib.c:42），已修；
+# 定位过程与"为什么 291 行那个 print 是错的线索"见 PLAN 同日子条目。
+# 门档**可切**（`--gate=reduced|full`，默认 reduced）。
+#
+# 为什么默认还是降门：全门下 `errors`/`attrib`/`files` 会因**已经登记的原因**
+# 变红（C 栈深度 +3 偏移、缺 libs/names.lua、缺 CLI 宿主）。把它们混进提交
+# 门槛，等于再造一个"永远红的判据"——那正是这一轮刚拆掉的东西。
+#
+# 但"能切"是必须的：全门那 20/34 此前只能靠**手改源码**得到，而手改的临时态
+# 没人复现、也没人知道什么时候又变回去了。现在它是一条命令，且标签打在输出行上。
+GATES = {"reduced": ("true, true, true", "降门(_soft/_port/_nomsg=true)"),
+         "full": ("false, false, false", "全门(_soft/_port/_nomsg=false)")}
+GATE = os.environ.get("M8_GATE", "reduced")
+if GATE not in GATES:
+    sys.exit(f"--gate/M8_GATE 只认 {'/'.join(GATES)}，收到 {GATE!r}")
+GATE_MODE = GATES[GATE][1]
 
-PRELUDE = "_soft, _port, _nomsg, T = true, true, true, nil\n" \
+PRELUDE = f"_soft, _port, _nomsg, T = {GATES[GATE][0]}, nil\n" \
           "function Message(m) end\n"
 
 ADDR = re.compile(r"0x[0-9a-fA-F]+")
@@ -387,15 +407,27 @@ def _negctl() -> int:
 
 
 def main():
+    global GATE, GATE_MODE, PRELUDE
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", help="逗号分隔的文件名（不带 .lua）")
     ap.add_argument("--keep", action="store_true", help="留下转换后的文件")
     ap.add_argument("--report", action="store_true")
     ap.add_argument("--require-all", action="store_true",
                     help="额外要求 34 个文件全部 PASS（M8 收尾那天用）")
+    ap.add_argument("--gate", choices=sorted(GATES),
+                    help="门档：reduced（默认，跳过官方自己标 _soft/_port 的长测试）"
+                         "/ full（全跑）。输出行上一定带着它，别拿不带门档的 "
+                         "N/34 当覆盖率")
     ap.add_argument("--negctl", action="store_true",
                     help="账本分类（MODULE/GATED）自己的负对照")
     a = ap.parse_args()
+    if a.gate:
+        os.environ["M8_GATE"] = GATE = a.gate
+        GATE_MODE = GATES[GATE][1]
+        PRELUDE = f"_soft, _port, _nomsg, T = {GATES[GATE][0]}, nil\n" \
+                  "function Message(m) end\n"
+    elif GATE != "reduced":
+        print(f"注意：门档来自环境变量 M8_GATE={GATE}（不是默认的 reduced）")
     if a.negctl:
         return _negctl()
     files = sorted(os.path.join(TESTS, f) for f in os.listdir(TESTS)

@@ -423,6 +423,12 @@ corpus = "close_errfunc.lua"
 note = "coroutine.close 清掉挂起 xpcall 的 msgh"
 
 [[negctl.probes]]
+name = "resume-cap"
+kind = "driver"
+corpus = "resume_cap.lua"
+note = "auxresume 的 nres+1 checkstack：放不下要拒收，且不许把协程当成错死"
+
+[[negctl.probes]]
 name = "load-upvals"
 kind = "driver"
 corpus = "load_upvals.lua"

@@ -60,6 +60,15 @@
 **VACUOUS 作为"这条对拍不可能失败"是对的，作为覆盖率账本是错的**——它把已覆盖
 与未覆盖混进同一标签，于是 25/34 低报了实际覆盖。
 
+**`N/34` 不带门档就没有意义**：`--gate=reduced`（默认，官方自己的降门档，
+`_soft/_port/_nomsg = true`）与 `--gate=full`（三门全开）实测差 4 格
+（**25 → 21**）。此前 PRELUDE 把三个门写死成 true，于是"25 PASS"的真实含义是
+"25 个文件在降门档下逐字节同形"，而**全门那 20/34 只能靠手改源码得到**——
+手改的临时态没人复现。现在是一条命令，且门档名打在输出行上，藏不掉。
+默认留降门是因为全门下 `errors`/`attrib`/`files`/`main`/`big` 会因**已经登记的原因**
+红（绝对栈深度阈值、缺 `libs/names.lua`、缺 CLI 宿主）；把已知例外混进提交门槛
+就是再造一个"永远红的判据"。
+
 ```bash
 ./test.sh check      # 完整性 + 资产预检（秒级，不建不跑）
 ./test.sh quick      # check + 常规构建 + 八网 + 全部差分网 + m8diff   ≈ 37s
@@ -539,14 +548,23 @@ src/core obj gc state vm ltm load lex parse ast proto code num str err lib
   `hookf` 拿 nil 当表做 `lua_rawget` ⇒ SIGSEGV，退出码 139；本侧 `find_hook` 判到
   非表就返回"没有钩子"）。**不 emulate 崩溃**：参考在这里没有定义行为，跟着崩
   只会把一次误用变成不可诊断的现场。要接宿主钩子（M7/M9 FFI）时再一起定。
-- "C stack overflow" 的触发深度两侧恒定偏移 +3（每级 C++ 帧数不同）。消息与级联
-  形状逐字节同形。**"官方 `errors.lua` 只卡 170<n<300 的窗口，不受影响"这句
-  只在降门档成立**（2026-11-02 实测）：`errors.lua:539` 是 `if not _soft then`
-  包着的"把 Lua 栈打爆"一节，它会打印 `(expected stack overflow after N calls)`，
-  而 m8diff 的 PRELUDE 把 `_soft` 设成 true ⇒ 这一节**从来没跑过**。
+- **绝对"槽数/深度"类阈值两侧不同**（一个程序占多少格栈是实现细节，帧布局不同）。
+  已量到两个出口：① "C stack overflow" 的触发深度差 **+3**（每级 C++ 帧数不同），
+  消息与级联形状逐字节同形；② **Lua 栈**上限（`MAXSTACK = 1000000`）相关的
+  阈值差 **+1 到 +20**，随形状变——实测 `errors.lua:539` 的
+  `(expected stack overflow after N calls)` 参考 999965 / 本侧 999966，
+  `coroutine.resume` 拒收结果的 `nres` 在官方 coroutine.lua 的形状下差 1、
+  换个形状差 15-20。**推论：跨侧语料/探针里不许钉死这类绝对数**。
+  `negctl.py` 的 `resume_cap.lua` 因此用"把调用者栈基抬到 60 万格 + 协程交回
+  50 万个值"这种**两侧各有 10 万格余量**的形状，而不是把 `nres` 顶到阈值。
+  （`cstack-count` 探针钉本侧的 250044 是**自家实现断言**，不是跨侧对拍，两回事。）
+  **"官方 `errors.lua` 只卡 170<n<300 的窗口，不受影响"这句只在降门档成立**
+  （2026-11-02 实测）：`errors.lua:539` 是 `if not _soft then` 包着的"把 Lua 栈
+  打爆"一节，而 m8diff 的 PRELUDE 此前把 `_soft` 设成 true ⇒ 这一节**从来没跑过**。
   三门全开时 `errors` 从 PASS 掉成 DIFF，就是这个偏移可见了。同一个实验还掉出
-  `coroutine`（参考过、本侧 `ERR stack overflow`）与 `verybig`（参考过、本侧
-  断言失败）两条**真的产品偏差**。
+  `verybig`（参考过、本侧断言失败）这条**至今未定位**的产品偏差，和一条
+  `coroutine`（参考过、本侧 `ERR stack overflow`）——后者已修，根因不是栈深度，
+  是 `auxresume` 少一格 `lua_checkstack(L, nres+1)`，见 PLAN。
 - `collectgarbage("count")` 的**绝对值不可对拍**（本侧只统计走 Collector 的字节）。
   语料只断言量级与单调性。
 - 独立解释器启动即 `LUA_GCRESTART + LUA_GCGEN`（`lua.c:753`）：库默认增量、

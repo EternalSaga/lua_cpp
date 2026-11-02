@@ -905,6 +905,82 @@ end
 print(\"OK\")
 """
 
+RESUME_CAP = """-- auxresume 的**结果侧 checkstack**（lcorolib.c:41-45）：调用者的栈放不下
+-- nres+1 时，参考**一个值都不搬**，返回 (false, "too many results to resume")。
+--
+-- 形状选"把调用者的栈基抬深"，不选"把 nres 顶到 100 万"：后者的阈值两侧本来
+-- 就不同（一个程序占几格栈是实现细节，同 AGENTS §7 的 C 栈 +3 偏移那一族），
+-- 钉死 n 会造出一条"一改帧布局就假红"的格子。这里两侧各有 10 万格余量。
+--
+-- 摘掉机制后错的**不是文案，是错误的性质**：近一百万个值真的被写进调用者栈，
+-- 越限后从"协程结果太多"变成逃到顶层的 `stack overflow`——官方 coroutine.lua
+-- 那节 `if not _soft`（835 行）在全门下的现场就是这里。所以每一格都钉到
+-- 具体的消息串，不写"报错就行"。
+local CALLER = 600000   -- 调用者栈基抬到约 60 万格
+local NRES = 500000     -- 协程交回 50 万个值：它自己放得下，调用者放不下
+
+local function bad(tag, ...)
+  io.stderr:write(tag .. ": " .. table.concat({...}, " / ") .. "\\n")
+  os.exit(1)
+end
+
+-- ① resume 拒收，且消息**逐字**是这一句、不带位置前缀（参考走 lua_pushliteral，
+--    不是 luaG_runerror）。写成 `msg == 那一句` 而不是 find：加前缀要响。
+local function deep_resume(...)
+  return coroutine.resume(coroutine.create(function ()
+    return table.unpack({}, 1, NRES)
+  end))
+end
+local st, msg = deep_resume(table.unpack({}, 1, CALLER))
+if st ~= false then bad("cap-1: resume 竟然成功了", tostring(st)) end
+if msg ~= "too many results to resume" then bad("cap-1:", tostring(msg)) end
+
+-- ② 同样 50 万个值、调用者栈不深 ⇒ **不许**拒收（防"阈值被改成 0"这种反向坏法）
+local ok2, r2 = coroutine.resume(coroutine.create(function ()
+  return table.unpack({}, 1, NRES)
+end))
+if not ok2 then bad("cap-2: 不该拒收", tostring(r2)) end
+if r2 ~= nil then bad("cap-2: 首个值应是 nil", tostring(r2)) end
+
+-- ③ wrap 走同一条 auxresume：错误照抛（auxwrap 的 `return lua_error(L)`），
+--    但它是字符串错误对象 ⇒ luaL_where 加前缀，所以这里用 find。
+local function deep_wrap(...)
+  return coroutine.wrap(function ()
+    return table.unpack({}, 1, NRES)
+  end)()
+end
+local ok3, err3 = pcall(deep_wrap, table.unpack({}, 1, CALLER))
+if ok3 then bad("cap-3: wrap 竟然成功了") end
+if not string.find(err3, "too many results to resume") then
+  bad("cap-3:", tostring(err3))
+end
+
+-- ④ **协程没报错**这一条怎么才看得见？参考的 `lua_closethread` 只在
+--    `stat != LUA_OK && stat != LUA_YIELD` 时跑。用 yield 的形状照出来：
+--    协程停在 yield 处，`<close>` 变量还挂着 ⇒ 走 NoSpace 时它**不许被关**
+--    （关了 = 我们把它当成了错死），status 必须留在 suspended。
+--    （return 的形状照不出来：函数正常返回时 OP_CLOSE 本来就要关。）
+local closed = false
+local function deep_yield(...)
+  local co = coroutine.create(function ()
+    local _ <close> = setmetatable({}, {__close = function ()
+      closed = true
+    end})
+    coroutine.yield(table.unpack({}, 1, NRES))
+  end)
+  local ok, m = coroutine.resume(co)
+  return ok, m, co
+end
+local ok4, m4, co4 = deep_yield(table.unpack({}, 1, CALLER))
+if ok4 ~= false then bad("cap-4: 期望 false") end
+if m4 ~= "too many results to resume" then bad("cap-4:", tostring(m4)) end
+if closed then bad("cap-4: 把没报错的协程当成错死了（跑了 tbc 关闭）") end
+local st4 = coroutine.status(co4)
+if st4 ~= "suspended" then bad("cap-4: status=", st4) end
+
+print("OK")
+"""
+
 WRAP_CLOSE = """-- coroutine.wrap 的协程错死时要先关它的 tbc 变量（lcorolib.c:135 的
 -- `lua_closethread(co, L)`）；`coroutine.resume` 不关。不关则 __close 永远
 -- 不跑，x 停在 false（locals.lua:1031-1051 的现场）。
@@ -2609,6 +2685,18 @@ MUTATIONS = [
         claim="coroutine.close 要清 errfunc（参考 resetCI）：否则 __close 的错误"
               "被挂起中的 msgh 吃掉（coroutine.lua:560）",
         probes=["close-errfunc"],
+    ),
+    dict(
+        name="resume-results-cap",
+        file="src/vm/lua.vm.cppm",
+        old="""  if (resbase + static_cast<int>(out.size()) + 1 > state::kMaxStack)
+    return {Kind::NoSpace, 0};  // 消息由调用方写（resume 与 wrap 的包装不同）""",
+        new="""  if (false)  // NEGCTL: 没有结果侧 checkstack，值照搬
+    return {Kind::NoSpace, 0};  // 消息由调用方写（resume 与 wrap 的包装不同）""",
+        claim="auxresume 的 lua_checkstack(L, nres+1)（lcorolib.c:42）：调用者栈"
+              "放不下协程交回的值时要拒收并报 too many results to resume；"
+              "缺它则官方 coroutine.lua:835（全门）炸成顶层 stack overflow",
+        probes=["resume-cap"],
     ),
     dict(
         name="load-no-upvalue-init",
@@ -4962,6 +5050,7 @@ def main():
                       ("err_chain.lua", ERR_CHAIN),
                       ("errerr.lua", ERRERR),
                       ("close_errfunc.lua", CLOSE_ERRFUNC),
+                      ("resume_cap.lua", RESUME_CAP),
                       ("load_upvals.lua", LOAD_UPVALS),
                       ("close_upval.lua", CLOSE_UPVAL),
                       ("tbc_nil_tm.lua", TBC_NIL_TM),

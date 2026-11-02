@@ -2425,7 +2425,10 @@ inline int c_yield(VM& vm, int base, int) {
   throw Raise{SlotIndex{base}, DeoptReason::Yield};
 }
 
-enum class Kind : std::uint8_t { Returned, Yielded, Errored };
+/// `NoSpace` = auxresume 的 checkstack 失败（lcorolib.c:41-45）：**协程自己
+/// 没有报错**（status 仍是 OK/YIELD），所以 wrap 的失败路径**不许**跑
+/// `lua_closethread`。把它塞进 `Errored` 会让 wrap 多跑一次 tbc 关闭。
+enum class Kind : std::uint8_t { Returned, Yielded, Errored, NoSpace };
 
 /// 不可 resume 的判定（参考 lua_resume 开头，ldo.c:972-979）。空 = 可 resume。
 inline std::string_view resumable_err(const Coroutine* c) {
@@ -2505,6 +2508,22 @@ inline std::pair<Kind, int> resume_into(VM& vm, Coroutine* c,
     vm.clear_unwind();
   }
   vm.cur = caller;  // 切回调用者
+  // auxresume 的**结果侧 checkstack**（lcorolib.c:41-45）：调用者的栈放不下
+  // `nres + 1`（那个 +1 是 luaB_coresume 要插的 ok 位）⇒ 参考**一个值都不搬**，
+  // 改报 "too many results to resume"。
+  //
+  // 缺这一格时错的**性质**会变，不只是文案：本侧会把近一百万个值真的写进
+  // 调用者栈，栈越限后从"协程结果太多"变成顶层不可捕获的 `stack overflow`
+  // ——官方 coroutine.lua:835 那节（`if not _soft`）在全门下的现场就是这里。
+  // 参考在 `lua_checkstack` 失败时连 `lua_xmove` 都不做，所以它的栈**从来没
+  // 有**长到越限，也就永远不会走到 `luaD_growstack` 那句 luaG_runerror。
+  //
+  // 判据面是 negctl 的 `resume-cap` 探针。它**不钉 n**：绝对阈值两侧本来就差
+  // 1~20（一个程序占几格栈是实现细节，AGENTS §7 的 C 栈 +3 同族），钉 n 会
+  // 造出一条"一改帧布局就假红"的格子。探针改成把**调用者的栈基抬深**
+  // （60 万个实参）再交回 50 万个值，两侧各有 10 万格余量。
+  if (resbase + static_cast<int>(out.size()) + 1 > state::kMaxStack)
+    return {Kind::NoSpace, 0};  // 消息由调用方写（resume 与 wrap 的包装不同）
   vm.ensure(resbase + static_cast<int>(out.size()));
   for (std::size_t i = 0; i < out.size(); i++) vm.s(resbase + i) = out[i];
   return {kind, static_cast<int>(out.size())};
@@ -2526,6 +2545,7 @@ inline int c_resume(VM& vm, int base, int narg) {
   std::vector<Value> args;
   for (int i = 1; i < narg; i++) args.push_back(vm.s(base + i));
   const auto [kind, n] = resume_into(vm, c, args, base + 1);
+  if (kind == Kind::NoSpace) return fail("too many results to resume");
   set_bool(&vm.s(base), kind != Kind::Errored);
   return 1 + n;
 }
@@ -2586,6 +2606,12 @@ inline int c_wrap_call(VM& vm, int base, int narg) {
   std::vector<Value> args;
   for (int i = 0; i < narg; i++) args.push_back(vm.s(base + i));
   const auto [kind, n] = resume_into(vm, c, args, base);
+  if (kind == Kind::NoSpace)
+    // 参考 auxwrap 对 auxresume 的两种失败**走同一段收尾**，但
+    // `lua_closethread` 只在 `stat != LUA_OK && stat != LUA_YIELD` 时跑。
+    // checkstack 失败时协程状态是 OK/YIELD ⇒ 不关 tbc，只加位置前缀后抛出
+    // （luaL_where + lua_error）。所以这一格必须在 Errored 分支**之前**。
+    vm.error("too many results to resume", /*skip=*/1);
   if (kind == Kind::Errored) {
     // lua_closethread：**先关 tbc**——__close 自己报错时最终错误换成它的
     // （参考 closeprotected 的 `for (;;)`，与 c_close 同一套）。
