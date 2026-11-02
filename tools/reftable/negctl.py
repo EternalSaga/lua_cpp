@@ -2950,15 +2950,29 @@ MUTATIONS = [
     # 聚合体不能当表键（ADR-0015 决策 2）。摘掉这条拒绝之后 `t[v] = 1` 会
     # **静默成功**：哈希路径本身能算出一个位置，所以既不崩也不报错，只是
     # "按值哈希"与 `==` 的一致性从此没有保证（浮点 padding、NaN 之类）。
-    # 借用纪元（ADR-0015 决策 4）。摘掉比较之后，"上一帧存下来的句柄"仍然能
+    # 借用 epoch（ADR-0015 决策 4）。摘掉比较之后，"上一帧存下来的句柄"仍然能
     # 解引用——而且**值常常还是对的**（宿主池子没动），所以这是最典型的
     # "值比对型测试失明"：只有跨帧形状（两个 chunk）+ 这条变异能证明机制在。
+    # 契约 B（ADR-0015 决策 4）：声明了 invalidates_borrows 的宿主函数必须在
+    # 返回后推 epoch。摘掉的方式是"声明被忽略"（注册时恒写 0），**不是**删推送
+    # 语句——推送有两处（void / 非 void 分支），删一处等于测了半个变异。
+    # 摘掉之后 `compact_pool` 搬了池子而借用继续有效，脚本读到的是**另一个实体**
+    # 的组件：不崩、值也像个 Transform，只有"这里必须报错"那条断言能抓。
+    dict(
+        name="extern-invalidates-flag-ignored",
+        file="src/ffi/lua.ffi.cppm",
+        old="  set_int(&ups[kUpAttrs], attrs.invalidates_borrows ? 1 : 0);",
+        new="  set_int(&ups[kUpAttrs], 0);  // NEGCTL: 声明被忽略",
+        claim="会毁掉对象的宿主函数必须让已发出的借用失效；忽略声明之后，池子"
+              "压缩了而借用照样能解引用，读到的是别的实体的组件。",
+        probes=["ffi-host"],
+    ),
     dict(
         name="borrow-epoch-unchecked",
         file="src/ffi/lua.ffi.cppm",
         old="      if (v.payload.raw[1] == vm.borrow_epoch)",
-        new="      if (true /* NEGCTL: 不比纪元 */)",
-        claim="借用句柄解引用必须比纪元：脚本把 `world.transform(e)` 存下来、"
+        new="      if (true /* NEGCTL: 不比 epoch */)",
+        claim="借用句柄解引用必须比 epoch：脚本把 `world.transform(e)` 存下来、"
               "宿主返回过一次之后再用的话，那是已经不该再有效的引用。摘掉之后"
               "跨帧使用静默成功。",
         probes=["ffi-host"],
