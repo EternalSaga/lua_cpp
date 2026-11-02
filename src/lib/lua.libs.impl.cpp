@@ -4919,6 +4919,71 @@ inline int last_level(const Thread& th) {
   return static_cast<int>(th.cis.size()) - 1;
 }
 
+/// `luaL_traceback`（lauxlib.c）里"走帧拼串"那一半，从 `c_traceback` 抽出来。
+///
+/// **为什么要能被不推帧地调用**：CLI 的 msghandler 要产出与参考同形的回溯，
+/// 而参考的 `msghandler` 是 C 函数、里面直接调 `luaL_traceback`（也是 C，**不
+/// 经过 lua_call**）⇒ 回溯里**没有处理器自己的帧**。本侧若改成"从处理器里经
+/// try_call 调 `debug.traceback`"，栈上就多一层 C 帧，回溯顶部多一行
+/// `[C]: in ?`（实测踩过）。参考自己也没复用 `db_traceback`：lua.c 用的是
+/// lauxlib 那一个。所以导出的是 lauxlib 的形状，不是 debug 库那个。
+inline void build_traceback(VM& vm, Thread* th, int from, std::string& out) {
+  const int last = last_level(*th);
+  int limit2show = (last - from > kLevels1 + kLevels2) ? kLevels1 : -1;
+  char b[512];
+  // **循环形状照抄参考**：`while (lua_getstack(L1, level++, &ar))` 的 level++
+  // 发生在**进循环体之前**，所以折叠分支里算 n 用的 level 已经是"下一层"。
+  // 本侧第一版把自增放在 for 的尾部，n 就少算 1、尾部少显示一帧
+  // （实测：参考 "(skipping 21 levels)" + 23 行，本侧 22 + 22 行）。
+  for (int level = static_cast<int>(from);;) {
+    const std::size_t frame = frame_at(*th, level);
+    ++level;
+    if (frame == kNoFrame) break;
+    if (limit2show-- == 0) {
+      const int n = last - level - kLevels2 + 1;
+      const int len =
+          num::sfmt(b, sizeof(b), "\n\t...\t(skipping %d levels)", n);
+      if (len > 0) out.append(b, static_cast<std::size_t>(len));
+      level += n;
+      continue;
+    }
+    Info ar;
+    const CallInfo& ci = th->cis[frame];
+    // 同上：帧的函数值在**目标线程**的栈上
+    const Value func = th->stack[static_cast<std::size_t>(ci.func)];
+    aux_get_info(vm, "Slnt", &func, th, frame, ar);
+    // **`< 0` 不是 `<= 0`**（参考 lauxlib.c 的 addinfo 写 `<= 0`，因为它
+    // 1-based，行号 0 永不出现，那个测试同时兼着"没有行信息"与"第 0 行"两件事）。
+    // 本方言行号 0-based、哨兵是 -1（DIALECT §3），于是第 0 行是**真行**：
+    // 用 `<= 0` 会把 `t.lua:0: in main chunk` 打成 `t.lua: in main chunk`。
+    // 判据：dbgprobe 的 tb-line0 格（`load(src, "TB0LINE")` 让出错落在第 0 行）。
+    if (ar.currentline < 0)
+      num::sfmt(b, sizeof(b), "\n\t%s: in ", ar.short_src.c_str());
+    else
+      num::sfmt(b, sizeof(b), "\n\t%s:%d: in ", ar.short_src.c_str(),
+                ar.currentline);
+    out += b;
+    // pushfuncname（lauxlib.c:112）的四档，顺序不许改
+    if (!ar.namewhat.empty()) {
+      out += ar.namewhat + " '" + ar.name + "'";
+    } else if (!ar.what.empty() && ar.what[0] == 'm') {
+      out += "main chunk";
+    } else {
+      std::string gname;
+      if (lua::vm::pushglobalfuncname(vm, func, gname)) {
+        out += "function '" + gname + "'";
+      } else if (ar.what.empty() || ar.what[0] != 'C') {
+        num::sfmt(b, sizeof(b), "function <%s:%d>", ar.short_src.c_str(),
+                  ar.linedefined);
+        out += b;
+      } else {
+        out += "?";
+      }
+    }
+    if (ar.istailcall) out += "\n\t(...tail calls...)";
+  }
+}
+
 inline int c_traceback(VM& vm, int base, int narg) {
   int arg = 0;
   Thread* th = get_thread(vm, base, narg, arg);
@@ -4950,55 +5015,7 @@ inline int c_traceback(VM& vm, int base, int narg) {
     out += '\n';
   }
   out += "stack traceback:";
-  const int last = last_level(*th);
-  int limit2show = (last - from > kLevels1 + kLevels2) ? kLevels1 : -1;
-  char b[512];
-  // **循环形状照抄参考**：`while (lua_getstack(L1, level++, &ar))` 的 level++
-  // 发生在**进循环体之前**，所以折叠分支里算 n 用的 level 已经是"下一层"。
-  // 本侧第一版把自增放在 for 的尾部，n 就少算 1、尾部少显示一帧
-  // （实测：参考 "(skipping 21 levels)" + 23 行，本侧 22 + 22 行）。
-  for (int level = static_cast<int>(from);;) {
-    const std::size_t frame = frame_at(*th, level);
-    ++level;
-    if (frame == kNoFrame) break;
-    if (limit2show-- == 0) {
-      const int n = last - level - kLevels2 + 1;
-      const int len =
-          num::sfmt(b, sizeof(b), "\n\t...\t(skipping %d levels)", n);
-      if (len > 0) out.append(b, static_cast<std::size_t>(len));
-      level += n;
-      continue;
-    }
-    Info ar;
-    const CallInfo& ci = th->cis[frame];
-    // 同上：帧的函数值在**目标线程**的栈上
-    const Value func = th->stack[static_cast<std::size_t>(ci.func)];
-    aux_get_info(vm, "Slnt", &func, th, frame, ar);
-    if (ar.currentline <= 0)
-      num::sfmt(b, sizeof(b), "\n\t%s: in ", ar.short_src.c_str());
-    else
-      num::sfmt(b, sizeof(b), "\n\t%s:%d: in ", ar.short_src.c_str(),
-                ar.currentline);
-    out += b;
-    // pushfuncname（lauxlib.c:112）的四档，顺序不许改
-    if (!ar.namewhat.empty()) {
-      out += ar.namewhat + " '" + ar.name + "'";
-    } else if (!ar.what.empty() && ar.what[0] == 'm') {
-      out += "main chunk";
-    } else {
-      std::string gname;
-      if (lua::vm::pushglobalfuncname(vm, func, gname)) {
-        out += "function '" + gname + "'";
-      } else if (ar.what.empty() || ar.what[0] != 'C') {
-        num::sfmt(b, sizeof(b), "function <%s:%d>", ar.short_src.c_str(),
-                  ar.linedefined);
-        out += b;
-      } else {
-        out += "?";
-      }
-    }
-    if (ar.istailcall) out += "\n\t(...tail calls...)";
-  }
+  build_traceback(vm, th, static_cast<int>(from), out);
   strlib::emit_str(vm, base, out);
   return 1;
 }
@@ -5092,6 +5109,36 @@ inline int c_gethook(VM& vm, int base, int narg) {
 }
 
 }  // namespace dbglib
+
+// ---------- lauxlib 的两个宿主侧入口（ADR-0013：驱动真要用才进接口）----------
+
+/// `luaL_traceback(L, L, lua_tostring(L, 1), level)` 的对应物（lua.c:152 的形状）。
+/// `msg` 走参考 `lua_tostring` 的语义：**串直接用、数字强转成串、其余不出消息行**
+/// （参考给 NULL 时只打 "stack traceback:"）。结果**追加**到 out，调用方决定放哪。
+void traceback(state::VM& vm, std::string& out, const Value& msg, int level) {
+  double coerced = 0;
+  if (is_string(&msg)) {
+    out += std::string(obj::gco2ts(gc_value(&msg))->view());
+    out += "\nstack traceback:";
+  } else if (lua::vm::to_number_coerce(&msg, &coerced)) {
+    out += strlib::num_as_text(msg);
+    out += "\nstack traceback:";
+  } else {
+    out += "stack traceback:";
+  }
+  dbglib::build_traceback(vm, &vm.cur->thread, level, out);
+}
+
+/// `luaL_callmeta(L, idx, name)` 的对应物：有该元方法就调它（实参是那个值），
+/// 结果放进 `out`，返回"调了没有"。**不判结果类型**——参考的 msghandler 自己判
+/// `lua_type(L, -1) == LUA_TSTRING`（实测：`__tostring` 返回 99 时参考退回
+/// `(error object is a table value)`，用的是**原对象**的类型名）。
+/// 元方法自己报错 ⇒ 照常 Raise（实测：`__tostring` 里 error() 会让那个错成为
+/// 顶层错误，参考的 CLI 就报它，不是 "error in error handling"）。
+bool callmeta(state::VM& vm, const Value& v, std::string_view name,
+              Value& out) {
+  return call_metafield(vm, v, name, out);
+}
 
 /// debug 库（ldblib.c 的 dblib，去掉 `debug` 那一格 REPL——HOST 口子）。
 /// **注册面 15/16**（波 2c 补上 sethook/gethook）。

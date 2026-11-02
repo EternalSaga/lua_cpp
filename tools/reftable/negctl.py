@@ -4105,6 +4105,22 @@ MUTATIONS = [
         probes=["base-plain", "vm_tests"],
     ),
 
+    # 参考 lauxlib.c 的 addinfo 写 `currentline <= 0` 判"没有行信息"。它 1-based，
+    # 行 0 永不出现，那个测试于是同时兼着两件事；本方言行号 0-based、哨兵 -1，
+    # 第 0 行是**真行** ⇒ 必须 `< 0`。改回参考的写法，`t.lua:0: in main chunk`
+    # 会打成 `t.lua: in main chunk`（整个 `:0` 没了）。
+    # 判据是 dbgprobe 的 tb-line0 格（`load(src, "=TB0LINE")` 让出错落在第 0 行）。
+    # **这张网在改之前是绿的**：dbgdiff 的语料此前没有任何一帧落在第 0 行。
+    dict(
+        name="traceback-line0-treated-as-no-line",
+        file="src/lib/lua.libs.impl.cpp",
+        old="    if (ar.currentline < 0)",
+        new="    if (ar.currentline <= 0)  // NEGCTL: 抄参考的判据",
+        claim="栈回溯里第 0 行的帧必须带 `:0`。用参考的 `<= 0` 判\u0022没有行信息\u0022"
+              "会把方言里真实存在的第 0 行当成缺信息，整段位置前缀消失。",
+        probes=["dbg-plain", "dbg-stress"],
+    ),
+
     # ================= M7：外部值字段访问的两条 =================
     # 这两条都是**写 FFI 文档时探出来的**（docs/FFI-方言手册.md §6.1、§8），
     # 不是从代码评审里长出来的——259 条负对照在册，空借用这一条照样没人照得到，

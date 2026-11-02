@@ -227,56 +227,76 @@ Args collectargs(int argc, char** argv) {
 }
 
 // ---------------------------------------------------------------------------
-// **栈回溯（msghandler）：本刀没做，这里是下一刀的规格**
+// msghandler：参考 lua.c:141 的三条分支，逐条实测过
 // ---------------------------------------------------------------------------
-//
-// 现在运行模式的错误只打 `progname: <消息>`，**不带栈回溯**。刻意如此：
-// 先做一个"形状错的"回溯比没有更坏——它会静默污染将来 clidiff 的逐字节比对，
-// 而"缺一段输出"是显眼的、不会被读成"对上了"的缺口。
-//
-// 参考 `lua.c:141` 的 msghandler 全文（三条都得复刻）：
 //
 //   static int msghandler (lua_State *L) {
 //     const char *msg = lua_tostring(L, 1);            // ① 数字会被转成串
-//     if (msg == NULL) {
-//       if (luaL_callmeta(L, 1, "__tostring") &&       // ② 有 __tostring 且产出串
-//           lua_type(L, -1) == LUA_TSTRING)
+//     if (msg == NULL) {  /* is error object not a string? */
+//       if (luaL_callmeta(L, 1, "__tostring") &&       // ② 有 __tostring 且
+//           lua_type(L, -1) == LUA_TSTRING)            //    产出串
 //         return 1;                                    //   ⇒ **只返它，不带回溯**
 //       else
 //         msg = lua_pushfstring(L, "(error object is a %s value)",
 //                                  luaL_typename(L, 1));   // ③ 否则这个文案
 //     }
-//     luaL_traceback(L, L, msg, 1);
+//     luaL_traceback(L, L, msg, 1);  /* append a standard traceback */
 //     return 1;
 //   }
 //
-// 实测钉住的三条（`/tmp/opencode/{te,tn}.lua`）：
-//   · `error(42)`   → `progname: 42` + 回溯（① 数字强转）
-//   · `error({})`   → `progname: (error object is a table value)` + 回溯（③）
-//   · 带 `__tostring` 的表 → **只有串，没有回溯行**（②）
+// 实测钉住的六格（`/tmp/opencode/cli/c*.lua`，两侧同一份脚本）：
+//   · `error("boom")`  → 消息 + 回溯
+//   · `error(42)`      → `42` + 回溯（① 数字强转）
+//   · `error(1/3)`     → `0.33333333333333331`（17 位，最短可回读那一族）
+//   · `error({})`      → `(error object is a table value)` + 回溯（③）
+//   · `error(nil)`     → `(error object is a nil value)` + 回溯
+//     ★ nil **不走透传**：`lua_tostring(nil)` 给 NULL，于是落到 ③
+//   · 带 `__tostring` 且产出串 → **只有那个串，连 "stack traceback:" 都没有**（②）
+//   · 带 `__tostring` 但返回 99 → 退回 ③，且用的是**原对象**的类型名
+//     （`(error object is a table value)`，不是 "number value"）
+//   · `__tostring` 里 error() → 那个错成为顶层错误（**不是** "error in error
+//     handling"），且回溯里带**两层** `[C]: in ?`——处理器重入了一次。
+//     我原本以为这一格对不上（要读懂 ldo.c 的 errfunc 还原才能复刻），**实测
+//     直接过了**：本侧的保护边界本来就会重入跑第二次处理器。所以别去"修"它。
 //
-// **为什么不能直接把 `debug.traceback` 当 errfunc**（我第一版试了，两条都踩）：
-//   1. **多一帧**。参考的 msghandler 是 C 函数、内部调 `luaL_traceback`（也是 C），
-//      不产生 Lua 可见的帧；而本侧 `debug.traceback` 是库函数，从 msghandler 里
-//      经 `try_call` 调它会多一层 C 帧，回溯顶部就多一行 `[C]: in ?`。
-//      实测：本侧 4 行里第 1 行是 `[C]: in ?`，参考的第 1 行是 `[C]: in global 'error'`。
-//   2. **非串消息的处理不同**。`debug.traceback` 对非串 msg 是**原样交回**
-//      （那是 debug 库的规格，dbgdiff 钉着），而 `luaL_traceback` 走上面②③。
-//      参考里这本来就是**两个不同的函数**（ldebuglib 的 db_traceback 与 lauxlib
-//      的 luaL_traceback），CLI 用的是后者。
+// **为什么不能直接把 `debug.traceback` 当 errfunc**（两条都实测踩过）：
+//   1. 它是库函数，从处理器里经 try_call 调它会多一层 C 帧 ⇒ 回溯顶部多一行
+//      `[C]: in ?`。参考的 msghandler 是 C 函数、里面调 `luaL_traceback`
+//      （也是 C，不经过 lua_call）⇒ 没有那一帧。**参考自己也没复用
+//      db_traceback**，lua.c 用的是 lauxlib 那一个。
+//   2. 非串 msg 的处理不同：`debug.traceback` 对非串是**原样交回**（那是
+//      debug 库的规格，dbgdiff 钉着），而 ②③ 是 lauxlib 的规格。
+//   ⇒ 所以 `lua.libs` 导出了 lauxlib 形状的两个入口（traceback / callmeta）。
 //
-// 所以要做的是：从 lua.libs **导出一个 `luaL_traceback` 的对应物**（把
-// `c_traceback` 的核心抽成不推帧的 C++ 函数），CLI 直接调它。顺带这条也回答了
-// "为什么不复用 debug.traceback"——参考自己就没复用。
-//
-// **另一条独立的发现（记进 PLAN）**：现有差分网**从来没比过顶层回溯**。
-// `vmdriver` 打 `ERR\t<值>`，`refrun` 打 `消息\nstack traceback:` 然后**没有帧**
-// （它在 `lua_pcall` 返回之后才调 `luaL_traceback`，那时 Lua 帧已经全没了）。
-// 所以"保护边界处的栈回溯"这一整面是盲区，CLI 是第一个撞上它的东西。
-// 还有一个待查的问题：参考在 main chunk 之下有一帧 `[C]: in ?`（来自
-// `lua_pcall` 建的 C CallInfo），而本侧 `try_call` 不建 CI ⇒ 回溯**少最后一帧**。
-// 要不要给保护边界补一帧 C CallInfo 是个 VM 级决策（它会影响 debug.getinfo 的
-// 层级计数、钩子层级、错误位置的 skip），**不在本刀动**。
+
+int cli_msghandler(state::VM& vm, int base, int narg) {
+  (void)narg;
+  // **先拷贝**：结果就写在 base，而 base 上此刻是错误对象。
+  const Value e = vm.s(base);
+  // ① `lua_tostring` 收两类：串，以及**会被强转的数字**。其余给 NULL。
+  const bool have_msg = is_string(&e) || is_number(&e);
+  if (!have_msg) {
+    // ② 有 __tostring 且产出串 ⇒ **只返它，不带回溯**
+    Value r;
+    if (libs::callmeta(vm, e, "__tostring", r) && is_string(&r)) {
+      vm.ensure(base + 1);
+      vm.s(base) = r;
+      return 1;
+    }
+    // ③ 兜底文案。`luaL_typename` 的对应物是 `vm.typename_of`：外部值给注册的
+    //    短名（方言，DIALECT §4），其余给 nil/boolean/table/function/…
+    const std::string fb = "(error object is a " +
+                           std::string(vm.typename_of(e)) + " value)";
+    // **写进栈槽再取**：intern 出来的串如果只活在 C++ 局部里，下一步分配就可能
+    // 把它收掉（宪法 3）。base 在处理器跑的时候是可达的。
+    vm.ensure(base + 1);
+    vm.set_str(&vm.s(base), fb);
+  }
+  std::string out;
+  libs::traceback(vm, out, vm.s(base), 1);
+  vm.set_str(&vm.s(base), out);
+  return 1;
+}
 
 /// 警告状态机（参考 lauxlib.c 的 warnfon/warnfcont/checkcontrol + lua.c 的
 /// 启动 `@off`）。**库本身不打印**（`warn_fn` 默认 nullptr ⇒ 静默丢弃），
@@ -359,14 +379,17 @@ int report(state::VM& vm, const Value& err) {
 /// **槽号**，`raise_value` 在抛出的那一刻把它拷到栈顶再调用（ldebug.c:840 的
 /// 同构）。放哪儿效果一样，少一次搬栈。
 int run_loaded(state::VM& vm, int func, int narg) {
-  // **暂时不挂 msghandler**（栈回溯的规格见上面那段注释）。
-  // 顺带记一条踩过的坑：msgh **必须插在函数之下**（参考 lua.c:165 的
-  // `lua_insert(L, base)`）。我第一版以为"本侧 errfunc 只是个槽号，放哪儿都行"
-  // ——**错了**：函数一开帧，`func+1` 就是它的第一个局部槽，msgh 放在函数之上
-  // 会被第一个赋值踩掉，于是 `raise_value` 读 errfunc 读到一个局部变量并把它
-  // 当函数调，症状是错误直接变成 "error in error handling"（而不是"少了回溯"）。
+  // **msgh 必须插在函数之下**（参考 lua.c:165 的 `lua_insert(L, base)`）。
+  // 我第一版以为"本侧 errfunc 只是个槽号，放哪儿都行，少搬一次栈"——**错了**：
+  // 函数一开帧，`func+1` 就是它的第一个局部槽，msgh 放在函数之上会被第一个
+  // 赋值踩掉，于是 `raise_value` 读 errfunc 读到一个局部变量并把它当函数调，
+  // 症状是错误直接变成 "error in error handling"（而不是"少了回溯"）。
   // 参考那个 lua_insert 不是 `lua_pcall` 的索引要求，是**存活性**要求。
-  const auto r = vm.try_call(func, narg, 0);
+  vm.ensure(func + narg + 2);
+  for (int i = narg; i >= 0; i--) vm.s(func + 1 + i) = vm.s(func + i);
+  state::set_cfunction(&vm.s(func), &cli_msghandler);
+  vm.top() = func + narg + 2;
+  const auto r = vm.try_call(func + 1, narg, 0, nullptr, func);
   vm.top() = func;
   if (r) return 0;
   return report(vm, vm.s(static_cast<int>(r.error().value.raw())));
@@ -406,14 +429,10 @@ int do_script(state::VM& vm, const char* name, bool after_ddash,
   return run_loaded(vm, func, n);
 }
 
-/// 参考 `pmain` 里除 REPL/环境之外的全部动作。返回 0 = 出过错。
-int real_run(int argc, char** argv, const Args& a) {
-  gc::RootTable roots;
-  gc::Collector collector{roots};
-  state::VM vm{collector};
-  // 参考 main：`lua_gc(L, LUA_GCSTOP)` 在**建状态期间**停 GC。本侧的装配不做
-  // 分配重试路径，但照抄语义（也让 `collectgarbage("isrunning")` 的初值对得上）。
-  collector.set_internal_stop(true);
+/// 参考 `pmain`（lua.c:731）里除 REPL/环境之外的全部动作。
+/// 返回 1 = 一切正常，0 = 出过错（参考把它当布尔交回 `main`）。
+/// **它现在跑在 `cli_pmain` 那个 C 帧里面**，见下面那段。
+int real_run(state::VM& vm, int argc, char** argv, const Args& a) {
 
   if (a.version) {
     // 刻意不与参考逐字同：这不是 Lua，是 0-based 方言。clidiff 归一化掉这一行。
@@ -421,14 +440,13 @@ int real_run(int argc, char** argv, const Args& a) {
                 "Copyright (C) 1994-2026 Lua.org, PUC-Rio\n");
   }
 
-  load::open(vm);
-  libs::open(vm);
-  vm.warn_fn = &cli_warn;
   // 参考 lua.c:753-754：`LUA_GCRESTART` + `LUA_GCGEN`。**这条关掉的是
   // PLAN:502 记的已知偏差**（"库默认增量、CLI 默认分代"，之前没切，于是
   // `collectgarbage("generational")` 的首次返回值两侧不同）。
-  collector.set_internal_stop(false);
-  collector.set_generational(true);
+  // Collector 从 vm 拿：`real_run` 现在跑在 `cli_pmain` 里，VM 的所有权在
+  // `run_state`（那两层之间只传 `VM&`，不再多传一个引用）。
+  vm.gc_.set_internal_stop(false);
+  vm.gc_.set_generational(true);
 
   create_arg_table(vm, argc, argv, a.script);
 
@@ -472,6 +490,75 @@ int real_run(int argc, char** argv, const Args& a) {
 }
 
 
+// ---------------------------------------------------------------------------
+// **pmain 那一帧**：为什么 CLI 必须把运行体包进一个 C 函数再调
+// ---------------------------------------------------------------------------
+//
+// 参考 `lua.c:785`：`main` 把 **`pmain` 这个 C 函数**压栈，然后
+// `lua_pcall(L, 2, 1, 0)`。于是整个脚本的生命周期都发生在 `pmain` 的
+// **C CallInfo 里面**，栈回溯的最底就多一帧 `[C]: in ?`。
+//
+// 实测（`/tmp/opencode/n.lua`：`while debug.getinfo(n) do ... end`）：
+//   · `lua` CLI   → 3 层：`C getinfo field` / `main` / `C nil`
+//   · `refrun`    → 2 层（它 `lua_pcall` 的是**一个 Lua chunk**，不是 C 函数）
+//   · 本侧 vmdriver → 2 层，**与 refrun 逐字同**
+// ⇒ **VM 在保护边界处与参考同形，不需要改**。少那一帧是 CLI 少一个 C 函数，
+// 补它也就是补一个 C 函数。（我先前把它归因成"`lua_pcall` 建的 C CallInfo"，
+// 于是得出"要么动 VM 要么永远少一帧"——`refrun` 五秒就能否掉，见 PLAN 的更正。）
+//
+// 这一帧不是装饰：`debug.traceback` 走到栈底、`debug.getinfo` 的层级计数、
+// 钩子看到的层数都会因为它差一。CLI 的 msghandler 要产出与参考同形的回溯，
+// 就必须先有这一帧，否则**每一段回溯的最后一行都对不上**。
+struct RunCtx {
+  int argc;
+  char** argv;
+  const Args* a;
+  int result;  ///< 1 = 一切正常
+};
+RunCtx* g_ctx = nullptr;
+
+int cli_pmain(state::VM& vm, int base, int narg) {
+  (void)base;
+  (void)narg;
+  g_ctx->result = real_run(vm, g_ctx->argc, g_ctx->argv, *g_ctx->a);
+  return 0;
+}
+
+/// 拥有 Collector/VM 的那一层：参考 `main` 的 785-791 行的同构物。
+/// 返回 1 = 成功（与参考的 `result && status == LUA_OK` 同义）。
+int run_state(int argc, char** argv, const Args& a) {
+  gc::RootTable roots;
+  gc::Collector collector{roots};
+  state::VM vm{collector};
+  // 参考 main:783：`lua_gc(L, LUA_GCSTOP)` 在**建状态期间**停 GC（本侧的装配
+  // 不走分配重试路径，但照抄语义，也让 `collectgarbage("isrunning")` 初值对得上）。
+  collector.set_internal_stop(true);
+  // **装配必须在进入 pmain 之前**：`call_fn` 这些跨模块函数指针是 `load::open`
+  // 装的（state→vm→ltm→state 的环靠它在装配期接起来），而 `try_call` 直接读它。
+  // 放进 pmain 里的话第一次调用就是调一个空指针 —— 实测 SEGV。
+  // 参考没有这个约束（`lua_newstate` 之后调用机制就是全的，`luaL_openlibs`
+  // 在 pmain 里），所以这里与参考的差别只在"库在哪一层开"，不可观察。
+  load::open(vm);
+  libs::open(vm);
+  vm.warn_fn = &cli_warn;
+  RunCtx ctx{argc, argv, &a, 0};
+  g_ctx = &ctx;
+  const int f = vm.top();
+  vm.ensure(f + 1);
+  state::set_cfunction(&vm.s(f), &cli_pmain);
+  vm.top() = f + 1;
+  // **走值通道**：本程序是宿主，`Raise` 不许上宿主的栈（ADR-0015 决策 11）。
+  const auto r = vm.try_call(f, 0, 0);
+  vm.top() = f;
+  if (!r) {
+    // pmain 自己抛了：real_run 里每个 Lua 调用都套了 try_call，所以走到这里
+    // 只可能是装配期就炸（比如库都开不起来）。参考那里是 `status != LUA_OK`。
+    message("internal error while starting up");
+    return 0;
+  }
+  return ctx.result;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -495,5 +582,5 @@ int main(int argc, char** argv) {
   if (a.bad) return usage(a.why);
   // 参考 main:792：`(result && status == LUA_OK) ? EXIT_SUCCESS : EXIT_FAILURE`
   // —— 退出码是 0/1，**不是**把 Lua 的状态码当退出码。
-  return real_run(argc, argv, a) == 1 ? EXIT_SUCCESS : EXIT_FAILURE;
+  return run_state(argc, argv, a) == 1 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

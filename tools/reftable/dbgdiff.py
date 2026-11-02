@@ -59,7 +59,14 @@ ALL_SHIFT = re.compile(r"(CHUNK:|linedefined=|lastlinedefined=|currentline=)(-?\
 HOOK_SHIFT = re.compile(r"(ftransfer=)(-?\d+)")
 
 
+# 语料里 `load(src, "TB0LINE")` 造的**合成 chunk 名**（钉"第 0 行的帧"那一格）。
+# 两侧都归一成 CHUNK，这样它后面的行号走**既有的** +1 映射——映射仍然只有
+# DIALECT 那四条，不因为加一格语料就长出一条新映射。
+SYNTH_CHUNK = re.compile(r"TB0LINE")
+
+
 def norm_ref(line: str) -> str:
+    line = SYNTH_CHUNK.sub("CHUNK", line)
     return ADDR.sub("ADDR", REF_CHUNK.sub("CHUNK", line))
 
 
@@ -77,7 +84,8 @@ def norm_our(line: str) -> str:
     函数，必须借 `what` 这一个上下文位。语料因此保证：**凡出现 linedefined=
     的行都带 what=**，缺了就当场炸网，而不是悄悄少映射一格。
     """
-    s = ADDR.sub("ADDR", OUR_CHUNK.sub("CHUNK", line))
+    s = SYNTH_CHUNK.sub("CHUNK", line)
+    s = ADDR.sub("ADDR", OUR_CHUNK.sub("CHUNK", s))
     s = HOOK_SHIFT.sub(lambda m: f"{m.group(1)}{int(m.group(2)) + 1}", s)
     is_c = "what=C" in s
     if "linedefined=" in s and not re.search(r"what=\w+", s):

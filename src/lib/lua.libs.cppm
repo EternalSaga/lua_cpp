@@ -17,10 +17,13 @@
 // 标准库的 250 多个函数没有一个需要——它们只被 open() 自己注册进表。
 module;
 #include <initializer_list>
+#include <string>
 #include <string_view>
 
 export module lua.libs;
 
+import lua.core;
+import lua.obj;
 import lua.state;
 
 export namespace lua::libs {
@@ -35,5 +38,24 @@ void open(state::VM& vm);
 /// runner 都用扁平名，两侧靠它对齐）。**VM 自己不提供扁平名**——参考没有。
 void alias_flat(state::VM& vm, std::string_view libname,
                 std::initializer_list<std::string_view> names);
+
+// ---------------------------------------------------------------------------
+// lauxlib 的两个**宿主侧**入口（ADR-0013 的门槛："只有驱动真的要从模块外调，
+// 才许进接口"——这两个的驱动是 `luacpp` 的 msghandler，见 src/main.cpp）。
+// 标准库那 250 多个函数没有一个需要导出，这两个不是库函数，是 lauxlib。
+// ---------------------------------------------------------------------------
+
+/// `luaL_traceback(L, L, lua_tostring(L, 1), level)` 的对应物。**不推帧**：
+/// 从错误处理器里经 try_call 调 `debug.traceback` 会多一层 C 帧，回溯顶部就多
+/// 一行 `[C]: in ?`（实测）。参考的 lua.c 用的也是 lauxlib 这一个，不是
+/// db_traceback。`msg` 按参考 `lua_tostring` 的语义处理：串直接用、数字强转、
+/// 其余不出消息行。
+void traceback(state::VM& vm, std::string& out, const Value& msg,
+               int level);
+
+/// `luaL_callmeta(L, idx, name)` 的对应物：有元方法就调，结果放 out，返回是否
+/// 调了。**不判结果类型**（参考的 msghandler 自己判是不是串）。
+bool callmeta(state::VM& vm, const Value& v, std::string_view name,
+              Value& out);
 
 }  // namespace lua::libs

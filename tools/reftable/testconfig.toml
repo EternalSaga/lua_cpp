@@ -59,6 +59,14 @@ seeds = "1-1"
 per = 0
 budget_s = 60.0
 
+[nets.clidiff]
+# CLI 端到端网：语料是**写死在 clidiff.py 里的静态格**（不是生成器撒的随机），
+# 所以 per=0、seeds 只跑 1 轮——每格都是一条钉住的规格，没有"多撒几个种子"的
+# 意义。26 格实测 ~1.5s（两侧各起一个进程）。
+seeds = "1-1"
+per = 0
+budget_s = 60.0
+
 [nets.dbgdiff]
 seeds = "1-1"
 per = 0

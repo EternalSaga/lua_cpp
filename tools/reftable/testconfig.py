@@ -78,6 +78,9 @@ DEFAULTS: dict = {
         "iodiff": {"seeds": "1-1", "per": 0, "budget_s": 60.0},
         "basediff": {"seeds": "1-1", "per": 0, "budget_s": 60.0},
         "dbgdiff": {"seeds": "1-1", "per": 0, "budget_s": 60.0},
+        # CLI 端到端网：语料是写死在 clidiff.py 里的静态格（不是生成器撒的随机），
+        # 每格都是一条钉住的规格 ⇒ per=0、单轮。
+        "clidiff": {"seeds": "1-1", "per": 0, "budget_s": 60.0},
         "matchdiff": {"seeds": "1-6", "per": 400, "budget_s": 180.0},
         "mathdiff": {"seeds": "1-6", "per": 400, "budget_s": 120.0,
                      "official": 200},

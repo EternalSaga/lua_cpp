@@ -116,6 +116,18 @@ DIALECT**，难点是**三个不同的 `-1`**：`currentline=-1`（没有行号�
 chunk 名都短）；有了 `load(src, chunkname)` 就能从 Lua 侧造任意名字 ⇒
 `dbgprobe.lua` 的 `cs-*` 21 格钉住三条分支与 45/46、59/60、56/57 三个边界。
 `lex_tests` L8 那条独立判据（直接链 liblua.a 实测）保留。
+
+**`clidiff`**（独立解释器**端到端**：两侧都是真 CLI，同一份脚本文件 + 同一批参数，
+比 stdout + stderr + **退出码**）。**别的网照不到这一面**：`vmdriver` 打
+`ERR\t<值>`，`refrun` 打 `消息\nstack traceback:` 然后**一帧都没有**（它在
+`lua_pcall` 返回之后才调 `luaL_traceback`，那时 Lua 帧全没了），所以"顶层错误怎么
+渲染"整面是盲区。**映射只有两条**（progname→`PRG`、行号整体 −1），语料是**写死的
+静态格**不是随机撒（每格钉一条规格）。三条负对照在 `clidiff.py --negctl`，其中
+A 格"关掉行号映射必须判红"专门防这张网退化成比两坨空输出。
+**不进这张网**（每条都是"比出来的是别的东西"）：`-v` 版本行（本侧刻意不逐字同）、
+`-E`/`LUA_INIT`/`LUA_PATH`、`-i`/REPL、`arg` 表内容（索引基不同是 DIALECT §2.4
+的**规格**不是偏差）、SIGINT、深递归（"C stack overflow" 的深度两侧差 +3）。
+
 **`iodiff`**（io 库 + **全 userdata 的产品入口**；两侧同一批用例，只差 `SEL0`
 一个字节，临时文件名从不进输出、地址掩成 `ADDR`）。它同时是 udata 四条机制的
 判据面：`f:read`（**对象自带**元表的 `__index`）、`local f <close>`（`__close`）、

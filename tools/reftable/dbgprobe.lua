@@ -272,6 +272,26 @@ do
     local s = c2()
     return s:find("tail calls") ~= nil
   end)())
+  -- **第 0 行的帧**（这一格钉 lauxlib addinfo 的判据）。参考写的是
+  -- `if (ar.currentline <= 0)` 判"没有行信息"，而它 1-based ⇒ 行 0 永不出现，
+  -- 那个测试同时兼着两件事。本方言行号 0-based、哨兵是 -1（DIALECT §3），
+  -- 于是第 0 行是**真行**，`<= 0` 会把 `TB0LINE:0: in local 'g'` 打成
+  -- `TB0LINE: in local 'g'`（整个 `:0` 没了）。
+  -- chunk 名用 `TB0LINE` 这个标记：dbgdiff 两侧都把它归一成 CHUNK，
+  -- 于是 `CHUNK:0` 走既有的 +1 映射（**不新增映射规则**，映射仍是四条）。
+  show("tb-line0", (function()
+    -- 刻意**不用尾调用**：`return g()` 会把 main chunk 的帧换成
+    -- `in function <...:N>`，那个 `<...:N>` 形态不在映射的四条里，
+    -- 网会报一条假差集。用 `local r = g()` 让帧落在 `in local 'g'` 上，
+    -- 打印出来的就只有 `TB0LINE:<行号>` 一种形态，走既有的 CHUNK: +1。
+    local src = "local function g() error('L0') end\nlocal r = g()\nreturn r"
+    local f = assert(load(src, "=TB0LINE"))
+    local ok, tb = xpcall(f, debug.traceback)
+    -- 捕获**连 chunk 名一起**（`TB0LINE:0`，不是光 `0`）：dbgdiff 的行号映射
+    -- 认的是 `CHUNK:<n>` 这个形态，只打数字的话映射找不到锚点，两侧就都按字面
+    -- 比 ⇒ 报一条假差集（实测踩过）。
+    return tostring(ok) .. "|" .. tostring(tb:match("(TB0LINE:%-?%d+): in local"))
+  end)())
   -- 默认 level：自己是 L1 ⇒ 从 1 数起，所以**不含** traceback 自己的 C 帧
   local dflt = debug.traceback("D")
   show("tb-default", dflt:match("^D\nstack traceback:") ~= nil,

@@ -399,6 +399,19 @@ case "$MODE" in
     # 攒了 12GB 把 swap 填满，OOM killer 开始杀微信）。机制是"超时杀整个进程组"，
     # 判据与它自己的负对照都在这个脚本里，四格：修复版不留孤儿 / 旧写法确实留
     # （证明检测不是空的）/ 清扫器杀孤儿 / 清扫器不杀本次运行的后代。
+    # **网自己的负对照**。这两条都是"判据的判据"：一条网如果两侧输出都被
+    # 归一化成同一个空串，它永远绿，而它什么都没测。clidiff 的 A 格专门验
+    # "行号映射真的承重"，netcheck 的那套验"清单闭合/资产预检真的会响"。
+    # 它们此前**没有任何人跑**（netcheck --negctl 写完了放在那儿）——正是
+    # AGENTS 第二节那条老话："新增一张网而没人跑它，与那张网不存在一模一样"。
+    if ! $PY tools/reftable/netcheck.py --negctl; then
+      bad "netcheck 的负对照没过 ⇒ 完整性判据可能是假的"; exit 1
+    fi
+    ok "netcheck 负对照（清单闭合/资产预检都会响）"
+    if ! $PY tools/reftable/clidiff.py --negctl; then
+      bad "clidiff 的负对照没过 ⇒ 那张网可能在比两坨空输出"; exit 1
+    fi
+    ok "clidiff 负对照（行号映射承重 + 语料含栈回溯）"
     if ! $PY tools/reftable/procreap_selftest.py; then
       bad "进程回收自测失败 ⇒ 超时或清扫有漏，跑 negctl 会继续泄漏内存"
       exit 1
