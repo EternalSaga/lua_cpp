@@ -109,6 +109,10 @@ inline constexpr std::uint8_t TEXTERN = 12;  // LUA_NUMTYPES+3
 // 进 tag 本身，不能只放在注册表里（ADR-0015 决策 2）。
 inline constexpr std::uint8_t VEXTERN = variant(TEXTERN, 0);       ///< 强类型标量
 inline constexpr std::uint8_t VEXTERN_AGG = variant(TEXTERN, 1);   ///< ≤16B 平凡聚合
+/// 借用句柄（ADR-0015 决策 4）：payload.raw[0] = 裸指针，payload.raw[1] =
+/// 创建时的**纪元**。类别必须编进 tag：gc 要在拿不到 VM 注册表的情况下
+/// 拒绝它当表键，ffi 要在那里做纪元检查。
+inline constexpr std::uint8_t VEXTERN_BORROW = variant(TEXTERN, 2);
 inline constexpr std::uint8_t VFALSE = variant(TBOOLEAN, 0);
 inline constexpr std::uint8_t VTRUE = variant(TBOOLEAN, 1);
 inline constexpr std::uint8_t VNUMINT = variant(TNUMBER, 0);
@@ -181,6 +185,17 @@ inline void set_gc(Value* o, GCObject* x) {
   o->payload.gc = x;
   o->tt = tt::ctb(x->tt);
 }
+/// 借用句柄：指针 + 创建时的纪元。**纪元不是可选的装饰**——C++ 用类型系统
+/// 禁止把借用存下来，Lua 没有类型系统，`cached = world.transform(e)` 一行就存了，
+/// 下一次宿主调用就是悬垂。有了纪元，它变成"解引用时报错"而不是"读垃圾"。
+inline void set_extern_borrow(Value* o, std::uint32_t type_id, void* p,
+                              std::uint32_t epoch) {
+  o->payload.raw[0] = reinterpret_cast<std::uintptr_t>(p);
+  o->payload.raw[1] = epoch;
+  o->tt = tt::VEXTERN_BORROW;
+  o->type_id = type_id;
+}
+
 /// 外部值（ADR-0015）：值放 payload，类型身份放 type_id。标量按 `payload.i` 存。
 inline void set_extern(Value* o, std::uint32_t type_id, std::int64_t bits) {
   o->payload.i = bits;
@@ -203,12 +218,16 @@ inline void set_extern_agg(Value* o, std::uint32_t type_id, const void* data,
 /// 两处各写一遍迟早漂移，而漂移的后果是"能当键但 `==` 说不相等"。
 inline bool extern_equal(const Value& a, const Value& b) {
   if (a.type_id != b.type_id) return false;
+  if (a.tt == tt::VEXTERN_BORROW)
+    return a.payload.raw[0] == b.payload.raw[0];  // 身份 = 地址（同帧内）
   if (a.tt == tt::VEXTERN_AGG)
     return a.payload.raw[0] == b.payload.raw[0] &&
            a.payload.raw[1] == b.payload.raw[1];
   return a.payload.i == b.payload.i;
 }
 inline std::uint64_t extern_hash(const Value& k) {
+  if (k.tt == tt::VEXTERN_BORROW)
+    return k.payload.raw[0] >> 4;  // 与 hashpointer 同形（低位对齐比特丢掉）
   if (k.tt == tt::VEXTERN_AGG)
     return (k.payload.raw[0] * 0x9E3779B97F4A7C15ull) ^
            ((k.payload.raw[1] + 0x9E3779B97F4A7C15ull) << 1);

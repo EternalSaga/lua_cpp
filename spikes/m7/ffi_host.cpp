@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <string>
 #include <string_view>
+#include <vector>
 
 import lua.core;
 import lua.err;
@@ -25,6 +26,7 @@ import lua.vm;
 import lua.ffi;
 
 using namespace lua;
+using ffi::Borrowed;
 
 // ---- 宿主函数：签名就是契约，没有栈协议、没有伪索引 ----
 static std::int64_t add(std::int64_t a, std::int64_t b) { return a + b; }
@@ -63,6 +65,21 @@ static std::int64_t tag_value(Tag t) { return static_cast<std::int64_t>(t); }
 
 // ---- 聚合体（≤16B 平凡类型）：整块内联进 payload，按值进出、零分配 ----
 struct Vec3 { float x, y, z; };
+// ---- 借用句柄：对象由宿主拥有，脚本只是引用（ADR-0015 决策 4）----
+struct Transform { float x, y, z; };
+static std::vector<Transform> g_pool(64);
+static Borrowed<Transform> transform_of(Entity e) {
+  const auto i = static_cast<std::size_t>(static_cast<std::uint32_t>(e));
+  return i < g_pool.size() ? Borrowed<Transform>{&g_pool[i]}
+                           : Borrowed<Transform>{nullptr};
+}
+static double pos_x(Borrowed<Transform> t) {
+  return t.p != nullptr ? static_cast<double>(t.p->x) : -1.0;
+}
+static void set_pos_x(Borrowed<Transform> t, double v) {
+  if (t.p != nullptr) t.p->x = static_cast<float>(v);
+}
+
 static Vec3 make_vec3(double x, double y, double z) {
   return Vec3{static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)};
 }
@@ -145,6 +162,31 @@ assert(not okt)
 assert(string.find(errt, "tag expected, got entity", 0, true), errt)
 assert(tag_value(make_tag(7)) == 7)
 
+-- 借用句柄：C++ 拥有对象，脚本引用它
+local t = transform_of(make_entity(3))
+assert(type(t) == "Transform", type(t))
+assert(tostring(t) == "Transform(borrowed)", tostring(t))
+set_pos_x(t, 5)
+assert(pos_x(t) == 5)
+assert(t == transform_of(make_entity(3)))
+assert(t ~= transform_of(make_entity(4)))
+-- 同一帧内嵌套调用必须合法（`apply(world.transform(e))` 的形状）：
+-- 纪元只在**回到宿主**时推进，不是每次 extern 返回都推进
+assert(pos_x(transform_of(make_entity(3))) == 5)
+local okc, errc = pcall(pos_x, 7)
+assert(not okc)
+assert(string.find(errc, "Transform expected, got number", 0, true), errc)
+
+-- 借用不能当表键：键要活得比表达式久，借用按定义活不过本次宿主调用
+local seen3 = {}
+local okb, errb = pcall(function() seen3[t] = 1 end)
+assert(not okb)
+assert(string.find(errb, "table index is a borrowed 'Transform' value", 0, true), errb)
+assert(seen3[t] == nil)
+
+-- 存进全局，交给**下一个 chunk** 验"过期"（那才是真实的跨帧形状）
+saved = t
+
 -- 聚合体：按值进出、按值相等，但**不能当表键**（ADR-0015 决策 2）
 local v = make_vec3(1, 2, 3)
 assert(type(v) == "Vec3", type(v))
@@ -202,6 +244,20 @@ print(string.format("lua->lua %6.1f ns   cpp->lua %6.1f ns   lua->cpp %6.1f ns",
                     d1, d2, d3))
 )LUA";
 
+static const char* kStaleScript = R"LUA(
+-- `saved` 是上一帧存进全局的借用句柄。宿主已经返回过一次 ⇒ 纪元已推进 ⇒
+-- 解引用必须报错。**不报错就是假对照**：值可能还是对的（池子还活着），
+-- 但那是已释放/已复用的引用，下一次宿主改动池子就是 UAF。
+assert(type(saved) == "Transform")
+local ok, err = pcall(pos_x, saved)
+assert(not ok, "stale borrow must fail, got " .. tostring(ok))
+assert(string.find(err, "stale borrow", 0, true), err)
+-- 重新取一份就又能用（同一帧内）
+local fresh = transform_of(make_entity(3))
+assert(pos_x(fresh) == 5)
+print("ffi_host: stale borrow rejected")
+)LUA";
+
 static int run_chunk(state::VM& vm, ast::Arena& arena, const char* src,
                      const char* name) {
   parse::Parser::Options o;
@@ -237,6 +293,10 @@ int main(int argc, char** argv) {
   ffi::Extern(vm, "entity_value", &entity_value);
   ffi::Extern(vm, "same_entity", &same_entity);
   ffi::Extern(vm, "next_entity", &next_entity);
+  ffi::Borrowable<Transform>(vm, "Transform");
+  ffi::Extern(vm, "transform_of", &transform_of);
+  ffi::Extern(vm, "pos_x", &pos_x);
+  ffi::Extern(vm, "set_pos_x", &set_pos_x);
   ffi::Aggregate<Vec3>(vm, "Vec3");
   ffi::Extern(vm, "make_vec3", &make_vec3);
   ffi::Extern(vm, "vec3_len2", &vec3_len2);
@@ -258,5 +318,9 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string_view(argv[1]) == "--bench") {
     return run_chunk(vm, arena, kBench, "@ffi_bench");
   }
-  return run_chunk(vm, arena, kScript, "@ffi_host");
+  if (run_chunk(vm, arena, kScript, "@ffi_host") != 0) return 1;
+  // 第二个 chunk = "下一帧"。宿主返回过一次之后，上一帧存下来的借用句柄
+  // 必须已经过期（纪元推进）。这是借用纪元唯一能被验到的形状——同一个
+  // chunk 里造不出"回到宿主再进来"。
+  return run_chunk(vm, arena, kStaleScript, "@ffi_stale");
 }

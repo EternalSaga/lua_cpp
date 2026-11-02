@@ -746,6 +746,19 @@ struct VM {
   std::vector<ExternType> extern_types;
   std::unordered_map<std::type_index, std::uint32_t> extern_type_ids;
 
+  /// 借用纪元（ADR-0015 决策 4）。**每次从宿主进入一次顶层 Lua 执行就 +1**：
+  /// 借用值记着创建时的纪元，解引用时比一次整数。于是"脚本把借用存下来、
+  /// 下一帧再用"变成报错，而不是读垃圾；同一帧内 `apply(world.transform(e))`
+  /// 这种写法完全正常（中间没有回到宿主）。
+  /// 为什么不是"每次 extern 返回都 +1"：那样 `apply(world.transform(e))` 里
+  /// 内层刚造出来的句柄，在外层取参数时就已经过期了——机制会废掉用法。
+  std::uint32_t borrow_epoch = 1;
+  /// 顶层进入时推纪元。判据是"当前线程没有活的 CallInfo"：库函数里的
+  /// pcall/元方法回调都在帧内，不会误推。
+  void bump_borrow_epoch_if_top() {
+    if (cur->thread.cis.empty()) ++borrow_epoch;
+  }
+
   /// 注册一个外部类型。**重名当场炸**：短名唯一是 ADR-0015 决策 1 的硬要求，
   /// 而"后注册覆盖先注册"会让行为取决于插件加载顺序。
   std::uint32_t register_extern_type(std::string_view name, bool scalar,
@@ -914,6 +927,7 @@ struct VM {
   /// `callk`**，并且必须已经在所属 CI 上挂好续延——否则 resume 回来时
   /// `run_c` 只能把 C 函数从头再跑一遍（详见 CallInfo::cont）。
   int call(int func, int narg, int nresults) {
+    bump_borrow_epoch_if_top();
     CCallGuard guard{*this};
     NoYieldGuard nog{*this};
     return call_fn(*this, func, narg, nresults);
@@ -921,6 +935,7 @@ struct VM {
   /// `lua_callk` / `lua_resume` 那一类**可让出**的调用（参考 `ccall(..., nny=0)`）。
   /// 调用者负责在 CI 上 arm 续延（`arm_cont`），或者本身就是 resume 的入口。
   int callk(int func, int narg, int nresults) {
+    bump_borrow_epoch_if_top();
     CCallGuard guard{*this};
     return call_fn(*this, func, narg, nresults);
   }
@@ -932,6 +947,7 @@ struct VM {
   /// 错误值**必须搬离栈**：它住在 top 之上，恢复后随便一次 push 就冲掉。
   Expected<void> try_call(int func, int narg, int nresults,
                           CallInfo* self = nullptr, int errfunc = -1) {
+    bump_borrow_epoch_if_top();
     // 参考 luaD_pcall（ldo.c:1087/1093）：进保护点前存 allowhook，出错时还原。
     // 这条不是可有可无：钩子里报错会**跳过** call_hook 尾部的 allowhook=true
     // （参考靠 longjmp 天然跳过），没有保护边界上的这次还原，一次钩子报错

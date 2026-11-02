@@ -39,9 +39,24 @@ import lua.state;
 
 export namespace lua::ffi {
 
+/// 借用句柄（ADR-0008 §2 / ADR-0015 决策 4）：**C++ 拥有对象，脚本只是引用**。
+/// 与 `Borrowed<T>` 在 C++ 侧的含义一致（活不过本次宿主调用），区别在于 Lua 没有
+/// 类型系统能阻止你把它存下来——那一半由**纪元**在运行期补上。
+template <class T>
+struct Borrowed {
+  T* p = nullptr;
+};
+
 namespace detail {
 
 using VM = state::VM;
+
+template <class T>
+struct IsBorrowed : std::false_type {};
+template <class T>
+struct IsBorrowed<Borrowed<T>> : std::true_type {};
+template <class T>
+inline constexpr bool is_borrowed_v = IsBorrowed<std::decay_t<T>>::value;
 
 /// 闭包的 upvalue 布局：0 = 裸函数指针（light userdata），1 = 名字（报错用），
 /// 2..2+N-1 = 每个实参的类型 id，2+N = 返回值的类型 id（基础类型为 0）。
@@ -72,6 +87,20 @@ inline std::string bad_arg_message(VM& vm, std::string_view want,
   vm.error(std::move(m), 1);  // skip=1：位置取调用点（luaL_error level 1）
 }
 
+/// 纪元过期：**不是"类型不对"，是"这个引用已经死了"**。分开报是因为两者的
+/// 修法完全不同——类型不对改调用，过期是"别把它存下来，每次重新取"。
+[[noreturn]] inline void bad_stale(VM& vm, std::string_view want, int idx,
+                                   std::string_view name) {
+  std::string m = "bad argument #";
+  m += std::to_string(idx + 1);
+  m += " to '";
+  m += name;
+  m += "' (";
+  m += want;
+  m += " expected, got a stale borrow)";
+  bad_type(vm, std::move(m));
+}
+
 /// 参数槽 → C++ 值。每个特化都必须**先检查 tag 再读 payload**：读错的 tag
 /// 等于读垃圾，而 asan 看不见（值本身还在内存里）。
 template <class T>
@@ -99,6 +128,22 @@ struct Arg {
         std::memcpy(&out, v.payload.raw, sizeof(T));
         return out;
       }
+    }
+    bad_type(vm, bad_arg_message(vm, vm.extern_type_name(want), v, idx, name));
+  }
+};
+
+template <class T>
+struct Arg<Borrowed<T>> {
+  static Borrowed<T> get(VM& vm, int slot, int idx, std::string_view name,
+                         std::uint32_t want) {
+    const Value& v = vm.s(slot);
+    if (v.tt == tt::VEXTERN_BORROW && v.type_id == want) {
+      // 纪元检查。摘掉它，"存下来下一帧再用"就变成读已释放的对象——
+      // 而 asan 未必抓得到（宿主池子可能还活着），值也常常还是旧值。
+      if (v.payload.raw[1] == vm.borrow_epoch)
+        return Borrowed<T>{reinterpret_cast<T*>(v.payload.raw[0])};
+      detail::bad_stale(vm, vm.extern_type_name(want), idx, name);
     }
     bad_type(vm, bad_arg_message(vm, vm.extern_type_name(want), v, idx, name));
   }
@@ -175,6 +220,18 @@ struct Ret {
     return 1;
   }
 };
+template <class T>
+struct Ret<Borrowed<T>> {
+  static int put(VM& vm, int slot, Borrowed<T> x, std::uint32_t want) {
+    // 创建时的纪元 = **当前**纪元：它只在本次宿主调用内有效。
+    set_extern_borrow(
+        &vm.s(slot), want,
+        static_cast<void*>(const_cast<std::remove_const_t<T>*>(x.p)),
+        vm.borrow_epoch);
+    return 1;
+  }
+};
+
 template <>
 struct Ret<std::int64_t> {
   static int put(VM& vm, int slot, std::int64_t x, std::uint32_t = 0) {
@@ -222,7 +279,7 @@ consteval bool supported_impl() {
   if constexpr (std::is_void_v<D>) {
     return false;
   } else {
-    return is_primitive_v<T> || std::is_enum_v<D> ||
+    return is_primitive_v<T> || std::is_enum_v<D> || is_borrowed_v<T> ||
            (std::is_trivially_copyable_v<D> &&
             std::is_trivially_destructible_v<D> && sizeof(D) <= 16);
   }
@@ -273,6 +330,20 @@ void Scalar(state::VM& vm, std::string_view name) {
 ///
 /// 本刀刻意**不给字段访问**：没有字段表就不知道 `x` 在哪、是什么类型。
 /// 聚合体目前是"不透明但可比较、可传递"的值。
+/// 注册一个**可被借用**的宿主类型：脚本拿到的是 8 字节引用，对象生死由 C++
+/// 决定（GC 不标记、不回收，ADR-0015 决策 2）。名字是**被借的那个类型**
+/// （`type(t) == "Transform"`），不是"Transform&"。
+template <class T>
+void Borrowable(state::VM& vm, std::string_view name) {
+  static_assert(std::is_class_v<std::remove_const_t<T>> ||
+                    std::is_union_v<std::remove_const_t<T>>,
+                "ffi::Borrowable<T> 的 T 是宿主拥有的对象类型");
+  const std::uint32_t id = vm.register_extern_type(name, /*scalar=*/false);
+  // 键是**包装类型**：Borrowed<Transform> 与 Borrowed<const Transform> 是两个
+  // 不同的注册项，签名里出现哪个就查哪个。
+  vm.bind_extern_type(std::type_index(typeid(Borrowed<T>)), id);
+}
+
 template <class T>
 void Aggregate(state::VM& vm, std::string_view name) {
   static_assert(!std::is_enum_v<T>, "enum class 请用 ffi::Scalar 注册");

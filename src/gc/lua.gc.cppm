@@ -507,6 +507,14 @@ class Collector {
   void t_set(obj::Table* t, const Value& key0, const Value& v) {
     Value key = normkey(key0, /*forset=*/true);
     if (key.tt == tt::VNIL) raise_error("table index is nil");  // nil 键
+    if (key.tt == tt::VEXTERN_BORROW) {
+      // 借用句柄**不能当表键**（ADR-0015 决策 2 修订）：键要活得比表达式久，
+      // 而借用的定义就是活不过本次宿主调用。按地址做键还会在对象释放、地址
+      // 被复用后指到错的条目——那是比"报错"贵得多的错。
+      const std::string n =
+          extern_name_fn != nullptr ? extern_name_fn(key.type_id) : "external";
+      raise_error(("table index is a borrowed '" + n + "' value").c_str());
+    }
     if (key.tt == tt::VEXTERN_AGG) {
       // 聚合体不能当表键（ADR-0015 决策 2）：按值哈希要求它与 `==` 完全一致
       // （含浮点 NaN 那类边角），按身份又会出现"a == b 但占两个键"。

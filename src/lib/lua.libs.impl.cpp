@@ -519,7 +519,12 @@ inline Value tostring_value(VM& vm, const Value& v) {
       // 因为没有字段表就不知道 `float x` 在哪、是什么类型。这不是最终形态，
       // 但它稳定、可对拍、且不含地址。
       const std::string n(vm.typename_of(v));
-      if (v.tt == tt::VEXTERN_AGG) {
+      if (v.tt == tt::VEXTERN_BORROW) {
+        // 不打地址（地址进输出就不可对拍），也不打纪元（跨运行不稳定）。
+        // 借用值目前没有可读字段（字段访问那一刀之后才有），所以只能说
+        // "这是一个借来的 Transform"。
+        s = n + "(borrowed)";
+      } else if (v.tt == tt::VEXTERN_AGG) {
         static constexpr char kHex[] = "0123456789abcdef";
         const auto* p = reinterpret_cast<const unsigned char*>(&v.payload);
         const std::size_t bytes = vm.extern_type_size(v.type_id);
