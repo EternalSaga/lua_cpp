@@ -646,6 +646,208 @@ static int run_chunk(embed::State& st, std::string_view src,
   return 0;
 }
 
+// ============================================================
+// 每帧指令预算（ADR-0008 档位节第三件硬隔离，M7 追加项 ③）
+//
+// 这一族**必须从宿主侧测**：预算是宿主给的，脚本没有 API 能碰它。所以判据
+// 的形状是"宿主设预算 → 跑一段脚本 → 看 Outcome 的三个字段"，而不是 Lua 里
+// 写断言。每格都配一句"摘掉哪个机制这一格会怎么错"，写在格子旁边。
+// ============================================================
+static int g_fail = 0;
+/// ⑤ 的记账：`__close` 里调它，宿主数次数。**为什么不让脚本自己写全局**：
+/// 读 VM 内部槽要把 `embed` 的窄接口打穿，而这份测试的存在理由之一就是
+/// "宿主只用窄接口也能验到一切"。
+static int g_close_count = 0;
+/// `run_with` 那一格实际烧掉的指令数（0 = 计数没跑）。
+static std::int64_t g_budget_used = 0;
+static void note_close() { g_close_count++; }
+static void expect(bool ok, const char* what) {
+  std::printf("  %s %s\n", ok ? "✓" : "✗", what);
+  if (!ok) g_fail++;
+}
+
+static embed::Outcome run_with(embed::State& st, std::int64_t budget,
+                               std::string_view src, const char* name) {
+  st.set_budget(budget);
+  const auto r = st.run(src, name);
+  // **在关掉之前把消耗量抄走**：`budget_used()` 在预算关着时返回 0。
+  // 这个数是"计数到底有没有在跑"的唯一直接证据——"预算没生效"在输出上与
+  // "预算很大"完全一样，只判"有没有超限"永远分不开这两者。
+  g_budget_used = st.budget_used();
+  st.set_budget(-1);  // 关掉：别让后面别的 chunk 继承这一格的预算
+  return r;
+}
+
+static void check_budget(embed::State& st) {
+  // ⓪ **对照格：普通错误与语法错误也不许漏栈槽**。没有这一格，⑪ 红了分不清
+  //    是"预算路径漏"还是"宿主入口本来就漏"（后者是既有 bug，与本刀无关）。
+  {
+    st.set_budget(-1);
+    const embed::Idle q0 = st.idle();
+    const auto a = st.run("local x = 1", "@bud_base");
+    const embed::Idle q1 = st.idle();
+    const auto b = st.run("error('boom')", "@bud_err");
+    const embed::Idle q2 = st.idle();
+    const auto c = st.run("((((", "@bud_syntax");
+    const embed::Idle q3 = st.idle();
+    (void) a; (void) b; (void) c;
+    expect(q1.top == q0.top && q2.top == q0.top && q3.top == q0.top,
+           "⓪ 对照：成功/普通错误/语法错误都不漏栈槽");
+  }
+  // ① 预算够 ⇒ 正常跑完。**缺这一格，"预算一设就报错"的实现也能让后面全绿**。
+  //    同时**钉住消耗量的量级**：这是"计数到底有没有在跑"的唯一直接证据。
+  //    实测这份脚本 **206 条**（`for i = 1, 100 do s = s + i end`，100 次循环）。
+  //    下界 50、上界 100000：变异"每帧只数到 1 条"落在 1~2，与 206 差两个数量级，
+  //    而正确实现离两端都远 ⇒ 不会因为加了几条指令就脆断。
+  //    （第一版把下界写成 300，是**按"100 次循环 × 每次若干条"推的**，实测 206
+  //    当场判红 —— 又一次印证 AGENTS §8"期望值必须量，不能推"。）
+  //    为什么必须有下界：`trace_exec` 里那个"只剩 call/ret 钩子就关 trap"的
+  //    参考优化，若不同_guard 预算，会让每帧只数到 1 条 —— 表现是"预算永远
+  //    用不完"，与"预算设得很大"在输出上**一模一样**。
+  {
+    const auto r = run_with(st, 1000000, "local s = 0 for i = 1, 100 do s = s + i end",
+                            "@bud_ok");
+    expect(r.ok && !r.over_budget && g_budget_used > 50 && g_budget_used < 100000,
+           "① 预算够：正常跑完，且计数在跑（实测 206 条，判 50..100000）");
+  }
+  // ② 死循环 + 小预算 ⇒ 停。这是本机制存在的理由。
+  {
+    const auto r = run_with(st, 2000, "while true do end", "@bud_loop");
+    expect(!r.ok && r.over_budget && r.finalizers_ran,
+           "② 死循环：停下且标成 over_budget（不是脚本 bug）");
+  }
+  // ③ **pcall 接不住**。这条是整套设计里唯一"看起来可以省"的部分，而它省掉
+  //    之后 `while true do pcall(f) end` 会变成**每次只执行一条指令的永久挂死**
+  //    ——比不限预算更糟，因为它看起来像活着。
+  //
+  // **判据为什么是三样一起、而不是只看 over_budget**：第一次 trip 之后预算会
+  // 重新充满（清理也要计费），所以就算 pcall 把错误吞掉，脚本跑一阵还会再撞、
+  // 最后走 BudgetAbort 结束，`over_budget` 照样为真。只判它，这一格**两侧都绿**
+  // ——一条不可能失败的检查（AGENTS §1.3）。真正分得开的是这两条：
+  //   · `finalizers_ran` 必须仍为 true（= 第一次 trip 就穿出去了，不是清理烧完）
+  //   · `note_close` 一次都不许被调到（= 控制流从没越过那个 pcall）
+  {
+    g_close_count = 0;
+    const auto r = run_with(st, 2000,
+        "pcall(function () while true do end end)\n"
+        "note_close()",
+        "@bud_pcall");
+    expect(!r.ok && r.over_budget && r.finalizers_ran && g_close_count == 0,
+           "③ pcall 接不住预算错误（控制流没越过它）");
+  }
+  // ④ **coroutine.resume 也接不住**。协程是这条逃逸最自然的入口：
+  //    `coroutine.resume(loop_co)`。与 ③ 是两个不同的投递点，各自漏各自的
+  //    （漏 ③ 时 ④ 照样绿，反之亦然）。判据同 ③。
+  {
+    g_close_count = 0;
+    const auto r = run_with(st, 2000,
+        "local co = coroutine.create(function () while true do end end)\n"
+        "coroutine.resume(co)\n"
+        "note_close()",
+        "@bud_co");
+    expect(!r.ok && r.over_budget && r.finalizers_ran && g_close_count == 0,
+           "④ coroutine.resume 接不住（控制流没越过它）");
+  }
+  // ⑤ `<close>` 要跑。引擎在帧中间不能看见半关的状态——这是"超限 Raise 落在哪"
+  //    这个问题为什么选普通错误展开（而不是像 yield 那样原样上抛）的全部理由。
+  //    验法：`__close` 里调一个宿主 extern 记账。**不用读全局**：读 VM 内部槽
+  //    要把 embed 的窄接口打穿，而这个测试的存在理由之一就是"宿主只用窄接口"。
+  {
+    g_close_count = 0;
+    const auto r = run_with(st, 2000,
+        "local x <close> = setmetatable({}, {__close = function () note_close() end})\n"
+        "while true do end",
+        "@bud_close");
+    expect(!r.ok && r.over_budget && r.finalizers_ran && g_close_count == 1,
+           "⑤ 超限时 <close> 照常跑（宿主侧数到一次）");
+  }
+  // ⑥ **清理自己也烧完 ⇒ 放弃剩下的 finalizer 并明说**。这条防的是"把清理
+  //    写成免费指令"：`__close` 里一个死循环，要防的挂死只是换了个地方发生。
+  {
+    const auto r = run_with(st, 2000,
+        "local x <close> = setmetatable({}, {__close = function () while true do end end})\n"
+        "while true do end",
+        "@bud_close_loop");
+    expect(!r.ok && r.over_budget && !r.finalizers_ran,
+           "⑥ 死循环的 __close：放弃清理并回报 finalizers_ran=false");
+    // 摘掉"清理也计费"（展开期停止计数）之后，这一格会**挂死**而不是报错。
+    // 所以它的判据不是"红"，是"不返回"——跑 negctl 时靠超时探针抓。
+  }
+  // ⑦ 预算是 per-VM：协程不能把它乘 N 倍。形状：先烧掉大半，再进协程接着烧，
+  //    若预算是 per-thread，协程会拿到一份全新的。
+  {
+    const auto r = run_with(st, 4000,
+        "local burn = function (n) local k = 0 while k < n do k = k + 1 end end\n"
+        "burn(300)\n"
+        "local co = coroutine.create(function () burn(300) end)\n"
+        "coroutine.resume(co)\n"
+        "burn(300)\n"
+        "while true do end",
+        "@bud_shared");
+    expect(!r.ok && r.over_budget, "⑦ 协程不重置预算（per-VM）");
+  }
+  // ⑧ **debug.sethook 改不动预算**。这是"为什么不挂在计数钩子上"的判据：
+  //    钩子会重置 hookcount，而预算是另一个字段。宿主面开着 debug 库，
+    //    所以这一格真的能打到那条路。
+  {
+    const auto r = run_with(st, 2000,
+        "debug.sethook(function () end, 'c', 1000000)\n"
+        "while true do end",
+        "@bud_sethook");
+    expect(!r.ok && r.over_budget, "⑧ debug.sethook 清不掉预算");
+  }
+  // ⑨ 按帧 replenish：上一帧耗尽之后，宿主重新发预算，这一帧要能正常跑。
+  //    `budget_tripped` 若漏到下一帧，第一格投递点就会把正常执行判成超限。
+  {
+    run_with(st, 500, "while true do end", "@bud_frame1");
+    const auto r = run_with(st, 1000000, "local x = 1 + 1", "@bud_frame2");
+    expect(r.ok && !r.over_budget, "⑨ 下一帧重新发预算之后能正常跑");
+  }
+  // ⑩ 预算关掉（引擎档默认）⇒ 长循环照跑。这条钉住"零成本"那一侧：
+  //    没开预算时逐指令路径上不许有任何新行为。
+  {
+    st.set_budget(-1);
+    const auto r = st.run("local k = 0 while k < 2000000 do k = k + 1 end",
+                          "@bud_off");
+    expect(r.ok, "⑩ 预算关着：长循环照跑");
+  }
+  // ⑫ **msgh 也不许跑**。`raise_budget` 走的是 `raise_plain` 那一族（不跑
+  //    msgh），这一格就是那条选择的判据：msgh 是脚本给的函数
+  //    （`xpcall(f, msgh)` 的第二个实参），而 trip 之后计数还在继续（清理也要
+  //    计费），跑它就是**在配额之外再送它一段可无限的指令**。
+  //    判据用"note_close 一次都不许被调"，比"有没有挂死"便宜得多。
+  {
+    g_close_count = 0;
+    const auto r = run_with(st, 2000,
+        "xpcall(function () while true do end end,\n"
+        "       function () note_close() return 'x' end)",
+        "@bud_msgh");
+    expect(!r.ok && r.over_budget && g_close_count == 0,
+           "⑫ 预算错误不跑脚本给的 msgh");
+  }
+  // ⑬ **被 yield 打断过的 xpcall，续延那条投递路也接不住**。
+  //    这是 `c_xpcall_finish` 里那一格的判据：inline 路（③ 的同族）与续延路
+  //    是两处代码，只补一处时另一处照样漏——而"漏"的表现是脚本越过预算继续跑。
+  //    形状：xpcall 的保护范围里先 yield 出去（本帧的 C++ 栈就此解退），
+  //    第二次 resume 之后才烧穿预算 ⇒ 错误只能由 CI 上的续延收尾。
+  {
+    g_close_count = 0;
+    const auto r = run_with(st, 4000,
+        "local co = coroutine.create(function ()\n"
+        "  xpcall(function () coroutine.yield(1) while true do end end,\n"
+        "         function (e) return e end)\n"
+        "  note_close()\n"
+        "end)\n"
+        "coroutine.resume(co)\n"
+        "coroutine.resume(co)\n"
+        "note_close()",
+        "@bud_xpcall_yield");
+    expect(!r.ok && r.over_budget && g_close_count == 0,
+           "⑬ yield 过期的 xpcall 续延也接不住");
+  }
+  // ⑪ 汇总用的静止态检查在 main 里（需要 before 快照）。
+}
+
 int main(int argc, char** argv) {
   embed::State st;   // 装配 + 标准库都在里面
 
@@ -661,6 +863,7 @@ int main(int argc, char** argv) {
   st.Extern("compact_pool", &compact_pool, {.invalidates_borrows = true});
   st.Extern("rebind", &rebind, {.invalidates_borrows = true});
   st.Extern("noop_touch", &noop_touch);
+  st.Extern("note_close", &note_close);  // 预算判据 ⑤ 的记账
   st.Extern("boom", &boom);
   st.Extern("boom_invalidating", &boom_invalidating,
             {.invalidates_borrows = true});
@@ -785,5 +988,21 @@ int main(int argc, char** argv) {
     return 1;
   }
   if (escaped) return 1;  // 静止态没变却逃逸了：边界没接住，也是红
-  return rc;
+  if (rc != 0) return 1;
+
+  // ---- 每帧指令预算（ADR-0008 第三件硬隔离）----
+  check_budget(st);
+  // **超限之后必须回到静止态**。这是"退出后引擎状态谁收拾"的判据：宿主下一帧
+  // 还要进同一个 State，脏帧的代价是延迟发作的（错误位置指错函数、GC 把死栈
+  // 槽当根）。摘掉 `State::run` 里 BudgetAbort 那段清理，这一格会红——
+  // 而且**前十格全绿**，因为"下一个 chunk 照样能跑"。
+  const embed::Idle quiet = st.idle();
+  expect(quiet.frames == before.frames && quiet.top == before.top,
+         "⑪ 超限之后宿主侧回到静止态（帧数与栈顶都收回）");
+  if (g_fail != 0) {
+    std::fprintf(stderr, "ffi_host: 指令预算判据 %d 格失败\n", g_fail);
+    return 1;
+  }
+  std::printf("ffi_host: instruction budget ok\n");
+  return 0;
 }

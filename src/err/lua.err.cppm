@@ -21,11 +21,29 @@ enum class DeoptReason : std::uint8_t {
   /// 就此结束（成功则 0 结果；__close 报错则以该错误结束）。与 Yield 一样
   /// 属于"原样上抛、不转错误"的展开。
   CoClose,
+  /// **每帧指令预算耗尽**（ADR-0008 档位节的第三件硬隔离，M7 追加项 ③）。
+  /// 参考没有对应物（Lua 没有"宿主给脚本的算力配额"这个概念），所以这一条
+  /// 是本方言自造，不需要与参考对拍。
+  ///
+  /// **它走普通错误展开，不进 `raw_unwind`**——这是本条设计里最不显然的一点：
+  /// 预算耗尽必须让 `<close>` 变量照常关闭（引擎在帧中间不能看见半关的状态），
+  /// 而 `raw_unwind` 那一族（Yield/CoClose）是"帧还活着、不展开"的语义。
+  /// 所以"脚本接不住"这件事**不靠展开方式实现，靠投递点检查**
+  /// （见 `VM::budget_tripped` 的注释：一条能被 `pcall` 接住的资源上限，
+  /// 等于没有上限——`while true do pcall(f) end` 会变成永久挂死）。
+  Budget,
+  /// **清理也烧完了**：放弃剩下的 `__close`，硬展开到宿主边界。
+  /// 这一条**在 `raw_unwind` 里**（与 Yield 同族穿到最外层），因为此时
+  /// "再走一遍错误展开"就是再跑一轮可能无限循环的 `__close`。
+  /// 代价明说：宿主要替它把 CI 链与 tbc 表清干净，而**有些 `__close` 没跑**
+  /// （`Outcome::finalizers_ran == false`）。与"挂死"相比这是两害相权。
+  BudgetAbort,
 };
 
 /// 不经错误展开、直接穿到 resume 的展开原因（漏一处就是隐蔽 bug）。
 inline bool raw_unwind(DeoptReason r) {
-  return r == DeoptReason::Yield || r == DeoptReason::CoClose;
+  return r == DeoptReason::Yield || r == DeoptReason::CoClose ||
+         r == DeoptReason::BudgetAbort;
 }
 
 /// 抛出前错误值必须已压栈（seterrorobj 模式，ldo.c:110）；

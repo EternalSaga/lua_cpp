@@ -3340,6 +3340,106 @@ MUTATIONS = [
               "校验器就再也问不出\"这个返回值能不能存进表里活过本帧\"",
         probes=["fficontract-negctl"],
     ),
+    # ---- 每帧指令预算（ADR-0008 档位节第三件硬隔离，M7 追加项 ③）----
+    # 判据面是 `ffi_host` 的 budget 那一族格（宿主侧，因为预算是宿主给的，
+    # 脚本没有 API 能碰它）。九条变异对应九个**各自独立**的机制点：投递点有
+    # 三处（pcall / resume / xpcall 续延），漏任意一处只有对应那一格会响——
+    # 这是刻意设计成"各自漏各自"的，否则一处补上就把另外两处盖住了。
+    dict(
+        name="budget-trap-not-armed",
+        file="src/vm/lua.vm.cppm",
+        old="  ci.trap = th.hookmask != 0 || vm.budget_armed;",
+        new="  ci.trap = th.hookmask != 0;  // NEGCTL: 预算不进 trap 闸门",
+        claim="预算复用钩子的逐指令闸门进场。摘掉 ⇒ 新开的 Lua 帧根本不计数 ⇒"
+              "死循环跑不完 ⇒ 探针超时。这条变异的表现是**挂死**，不是报错",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="budget-count-stops-after-first-insn",
+        file="src/vm/lua.vm.cppm",
+        old="  if (!vm.budget_armed && (mask & (kMaskLine | kMaskCount)) == 0) {",
+        new="  if ((mask & (kMaskLine | kMaskCount)) == 0) {  // NEGCTL",
+        claim="参考的优化（只剩 call/ret 钩子就把 trap 关掉）会把预算一起关掉 ⇒ 每帧"
+              "只数到一条指令。**实测判据落在两处**：① 那格先红（消耗量从 206 塌到"
+              " 1），然后 ② 的死循环永远跑不完 ⇒ 进程挂住，探针最终看到的是超时"
+              "124 而不是 1。方向与 budget-trap-not-armed 相反（那个是完全不计数，"
+              "这个是每帧只计 1 条），而 ① 的量级判据是**唯一能便宜分开两者的东西**",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="budget-pcall-catchable",
+        file="src/vm/lua.vm.cppm",
+        old="    retrip_if_budget(vm, eslot);",
+        new="    // NEGCTL: pcall 可以把预算错误交回脚本",
+        claim="一条能被接住的资源上限等于没有上限：pcall 吞掉之后脚本继续跑，"
+              "而清理预算重新充满 ⇒ 它可以反复这样活着",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="budget-resume-catchable",
+        file="src/vm/lua.vm.cppm",
+        old="  if (kind == Kind::Errored) retrip_if_budget(vm, base + 1);",
+        new="  // NEGCTL: resume 可以把预算错误交回脚本",
+        claim="协程是这条逃逸最自然的入口（coroutine.resume(loop_co)）。与 pcall"
+              "是两个不同的投递点：摘掉这一条，pcall 那格照样绿",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="budget-xpcall-cont-catchable",
+        file="src/lib/lua.libs.impl.cpp",
+        old="    lua::vm::retrip_if_budget(vm, base);",
+        new="    // NEGCTL: xpcall 的续延可以把预算错误交回脚本",
+        claim="被 yield 打断过的 xpcall 由 CI 上的续延收尾，是**第三条**投递路。"
+              "inline 路与续延路是两段代码，只补一段时另一段照样漏",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="budget-cleanup-uncounted",
+        file="src/state/lua.state.cppm",
+        old="      budget = budget_start;  // 清理的那一份",
+        new="      budget_armed = false;  // NEGCTL: 展开期停止计数",
+        claim="看起来更安全的写法（清理期间别再撞上限），实际是把 __close 变成"
+              "免费指令：`__close = function () while true do end end` 就挂在"
+              "清理里，要防的挂死换了个地方发生。摘掉之后判据是**挂死**",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="budget-trip-leaks-across-frames",
+        file="src/state/lua.state.cppm",
+        old="    budget_tripped = false;\n    if (!budget_armed) return;",
+        new="    if (!budget_armed) return;  // NEGCTL: 不清耗尽标志",
+        claim="set_budget 是'按帧 replenish'的唯一出口。耗尽状态漏到下一帧 ⇒"
+              "第一格投递点就把一次正常执行判成超限（宿主每帧都进脚本，这是"
+              "最贵的一种误报）",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="budget-msgh-runs",
+        file="src/state/lua.state.cppm",
+        old="""    push(v);
+    throw Raise{SlotIndex{cur->thread.top - 1}, DeoptReason::Budget};
+  }
+  /// 把一个**已存在**的值以 Budget 原因抛出""",
+        new="""    push(v);
+    raise_value(s(cur->thread.top - 1));  // NEGCTL: 跑 msgh
+  }
+  /// 把一个**已存在**的值以 Budget 原因抛出""",
+        claim="msgh 是脚本给的（xpcall 的第二实参）。资源上限的实现里，报错路径"
+              "本身不许执行脚本代码——否则 `xpcall(f, 死循环 msgh)` 就在配额之外"
+              "多拿一段可无限的指令。与 OOM 不跑 msgh 同族，但这里的理由是逃逸",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="budget-host-top-not-restored",
+        file="src/embed/lua.embed.cppm",
+        old="    vm_.top() = entry_top;",
+        new="    // NEGCTL: 失败路径不收回栈顶",
+        claim="try_call 把错误对象留在函数槽上（top = func+1）交给调用方，宿主读走"
+              "message 之后没人管那格 ⇒ 错误串一直被当根，而 idle() 从此失真"
+              "（错误之后与成功之后不同形）。**这条不是预算引入的**，是预算的"
+              "对照格 ⓪ 把它挖出来的",
+        probes=["ffi-host"],
+    ),
     # ---------------- M7 FFI ----------------
     # 参数槽的类型检查是整个 FFI 的地基：少了它，"声明什么就只收什么"变成
     # "按签名的布局重新解释 payload"——字符串的 payload 是个指针，直接当整数

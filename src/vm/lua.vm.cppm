@@ -994,7 +994,10 @@ inline void rethook(VM& vm, std::size_t idx, int nres) {
 ///     adjustvarargs 会**移动 func/base**，在它之前发钩子，钩子看到的帧是歪的。
 inline void trace_call(VM& vm, CallInfo& ci) {
   Thread& th = vm.cur->thread;
-  ci.trap = th.hookmask != 0;  // 参考 startfunc 的 trap = L->hookmask
+  // 参考 startfunc 的 `trap = L->hookmask`。多出来的 `budget_armed` 是预算进场
+  // 的地方：预算**不新增逐指令检查点**，它复用这个已经存在的闸门（AGENTS §4
+  // "机制要挂在已经付过钱的地方"）。没开预算时这里与参考逐字同形。
+  ci.trap = th.hookmask != 0 || vm.budget_armed;
   if (!ci.trap || ci.pc != 0) return;
   if (P::is_vararg(*ci.p->src)) return;
   hook_call(vm, ci);
@@ -1013,11 +1016,18 @@ inline std::size_t trace_exec(VM& vm, CallInfo& ci) {
   // trap 标志，不补这一档的话，行钩子会抢在 CALL 钩子前面多发一次（实测：
   // 参考是 `line 42, call, line 40, …`，本侧第一版多出 `line 40, call` 在前）。
   if (k == 0 && P::is_vararg(*ci.p->src)) return k;
-  if ((mask & (kMaskLine | kMaskCount)) == 0) {
+  // 预算与钩子**共用这个逐指令入口，但两个条件各自独立**。下面那个早退是
+  // 参考的优化（只剩 call/ret 钩子 ⇒ 本帧不必逐指令停），加上 `!vm.budget_armed`
+  // 之前它写成只看 mask——那样只开预算的脚本会在第一帧之后悄悄不再计数，
+  // 而"预算没生效"在输出上与"预算很大"完全一样（预算 100 条指令的脚本照样跑完）。
+  if (!vm.budget_armed && (mask & (kMaskLine | kMaskCount)) == 0) {
     ci.trap = false;  // 只剩 call/ret 钩子：本帧不必再逐指令停
     return k;
   }
   ci.pc = static_cast<std::uint32_t>(k + 1);  // savepc
+  // **必须在 savepc 之后**：错误位置要指向"耗尽时正要执行的那条指令"，
+  // 与参考给行号错误的口径一致（宿主拿到的位置才有诊断价值）。
+  if (vm.budget_armed && --vm.budget < 0) vm.budget_trip();  // 不返回
   const bool counthook = (mask & kMaskCount) != 0 && --th.hookcount == 0;
   if (counthook) th.hookcount = th.basehookcount;  // resethookcount
   else if ((mask & kMaskLine) == 0) return k;
@@ -1778,9 +1788,23 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
   }
 }
 
+/// 预算耗尽之后，"把错误交回脚本"这件事**本身就是逃逸**。
+///
+/// 为什么必须拦：`pcall` 接住预算错误之后脚本会继续跑，而预算已经耗尽 ⇒
+/// 下一条指令再抛 ⇒ 再被接住。`while true do pcall(f) end` 于是变成
+/// **每次只执行一条指令的永久挂死**——比不限预算更糟，因为它看起来像活着。
+/// 一条能被接住的资源上限等于没有上限。
+///
+/// 查的是 VM 上的**粘滞标志**而不是异常的 reason：错误值可能已经被 `__close`
+/// 换过一手（`close_at_boundary` 的循环就是干这个的），reason 传不到投递点，
+/// 而"本次入口已耗尽"这个事实与错误对象是什么无关。
+inline void retrip_if_budget(VM& vm, int errslot) {
+  if (!vm.budget_tripped) return;
+  throw Raise{SlotIndex{errslot}, DeoptReason::Budget};
+}
+
 /// pcall 收口的关闭阶段：关掉被弹掉帧里剩余的 <close>（错误值作 __close 的
-/// 第 2 参），再把最终错误落到续延的结果位、标记走错误路径。
-/// `__close` 里 yield 时状态**全在 CI 上**（close_level + cont_errval），重入
+/// 第 2 参），再把最终错误落到续延的结果位、标记走错误路径。/// `__close` 里 yield 时状态**全在 CI 上**（close_level + cont_errval），重入
 /// 本帧从数据续关——close_tbc 的 C++ 循环会随 yield 一起解退，参考侧则是
 /// lfunc.c 的 closecont 续延（M5c-2 Stage 3）。
 inline void close_at_boundary(VM& vm, CallInfo& ci) {
@@ -2238,6 +2262,9 @@ inline int c_pcall(VM& vm, int base, int narg) {
   }
   if (failed) {
     const Value e = vm.s(eslot);  // 先拷：eslot 可能就等于 base
+    // 预算耗尽的错误不许交回脚本（见 retrip_if_budget）。**必须在读走 e 之后**：
+    // 抛出去的错误值要还是原来那个，宿主才看得见"是哪条语句烧完的"。
+    retrip_if_budget(vm, eslot);
     vm.ensure(base + 2);
     set_bool(&vm.s(base), false);
     vm.s(base + 1) = e;
@@ -2562,6 +2589,10 @@ inline int c_resume(VM& vm, int base, int narg) {
   for (int i = 1; i < narg; i++) args.push_back(vm.s(base + i));
   const auto [kind, n] = resume_into(vm, c, args, base + 1);
   if (kind == Kind::NoSpace) return fail("too many results to resume");
+  // 预算耗尽不许被 resume 接住（同 c_pcall / c_xpcall_finish 那两处的道理）。
+  // **协程是这条逃逸最自然的入口**：`while true do resume(loop_co) end` ——
+  // 每次 resume 只推进一点，错误被 resume 的 ok 位吃掉，脚本永远活着。
+  if (kind == Kind::Errored) retrip_if_budget(vm, base + 1);
   set_bool(&vm.s(base), kind != Kind::Errored);
   return 1 + n;
 }
@@ -2632,6 +2663,11 @@ inline int c_wrap_call(VM& vm, int base, int narg) {
     // lua_closethread：**先关 tbc**——__close 自己报错时最终错误换成它的
     // （参考 closeprotected 的 `for (;;)`，与 c_close 同一套）。
     const Value e = reset_dead_thread(vm, c);
+    // 预算耗尽：错误照抛，但**不走 msgh**（理由见 `VM::raise_budget`——msgh 是
+    // 脚本给的函数，配额之外跑它就等于再送一段可无限的指令）。
+    // 这一格不显眼而**必须**：`coroutine.wrap` 是脚本能造出的、把错误重抛一遍
+    // 的唯一入口，漏掉它，`xpcall(f, 死循环 msgh)` 套在 wrap 上就绕过了预算。
+    if (vm.budget_tripped) vm.raise_value_budget(e);
     if (is_string(&e))
       vm.error(std::string(vm.string_view_of(e)), /*skip=*/1);
     vm.raise_value(e);

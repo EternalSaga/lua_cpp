@@ -592,6 +592,10 @@ inline int c_xpcall_finish(VM& vm, int base, bool err) {
     // 错误对象在 base（`close_at_boundary` 的约定：续延的结果位）。
     // **msgh 已经跑过了**（raise 时由 `Thread::errfunc` 调），这里只摆结果。
     const Value e = vm.s(base);
+    // 续延那条路也要拦预算（`c_xpcall` 的 inline 路在 try_call 之后另有一处）。
+    // **漏一处的后果不是崩，是"预算能被 yield 过期的 xpcall 接住"**——
+    // 只有"脚本里 pcall 包着 yield"这种形状才走到这里，正交得刚好躲过其它判据。
+    lua::vm::retrip_if_budget(vm, base);
     vm.ensure(base + 2);
     set_bool(&vm.s(base), false);
     vm.s(base + 1) = e;
@@ -647,6 +651,8 @@ inline int c_xpcall(VM& vm, int base, int narg) {
     if (!r) {
       // 错误对象已经过 msgh（含 nil → "<no error object>" 的替换）。
       const Value e = vm.s(static_cast<int>(r.error().value.raw()));
+      // 预算耗尽的错误不许交回脚本（与 c_pcall 同一处道理、同一个判据）。
+      lua::vm::retrip_if_budget(vm, static_cast<int>(r.error().value.raw()));
       vm.ensure(base + 2);
       set_bool(&vm.s(base), false);
       vm.s(base + 1) = e;

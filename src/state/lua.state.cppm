@@ -674,6 +674,48 @@ struct VM {
     push(v);
     throw Raise{SlotIndex{cur->thread.top - 1}, DeoptReason::Error};
   }
+  /// 指令预算耗尽。**与 `raise_plain` 同族：不跑 msgh**。
+  ///
+  /// 这不是"照抄 OOM 的谨慎"，是有具体逃逸形状的：`errfunc` 是脚本给的
+  /// （`xpcall(f, msgh)` 设的），而耗尽之后计数还在继续（清理也要计费），
+  /// 跑 msgh 就等于在配额之外再送它一段可无限的指令——
+  /// `xpcall(f, function () while true do end end)` 正是这个形状。
+  /// **资源上限的实现里，报错路径本身不许执行脚本代码。**
+  [[noreturn]] void raise_budget(std::string msg) {
+    const std::string pre = pos_prefix(1);
+    obj::TString* ts = gc_.new_string(pre.empty() ? msg : pre + msg);
+    Value v;
+    set_gc(&v, reinterpret_cast<GCObject*>(ts));
+    push(v);
+    throw Raise{SlotIndex{cur->thread.top - 1}, DeoptReason::Budget};
+  }
+  /// 把一个**已存在**的值以 Budget 原因抛出，**不跑 msgh**。
+  /// 给"错误已经在手上了，但这一条不许被脚本接住"的边界用
+  /// （`c_wrap_call` 是现例：它本来就要重抛，只是不能走 `raise_value`）。
+  [[noreturn]] void raise_value_budget(const Value& v) {
+    push(v);
+    throw Raise{SlotIndex{cur->thread.top - 1}, DeoptReason::Budget};
+  }
+  /// 逐指令计数耗尽的那一下（`hook::trace_exec` 里调）。
+  ///
+  /// **两次机会，都计费**：第一次抛普通错误（于是 `<close>` 照常跑），并给
+  /// 清理**再一份**与本题等额的预算——不是常量（AGENTS §4："锚在常量上的
+  /// 判据一定会失效"，而库越长越大 ⇒ 固定的清理额度会越来越松或越来越紧）。
+  /// 第二次（清理自己也烧完）放弃剩下的清理、硬展开。
+  ///
+  /// 为什么不能"展开期停止计数"：那会把 `__close` 变成免费指令，
+  /// `local x <close> = setmetatable({}, {__close = function ()
+  ///   while true do end end})` 就挂在"清理"里——**要防的挂死换了个地方发生**。
+  [[noreturn]] void budget_trip() {
+    if (!budget_tripped) {
+      budget_tripped = true;
+      budget = budget_start;  // 清理的那一份
+      raise_budget("instruction budget exceeded");
+    }
+    // 清理也烧完：不再计费（硬展开途中不该再有新 trip），交宿主收尾。
+    budget_armed = false;
+    throw Raise{SlotIndex{cur->thread.top}, DeoptReason::BudgetAbort};
+  }
   /// lua_error：把一个**已存在**的值作为错误抛出（参考 wrap 的 raise 路径）。
   /// 抛出前错误值必须在栈上（seterrorobj 模式）。
   [[noreturn]] void raise_value(const Value& v) {
@@ -807,6 +849,61 @@ struct VM {
   };
   /// **注册顺序**（不是哈希序）⇒ dump 可 diff。
   std::vector<ContractFn> contract_fns;
+
+  // ---- 每帧指令预算（ADR-0008 档位节第三件硬隔离，M7 追加项 ③）----
+  //
+  // **为什么不挂在 debug 计数钩子上**：钩子是 Lua 可见的——`debug.sethook(f,"c",N)`
+  // 会把 `hookcount` 重置，一份能碰 debug 库的脚本就能把自己的配额清掉。预算与
+  // 钩子**共用同一个逐指令入口**（`hook::trace_exec`，那是本 VM 唯一的每指令
+  // 停点），但字段完全独立，`set_hooks` 碰不到它。
+  //
+  // **为什么是 per-VM 而不是 per-thread**：per-thread 的话，脚本可以用
+  // `coroutine.resume` 链把预算乘 N 倍。配额是"这一帧这个脚本最多烧多少指令"，
+  // 与它把活拆到几个协程里无关。
+  //
+  // **零成本是怎么保住的**：没开预算时，逐指令路径上**一个字节都不多读**——
+  // 预算靠 `ci.trap` 这个已经存在的闸门进场（`trace_call` 里 `hookmask != 0`
+  // 改成 `hookmask != 0 || budget_armed`）。备选方案是"每条指令多一次自减+
+  // 比较"，那要付给**所有人**；走 trap 则是"只有开了预算的脚本付一次非内联
+  // 调用"，引擎档不付。
+  //
+  // **实测（A/B 交替，同一台机器同一时刻）**：2×10^7 次 `s = s + i`，
+  // 改动前 0.547/0.529/0.525/0.521/0.529，改动后 0.526/0.533/0.537/0.523/0.533
+  // ⇒ 均值 0.5302 vs 0.5304，**测不出差别**（基线约 3.1ns/指令 ≈ 320 Mips）。
+  // 记一下方法：第一版单跑三次得到 0.574–0.612，看着像"贵了 12%"，差点据此
+  // 去改设计——那是**刚跑完构建的机器噪声**。单跑的数字不能用来判性能。
+  std::int64_t budget = 0;
+  /// `set_budget` 那一次的起点，只为算"消耗了多少"（诊断）。**不逐指令累加**：
+  /// 逐指令路径上多一次自增就是给所有人加钱，而减法在冷路径上免费。
+  std::int64_t budget_start = 0;
+  /// 正在计数。耗尽、或已进入展开（`budget_tripped`）时置 false ——
+  /// **展开期必须停止计数**，否则 `__close` 自己会再撞一次上限，
+  /// 于是"清理"变成第二次错误，永远清不干净。
+  bool budget_armed = false;
+  /// 本次宿主入口已耗尽。**只有宿主重新发预算时才清**（`set_budget`）。
+  /// 它是"脚本接不住"这件事的唯一载体：投递点查它，而不是查异常里的
+  /// reason —— 因为错误可能已经被 `__close` 换过一手，reason 传不过去，
+  /// 而"耗尽"这个事实与错误对象无关。
+  bool budget_tripped = false;
+
+  /// 开/关本次宿主入口的指令预算（`n < 0` = 关，引擎档默认就是关）。
+  /// **同时清 `budget_tripped`**：这就是"按帧 replenish"的唯一出口——宿主每帧
+  /// 进脚本之前调一次，上一帧的耗尽状态不会漏到这一帧。
+  /// 已经站在栈上的 Lua 帧要补 trap（与 `set_hooks` 的 settraps 同一个理由：
+  /// 不补的话，本层剩下的代码一条都不计）。
+  void set_budget(std::int64_t n) {
+    budget_armed = n >= 0;
+    budget = n;
+    budget_start = n;
+    budget_tripped = false;
+    if (!budget_armed) return;
+    for (CallInfo& c : cur->thread.cis)
+      if (!c.is_c) c.trap = true;
+  }
+  /// 本次入口已消耗的指令数（诊断用；预算关掉时返回 0）。
+  std::int64_t budget_used() const {
+    return budget_armed ? budget_start - budget : 0;
+  }
 
   /// 记一条契约。**同名按"后者覆盖前者、位置保持"处理**，因为脚本能调到的
   /// 就是 `globals[name]` 里那一个——清单必须描述**实际可调用**的东西，

@@ -18,6 +18,7 @@
 // 回答"够不够"和"漏了什么"。
 module;
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -51,6 +52,15 @@ struct Outcome {
   /// 二次错误。参考同规（`luaE_warnerror` 走 `lua_tostring`，对表返回 NULL）。
   std::string message;
   bool error_was_string = false;
+  /// 这次是因为**指令预算耗尽**而停的（ADR-0008 档位节第三件硬隔离）。
+  /// 宿主必须能把它与"脚本有 bug"分开：前者是**预期内**的每帧事件（降级、
+  /// 记一笔、下帧重试），后者要报给脚本作者。混成一个 bool 就没法分。
+  bool over_budget = false;
+  /// 脚本给的 `__close` 是否**全部跑完**了。`false` 只有一种来路：清理自己也
+  /// 烧完了预算，于是放弃剩下的 finalizer 硬展开（见 `DeoptReason::BudgetAbort`）。
+  /// **这是"引擎状态谁收拾"这个问题的答案**：答案是"宿主得知道没收拾干净"，
+  /// 而不是假装 `ok == false` 就够了。
+  bool finalizers_ran = true;
 };
 
 /// 解释器的静止态快照。宿主用它断言"不在任何 Lua 调用中间"——引擎在帧中间
@@ -120,6 +130,20 @@ class State {
   static constexpr std::string_view kNonStringError =
       "error object is not a string";
 
+  /// 开/关**本次宿主入口**的指令预算（ADR-0008 档位节第三件硬隔离）。
+  /// `n < 0` = 关（引擎内脚本档的默认）。
+  ///
+  /// **这就是"按帧 replenish"的唯一出口**：宿主每帧进脚本之前调一次。
+  /// 上一帧的耗尽状态跟着一起清（`budget_tripped`）——它若漏到这一帧，
+  /// 第一格投递点就会把一次正常执行判成超限。
+  ///
+  /// 为什么是宿主调而不是脚本：预算是**宿主给脚本的**配额，脚本能改自己的配额
+  /// 就等于没有配额。它也因此**不挂在 debug 计数钩子上**（`debug.sethook`
+  /// 会重置 `hookcount`，那是 Lua 可见的）。
+  void set_budget(std::int64_t n) { vm_.set_budget(n); }
+  /// 本次入口已消耗的指令数（诊断/调预算用；预算关着时是 0）。
+  std::int64_t budget_used() const { return vm_.budget_used(); }
+
  private:
   gc::RootTable roots_;
   gc::Collector collector_{roots_};
@@ -135,6 +159,17 @@ inline State::~State() = default;  // 声明顺序保证 vm_ 先于 collector_ �
 
 inline Outcome State::run(std::string_view src, std::string_view chunkname) {
   Outcome out;
+  // **入口栈顶：所有失败路径都要收回到这里**（见下面 restore() 的注释）。
+  const int entry_top = vm_.top();
+  auto restore = [&] {
+    // 实测（M7 切片 15 的对照格 ⓪）：`error('boom')` 之后 top 停在 1 而不是 0。
+    // 来源是 `try_call` 的 `top() = func + 1`——它把错误对象留在函数槽上交给
+    // 调用方，而调用方（宿主）读走 message 之后就再没人管那格。后果不是崩：
+    // ① 那条错误串**一直被当根**，直到下一次 push 覆盖；② 宿主用 `idle()`
+    // 断言"不在任何 Lua 调用中间"从此失真——错误之后与成功之后不同形，
+    // 而"每帧进一次脚本"的引擎恰恰靠这个断言决定能不能关状态、换脚本。
+    vm_.top() = entry_top;
+  };
   ast::Arena arena;
   parse::Parser::Options opts;
   parse::Parser p(src, chunkname, arena, opts);
@@ -145,20 +180,48 @@ inline Outcome State::run(std::string_view src, std::string_view chunkname) {
     out.ok = false;
     out.message = chunk.error().body;
     out.error_was_string = true;
+    restore();
     return out;
   }
   const int func = load::load_main(vm_, p.take_proto());
-  auto r = vm_.try_call(func, 0, state::kMultRet);
-  if (r) return out;
-  const Value e = vm_.s(static_cast<int>(r.error().value.raw()));
-  out.ok = false;
-  if (is_string(&e)) {
-    out.message = std::string(state::VM::string_view_of(e));
-    out.error_was_string = true;
-  } else {
-    out.message = std::string(kNonStringError);
+  try {
+    auto r = vm_.try_call(func, 0, state::kMultRet);
+    if (r) return out;
+    const Value e = vm_.s(static_cast<int>(r.error().value.raw()));
+    out.ok = false;
+    out.over_budget = vm_.budget_tripped;
+    if (is_string(&e)) {
+      out.message = std::string(state::VM::string_view_of(e));
+      out.error_was_string = true;
+    } else {
+      out.message = std::string(kNonStringError);
+    }
+    restore();  // **必须在读走 e 之后**：e 就住在 entry_top 之上
+    return out;
+  } catch (const Raise& r) {
+    // **只有 BudgetAbort 会走到这里**：`raw_unwind` 那一族（Yield / CoClose）
+    // 到不了宿主入口——Yield 只能从协程里发，而协程的 resume 自己收；CoClose
+    // 同理。所以这一格是"清理也烧完预算"的专属出口。
+    //
+    // 这里**必须把状态清干净**，不能只报个错就走。理由实测过（ADR-0015 决策 11）：
+    // 脏帧的代价是延迟发作的——错误位置取自"最上面那帧"于是指向别的函数，
+    // GC 沿帧扫栈把死栈槽当根（对象永不回收，槽被复用时还会标到半写的 Value）。
+    // 而 `std::deque::clear()` 是连节点一起 free 的，所以清完 CI 链之后
+    // 谁都不许再持有 CallInfo*。
+    if (r.reason != DeoptReason::BudgetAbort) throw;
+    vm_.clear_unwind();
+    vm_.cis().clear();
+    vm_.tbclist().clear();
+    vm_.openupvals().clear();
+    vm_.pending().reset();
+    vm_.top() = 0;
+    out.ok = false;
+    out.over_budget = true;
+    out.finalizers_ran = false;  // 明说：有 __close 没跑
+    out.message = "instruction budget exceeded during cleanup";
+    restore();
+    return out;
   }
-  return out;
 }
 
 inline Idle State::idle() {
