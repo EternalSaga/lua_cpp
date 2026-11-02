@@ -302,23 +302,24 @@ case "$MODE" in
     for n in $NETS; do
       step "$n [asan]" env LUACPP_BUILD=build-asan $PY "tools/reftable/$n.py"
     done
-    # **m8diff 也在 full 里**：full 是提交门槛（AGENTS §1.4），M8 的验收预言机
-    # 不在门槛里就等于"提交可以带着 M8 回归过关"。
+    # **m8diff 也在 full 里，而且两个构建都跑**：full 是提交门槛（AGENTS §1.4），
+    # M8 的验收预言机不在门槛里就等于"提交可以带着 M8 回归过关"。
     #
-    # 下面那句"asan 不改变语义，双档跑是把墙钟花在重复上"**只对了一半**，
-    # 而错的那一半已经付过钱（2026-11-02）：asan 不改变语义，但它改变
-    # **看得见什么**。跑官方 coroutine.lua（全门）+ asan 当场掉出一个
-    # `c_pcall`/`c_xpcall` 跨 `coroutine.close` 的 heap-use-after-free，
-    # 而这一档此前从来没有 asan —— AGENTS §4.2 写的"值比对对 UAF 天生失明"
-    # 在这里复发。UAF 已修（提交 d8ad168，两条负对照在册）。
+    # 为什么必须双档（2026-11-02，付过钱的）：原先这里只跑常规档，理由写的是
+    # "asan 不改变语义，双档跑是把墙钟花在重复上"。**前半句对，后半句错**——
+    # asan 不改变语义，但它改变**看得见什么**。加 asan 档之后当场验过一条：
+    # 把 `c_pcall` 的 CoClose 判据摘掉（就是本文件下面提到的那个 UAF），
+    #   · 常规档 `coroutine` **照样 PASS**（写进已 free 内存的字节没改任何输出）；
+    #   · asan 档 `coroutine` **FAIL**（降门、全门两档都响）。
+    # 这就是 AGENTS §4.2"值比对型测试对 use-after-free 天生失明"的正面证据。
     #
-    # **但 asan 档仍然没加**，卡在一个没想到的地方：本工具的内存帽是
-    # `RLIMIT_AS = 2048MB`，而 asan 启动要 reserve ~14TB 影子地址空间
-    # （`RLIMIT_AS` 卡的正是 reserve）⇒ 直接换构建会让 34 格全灭在启动期，
-    # 而 m8diff 只报"本侧无输出"。三条出路（cgroup MemoryMax / RSS 看门狗 /
-    # 只跑子集）与它们各自的坑记在 PLAN 同日子条目。**现状**：官方 34 个文件
-    # 只在非 asan 下逐字节对拍，asan 侧只有 vmdiff/clidiff 等自家语料。
+    # asan 档此前一直没加，卡在内存帽：`RLIMIT_AS` 卡的是**地址空间预留**，
+    # 而 asan 启动要预留 ~14TB 影子（实测 VmPeak 20TiB / VmRSS 17MiB），
+    # 2GB 的帽会让它连启动都起不来。现在 m8diff 对**每个二进制单独探**一次
+    # 能不能用 RLIMIT_AS，不能用就只剩 RSS 看门狗（帽的口径打在输出行上，
+    # 且 `--negctl` 的 F/G 两格钉着"帽真的拦得住跑飞的"与"不许误杀"）。
     step "m8diff" $PY tools/m8/m8diff.py
+    step "m8diff [asan]" env LUACPP_BUILD=build-asan $PY tools/m8/m8diff.py
     ;;
   negctl)
     # **10 分钟是硬上限**（用户 2026-11-02 定）：negctl 也用它，没有 30 分钟的
@@ -433,9 +434,21 @@ case "$MODE" in
     fi
     ok "netcheck 负对照（清单闭合/资产预检都会响）"
     if ! $PY tools/m8/m8diff.py --negctl; then
-      bad "m8diff 账本分类的负对照没过 ⇒ MODULE 可能是条免罪通道而不是覆盖声明"; exit 1
+      bad "m8diff 的负对照没过 ⇒ MODULE 可能是条免罪通道、内存帽可能是装饰"; exit 1
     fi
-    ok "m8diff 账本分类负对照（MODULE 的边真的会被检查）"
+    ok "m8diff 负对照（MODULE 的边真的会被检查 / 内存帽拦得住跑飞的且不误杀）"
+    # asan 档再跑一遍：F/G 两格在两条帽下必须**都**成立（常规构建走
+    # RLIMIT_AS+看门狗，asan 构建只剩看门狗——失效模式完全不同，不能只验一条）。
+    # 缺 asan 构建时**点名跳过**并给出怎么建：selftest 是开发者工具、不是提交门槛，
+    # 但"跳过"必须是打得出来的字，不能是"这一条今天没跑"。
+    if [ -x build-asan/vmdriver ]; then
+      if ! env LUACPP_BUILD=build-asan $PY tools/m8/m8diff.py --negctl; then
+        bad "m8diff 的负对照在 asan 档没过 ⇒ 只剩看门狗时帽可能是装饰"; exit 1
+      fi
+      ok "m8diff 负对照 [asan]（无 RLIMIT_AS 时看门狗仍然拦得住）"
+    else
+      say "SKIP: m8diff 负对照 [asan] —— 缺 build-asan/vmdriver（跑 ./build.sh asan）"
+    fi
     if ! $PY tools/reftable/clidiff.py --negctl; then
       bad "clidiff 的负对照没过 ⇒ 那张网可能在比两坨空输出"; exit 1
     fi

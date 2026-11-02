@@ -39,9 +39,11 @@ import os
 import re
 import resource
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -112,13 +114,76 @@ PRELUDE = f"_soft, _port, _nomsg, T = {GATES[GATE][0]}, nil\n" \
 ADDR = re.compile(r"0x[0-9a-fA-F]+")
 
 
-def limits(cpu_s):
-    def apply():
-        cap = MEM_MB * 1024 * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
-        resource.setrlimit(resource.RLIMIT_CPU, (cpu_s, cpu_s + 2))
-        resource.setrlimit(resource.RLIMIT_FSIZE, (64 << 20, 64 << 20))
-    return apply
+# ------------------------------------------------------------------ 内存帽
+#
+# 官方语料里有会把内存吃光的文件（`coroutine` 实测峰值 RSS：常规构建 286MB、
+# asan 构建 724MB —— 这两个数是量出来的，见 `--negctl` 的 F/G 格），所以必须
+# 有帽。**但一条帽不够用**，原因是 asan：
+#
+#   asan 启动时要**预留** ~14TB 影子地址空间（实测 `/proc/self/maps` 里
+#   `2008fff7000-10007fff8000` 跨 14.00 TiB，而同一个进程 `VmRSS` 只有 17 MiB
+#   —— 那是预留，不是占用，Linux 默认启发式 overcommit 下不花钱）。
+#   `RLIMIT_AS` 卡的正是**预留**，所以 2GB 的帽会让 asan **连启动都起不来**，
+#   而 asan 自己的报错点名了原因：
+#     ReserveShadowMemoryRange failed ... Perhaps you're using ulimit -v or -d
+#   把帽提到能让它起的量（≥20TB，实测 `VmPeak` = 20.0 TiB）等于没有帽——
+#   这台机器只有 30GB 物理内存。
+#
+# 所以两条帽并存，各管各的：
+#   * `RLIMIT_AS`：**能用就用**（常规构建）。硬边界、无竞态。
+#   * **RSS 看门狗：永远开。** 它是 asan 档唯一的帽，也是"RLIMIT_AS 哪天悄悄
+#     失效"时的兜底。代价是两次采样之间有窗口（`POLL_S`），所以它是**软**边界：
+#     超帽的进程最多多跑「分配速率 × POLL_S」才被打断。要精确记账得用 cgroup
+#     （`systemd-run --user -p MemoryMax=` 实测可用），但那把门槛绑在 user bus
+#     上，容器/CI 里就没有了 —— 取舍记在 PLAN。
+#
+# **用哪条不靠构建目录名猜**：对**真正要跑的那个二进制**探一次（`_as_usable`）。
+# 名字里带 asan 而实际不是、或反过来，都不会让帽选错方向（"以为有帽其实没帽"
+# 是这一族里最坏的那种错）。探测结论打在输出行上，变了就看得见。
+RSS_CAP_MB = int(os.environ.get("M8_RSS_CAP_MB", str(MEM_MB)))
+POLL_S = float(os.environ.get("M8_POLL_S", "0.02"))
+_AS_OK = {}          # 可执行文件 → 能否在 RLIMIT_AS 下启动
+
+
+def _rss_bytes(pid):
+    try:
+        with open(f"/proc/{pid}/statm") as f:
+            return int(f.read().split()[1]) * resource.getpagesize()
+    except (OSError, ValueError, IndexError):
+        return 0          # 读不到/已退出：交给 wait 的结果说话
+
+
+def _as_usable(exe):
+    """这个二进制能在 `RLIMIT_AS = MEM_MB` 下启动吗？（asan 不能，见上）"""
+    if exe not in _AS_OK:
+        with tempfile.NamedTemporaryFile("w", suffix=".lua", delete=False) as f:
+            f.write('print("m8cap-probe")\n')
+            probe = f.name
+        try:
+            p = subprocess.run(
+                [exe, probe], capture_output=True, timeout=120,
+                stdin=subprocess.DEVNULL,
+                preexec_fn=lambda: resource.setrlimit(
+                    resource.RLIMIT_AS, (MEM_MB * 1024 * 1024,) * 2))
+            _AS_OK[exe] = (p.returncode == 0
+                           and "m8cap-probe" in p.stdout.decode("latin-1"))
+        except (subprocess.TimeoutExpired, OSError):
+            _AS_OK[exe] = False
+        finally:
+            os.unlink(probe)
+    return _AS_OK[exe]
+
+
+def _kill_tree(p):
+    """杀**整个进程组**（AGENTS §5）：官方 files.lua 会 spawn 子进程，只杀父
+    进程会留下吃内存的孤儿，而外层超时一消失，连它自己的定时器都没了。"""
+    try:
+        os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            p.kill()
+        except OSError:
+            pass
 
 
 # 浮点 I/O 钉死 C locale 是**有意的方言收紧**（DIALECT §2）：参考的
@@ -140,12 +205,51 @@ LOCPATH_DIR = _empty_localedir()
 def run(cmd, lua_path, timeout=TIMEOUT):
     env = dict(os.environ, LUA_PATH=lua_path, LUA_CPATH=";;",
                LOCPATH=LOCPATH_DIR)
-    try:
-        p = subprocess.run(cmd, capture_output=True, timeout=timeout, env=env,
-                           preexec_fn=limits(timeout), stdin=subprocess.DEVNULL)
-        return p.returncode, p.stdout.decode("latin-1"), p.stderr.decode("latin-1")
-    except subprocess.TimeoutExpired:
-        return -1, "", "TIMEOUT"
+    cap_as = _as_usable(cmd[0])
+
+    def apply():
+        if cap_as:
+            cap = MEM_MB * 1024 * 1024
+            resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+        resource.setrlimit(resource.RLIMIT_CPU, (timeout, timeout + 2))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (64 << 20, 64 << 20))
+
+    # 输出进**文件**而不是管道：管道写满 64KB 就会阻塞子进程，而我们一边等
+    # 一边要先腾出手查 RSS（不是一直在读）——那就是死锁的配方。
+    with tempfile.TemporaryFile() as fo, tempfile.TemporaryFile() as fe:
+        try:
+            p = subprocess.Popen(cmd, stdout=fo, stderr=fe, env=env,
+                                 preexec_fn=apply, stdin=subprocess.DEVNULL,
+                                 start_new_session=True)
+        except OSError as e:
+            return -1, "", f"EXECFAIL {e}"
+        why, t0, cap_rss = "", time.monotonic(), RSS_CAP_MB * 1024 * 1024
+        while True:
+            try:
+                rc = p.wait(timeout=POLL_S)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if time.monotonic() - t0 > timeout:
+                why = "TIMEOUT"
+            elif _rss_bytes(p.pid) > cap_rss:
+                why = f"MEMOUT rss>{RSS_CAP_MB}MB"
+            if why:
+                _kill_tree(p)
+                try:
+                    p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+                rc = -1
+                break
+        fo.seek(0)
+        out = fo.read().decode("latin-1")
+        fe.seek(0)
+        err = fe.read().decode("latin-1")
+    # `why` 放在 stderr **第一行**：our_side 取的是 `err.splitlines()[0]`，
+    # 这样"被帽杀掉"与"asan 报告"在账本上是两行不同的话，不会混成"本侧无输出"。
+    # （asan 起不来时 m8diff 只报"本侧无输出"，第一眼看起来像转换器坏了。）
+    return (rc, out, why + "\n" + err) if why else (rc, out, err)
 
 
 def norm(text, path, bump, conv=None):
@@ -358,14 +462,18 @@ def one(path, tmpdir, moddir, keep=False):
 
 
 def _negctl() -> int:
-    """账本分类自己的负对照。五格，三格必须红、两格必须绿。
+    """预言机自己的负对照。七格，全部必须按登记的色。
 
-    为什么必须有：MODULE 这个类是**新造的免罪通道**——"单跑没输出但别人加载了
-    它"说好听是覆盖，说难听就是"我把 VACUOUS 换个名字继续不算"。唯一让它诚实
-    的东西是**那条边真的会被检查**：覆盖者不过、或者不再加载它，这一格就得掉回
-    UNCLASSIFIED 判红。所以这里逐条钉它。
-    全部走 `classify` 这个纯函数，不重跑差分（整套要几分钟）。
+    A–E 是**账本分类**的：MODULE 这个类是新造的免罪通道——"单跑没输出但别人
+    加载了它"说好听是覆盖，说难听就是"我把 VACUOUS 换个名字继续不算"。唯一让它
+    诚实的东西是**那条边真的会被检查**：覆盖者不过、或不再加载它，这一格就得掉回
+    UNCLASSIFIED 判红。所以逐条钉它。A–E 全部走 `classify` 这个纯函数，不重跑
+    差分（整套要几分钟）。
+
+    F–G 是**内存帽**的，必须跑子进程（这是本函数唯一的例外，两格合计 ~1s）：
+    一条不封顶的帽比没有帽更糟，而 asan 档只剩 RSS 看门狗这一条。
     """
+    global RSS_CAP_MB
     fails = []
 
     def expect(label, want, graph, passed, name="mod"):
@@ -397,12 +505,50 @@ def _negctl() -> int:
     if not real:
         fails.append("E coverage_graph 在真实目录上扫出空图 ⇒ 正则失效")
 
+    # ---- F/G：**内存帽自己也要有负对照**（这两格要跑子进程，是本函数唯一的例外）
+    #
+    # 一条不封顶的帽比没有帽更糟：它造出"跑飞的总会被拦住"的假信心，而实际的
+    # 失效方式是机器被推到 OOM、内核挑一个**不相干**的程序下手（AGENTS §5 记过
+    # 现场："dmesg 里看不到凶手"）。而 asan 档现在**只有**看门狗这一条帽，
+    # 看门狗是轮询，写错一次（比如读错 /proc 字段、单位算错）就永远不响。
+    saved, RSS_CAP_MB = RSS_CAP_MB, 256
+    try:
+        def _tmp(body):
+            f = tempfile.NamedTemporaryFile("w", suffix=".lua", delete=False)
+            f.write(body)
+            f.close()
+            return f.name
+
+        runaway = _tmp('local t = {} local i = 0\n'
+                       'while true do i = i + 1 t[i] = string.rep("x", 65536) end\n')
+        rc, _, err = run([VMDRIVER, runaway], "", timeout=60)
+        hit = "MEMOUT" in err
+        print(f"  {'\u2713' if hit else '\u2717'} F 跑飞的进程必须被帽杀掉（RSS≤256MB）"
+              + ("" if hit else f"：没拦住 rc={rc} {err[:70]}"))
+        if not hit:
+            fails.append("F 内存帽拦不住跑飞的进程 ⇒ 这条帽是装饰")
+        os.unlink(runaway)
+
+        # G 反向：帽不许误杀。缺这一格的话"把帽设成 1MB"也能让 F 变绿，
+        # 而那是把整档判据变成"全部 MEMOUT"——一个必然红的假绿对面。
+        calm = _tmp('local t = {}\nfor i = 0, 200 do t[i] = string.rep("y", 65536) end\n'
+                    'print("ok" .. #t)\n')
+        rc, out, err = run([VMDRIVER, calm], "", timeout=60)
+        fp = "MEMOUT" in err or rc != 0
+        print(f"  {'\u2717' if fp else '\u2713'} G 正常程序不许被误杀"
+              + (f"：被杀了 rc={rc} {err[:70]}" if fp else ""))
+        if fp:
+            fails.append(f"G 内存帽误杀正常程序（rc={rc} {err[:60]}）⇒ 帽太紧或看门狗有 bug")
+        os.unlink(calm)
+    finally:
+        RSS_CAP_MB = saved
+
     if fails:
-        print("m8diff 账本分类的负对照失败：")
+        print("m8diff 负对照失败：")
         for x in fails:
             print("  " + x)
         return 1
-    print("m8diff 账本分类负对照：5/5 判定正确")
+    print("m8diff 负对照：7/7 判定正确")
     return 0
 
 
@@ -466,6 +612,13 @@ def main():
     ngate = sum(1 for _, st, _ in rows if st == "GATED")
     print(f"\n== m8diff: {npass}/{len(files)} 个文件逐字节对拍通过 "
           f"[{GATE_MODE}] ==")
+    # 帽的口径**必须打在输出上**：asan 档没有 RLIMIT_AS，只有看门狗；读者看到
+    # "25/34" 时得知道它是被哪条帽护着跑的。帽悄悄失效 = 判据悄悄变弱。
+    caps = "，".join(f"{os.path.basename(e)}="
+                     f"{'RLIMIT_AS+RSS' if ok else '仅RSS看门狗'}"
+                     for e, ok in sorted(_AS_OK.items()))
+    print(f"   内存帽：RSS≤{RSS_CAP_MB}MB（看门狗，采样 {POLL_S * 1000:.0f}ms）"
+          f"；{caps or '（未探测）'}")
     print(f"   另有 {nmod} 个模块文件由 PASS 文件加载（MODULE，已覆盖）、"
           f"{ngate} 个卡在显式例外后面（GATED）")
     if unclassified:
