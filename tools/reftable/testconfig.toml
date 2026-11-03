@@ -464,6 +464,13 @@ targets = ["luacpp"]
 note = "交互档 REPL：表达式糖、续行、打印、非严格档、非 tty 不打提示符"
 
 [[negctl.probes]]
+name = "sigintcheck"
+kind = "tool"
+path = "tools/sigintcheck.py"
+targets = ["luacpp"]
+note = "Ctrl-C：死循环能中断且 REPL 活着、脚本档非零退出、空闲提示符只丢半行"
+
+[[negctl.probes]]
 name = "replcheck-negctl"
 kind = "tool"
 path = "tools/replcheck.py"

@@ -27,10 +27,13 @@
 //
 // 错误渲染：`<argv[0]>: <消息>`，消息由 msghandler 换成带栈回溯的形式 —— 与参考
 // `lua.c` 的 `msghandler` + `handle_message` 同构。行号 0-based（方言）。
+#include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <atomic>
 #include <iterator>
 #include <set>
 #include <string>
@@ -583,6 +586,48 @@ int do_library(state::VM& vm, const char* spec) {
 // REPL（参考 lua.c 的 doREPL / pushline / addreturn / loadline / l_print）
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// SIGINT（Ctrl-C）
+// ---------------------------------------------------------------------------
+
+/// 处理器只通过它翻一个原子标志。**生命周期由 run_state 管**：VM 死在
+/// 前面就先置空，否则信号晚到会写一块已经析构的内存。
+state::VM* volatile g_vm_for_signal = nullptr;
+
+/// 异步信号处理器。**这里只有一次原子写 + 一次 sigaction，别的什么都不做。**
+///
+/// 参考的 `laction` 在处理器里 arm 一个计数钩子——那要遍历 CallInfo 链
+/// （`settraps`），而链是 `std::deque`：处理器撞上 `push_back` 的中间态就是
+/// UB。本侧把"要中断"这件事降成一个字，由逐指令路径自己看（`execute` 里那个
+/// relaxed 读）。**代价实测为零**（见 `VM::interrupt_requested` 的注释）。
+///
+/// 置回 `SIG_DFL` 是**故意**的，与参考同规：第二次 Ctrl-C 直接结束进程。
+/// 于是"被 pcall 吞掉的死循环"仍然杀得掉——没有这个后门，一个
+/// `while true do pcall(f) end` 就再也停不下来了。REPL 在每次中断之后会重新
+/// 装回本处理器（见 do_repl），所以交互档里 Ctrl-C 永远可用。
+extern "C" void on_sigint(int) {
+  if (state::VM* vm = g_vm_for_signal) {
+    vm->interrupt_requested.store(true, std::memory_order_relaxed);
+  }
+  struct sigaction dfl {};
+  dfl.sa_handler = SIG_DFL;
+  sigemptyset(&dfl.sa_mask);
+  dfl.sa_flags = 0;
+  sigaction(SIGINT, &dfl, nullptr);
+}
+
+/// 装回处理器。**不带 `SA_RESTART`**：提示符处阻塞的 `fgetc` 要能被 EINTR
+/// 打断，否则"空闲时按 Ctrl-C"会毫无反应（参考用 `signal()`，glibc 给的正是
+/// SA_RESTART 语义，所以那一版在提示符处按 Ctrl-C 只会把钩子挂上、要等下一段
+/// 代码跑起来才报 interrupted——体验很差）。
+void install_sigint() {
+  struct sigaction sa {};
+  sa.sa_handler = &on_sigint;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;
+  sigaction(SIGINT, &sa, nullptr);
+}
+
 /// 版本横幅。**刻意不与参考逐字同**：这不是 Lua，是 0-based 方言。
 /// clidiff 会把这一行归一化掉（那张网不比较版本行，见 AGENTS §2）。
 void print_version() {
@@ -607,17 +652,31 @@ std::string prompt_for(state::VM& vm, const char* name, const char* dflt) {
   return dflt;
 }
 
-/// 读一行（不含换行）。返回 false = EOF 且没读到任何字节。
-/// 最后一行没有换行符也算一行（`printf 'print(1)' | luacpp -i` 那种）。
-bool read_line(std::string& out) {
+/// 一行的读结果。**三态而不是 bool**：Ctrl-C 与 EOF 必须分开——前者要丢掉
+/// 半行并重新给提示符（bash 的行为），后者要退出。
+enum class ReadResult { Line, Eof, Interrupted };
+
+/// 读一行（不含换行）。最后一行没有换行符也算一行
+/// （`printf 'print(1)' | luacpp -i` 那种）。
+///
+/// **EINTR 必须单独认**：`install_sigint` 不带 `SA_RESTART`，所以提示符处
+/// 按 Ctrl-C 会让 `fgetc` 返回 EOF 并置 `errno = EINTR`。把它当 EOF 处理，
+/// 用户按一下 Ctrl-C 就把 REPL 关了——这是最容易写错的一格。
+ReadResult read_line(std::string& out) {
   out.clear();
-  bool got = false;
-  for (int c = std::fgetc(stdin); c != EOF; c = std::fgetc(stdin)) {
-    got = true;
-    if (c == '\n') break;
+  for (;;) {
+    errno = 0;
+    const int c = std::fgetc(stdin);
+    if (c == EOF) {
+      if (std::ferror(stdin) != 0 && errno == EINTR) {
+        std::clearerr(stdin);
+        return ReadResult::Interrupted;
+      }
+      return out.empty() ? ReadResult::Eof : ReadResult::Line;
+    }
+    if (c == '\n') return ReadResult::Line;
     out.push_back(static_cast<char>(c));
   }
-  return got;
 }
 
 /// 参考 `incomplete`：语法错误的消息**以 `<eof>` 结尾** ⇒ 这一行还没写完。
@@ -714,7 +773,17 @@ int do_repl(state::VM& vm) {
       std::fputs(prompt_for(vm, "_PROMPT", "> ").c_str(), stdout);
       std::fflush(stdout);
     }
-    if (!read_line(line)) {  // Ctrl-D
+    const ReadResult rr = read_line(line);
+    if (rr == ReadResult::Interrupted) {
+      // 空闲时按 Ctrl-C：**丢掉半行、换一行、重新给提示符**（bash 的行为），
+      // 而不是退出，也不要让那颗标志留到下一段代码里（否则下一行一跑起来
+      // 就莫名其妙报 interrupted!）。
+      vm.interrupt_requested.store(false, std::memory_order_relaxed);
+      if (tty) std::fputc('\n', stdout);
+      install_sigint();  // 处理器在上一次中断时把自己换成了 SIG_DFL
+      continue;
+    }
+    if (rr == ReadResult::Eof) {  // Ctrl-D
       if (tty) std::fputc('\n', stdout);
       return 0;
     }
@@ -754,7 +823,17 @@ int do_repl(state::VM& vm) {
         std::fflush(stdout);
       }
       std::string more;
-      if (!read_line(more)) {
+      const ReadResult rr2 = read_line(more);
+      if (rr2 == ReadResult::Interrupted) {
+        // 续行时按 Ctrl-C：放弃**整个**多行输入（不是只放弃这一行），
+        // 与 bash 里在续行提示符下按 Ctrl-C 一致。
+        vm.interrupt_requested.store(false, std::memory_order_relaxed);
+        if (tty) std::fputc('\n', stdout);
+        install_sigint();
+        done = true;
+        break;
+      }
+      if (rr2 == ReadResult::Eof) {
         repl_message(err.c_str());
         done = true;
         break;
@@ -945,6 +1024,10 @@ int run_state(int argc, char** argv, const Args& a) {
   load::open(vm);
   libs::open(vm);
   vm.warn_fn = &cli_warn;
+  // **Ctrl-C 从这一行开始有效**：指针的生命周期止于本函数返回（下面两处
+  // 返回点都会先置空），中途析构则信号晚到会写已释放的 VM。
+  g_vm_for_signal = &vm;
+  install_sigint();
   RunCtx ctx{argc, argv, &a, 0};
   g_ctx = &ctx;
   const int f = vm.top();
@@ -958,8 +1041,10 @@ int run_state(int argc, char** argv, const Args& a) {
     // pmain 自己抛了：real_run 里每个 Lua 调用都套了 try_call，所以走到这里
     // 只可能是装配期就炸（比如库都开不起来）。参考那里是 `status != LUA_OK`。
     message("internal error while starting up");
+    g_vm_for_signal = nullptr;
     return 0;
   }
+  g_vm_for_signal = nullptr;  // VM 即将析构
   return ctx.result;
 }
 

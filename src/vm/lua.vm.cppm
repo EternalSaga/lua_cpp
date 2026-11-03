@@ -15,6 +15,7 @@
 // 值；展开是显式状态机（M5a 无 __close → 逐层弹帧；到本循环入口帧
 // 则重抛给 C 调用方——pcall 即 C 函数 try/catch）。
 module;
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -2041,6 +2042,16 @@ inline void execute(VM& vm, std::size_t entry) {
     std::size_t k = ci.pc;
     try {
       if (ci.trap) k = hook::trace_exec(vm, ci);
+      // **Ctrl-C 的检查点**（见 `VM::interrupt_requested` 的注释）：这里是
+      // 本 VM 唯一的逐指令位置，所以中断也只能挂在这里。`acquire` 不必：
+      // 只关心"看到过"，不关心它之前写了什么。
+      if (vm.interrupt_requested.load(std::memory_order_relaxed)) {
+        vm.interrupt_requested.store(false, std::memory_order_relaxed);
+        // `error()` 走普通错误展开 ⇒ **能被 pcall 接住**（参考同规：
+        // `lstop` 用的是 luaL_error）。接住之后脚本照常跑，下一次 Ctrl-C
+        // 再中断一次——这与指令预算刻意不同（那个接住就是永久挂死）。
+        vm.error("interrupted!", 1);
+      }
       const Instruction i = ci.p->src->code[k];
       ci.pc = static_cast<std::uint32_t>(k + 1);
       step(vm, ci, i);

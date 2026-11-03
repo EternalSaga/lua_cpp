@@ -17,6 +17,7 @@
 module;
 #include <algorithm>
 #include <cassert>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -872,6 +873,22 @@ struct VM {
   // ⇒ 均值 0.5302 vs 0.5304，**测不出差别**（基线约 3.1ns/指令 ≈ 320 Mips）。
   // 记一下方法：第一版单跑三次得到 0.574–0.612，看着像"贵了 12%"，差点据此
   // 去改设计——那是**刚跑完构建的机器噪声**。单跑的数字不能用来判性能。
+  /// **SIGINT（Ctrl-C）请求**。异步信号处理器只写这一个字，别的什么都不碰。
+  ///
+  /// 参考的 `laction` 在处理器里 arm 一个计数钩子——那要**遍历 CallInfo 链**
+  /// （`settraps`），而链是 `std::deque`：处理器撞上 `push_back` 的中间态就是
+  /// UB。本侧改成"处理器只翻一个原子标志，逐指令路径自己看"，处理器里没有
+  /// 任何函数调用、没有任何容器访问。
+  ///
+  /// **为什么必须常开**：实测"全程挂 trap"（让 `trace_exec` 每指令跑一次）
+  /// 贵 16%（0.547s → 0.637s，2×10^7 次循环）。而中断是**只有 Ctrl-C 才会
+  /// 变真**的东西，让所有人替它付 16% 没有道理。一个 relaxed 原子读 + 一个
+  /// 几乎不可能跳的分支，代价见 PLAN 的实测。
+  std::atomic<bool> interrupt_requested{false};
+  // 信号处理器里只做一次 store。**非 lock-free 的 atomic 会在处理器里取锁**，
+  // 那是死锁的直接来源（处理器打断的正是持锁的那段代码）。编译期钉死。
+  static_assert(std::atomic<bool>::is_always_lock_free);
+
   std::int64_t budget = 0;
   /// `set_budget` 那一次的起点，只为算"消耗了多少"（诊断）。**不逐指令累加**：
   /// 逐指令路径上多一次自增就是给所有人加钱，而减法在冷路径上免费。

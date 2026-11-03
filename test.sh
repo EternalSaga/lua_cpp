@@ -289,6 +289,9 @@ case "$MODE" in
     # 交互档 REPL（M7 的 CLI 收尾）：表达式糖 / 续行 / 打印 / 非 tty 不打提示符。
     # **从管道喂**是它能被精确断言的原因（非 tty ⇒ 输入输出是纯函数）。
     step "replcheck" $PY tools/replcheck.py
+    # SIGINT：死循环能中断 / 脚本档非零退出 / 空闲提示符只丢半行。
+    # 依赖真实信号，所以每格都先确认"进程当时真的在跑"（见工具的注释）。
+    step "sigintcheck" $PY tools/sigintcheck.py
     say "差分网（常规，$N_NETS 张）"
     for n in $NETS; do step "$n" $PY "tools/reftable/$n.py"; done
     # **M8 的验收预言机也在闸里**（实测 ~10s）。它此前**不在任何一档里跑**
@@ -329,6 +332,7 @@ case "$MODE" in
     for d in build build-asan; do
       step "fficontract[$d]" env LUACPP_BUILD=$d $PY tools/fficontract.py
       step "replcheck[$d]" env LUACPP_BUILD=$d $PY tools/replcheck.py
+      step "sigintcheck[$d]" env LUACPP_BUILD=$d $PY tools/sigintcheck.py
     done
     say "差分网 × 两个构建（$N_NETS 张 × 2）"
     for n in $NETS; do step "$n" $PY "tools/reftable/$n.py"; done
@@ -497,6 +501,10 @@ case "$MODE" in
       bad "replcheck 的负对照没过 ⇒ REPL 的判据可能没在比"; exit 1
     fi
     ok "replcheck 负对照（期望值不符会红 + 多打一行会红 + 空语料判红）"
+    if ! $PY tools/sigintcheck.py --negctl; then
+      bad "sigintcheck 的负对照没过 ⇒ 那几个 ✓ 可能只是'今天没红'"; exit 1
+    fi
+    ok "sigintcheck 负对照（check() 真记录问题 + 空语料判红）"
     if ! $PY tools/reftable/procreap_selftest.py; then
       bad "进程回收自测失败 ⇒ 超时或清扫有漏，跑 negctl 会继续泄漏内存"
       exit 1

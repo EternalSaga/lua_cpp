@@ -3546,6 +3546,30 @@ MUTATIONS = [
               "chunk ⇒ 每行都要重新 global 一遍。这条变异让'全局跨行'那格当场红",
         probes=["replcheck"],
     ),
+    # ---- SIGINT（Ctrl-C，M7 CLI 收尾）----
+    # 判据面是 `tools/sigintcheck.py`（kind=tool）。两格各打一条**独立的**
+    # 失败方式：标志没人看（中断没生效）、EINTR 被当成 EOF（按一下 Ctrl-C
+    # 就把 REPL 关了）。两者的症状完全不同，但都会让人以为"REPL 坏了"。
+    dict(
+        name="sigint-ignored",
+        file="src/vm/lua.vm.cppm",
+        old="      if (vm.interrupt_requested.load(std::memory_order_relaxed)) {",
+        new="      if (false) {  // NEGCTL: 不看中断标志",
+        claim="中断请求必须有人看。摘掉之后 Ctrl-C 对正在跑的 Lua 代码完全没有"
+              "作用（信号处理器只翻了一个没人读的标志）⇒ 死循环停不下来，"
+              "判据的表现是**超时**",
+        probes=["sigintcheck"],
+    ),
+    dict(
+        name="sigint-eintr-as-eof",
+        file="src/main.cpp",
+        old="      if (std::ferror(stdin) != 0 && errno == EINTR) {",
+        new="      if (false) {  // NEGCTL: 把 EINTR 当 EOF",
+        claim="提示符处按 Ctrl-C 会让 fgetc 返回 EOF 并置 EINTR（因为 install_sigint"
+              " 刻意不带 SA_RESTART）。把它当 EOF ⇒ 按一下 Ctrl-C 就把 REPL 关了"
+              "——最容易被当成'正常退出'而没人发现",
+        probes=["sigintcheck"],
+    ),
     # ---------------- M7 FFI ----------------
     # 参数槽的类型检查是整个 FFI 的地基：少了它，"声明什么就只收什么"变成
     # "按签名的布局重新解释 payload"——字符串的 payload 是个指针，直接当整数
