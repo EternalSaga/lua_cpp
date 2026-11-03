@@ -17,8 +17,10 @@ endif()
 # ---------------------------------------------------------------------------
 # ThinLTO：**这不是"锦上添花的优化开关"，是把 modules 拿走的内联还回来。**
 #
-# 实测（2026-11-03，/tmp/opencode/perf，19 格语料，两侧同一份源码只差基常量 B，
-# 比值 = ours/ref）：不开 LTO 几何均值 **4.88x**，开了 **3.03x**。
+# 实测（2026-11-03，tools/perf，19 格语料，两侧同一份源码只差基常量 B，
+# 比值 = ours/ref；**同一轮里交替跑、5 轮取 min**）：在同一份代码上只翻
+# `-DLUACPP_LTO=OFF/ON` 这一个开关 ⇒ 几何均值 **5.10x → 2.96x**、
+# 合计 6.64x → 3.56x（**1.72 倍**，是这一夜单项最大的账）。
 # 根因在反汇编里看得见：`VM::s(int)`、`VM::cis()`、`VM::top()`、`VM::pending()`、
 # `Collector::stress()/inv_check_on()/stopped()` 这些**一行的 getter**，跨模块
 # （lua.state / lua.gc → lua.vm）调用时 clang **不内联**，每条 VM 指令的骨架里
@@ -26,11 +28,12 @@ endif()
 # 序列化进 BMI 供消费者内联，而本项目的热路径**全部**由跨模块小 getter 拼成
 # （ADR-0013 的接口/实现分离同向加重它）。
 #
-# 代价实测：干净构建 10.0s → 10.8s（24 核）。所以没有理由不开。
+# 代价实测：干净构建 10.0s → 10.8s（24 核）；negctl 源码档 345s → ~550s
+# （每条变异一次 LTO 链接）。所以没有理由不开。
 # 关掉它只有一种正当场景：怀疑 LTO 本身引入的误编译要 A/B。
 #   cmake -DLUACPP_LTO=OFF …
 # ---------------------------------------------------------------------------
-option(LUACPP_LTO "ThinLTO（跨模块内联，实测 4.88x→3.03x，见上方注释）" ON)
+option(LUACPP_LTO "ThinLTO（跨模块内联，实测几何均值 5.10x→2.96x，见上方注释）" ON)
 if(LUACPP_LTO)
   include(CheckIPOSupported)
   check_ipo_supported(RESULT LUACPP_IPO_OK OUTPUT LUACPP_IPO_MSG LANGUAGES CXX)
