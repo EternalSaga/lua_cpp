@@ -3610,6 +3610,132 @@ lua.cli    解释器主程序
 > `--run` 那一步**必须 grep `contract_sample ok`**：只判退出码的话，"打开文件但
 > 不执行"也是 0。
 
+> **性能第一夜：4.88x → 3.0x，一条语义偏差，三条被实测否掉的假设（2026-11-03）**
+>
+> 目标线是 PLAN §0 那句"解释器不慢于官方 Lua 20% 以上"。开工前先立一句实话：
+> **本侧当时是 4.88x（几何均值），不是 1.2x**——差的是数量级，不是抠细节能补的。
+> 这一夜把总账做到 **3.0x**，更重要的是**把剩下的差距拆成了三条有编号、有实测成本、
+> 需要架构决策的债**，而不是一团"VM 慢"。
+>
+> ### 一、测量台（`tools/perf/`，**不进 test.sh**，与 ffi_bench 同一档）
+>
+> 三个工具，各治一种"量出来的数不可信"：
+>
+> * `gen_bench.py` + `run_bench.py`：19 格混合负载，两侧**同一份源码只差基常量 B**。
+>   **不用 `dialect_trans.py`**——它是 M8 的验收预言机、带人工分支表，拿它当基准工具
+>   会把"VM 慢"和"转换器歪"混成一个数。当场就抓到两处：`sort.lua` 转换失败被**静默
+>   丢掉**，`pattern.lua` 两侧输出不同（`2304000` vs `2280000`，字符串位置平移没转全）。
+>   语料自己也不干净：`t[i + 0]` 在本侧被常量折叠掉一次加法、参考侧 `t[i + 1]` 折不掉
+>   ⇒ 参考多做功、比值偏乐观。
+> * `instr_audit.py`：两侧同一形状用计数钩子数 **VM 指令条数**，逐格必须相等。
+>   **它是这一夜唯一抓到真 bug 的判据**（见下）。
+> * `prof.cpp` + `symbolize.py`：这台机器**没有 perf 二进制**，所以自带 1kHz
+>   `ITIMER_PROF` 采样 + `addr2line` 离线符号化。两个自己的坑记在
+>   `tools/perf/README.md`：必须 `-no-pie`；`it_value.tv_usec` 写 `1000000` 会被
+>   `setitimer` 判 `EINVAL`，而旧代码不看返回值 ⇒ **静默 0 样本**，看着像"程序太快
+>   采不到"。第一版还把"按函数"取成内联链最内层，于是热点全记在
+>   `std::vector::operator[]` 头上，看不见真正该改的调用方。
+> * `micro_ops.py`：每格只做一个操作，报 ns/op。**混合负载会藏人**——`co_create`
+>   单独量是 20x，摊进整段程序只剩 1.2x。
+>
+> ### 二、根因不是"VM 写得烂"，是 modules 把内联拿走了
+>
+> 反汇编一眼看穿：`VM::s(int)`、`VM::cis()`、`VM::top()`、`VM::pending()`、
+> `Collector::stress()/inv_check_on()/stopped()` 这些**一行 getter**，跨模块
+> （lua.state / lua.gc → lua.vm）调用时 clang **不内联**（`nm` 里是 `T` 不是 `W`）。
+> `execute` 循环头 0x4079a8 起就是 `call cis()` → `call stress()` →
+> `call inv_check_on()` → `call pending()` → `call cis()`：**每条 VM 指令 5-6 次真调用**。
+> C++20 modules 不把函数体序列化进 BMI 供消费者内联，而本项目的热路径**全部**由
+> 跨模块小 getter 拼成——ADR-0013 的接口/实现分离同向加重它。
+>
+> ⇒ **ThinLTO 是默认项，不是可选优化**：几何均值 **4.88x → 3.03x**，干净构建
+> 10.0s → 10.8s。`-DLUACPP_LTO=OFF` 只留一个正当用途：怀疑 LTO 自己误编译要 A/B。
+>
+> ### 三、`instr_audit` 抓到一条语义偏差：EXTRAARG 被当成指令执行
+>
+> `OP_NEWTABLE` 以前只在 `k` 置位时跳 EXTRAARG。但 `luaK_settablesize` 是**无条件**
+> 写 `*(inst+1) = EXTRAARG` 的（`k` 只表示"高位非零"），参考 lvm.c:1425 的 `pc++`
+> 也在 `if (TESTARG_k)` **外面**——参考里 `vmcase(OP_EXTRAARG)` 是 `lua_assert(0)`，
+> 即"永不被分发"。本侧 k=0 时把它取指分发，落到那个注释写着"永不执行"的空 case。
+> 后果不止白跑一次分发：**计数钩子多数一条指令**，`local t = {1,2,3}` 两侧指令数
+> 差 1/11，audit 当场报 newtable 格 **+9.08%**；修完 **+0.00%**。
+> 对照：**SETLIST 的 EXTRAARG 是条件发射**（lcode.c:1903 的 else 分支），那边按 k
+> 跳是对的——**两条不许一起改**。
+>
+> 顺带两条 CLI 现账（**未修**，等用户定）：`luacpp --compile -l f.lua` 自打
+> "unknown option"（`--compile` 没被 `compile_main` 消费）；`luacpp -ll f.lua` 对
+> `print(1)` 报 `variable 'print' not declared`——**编译模式没有 VM，免声明名单是
+> 空的**，于是 `-ll` 在默认严格档下跑不了任何真实程序（codediff/dumpdiff 都带
+> `--lua55-compat` 才没暴露）。
+>
+> ### 四、取指路径的依赖链（合计 3.90x → 3.62x）
+>
+> * `CallInfo` 缓存 `code`/`k` 两个派生指针：`ci.p->src->code[k]` 是 p→src→
+>   vector.data **三次依赖加载**，而它在每一条指令的路上。只有两处写 `ci.p`。
+> * `CallStack` 包装 `std::deque<CallInfo>` 并缓存"深度 + 栈顶帧"。理由在反汇编里：
+>   libstdc++ 的 `deque::size()` 编出来是 **20 条指令含两次 64 位乘法**（除以节点
+>   步长的魔数 `0x8e38e38e38e38e39`）。包装类把底层 deque 藏成私有 ⇒ **缓存过期这种
+>   写法编不过**（AGENTS §5：判据机制化，不靠人记得）。
+> * `step` 头的 `Closure* cl = cl_value(&vm.s(ci.func))` 挪进 lambda：全部分发只有
+>   3 个 case 要它，以前 MOVE/LOADI 也付。
+> * `CallInfo` 字段按冷热重排（热区 42 字节进第一个缓存行）。
+> * `precall` 就地构造 CallInfo（原来每次调用搬 136 字节）。**顺序是承重的**：
+>   补 nil 实参的 `vm.ensure` 会报栈溢出，那时本帧还不许上栈。
+>
+> **协程创建单独拎出来：20x → 9.2x。** `Thread::stack` 初值 256 槽，参考也是 256 槽
+> 但它的 `TValue` 是 16B ⇒ 4KB；本方言 `Value` 是 **32B**（ADR-0008）⇒ **8KB 现
+> alloc 现清零**。开销随初值线性（256→139ms、128→96、64→69、32→58，6 万次创建），
+> 而"创建 + 跑一轮"的格子测不出 32 与 256 的差别 ⇒ 初值改 32。另：
+> `Thread::unwind_tail` 是 `std::deque`，**一构造就抢节点 + map**，而它只有协程
+> 错死才用得到 ⇒ 换 `std::vector`（上限 32 项，`pop_front` 用 `erase(begin())` 的
+> O(32) 挪动换掉常驻分配：错误路径慢一点没关系，创建路径是热的）。
+> **栈占多少字节不是可观测面**（AGENTS §7 已登记 `collectgarbage("count")` 绝对值
+> 不可对拍；栈深度阈值锚在 `kMaxStack`，与初值无关）。
+>
+> ### 五、三条被实测否掉的假设（这三条最省将来的时间）
+>
+> 1. **构建参数在 ThinLTO 之后榨干了。** `-mtune=native`、`-march=native`、
+>    **PGO**（`-fprofile-generate` 跑完 19 格再 `-fprofile-use`）同一轮 A/B 交替测：
+>    几何均值 4.11 / 4.15 / 4.13x——**全在噪声内**。别再试。
+> 2. **"循环头那堆检查是瓶颈"是错的。** 做了一次性实验：把 `execute` 换成只留
+>    `is_c` + 取指分发的骨架，结果**慢 30%**（`step` 的内联形态跟着变了）。
+>    于是**没有做**"把 GC/中断/pending/close/yield 全折成一个 trap 位"的改造——
+>    那是这一夜风险最高的一类改动（漏置一位 = 某条机制静默失效），而实测收益为零。
+> 3. **算术 fast path 让 `int_arith_rt` 从 profile 里彻底消失，但墙钟没动。**
+>    那个 14 路 `switch (op)` 大到内联器拒绝展开（开 LTO 后仍占 loop 格 24% 样本），
+>    `int_arith_fast` 把它折叠掉了；可 `loop` 格被 `i % 7` 的 **idiv（~20+ 周期）**
+>    盖住，调用成本本来就在延迟影子里。
+>    ⇒ **"样本没了"不等于"时间没了"，这两件事要分别量。**
+>
+> 还有一条方法学上的自错：`array` 格一度读成"2.77x 退到 3.72x"，同一对二进制跑到
+> 11 轮是"2.93x 改到 2.72x"——**4ms 的短格子噪声能到 30%，根本没退**。
+> ⇒ 短于 ~20ms 的格子不许进结论（已写进 `tools/perf/README.md`）。
+> 同理，`./test.sh negctl` 的源码档这一轮读成 573s（台账里是 345s），**是我自己在
+> 它跑的时候开基准抢 CPU**——AGENTS"跑 negctl 期间不许碰工作树"背后还有一层：
+> 也别抢它的机器。
+>
+> ### 六、剩下的差距已经拆成三条有编号的债（都要架构决策，不是今晚的活）
+>
+> `micro_ops.py` 的 ns/op 表就是路线图（本侧/参考）：
+>
+> | 债 | 实测 | 根因 | 要谁的决策 |
+> |---|---|---|---|
+> | **债-P1 协程往返** | `coroutine.resume`+`yield` **39.6x**（2880ns vs 73ns） | yield 走 `Raise` C++ 异常，剖析显示 **97% 在 libgcc_s/libstdc++ 的展开机制里**。裸测本机 throw+catch 450-600ns ⇒ 多出来的是**穿过 `execute` 这个巨型 landing-pad 区**的成本 | 宪法 4（错误双通道）。要么给 yield 一条"正常返回 + 返回码逐层传播"的路，要么 `Raise` 换 setjmp/longjmp（要 ADR） |
+> | **债-P2 报错** | `error()` + pcall 接住 **8.0x**（3687ns vs 463ns） | 同一条：参考 `luaD_throw` 是 longjmp | 同上 |
+> | **债-P3 `Value` 32 字节** | 把 stride 撑到 64B 的探针：**总账 +15%**（vararg +21%、array +38%、field +19%） | ADR-0008 的 16B 内联载荷。风险登记册那条"M5 基准对比 16B 原型；回滚条款：16B + slot-pair"**至今没执行** | 今晚把它的成本**量出来了**：线性外推 32→16 大约值 10-15%，**换不掉 3x**，而会砸掉 ADR-0008 的零拷贝验收（Vec3 往返零分配）。建议：**不执行回滚条款**，把这条从"未知大小的风险"改成"已知约 15%" |
+>
+> 其余格子（`select_count` 4.1x、`recursion` 4.0x、`pcall_ok` 3.6x、`setmetatable`
+> 3.5x、`tonumber_str` 3.1x、`rawget_set` 3.1x）没有单一热点，profile 平摊在
+> `execute` 的取指-分发上 ⇒ 那是**分发形态**的差距（参考把 `pc`/`base`/`cl`/`k`
+> 全留在寄存器，本侧每轮从 `CallInfo` 重载），要动的是"寄存器化的局部槽 +
+> 计算跳转 + 热指令特化"这一整档，属于 M9 的量级。
+>
+> **验收**：`./test.sh full` 全绿 ×3 次提交（含 asan 双构建、全部差分网、m8diff
+> 降门/全门）；`./test.sh negctl` 对 ThinLTO 那次**单独跑过且全绿**（插桩档 122s +
+> 源码档 573s）；`negctl.py --static` 每次改动后跑（293 条锚点，其中两条跟着
+> `ci.code` 改了文本）。**未 push**：当前分支是 `testconfig`，而 AGENTS 写的是
+> `git push origin master`——两者不一致时不自作主张推远端。
+
 ## 5. 测试策略
 
 > **记账（2026-10-30 定，未做）**：**RGL 那套源码风格检查（`RGL/tools/checks`，
@@ -3766,7 +3892,7 @@ lua::Extern("load_asset", &load_asset)
 | **lstrlib/utf8lib 位置站点漏改 ±1** | 高 | 站点清单锚定（ADR-0009 纪律节）+ string 位置专项 fuzz；匹配器核心零改动 |
 | clang modules 编译时间失控 | 中 | 模块宁粗勿细；pimpl 隔离模板重灾区 |
 | 挂起帧局部变量藏 GC 指针 | 中 | M1 起用自定义 clang-tidy 检查：协程体内禁止 GC 指针类型局部变量跨挂起点 |
-| 32B `Value` 使 VM 栈流量翻倍，纯计算吞吐回退 | 中 | M5 基准对比 16B 原型；回滚条款：16B + slot-pair（ADR-0008） |
+| 32B `Value` 使 VM 栈流量翻倍，纯计算吞吐回退 | 中 | **已量（2026-11-03）**：把 stride 撑到 64B 的探针实测**总账 +15%**（vararg +21%、array +38%、field +19%），线性外推 32→16 约值 10-15% ⇒ **换不掉 PLAN §0 那 1.2x 的目标**，而会砸掉 ADR-0008 的零拷贝验收（Vec3 往返零分配）。**建议不执行回滚条款**；这条从"未知大小的风险"改成"已知约 15%"。见 §4"性能第一夜"债-P3 |
 | 官方 `api/` 测试与新 FFI 冲突面太大 | 中 | 已授权破坏语义；该目录按新 FFI 重写，不追求转换率 |
 | Raise 逃逸到非保护边界（析构器/FFI/宿主回调） | 中 | FFI 边界 catch-all 转错误值；clang-tidy 检查禁止边界外 `catch(Raise)`；析构器 noexcept 约定 |
 | **指令预算超限的 Raise 撞上 `__close`/`__gc` 执行中途**（半关闭的变量、不可重入的终结器） | 中 | 预算只在 VM 回边（安全点）触发；终结器与 `__close` 执行期**关钩子**（参考的 hook mask 同此选择）；配一条负对照——探针形如"`<close>` 里一个死循环"，看是否响 |

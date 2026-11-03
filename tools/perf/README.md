@@ -23,6 +23,25 @@ python3 tools/perf/run_bench.py --only=loop,call --bin=build/luacpp
 
 比值的目标线来自 PLAN §0：**不慢于参考 20%** ⇒ 比值 ≤ 1.2。
 
+### 格子太短就不能进结论
+
+ref 侧短于 ~20ms 的格子，**噪声能到 30%**：实测同一对二进制、`array` 格在 5 轮
+下读成"2.77x 退到 3.72x"，跑到 11 轮是"2.93x 改到 2.72x"——**根本没退**。
+所以短格子的涨跌不许写进结论：要么把 `SCALE` 抬上去，要么复测到 11 轮以上。
+`startup` 量的是进程启动，单独看绝对值，不混进几何均值。
+
+## 找"某一个操作特别慢"
+
+`run_bench` 量的是混合负载：一个 20x 的操作摊进整段程序只剩 1.2x，看不见。
+`micro_ops.py` 每格只做一个操作 N 次，报 **ns/op**：
+
+```bash
+python3 tools/perf/micro_ops.py [本侧二进制]      # MICRO_N 改迭代数
+```
+
+`coroutine.create`（曾 20x）与 `coroutine.resume`/`yield`（39x）都是这张表抓的，
+它们在混合负载里从来没露过头。它的输出是**路线图**，不是判据。
+
 ## 慢在哪
 
 这台机器没有 `perf` 二进制，所以自带一个采样剖析器：`ITIMER_PROF` 以 1kHz 抓
