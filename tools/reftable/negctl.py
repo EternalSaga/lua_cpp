@@ -3470,6 +3470,38 @@ MUTATIONS = [
               "跑不了的外部档，与一个安全的外部档在输出上完全同形",
         probes=["ffi-host-external"],
     ),
+    # ---- 堆上限（ADR-0008 档位节第四件硬隔离）----
+    # 三条变异各打一个**不同的**半边，缺一条就有一类实现能混过去：
+    # 忽略帽（③ 红）、跳过紧急回收（⑥ 红）、加载期 OOM 逃到宿主（⑦ 崩）。
+    dict(
+        name="memlimit-ignored",
+        file="src/gc/lua.gc.cppm",
+        old="        if (after > static_cast<std::int64_t>(limit_)) return nullptr;",
+        new="        // NEGCTL: 不比上限，帽形同虚设",
+        claim="帽必须真的拦住增长。摘掉之后 ③ 那格（有界 8MB 分配）会成功 ⇒ "
+              "外部脚本能吃到宿主的全部内存，'内存上限'只剩一个字段",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="memlimit-no-emergency-retry",
+        file="src/gc/lua.gc.cppm",
+        old="        np = try_alloc();\n        if (np != nullptr) ++retry_count_;",
+        new="        np = nullptr;  // NEGCTL: 不重试，直接当失败\n        if (np != nullptr) ++retry_count_;",
+        claim="超限必须走'紧急 GC → 重试'那条路，而不是一超就报错：后者会把一次"
+              "**本可以成功**的分配判死，于是帽紧的脚本失败率远高于它的实际用量。"
+              "判据是 ⑥（最小可跑帽处必须观察到 retry），它正是 memcap.py 的口径",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="memlimit-load-oom-escapes",
+        file="src/embed/lua.embed.cppm",
+        old="    if (raw_unwind(r.reason)) throw;  // 装配期不该有 yield，真出现就别吞",
+        new="    throw;  // NEGCTL: 装配期 OOM 直接穿到宿主",
+        claim="加载期 OOM 也必须走值通道。ADR-0015 决策 11 的原话是'Raise 永远不许"
+              "出现在宿主的栈上'——摘掉这个 catch，帽低于当前用量时宿主进程直接 "
+              "terminate（实测：terminate called after throwing 'lua::Raise'）",
+        probes=["ffi-host"],
+    ),
     # ---------------- M7 FFI ----------------
     # 参数槽的类型检查是整个 FFI 的地基：少了它，"声明什么就只收什么"变成
     # "按签名的布局重新解释 payload"——字符串的 payload 是个指针，直接当整数

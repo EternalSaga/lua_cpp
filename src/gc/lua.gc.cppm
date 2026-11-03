@@ -170,22 +170,30 @@ class Collector {
 
   // ---------- 分配（lmem.c luaM_realloc_ + lgc.c luaC_newobj） ----------
   void* reallocate(void* ptr, std::size_t osize, std::size_t nsize) {
-    auto do_alloc = [&] {
+    // **堆上限就在这一层判**（`set_mem_limit` 的注释讲为什么做成"假装分配
+    // 失败"而不是新开一条报错通路）。判据是**增量**：只拦增长，释放与等长
+    // 重分配永远放行——否则超限之后连"把内存还回去"都做不到，OOM 会变成
+    // 不可恢复的死结。
+    auto try_alloc = [&]() -> void* {
+      if (nsize > osize && limit_ != 0) {
+        const std::int64_t after =
+            total_bytes() + static_cast<std::int64_t>(nsize - osize);
+        if (after > static_cast<std::int64_t>(limit_)) return nullptr;
+      }
       return realloc_fn_ ? realloc_fn_(ptr, osize, nsize)
                          : default_realloc(ptr, osize, nsize);
     };
-    void* np = do_alloc();
+    void* np = try_alloc();
     if (nsize > 0 && np == nullptr) {
       // lmem.c 失败路径：紧急全量 GC（跳过终结器）后重试一次
       if (!emergency_) {
         // **紧急回收是一个不受"安全点"约定保护的 GC**，见 Emergency_roots。
         Emergency_roots guard{*this};
         full_gc(/*emergency=*/true);
-        np = do_alloc();
-        // 这条路**必须可观察**：oom_count_ 只数真正报出去的 OOM，"失败一次、
-        // 回收腾出地方、重试成功"在原来那个口径下**一点痕迹都不留**，于是
-        // memcap 无法证明这批帽压到了这条路（波 4 实测：695 次 OOM 标记里
-        // 零次"救回"，因为救回本来就不计数）。
+        // 重试**也要过帽的判**：回收之后可能就不超了，那正是这条路存在的
+        // 理由（帽紧但活着）。直接调 do_alloc 会绕过上限，于是"超限"只在
+        // 第一次生效——帽从此形同虚设，而且没有任何输出能看出来。
+        np = try_alloc();
         if (np != nullptr) ++retry_count_;
       }
       if (np == nullptr) raise_oom();  // 宪法 4：抛 Raise
@@ -1006,6 +1014,22 @@ class Collector {
   std::size_t oom_count() const { return oom_count_; }
   /// "分配失败 → 紧急 full_gc → 重试成功"发生过几次（memcap 的靶心判据）
   std::size_t retry_count() const { return retry_count_; }
+
+  /// **本 VM 的堆上限**（ADR-0008 档位节第四件硬隔离的宿主入口）。0 = 不设限。
+  ///
+  /// 语义照参考的"用户分配器返回 NULL"：超限就当作**分配失败**，于是
+  /// `reallocate` 里那条已有的路径原样生效——先紧急全量 GC 再重试一次，仍然
+  /// 不行才 `raise_oom`（抛 "not enough memory"）。**不新开第二条 OOM 通路**：
+  /// 两条通路早晚会有一条少做一步（少清 debt、少记账、少抬根）。
+  ///
+  /// **为什么用"超限即失败"而不是"超限就报错"**：前者让"回收之后刚好够用"
+  /// 这件正常的事自然发生（`retry_count` 数得到它），后者会把一次本可以成功的
+  /// 分配判死。这也是 memcap.py 一直在验的那条路。
+  ///
+  /// 可以设成**小于当前用量**：那是宿主的错误配置，表现是下一次分配当场失败
+  /// （干净地报 not enough memory），不是崩溃。判据里有一格钉这个。
+  void set_mem_limit(std::size_t n) { limit_ = n; }
+  std::size_t mem_limit() const { return limit_; }
 
   // ---------- 测试/验证接口 ----------
   std::size_t object_count() const {
@@ -2682,6 +2706,9 @@ class Collector {
   bool closing_ = false;    // GCSTPCLS
   std::size_t oom_count_ = 0;  // 本进程报过几次 OOM（含被 pcall/resume 吞掉的）
   std::size_t retry_count_ = 0;  // 其中多少次被紧急回收救回
+  /// 堆上限（字节）。0 = 不设限。**宿主策略，不是 VM 知识**：引擎档默认关，
+  /// 外部用户脚本档由宿主设一个。
+  std::size_t limit_ = 0;
   std::size_t converge_rounds_ = 0;  // 测试计量：ephemeron 收敛轮数
   // 根
   Value registry_{};

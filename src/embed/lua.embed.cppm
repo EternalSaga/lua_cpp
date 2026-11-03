@@ -19,6 +19,7 @@
 module;
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -63,6 +64,10 @@ struct Outcome {
   /// 宿主必须能把它与"脚本有 bug"分开：前者是**预期内**的每帧事件（降级、
   /// 记一笔、下帧重试），后者要报给脚本作者。混成一个 bool 就没法分。
   bool over_budget = false;
+  /// 这次是因为**堆上限**（`set_memory_limit`）而失败的。与 `over_budget`
+  /// 分开：一个是 CPU 配额用尽，一个是内存配额用尽，宿主的处置不同
+  /// （前者下一帧重试即可，后者通常意味着脚本在攒数据）。
+  bool over_memory = false;
   /// 脚本给的 `__close` 是否**全部跑完**了。`false` 只有一种来路：清理自己也
   /// 烧完了预算，于是放弃剩下的 finalizer 硬展开（见 `DeoptReason::BudgetAbort`）。
   /// **这是"引擎状态谁收拾"这个问题的答案**：答案是"宿主得知道没收拾干净"，
@@ -165,6 +170,29 @@ class State {
   /// 本次入口已消耗的指令数（诊断/调预算用；预算关着时是 0）。
   std::int64_t budget_used() const { return vm_.budget_used(); }
 
+  /// **本 VM 的堆上限**（字节）。0 = 不设限（引擎内脚本档的默认）。
+  ///
+  /// 这是 ADR-0008 档位节四件硬隔离的最后一件——在此之前"内存上限"只存在于
+  /// 测试工具里（`memcap.py` 用 `RLIMIT_AS`），那是**判据**不是**产品能力**：
+  /// 宿主拿不到它，就没法给外部脚本一个配额。
+  ///
+  /// 语义与参考的"用户分配器返回 NULL"同形：超限按分配失败处理，于是
+  /// "紧急全量 GC → 重试一次 → 仍不行才报 not enough memory"那条既有路径原样
+  /// 生效。**OOM 是能被 `pcall` 接住的**（参考同形，`lua_resume` 返回
+  /// `LUA_ERRMEM` 之后 `coroutine.resume` 交回 `false, "not enough memory"`）：
+  /// 这与指令预算不同，**也不需要**做成接不住——内存是有界的，接住之后每次
+  /// 分配仍会失败；把 CPU 也管住的是预算那一件，两件互补。
+  void set_memory_limit(std::size_t n) { collector_.set_mem_limit(n); }
+  std::size_t memory_limit() const { return collector_.mem_limit(); }
+  /// 当前活跃堆字节（走 Collector 记账的那部分）。给宿主做诊断与断言用：
+  /// **"帽到底有没有生效"能直接问出来**，不用靠"脚本有没有崩"去猜。
+  std::size_t memory_used() const {
+    return static_cast<std::size_t>(collector_.total_bytes());
+  }
+  /// "分配失败 → 紧急 GC → 重试成功"发生过几次。宿主用它验"帽紧但活着"
+  /// 这件事真的发生过（与 `memcap.py` 同一口径）。
+  std::size_t gc_retry_count() const { return collector_.retry_count(); }
+
  private:
   gc::RootTable roots_;
   gc::Collector collector_{roots_};
@@ -188,6 +216,10 @@ inline Outcome State::run(std::string_view src, std::string_view chunkname) {
   Outcome out;
   // **入口栈顶：所有失败路径都要收回到这里**（见下面 restore() 的注释）。
   const int entry_top = vm_.top();
+  // OOM 计数在入口处的快照：`over_memory` 靠它算出来，而不是去比对错误
+  // 消息串（"not enough memory" 与用户自己 `error("not enough memory")`
+  // 在这条路上长得一模一样，用消息判会把后者误报成配额用尽）。
+  const std::size_t oom0 = collector_.oom_count();
   auto restore = [&] {
     // 实测（M7 切片 15 的对照格 ⓪）：`error('boom')` 之后 top 停在 1 而不是 0。
     // 来源是 `try_call` 的 `top() = func + 1`——它把错误对象留在函数槽上交给
@@ -210,13 +242,50 @@ inline Outcome State::run(std::string_view src, std::string_view chunkname) {
     restore();
     return out;
   }
-  const int func = load::load_main(vm_, p.take_proto());
+  // **装配这个 chunk 本身也可能 OOM**（帽设得比当前用量还低时第一个分配就失败），
+  // 而它原来在 try 外面 ⇒ Raise 直接穿到宿主。实测症状是
+  // `terminate called after throwing an instance of 'lua::Raise@lua.err'`——
+  // 这正是 ADR-0015 决策 11 明令禁止的形状（"Raise 永远不许出现在宿主的栈上"）。
+  int func = -1;
+  try {
+    func = load::load_main(vm_, p.take_proto());
+  } catch (const Raise& r) {
+    if (raw_unwind(r.reason)) throw;  // 装配期不该有 yield，真出现就别吞
+    const Value e = vm_.s(static_cast<int>(r.err_value.raw()));
+    out.ok = false;
+    out.over_memory = collector_.oom_count() != oom0;
+    if (is_string(&e)) {
+      out.message = std::string(state::VM::string_view_of(e));
+      out.error_was_string = true;
+    } else {
+      out.message = std::string(kNonStringError);
+    }
+    restore();
+    return out;
+  } catch (const std::bad_alloc&) {
+    // 宿主的堆也满了（parser/arena 走的是 host 分配器，不是 Collector）。
+    // 同一道边界要一起接：宿主栈上不许有异常，这条与错误是什么样的无关。
+    out.ok = false;
+    out.over_memory = true;
+    out.message = "not enough memory";
+    restore();
+    return out;
+  }
   try {
     auto r = vm_.try_call(func, 0, state::kMultRet);
-    if (r) return out;
+    if (r) {
+      // **成功路径也要收栈**：`try_call` 用 `kMultRet` ⇒ 脚本的返回值留在
+      // 函数槽之上，而宿主这里只拿得到 `Outcome`（没有值的通道），
+      // 那些值谁也读不到却**一直是 GC 的根**。实测：每次成功的 run 漏一格，
+      // 三格之后 `idle().top` 就从 0 变成 2（写内存判据时当场撞到）。
+      // 与错误路径那条同源——都是"宿主读不到的东西留在栈上"。
+      restore();
+      return out;
+    }
     const Value e = vm_.s(static_cast<int>(r.error().value.raw()));
     out.ok = false;
     out.over_budget = vm_.budget_tripped;
+    out.over_memory = collector_.oom_count() != oom0;
     if (is_string(&e)) {
       out.message = std::string(state::VM::string_view_of(e));
       out.error_was_string = true;

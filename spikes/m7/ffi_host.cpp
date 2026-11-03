@@ -910,19 +910,24 @@ print("libs all ok")
   expect(r.ok, "引擎档对照：io/os/debug/package/require 全在");
 }
 
-/// 读一个文件并跑它。`--run` 与外部档验收共用（同一段代码路径，不抄第二份）。
-static int run_file(embed::State& st, const char* path) {
+static bool read_file(const char* path, std::string& out) {
   std::FILE* f = std::fopen(path, "rb");
   if (f == nullptr) {
     std::fprintf(stderr, "ffi_host: 打不开 %s\n", path);
-    return 1;
+    return false;
   }
-  std::string src;
   char buf[4096];
   for (std::size_t n = std::fread(buf, 1, sizeof buf, f); n;
        n = std::fread(buf, 1, sizeof buf, f))
-    src.append(buf, n);
+    out.append(buf, n);
   std::fclose(f);
+  return true;
+}
+
+/// 读一个文件并跑它。`--run` 用。
+static int run_file(embed::State& st, const char* path) {
+  std::string src;
+  if (!read_file(path, src)) return 1;
   const embed::Outcome o = st.run(src, std::string("@") + path);
   if (!o.ok) {
     std::fprintf(stderr, "ffi_host: %s\n", o.message.c_str());
@@ -931,12 +936,204 @@ static int run_file(embed::State& st, const char* path) {
   return 0;
 }
 
+/// **M7 验收项**：外部样例脚本在**四件硬隔离同时在场**下跑通
+/// （ADR-0008 档位节：白名单库 / 严格全局 / 内存上限 / 每帧指令预算）。
+///
+/// 四件里前两件由装配方式决定（`Lib::External` + 解析器默认严格档），后两件是
+/// 宿主给的配额。**配额值不写死**，而是先量一遍再乘二：
+///   ① 无帽 + 超大预算跑一遍 ⇒ 拿到这份脚本的真实用量 `used` 与指令数 `ins`；
+///   ② 设 `2×used` / `2×ins` 再跑一遍 ⇒ 必须在配额之内跑通。
+/// 写死的道理在这里尤其站不住：脚本会长、库会长、基线会涨，而**一个宽到测不出
+/// 东西的帽与一个没有帽，在输出上完全一样**（AGENTS §4 记过三次腐化）。
+static int run_external_acceptance(embed::State& st, const char* path) {
+  std::string src;
+  if (!read_file(path, src)) return 1;
+  const std::string name = std::string("@") + path;
+  // ① 量。预算给一个**测不出上限**的值（它只用来数，不用来限）。
+  st.set_memory_limit(0);
+  st.set_budget(std::int64_t{1} << 40);
+  const auto probe = st.run(src, name);
+  const std::size_t used = st.memory_used();
+  const std::int64_t ins = st.budget_used();
+  st.set_budget(-1);
+  if (!probe.ok) {
+    std::fprintf(stderr, "ffi_host: 量基线那一遍就失败了：%s\n",
+                 probe.message.c_str());
+    return 1;
+  }
+  // ② 四件同时在场再跑一遍。
+  const std::size_t cap = used * 2;
+  const std::int64_t budget = ins * 2;
+  st.set_memory_limit(cap);
+  st.set_budget(budget);
+  const auto r = st.run(src, name);
+  st.set_budget(-1);
+  const bool under = st.memory_used() <= st.memory_limit();
+  st.set_memory_limit(0);
+  std::fprintf(stderr,
+               "ffi_host: 四件隔离——白名单库 + 严格全局 + 帽 %zuB（实测用量 "
+               "%zuB）+ 预算 %lld 条指令（实测 %lld 条）\n",
+               cap, used, static_cast<long long>(budget),
+               static_cast<long long>(ins));
+  if (!r.ok) {
+    std::fprintf(stderr, "ffi_host: 四件隔离下跑不通：%s\n", r.message.c_str());
+    return 1;
+  }
+  if (!under) {
+    std::fprintf(stderr, "ffi_host: 用量越过了帽（%zu > %zu）\n",
+                 st.memory_used(), cap);
+    return 1;
+  }
+  std::printf("libs external ok\n");
+  return 0;
+}
+
+// ============================================================
+// 堆上限（ADR-0008 档位节第四件硬隔离：宿主可设的内存上限）
+//
+// 判据从宿主侧打：帽是宿主给的，脚本没有 API 能碰它。
+// **三件必须同时成立**才算这条机制不是装饰：
+//   ① 帽够时照常跑（不然"设帽就报错"也能过其余格）；
+//   ② 帽紧时**停下**且报 over_memory（不是崩、不是挂着）；
+//   ③ 帽紧到"要回收才够"时**真的走了紧急回收重试**（gc_retry_count 涨）。
+// 缺 ③ 的话，"一超就报错"的实现能让 ①② 全绿，而它把本可以成功的分配判死。
+// ============================================================
+static void check_memory(embed::State& st) {
+  st.set_memory_limit(0);
+  const std::size_t base = st.memory_used();
+  const embed::Idle before = st.idle();
+
+  // ① 帽关着 ⇒ 大分配照常
+  {
+    const auto r = st.run(
+        "local t = {} for i = 1, 200000 do t[i] = i end return #t",
+        "@mem_off");
+    expect(r.ok && !r.over_memory, "① 帽关着：大分配照常");
+  }
+  // ② 帽够 ⇒ 正常跑，且用量确实在帽下
+  {
+    st.set_memory_limit(base + 64u * 1024u * 1024u);
+    const auto r = st.run(
+        "local t = {} for i = 1, 100000 do t[i] = i end return #t",
+        "@mem_ok");
+    const bool under = st.memory_used() <= st.memory_limit();
+    st.set_memory_limit(0);
+    expect(r.ok && !r.over_memory && under,
+           "② 帽够：正常跑完，且用量没超过帽");
+  }
+  // ③ 帽紧 + 无界增长 ⇒ 停下、报 over_memory、回到静止态、用量不越帽
+  {
+    st.set_memory_limit(base + 256u * 1024u);
+    // **有界**分配（50 万项 ≈ 8MB）：帽被摘掉时这一格只是"成功"，不会把机器
+    // 吃掉——负对照必须便宜，"变异之后机器 OOM"不是可接受的代价。
+    const auto r = st.run(
+        "local t = {} for i = 1, 500000 do t[i] = i end return #t",
+        "@mem_grow");
+    const bool under = st.memory_used() <= st.memory_limit();
+    const embed::Idle q = st.idle();
+    st.set_memory_limit(0);
+    // 静止态跟**入口**比，不跟 0 比：宿主可能在一次 run 之前就有对象在栈上
+    // （引擎把句柄压进去再跑脚本），钉死 0 会把那种正常用法判成脏帧。
+    expect(!r.ok && r.over_memory && under && q.frames == before.frames &&
+               q.top == before.top,
+           "③ 帽紧：停下并报 over_memory，用量没越帽，静止态干净");
+  }
+  // ④ ③ 之后把帽放开 ⇒ 同一台 VM 还能正常用（清理有没有做干净）
+  {
+    st.set_memory_limit(0);
+    const auto r = st.run("local x = 0 for i = 1, 1000 do x = x + i end return x",
+                          "@mem_after");
+    expect(r.ok && st.memory_used() < base + 8u * 1024u * 1024u,
+           "④ 上限失败之后 VM 还能用（没留下泄漏）");
+  }
+  // ⑤ **OOM 可以被 pcall 接住**（参考语义），且接住之后 VM 仍然可用。
+  //    与指令预算刻意不同：预算接住 = 永久挂死，内存接住只是"每次分配都失败"，
+  //    内存本身仍然有界。这条是"两件为什么要分开设计"的判据。
+  {
+    st.set_memory_limit(base + 256u * 1024u);
+    const auto r = st.run(
+        "local ok = pcall(function ()\n"
+        "  local t = {} for i = 1, 500000 do t[i] = i end return #t\n"
+        "end)\n"
+        "if ok then error('OOM 不该被当成成功') end\n"
+        "return 1",
+        "@mem_pcall");
+    st.set_memory_limit(0);
+    expect(r.ok, "⑤ OOM 能被 pcall 接住（与指令预算刻意不同），之后仍可用");
+  }
+  // ⑥ **帽紧但活着**：必须观察到"紧急回收救回了一次分配"。
+  //    帽**不能写死**，也不能照基线按比例铺——脚本要的内存与基线不是一个量级
+  //    （实测：基线 60KB，这份脚本要 ~320KB，所以 `base + base/2` 六档全太紧，
+  //    第一版就是这么判红的）。照 `memcap.py` 的办法：先**二分出**"这份脚本
+  //    能跑完的最小帽"，再在它附近密扫——重试只发生在那个窗口里。
+  {
+    const char* kChurn =
+        "local function churn()\n"
+        "  local t = {}\n"
+        "  for i = 1, 20000 do t[i] = i end\n"
+        "  return #t\n"
+        "end\n"
+        "local a = churn()\n"
+        "local b = churn()\n"     // 第一次的表此时已不可达：帽紧就得先回收
+        "local c = churn()\n"
+        "return a + b + c";
+    auto passes_at = [&](std::size_t cap) {
+      st.set_memory_limit(cap);
+      const auto r = st.run(kChurn, "@mem_churn");
+      st.set_memory_limit(0);
+      return r.ok;
+    };
+    // 二分：lo 一定不过，hi 一定能过
+    std::size_t lo = 1, hi = base;
+    while (!passes_at(hi)) {
+      lo = hi;
+      hi += hi / 2 + 4096;
+      if (hi > (std::size_t{1} << 30)) break;
+    }
+    while (lo + 1 < hi) {
+      const std::size_t mid = lo + (hi - lo) / 2;
+      if (passes_at(mid)) hi = mid; else lo = mid;
+    }
+    // hi = 能跑完的最小帽。**重试窗口就在它附近**：再宽松一点就不用回收了，
+    // 再紧一点就跑不完。密扫这一段（步长按现量的 hi 算，不写死）。
+    const std::size_t before = st.gc_retry_count();
+    bool saw = false;
+    std::size_t hit = 0;
+    const std::size_t step = hi / 400 ? hi / 400 : 256;
+    for (std::size_t k = 0; k < 60 && !saw; k++) {
+      const std::size_t cap = hi + k * step;
+      st.set_memory_limit(cap);
+      const auto r = st.run(kChurn, "@mem_churn");
+      st.set_memory_limit(0);
+      if (!r.ok) continue;
+      if (st.gc_retry_count() > before) { saw = true; hit = cap; }
+    }
+    expect(saw, "⑥ 帽紧到要回收才够时，真的走了紧急回收重试（不是一超就报错）");
+    if (saw)
+      std::fprintf(stderr,
+                   "ffi_host: ⑥ 最小可跑帽=%zu，在 %zu 处观察到重试（基线 %zu）\n",
+                   hi, hit, base);
+  }
+  // ⑦ **帽设得低于当前用量**：宿主的错误配置，必须干净地报 not enough memory，
+  //    不是崩溃、不是死循环。这条防的是"上限只在增长时检查，于是设低了就
+  //    卡在半死状态"。
+  {
+    st.set_memory_limit(base / 2);
+    const auto r = st.run("local t = {} for i = 1, 100 do t[i] = i end",
+                          "@mem_toolow");
+    st.set_memory_limit(0);
+    expect(!r.ok && r.over_memory, "⑦ 帽低于当前用量：干净报错，不崩");
+  }
+  st.set_memory_limit(0);
+}
+
 int main(int argc, char** argv) {
   // **先解析 `--libs=` 再构造 State**：库的装配发生在构造函数里，之后改不了。
   // 这也正是"档位是装配参数、不是运行期开关"的体现——一个已经跑起来的 VM
   // 不该能把 io 库变没（那会让刚写好的句柄悬空）。
   embed::Lib which = embed::Lib::All;
   bool external = false;
+  std::size_t mem_limit = 0;
   for (int i = 1; i < argc; i++) {
     const std::string_view a(argv[i]);
     if (a == "--libs=external") {
@@ -945,9 +1142,14 @@ int main(int argc, char** argv) {
     } else if (a == "--libs=all") {
       which = embed::Lib::All;
       external = false;
+    } else if (a.starts_with("--mem=")) {
+      // 堆上限（字节）。**外部档的验收就靠它**：四件隔离要同时在场才算数。
+      mem_limit = static_cast<std::size_t>(
+          std::strtoull(std::string(a.substr(6)).c_str(), nullptr, 10));
     }
   }
   embed::State st(which);   // 装配 + 选定档位的标准库都在里面
+  if (mem_limit != 0) st.set_memory_limit(mem_limit);
 
   st.Scalar<Entity>("entity");   // 类型必须在用到它之前注册
   st.Extern("make_entity", &make_entity);
@@ -1026,7 +1228,11 @@ int main(int argc, char** argv) {
       const char* path = argv[++i];
       // **顺序承重**：先验白名单，再跑脚本。反过来就变成"脚本跑通了，而 io
       // 也还在"——那句话说明不了外部档的任何事。
-      if (external) check_libs_external(st);
+      if (external) {
+        check_libs_external(st);
+        // 外部档的 `--run` 就是 M7 的验收：四件隔离同时在场。
+        return run_external_acceptance(st, path);
+      }
       return run_file(st, path);
     }
   }
@@ -1100,6 +1306,8 @@ int main(int argc, char** argv) {
 
   // ---- 每帧指令预算（ADR-0008 第三件硬隔离）----
   check_budget(st);
+  // ---- 堆上限（ADR-0008 第四件硬隔离）----
+  check_memory(st);
   // **超限之后必须回到静止态**。这是"退出后引擎状态谁收拾"的判据：宿主下一帧
   // 还要进同一个 State，脏帧的代价是延迟发作的（错误位置指错函数、GC 把死栈
   // 槽当根）。摘掉 `State::run` 里 BudgetAbort 那段清理，这一格会红——
