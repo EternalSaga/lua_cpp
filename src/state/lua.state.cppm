@@ -227,14 +227,42 @@ inline constexpr int kMinStack = 20;    // LUA_MINSTACK（钩子/调用点保证
 }
 
 /// 调用信息（lstate.h CallInfo 的数据化）：全部是索引/值，可搬移。
+/// 调用帧。**字段顺序是刻意的**：前九个是 `execute` 每条指令都要读的，塞进
+/// 第一个缓存行（42 字节）；其余只在调用/返回/报错/钩子这些冷路径上读。
+/// 挪字段不改变任何语义，但把"每条指令摸两次缓存行"变成一次。
 struct CallInfo {
-  int func = 0;              // 函数值所在槽（VARARGPREP 后可右移）
+  // ---------------------------------------------------------------- 热区
+  /// 取指用：= `p->src->code.data()`。为什么存派生值而不是现算：
+  /// `ci.p->src->code[k]` 是 p → src → vector.data **三次依赖加载**，而它在
+  /// 每一条指令的路上；参考的 `savedpc` 直接指在 code 数组里，一次加载。
+  /// **只有两处写**（precall 推帧、OP_TAILCALL 复用帧），C 帧恒 nullptr。
+  const proto::Instruction* code = nullptr;
+  /// 常量表：= `p->k.data()`。同上，两处写。
+  const Value* k = nullptr;
+  const RProto* p = nullptr;  // nullptr = C 帧
+  std::uint32_t pc = 0;      // 下一条指令（参考 savedpc 同款语义）
   int base = 0;              // 寄存器 0 = func + 1
+  /// 本帧卡在"关闭 tbc"中（参考 CIST_CLSRET），>= 0 = 待关清单的下界。
+  /// 关键：tbclist **本身就是待关清单**（close_tbc 逐条弹出），`__close` 里
+  /// yield 展开时销毁的只是 close_tbc 的 C++ 循环状态，清单还在——所以"续关"
+  /// 天然可重入，重入本帧时先续关、再补做被推迟的动作（M5c-2 Stage 3）。
+  int close_level = -1;
+  /// yield 打断的是**哪条指令**（参考 `ci->u.l.savedpc - 1`）。resume 后
+  /// `execute` 先用 `finish_op` 把它补完（参考 `luaV_finishOp`）——否则
+  /// 元方法交回的值没人搬到结果寄存器，条件跳也漏掉。`-1` = 没有被打断。
+  int yield_pc = -1;
+  bool is_c = false;
+  /// 参考 `CallInfo.u.l.trap`：**本帧要在每条指令前停一下**（行/计数钩子）。
+  /// 它是"本帧要不要进 trace_exec"的唯一判据，所以 `sethook` 必须沿 CI 链把它
+  /// 置起来（参考 ldebug.c:116 的 `settraps`），否则已经跑起来的帧永远看不见
+  /// 新装的钩子。
+  bool trap = false;
+
+  // ---------------------------------------------------------------- 冷区
+  int func = 0;              // 函数值所在槽（VARARGPREP 后可右移）
   int top = 0;               // 帧顶 = func + 1 + maxstacksize
   int nresults = 0;          // 调用方要的结果数；kMultRet = 全收
-  const RProto* p = nullptr;  // nullptr = C 帧
   CFn cf = nullptr;           // C 帧的函数
-  std::uint32_t pc = 0;      // 下一条指令（参考 savedpc 同款语义）
   int nextraargs = 0;        // VAHID 隐藏实参数（u.l.nextraargs）
   /// 本帧是**穿过几个 `__call` 元方法**调起来的（参考 callstatus 里的
   /// CIST_CCMT 字段，上限 15）。每穿一个就把被调对象塞进参数位，所以报错时
@@ -242,7 +270,6 @@ struct CallInfo {
   /// （实测 `setmetatable({}, {__call = string.rep})("x","3x")`；官方
   /// errors.lua 的 "__call 链" 一节专测它）。
   int nccmt = 0;
-  bool is_c = false;
   bool fresh = false;        // CIST_FRESH：宿主边界
   /// CIST_TAIL：**本帧是被尾调用复用起来的**（OP_TAILCALL 的 Lua 分支就地
   /// 改写了这个 CallInfo，不推新帧）。两个可观察后果：① `debug.getinfo` 的
@@ -251,11 +278,6 @@ struct CallInfo {
   /// 已经把那个字节码跨过去了）。`debug.traceback` 还会在此时追加
   /// "\n\t(...tail calls...)"。
   bool tail = false;
-  /// 参考 `CallInfo.u.l.trap`：**本帧要在每条指令前停一下**（行/计数钩子）。
-  /// 它是"本帧要不要进 trace_exec"的唯一判据，所以 `sethook` 必须沿 CI 链把它
-  /// 置起来（参考 ldebug.c:116 的 `settraps`），否则已经跑起来的帧永远看不见
-  /// 新装的钩子。
-  bool trap = false;
   /// CIST_HOOKED：**本帧正在跑钩子**。两个可观察后果：① `getinfo(…,"r")` 只在
   /// 这个标志下才给 ftransfer/ntransfer（ldebug.c:377）；② 报错时函数名解析
   /// 对它给 `("?")`/`"hook"`（ldebug.c:661）。
@@ -268,18 +290,9 @@ struct CallInfo {
   /// `debug.getinfo(1)` 的 namewhat/name 是 `metamethod`/`__gc`
   /// （ldebug.c:665；db.lua:919-923 的终结器断言）。
   bool fin = false;
-  /// 本帧卡在"关闭 tbc"中（参考 CIST_CLSRET），>= 0 = 待关清单的下界。
-  /// 关键：tbclist **本身就是待关清单**（close_tbc 逐条弹出），`__close` 里
-  /// yield 展开时销毁的只是 close_tbc 的 C++ 循环状态，清单还在——所以"续关"
-  /// 天然可重入，重入本帧时先续关、再补做被推迟的动作（M5c-2 Stage 3）。
-  int close_level = -1;
   int ret_ra = 0;   // 被推迟的 RETURN：结果落点槽
   int ret_n = -1;   // >= 0：关完要补做 poscall；-1：关完继续执行下一条指令
   int ret_np1 = 0;  // RETURN 的 nparams1；func 右移**必须在关闭之后**做
-  /// yield 打断的是**哪条指令**（参考 `ci->u.l.savedpc - 1`）。resume 后
-  /// `execute` 先用 `finish_op` 把它补完（参考 `luaV_finishOp`）——否则
-  /// 元方法交回的值没人搬到结果寄存器，条件跳也漏掉。`-1` = 没有被打断。
-  int yield_pc = -1;
   /// 被 yield 穿过的保护调用续延（参考 ci->u.c.k + CIST_YPCALL）。
   /// **非空即"本帧待收尾"**：它的 C++ try/catch 帧已随 yield 解退，保护点
   /// 从此由 CI 链上的数据承担（execute 的错误展开据此 findpcall 收口）。
@@ -297,13 +310,86 @@ struct PendingErr {
   DeoptReason reason;
 };
 
+/// CI 链。**为什么不裸用 `std::deque`**：`execute` 的循环头每条 VM 指令都要
+/// "深度"和"栈顶帧"这两个数，而 libstdc++ 的 `deque::size()` 要跨节点算数——
+/// 实测编出来是 **20 条机器指令、含两次 64 位乘法**（除以节点步长的那个魔数
+/// `0x8e38e38e38e38e39`，objdump 在 execute+0x5a 处能看见），`back()` 还要再判
+/// 一次"当前块走到边界没有"。取指路径因此比指令本身贵。这里把两个数缓存成成员。
+///
+/// **缓存不会悄悄过期——这是选包装类而不是加注释的理由**：变更只能走
+/// push_back/emplace_back/pop_back/clear，底层 deque 是私有的，直接碰的写法
+/// 编不过（AGENTS §5：判据要机制化，不能靠人记得）。
+///
+/// 不许拷贝也不许移动：`top_` 指向 `d_` 里的元素，复制一份就会指向别人的节点。
+/// （编译不过 = 证明过去没人这么用；真需要移动时再写 fixup，别静默留坑。）
+class CallStack {
+ public:
+  CallStack() = default;
+  CallStack(const CallStack&) = delete;
+  CallStack& operator=(const CallStack&) = delete;
+  CallStack(CallStack&&) = delete;
+  CallStack& operator=(CallStack&&) = delete;
+
+  std::size_t size() const { return n_; }
+  bool empty() const { return n_ == 0; }
+  CallInfo& back() { return *top_; }
+  const CallInfo& back() const { return *top_; }
+  CallInfo& operator[](std::size_t i) { return d_[i]; }
+  const CallInfo& operator[](std::size_t i) const { return d_[i]; }
+  /// 就地构造并交回新帧（`std::deque::emplace_back` 返回 void，C++23 也是，
+  /// 所以推帧要拿引用的地方只能走这里）。
+  CallInfo& emplace_back() {
+    d_.emplace_back();
+    top_ = &d_.back();
+    ++n_;
+    return *top_;
+  }
+  void push_back(const CallInfo& ci) {
+    d_.push_back(ci);
+    top_ = &d_.back();
+    ++n_;
+  }
+  void pop_back() {
+    d_.pop_back();
+    --n_;
+    top_ = n_ == 0 ? nullptr : &d_.back();
+  }
+  void clear() {
+    d_.clear();
+    top_ = nullptr;
+    n_ = 0;
+  }
+
+  // ---- 只读遍历（钩子置 trap、GC 标帧、缩栈算用量都走这里）----
+  // 迭代器**改不了容器结构**（包装类没暴露 insert/erase），所以它动不到缓存。
+  using iterator = std::deque<CallInfo>::iterator;
+  using const_iterator = std::deque<CallInfo>::const_iterator;
+  iterator begin() { return d_.begin(); }
+  iterator end() { return d_.end(); }
+  const_iterator begin() const { return d_.begin(); }
+  const_iterator end() const { return d_.end(); }
+  /// 整链替换（"错死的协程 close 时把快照装回去"那一格）。**唯一一处**允许
+  /// 从别处灌一整串帧进来，所以缓存由它自己重算，别的地方一律走 push/pop。
+  template <class It>
+  void assign(It first, It last) {
+    d_.assign(first, last);
+    top_ = d_.empty() ? nullptr : &d_.back();
+    n_ = d_.size();
+  }
+
+ private:
+  std::deque<CallInfo> d_;
+  CallInfo* top_ = nullptr;
+  std::size_t n_ = 0;
+};
+
 /// 一个执行上下文（参考 lua_State 的"线程"部分——**不是 OS 线程**，
 /// 单 OS 线程 cooperative 协程）。每个协程持一份；VM 用 cur 指向当前
 /// 活跃者，resume/yield 只切 cur 指针（main 的数据在协程运行期不动）。
 /// 共享态（GC/globals/元表/对象存储）在 VM，不在此。
 struct Thread {
   std::vector<Value> stack{std::size_t(256)};  // 参考初始 stacksize
-  std::deque<CallInfo> cis;                    // 调用链（数据，非原生栈帧）
+  CallStack cis;                             // 调用链（数据，非原生栈帧）
   int top = 0;                                 // 栈顶（索引）
   std::optional<PendingErr> pending;           // 展开中待处理的错误
   std::vector<UpVal*> openupvals;              // 开态上值，按槽升序
@@ -537,7 +623,7 @@ struct VM {
 
   // ---------- 当前线程访问器（per-协程状态经 cur） ----------
   std::vector<Value>& stack() { return cur->thread.stack; }
-  std::deque<CallInfo>& cis() { return cur->thread.cis; }
+  CallStack& cis() { return cur->thread.cis; }
   int& top() { return cur->thread.top; }
   std::optional<PendingErr>& pending() { return cur->thread.pending; }
   std::vector<UpVal*>& openupvals() { return cur->thread.openupvals; }

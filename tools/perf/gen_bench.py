@@ -276,9 +276,11 @@ print(1)
 SCALE = {"loop": 4000000, "empty": 8000000, "call": 2000000, "arith_int": 2000000,
          "arith_float": 3000000, "array": 400000, "field": 2000000,
          "newtable": 300000, "closure": 400000, "concat": 400000,
-         "format": 200000, "pattern": 400000, "pairs": 400000,
+         "format": 200000, "pattern": 4000000, "pairs": 4000000,
          "meta": 2000000, "coroutine": 400000, "pcall": 2000000,
          "vararg": 2000000, "fib": 1, "startup": 1}
+# startup 天生只有 1ms（进程启动 + 建 VM + 开库），它量的是另一件事，
+# 不该和解释吞吐混进同一个几何均值——run_bench 里单独看它的绝对值。
 
 
 def render(src, base, n):

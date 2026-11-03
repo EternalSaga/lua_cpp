@@ -2280,7 +2280,7 @@ MUTATIONS = [
     dict(
         name="hook-uses-top-always-raise",
         file="src/vm/lua.vm.cppm",
-        old="  if (!uses_top(ci.p->src->code[k])) vm.top() = ci.top;",
+        old="  if (!uses_top(ci.code[k])) vm.top() = ci.top;",
         new="  vm.top() = ci.top;  // NEGCTL: 无条件抬 top（参考 ldebug.c:957 分两支）",
         claim="uses_top（luaP_isIT）认的是【用 top 当参数个数】的指令：CALL/TAILCALL/"
               "RETURN 的 B==0 档与 SETLIST 的 vB==0 档，外加 VARARGPREP。对它们**不能**"
@@ -3106,11 +3106,11 @@ MUTATIONS = [
     dict(
         name="finishop-missing-mmbin-store",
         file="src/vm/lua.vm.cppm",
-        old="""      const int res = ci.base + proto::get_a(ci.p->src->code[k - 1]);
+        old="""      const int res = ci.base + proto::get_a(ci.code[k - 1]);
       vm.s(res) = vm.s(vm.top() - 1);
       vm.top() -= 1;
       return;""",
-        new="""      const int res = ci.base + proto::get_a(ci.p->src->code[k - 1]);
+        new="""      const int res = ci.base + proto::get_a(ci.code[k - 1]);
       (void)res;  // NEGCTL: 元方法结果不落寄存器
       return;""",
         claim="yield 打断的算术指令要在 resume 后把元方法结果搬进结果寄存器"

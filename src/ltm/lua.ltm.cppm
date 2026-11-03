@@ -792,6 +792,63 @@ inline double num_arith_rt(VM& vm, int op, double v1, double v2) {
     default: return 0;
   }
 }
+
+/// 整数算术里**没有边界情况的那一子集**，给 VM 一条"能被折叠成一条机器指令"的路。
+///
+/// 为什么需要它：`int_arith_rt` 带一个 14 路的 `switch (op)`，而调用点的 op 全是
+/// 编译期常量（`op_arith(M::OpAdd)`）。理论上编译器该折掉，实际上那个函数体量大到
+/// 内联器拒绝展开——**开了 ThinLTO 之后它仍占 `loop` 格 24% 的样本**，每条算术
+/// 指令一次真 call + 一次间接跳。
+///
+/// **正确性由构造保证，不是由测试保证**：这里只搬"与 `int_arith_rt` 逐字同结果
+/// 且不会报错"的分支；任何有边界的形状（除零、`v2 == -1`）一律 `return false`
+/// 交回原实现，由原实现去 `vm.error`。所以这条不是"重写算术"，是"给编译器一份
+/// 可折叠的表"。判据：`tools/perf/instr_audit.py`（两侧指令数逐格相等）+ 全部
+/// 差分网（`./test.sh full`）。
+inline bool int_arith_fast(int op, std::int64_t v1, std::int64_t v2,
+                           std::int64_t* out) {
+  const auto u = [](std::int64_t x) { return static_cast<std::uint64_t>(x); };
+  const auto s = [](std::uint64_t x) { return static_cast<std::int64_t>(x); };
+  switch (op) {
+    case OpAdd:  *out = s(u(v1) + u(v2)); return true;
+    case OpSub:  *out = s(u(v1) - u(v2)); return true;
+    case OpMul:  *out = s(u(v1) * u(v2)); return true;
+    case OpMod:
+      // 除零要报错、`v2 == -1` 恒 0：两格都交回原实现（罕见形状，不为它付代码量）
+      if (v2 == 0 || v2 == -1) return false;
+      { const std::int64_t r = v1 % v2;
+        *out = (r != 0 && (r ^ v2) < 0) ? r + v2 : r;
+        return true; }
+    case OpIdiv:
+      if (v2 == 0 || v2 == -1) return false;
+      { std::int64_t q = v1 / v2;
+        if ((v1 ^ v2) < 0 && v1 % v2 != 0) q -= 1;
+        *out = q;
+        return true; }
+    case OpBand: *out = v1 & v2; return true;
+    case OpBor:  *out = v1 | v2; return true;
+    case OpBxor: *out = v1 ^ v2; return true;
+    case OpShl:  *out = shiftl(v1, v2); return true;
+    case OpShr:  *out = shiftl(v1, s(0ULL - u(v2))); return true;
+    case OpUnm:  *out = s(0ULL - u(v1)); return true;
+    case OpBnot: *out = ~v1; return true;
+    default:     return false;
+  }
+}
+
+/// 同上，浮点子集。POW/IDIV/MOD 走 libm（`std::pow`/`std::floor`/`std::fmod`），
+/// 折叠省不下调用成本，留在 `num_arith_rt` 里。
+inline bool num_arith_fast(int op, double v1, double v2, double* out) {
+  switch (op) {
+    case OpAdd: *out = v1 + v2; return true;
+    case OpSub: *out = v1 - v2; return true;
+    case OpMul: *out = v1 * v2; return true;
+    case OpDiv: *out = v1 / v2; return true;
+    case OpUnm: *out = -v1; return true;
+    default:    return false;
+  }
+}
+
 /// luaO_rawarith：int/int → int；number/number → float；位运算走
 /// tointegerns（整值浮点可）；DIV/POW 只走 float。失败返回 false
 /// （调用方走元方法/报错）。

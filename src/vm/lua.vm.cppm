@@ -721,18 +721,26 @@ inline void precall(VM& vm, int func, int nresults, int nccmt0 = 0) {
       // `func + 1 + fsize + 1` 少算了实参个数 ⇒ 本侧在 top 更高两格的地方
       // 才报溢出，栈溢出层级差一格（cstack.lua 的 final count 250045≠250044）。
       vm.ensure(func + narg + fsize + 2);
-      CallInfo ci;
+      // 先补齐缺失的实参。`vm.ensure` 可能报栈溢出，那时本帧**还不许上栈**，
+      // 所以推帧必须排在它后面（原来"局部构造 → 补 nil → push_back"天然满足，
+      // 改成就地构造要自己守住这个顺序）。
+      for (int i = narg; i < p->src->numparams; i++) {
+        vm.ensure(vm.top() + 1);
+        set_nil(&vm.s(vm.top()++));
+      }
+      // **就地构造**：CallInfo 有 136 字节（含 `cont_errval` 那个 Value），
+      // 原来"栈上默认构造 + push_back 拷贝"每进一次 Lua 函数就多搬一份。
+      // 实测 `call` 格里 precall 占 26% 样本，其中 `construct_at<CallInfo>` 8.5%。
+      vm.cis().emplace_back();
+      CallInfo& ci = vm.cis().back();
       ci.func = func;
       ci.base = func + 1;
       ci.top = func + 1 + fsize;
       ci.nresults = nresults;
       ci.p = p;
+      ci.code = p->src->code.data();   // 派生指针：与 p **必须同步**（见 CallInfo）
+      ci.k = p->k.data();
       ci.nccmt = tries + nccmt0;
-      for (int i = narg; i < p->src->numparams; i++) {
-        vm.ensure(vm.top() + 1);
-        set_nil(&vm.s(vm.top()++));
-      }
-      vm.cis().push_back(ci);
       // 参考在 lvm.c 的 startfunc 发 CALL 钩子（luaG_tracecall）。本侧的 execute
       // 循环没有"刚进帧"这个一次性时刻（yield/错误重入都从同一个循环头进），
       // 所以挂在推帧之后——两处等价：precall 每帧只走一次，且此时 func/base/top
@@ -741,14 +749,16 @@ inline void precall(VM& vm, int func, int nresults, int nccmt0 = 0) {
       return;
     }
     if (is_cclosure(&fv) || is_lcfunction(&fv)) {
-      CallInfo ci;
+      // 就地构造（同 Lua 分支：省掉 136 字节的拷贝）。推帧与填字段之间不许
+      // 有任何能报错的动作——填完之前这帧是半成品。
+      vm.cis().emplace_back();
+      CallInfo& ci = vm.cis().back();
       ci.func = func;
       ci.base = func + 1;
       ci.nresults = nresults;
       ci.is_c = true;
       ci.cf = is_cclosure(&fv) ? cl_value(&fv)->f : f_value(&fv);
       ci.nccmt = tries + nccmt0;
-      vm.cis().push_back(ci);
       // 参考 precallC（ldo.c:651）：C 函数的 CALL 钩子在**推帧之后**发，
       // ntransfer=实参数，ftransfer=1（"第一个实参"的 1-based 编号 ⇒ 方言 0）。
       // 钩子可能重入 VM（钩子函数里调 C 函数），所以这里之后不许再用 `fv`
@@ -1032,7 +1042,7 @@ inline std::size_t trace_exec(VM& vm, CallInfo& ci) {
   const bool counthook = (mask & kMaskCount) != 0 && --th.hookcount == 0;
   if (counthook) th.hookcount = th.basehookcount;  // resethookcount
   else if ((mask & kMaskLine) == 0) return k;
-  if (!uses_top(ci.p->src->code[k])) vm.top() = ci.top;
+  if (!uses_top(ci.code[k])) vm.top() = ci.top;
   if (counthook) call_hook(vm, kCount, -1, 0, 0);
   if (mask & kMaskLine) {
     const P::Proto& p = *ci.p->src;
@@ -1099,18 +1109,24 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
   const int bx = P::get_bx(i);
   const int sbx = P::get_sbx(i);
   const int ra = ci.base + a;
-  const auto& code = ci.p->src->code;
-  const auto& k = ci.p->k;
-  Closure* cl = cl_value(&vm.s(ci.func));
+  // 取指与常量表用 **CallInfo 里缓存的指针**。为什么不在这里现算：
+  // `ci.p->src->code` 是 p → src → vector.data **三次依赖加载**，而它在每一条
+  // 指令的路上（参考的 `savedpc` 直接指在 code 数组里，一次加载就够）。
+  const Instruction* const code = ci.code;
+  const Value* const k = ci.k;
+  /// 闭包对象**只在用到的分支里取**：`cl_value(&vm.s(ci.func))` 是两次依赖加载
+  /// （栈槽 → GCObject*），而整个分发只有 3 个 case 要它（GETUPVAL/SETUPVAL/
+  /// CLOSURE）。以前写在函数头 = 每条指令都付一次，MOVE/LOADI 也付。
+  auto closure = [&]() { return cl_value(&vm.s(ci.func)); };
   auto upval_value = [&](int idx) -> Value {
-    const UpVal* uv = cl->upvals[idx];
+    const UpVal* uv = closure()->upvals[idx];
     return state::uv_ref(uv);  // 开态按 owner 线程栈解析（协程安全）
   };
   /// 同一件事但交回**槽引用**。为什么要有第二份：报错路径的 varinfo 是按
   /// **身份**（地址）比对上值的，传副本进去它就报不出 "(upvalue '_ENV')"。
   /// 只在"拿到引用后立刻用完、中间不扩栈"的地方用（OP_GETTABUP 是范例）。
   auto upval_ref = [&](int idx) -> Value& {
-    return state::uv_ref(cl->upvals[static_cast<std::size_t>(idx)]);
+    return state::uv_ref(closure()->upvals[static_cast<std::size_t>(idx)]);
   };
   auto docondjump = [&](bool cond) {
     if (cond != static_cast<bool>(P::get_k(i)))
@@ -1118,18 +1134,30 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
     else
       ci.pc += P::get_sj(code[ci.pc]) + 1;
   };
-  // 原始算术：int/int → int；number/number → float；否则落到伴随 MMBIN
+  // 原始算术：int/int → int；number/number → float；否则落到伴随 MMBIN。
+  // 两条路各有一个 `*_arith_fast`：op 在调用点是编译期常量，走 fast 就能折成
+  // 一条算术指令；fast 说"这格有边界"才付一次 `*_arith_rt` 的调用（要报错的
+  // 形状全在那边）。**`ci.pc++` 的位置照抄参考**（arith_opi 先 pc++ 再算），
+  // 报错位置才指对。
   auto op_arith = [&](int luaop) {
     const Value* v1 = &vm.s(ci.base + b);
     const Value* v2 = &vm.s(ci.base + c);
     if (is_integer(v1) && is_integer(v2)) {
       ci.pc++;
-      set_int(&vm.s(ra), M::int_arith_rt(vm, luaop, v1->payload.i, v2->payload.i));
+      std::int64_t r = 0;
+      if (M::int_arith_fast(luaop, v1->payload.i, v2->payload.i, &r))
+        set_int(&vm.s(ra), r);
+      else
+        set_int(&vm.s(ra), M::int_arith_rt(vm, luaop, v1->payload.i, v2->payload.i));
     } else {
       double n1 = 0, n2 = 0;
       if (to_number_ns(v1, &n1) && to_number_ns(v2, &n2)) {
         ci.pc++;
-        set_flt(&vm.s(ra), M::num_arith_rt(vm, luaop, n1, n2));
+        double rf = 0;
+        if (M::num_arith_fast(luaop, n1, n2, &rf))
+          set_flt(&vm.s(ra), rf);
+        else
+          set_flt(&vm.s(ra), M::num_arith_rt(vm, luaop, n1, n2));
       }
     }
   };
@@ -1138,12 +1166,20 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
     const Value* v2 = &k[c];  // KC(i) = k + GETARG_C
     if (is_integer(v1) && is_integer(v2)) {
       ci.pc++;
-      set_int(&vm.s(ra), M::int_arith_rt(vm, luaop, v1->payload.i, v2->payload.i));
+      std::int64_t r = 0;
+      if (M::int_arith_fast(luaop, v1->payload.i, v2->payload.i, &r))
+        set_int(&vm.s(ra), r);
+      else
+        set_int(&vm.s(ra), M::int_arith_rt(vm, luaop, v1->payload.i, v2->payload.i));
     } else {
       double n1 = 0, n2 = 0;
       if (to_number_ns(v1, &n1) && to_number_ns(v2, &n2)) {
         ci.pc++;
-        set_flt(&vm.s(ra), M::num_arith_rt(vm, luaop, n1, n2));
+        double rf = 0;
+        if (M::num_arith_fast(luaop, n1, n2, &rf))
+          set_flt(&vm.s(ra), rf);
+        else
+          set_flt(&vm.s(ra), M::num_arith_rt(vm, luaop, n1, n2));
       }
     }
   };
@@ -1151,14 +1187,22 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
     double n1 = 0, n2 = 0;
     if (to_number_ns(&vm.s(ci.base + b), &n1) && to_number_ns(&vm.s(ci.base + c), &n2)) {
       ci.pc++;
-      set_flt(&vm.s(ra), M::num_arith_rt(vm, luaop, n1, n2));
+      double rf = 0;
+      if (M::num_arith_fast(luaop, n1, n2, &rf))
+        set_flt(&vm.s(ra), rf);
+      else
+        set_flt(&vm.s(ra), M::num_arith_rt(vm, luaop, n1, n2));
     }
   };
   auto op_arithfK = [&](int luaop) {
     double n1 = 0, n2 = 0;
     if (to_number_ns(&vm.s(ci.base + b), &n1) && to_number_ns(&k[c], &n2)) {
       ci.pc++;
-      set_flt(&vm.s(ra), M::num_arith_rt(vm, luaop, n1, n2));
+      double rf = 0;
+      if (M::num_arith_fast(luaop, n1, n2, &rf))
+        set_flt(&vm.s(ra), rf);
+      else
+        set_flt(&vm.s(ra), M::num_arith_rt(vm, luaop, n1, n2));
     }
   };
   auto op_bitwise = [&](int luaop) {
@@ -1166,14 +1210,22 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
     if (to_integer_ns(&vm.s(ci.base + b), &i1) &&
         to_integer_ns(&vm.s(ci.base + c), &i2)) {
       ci.pc++;
-      set_int(&vm.s(ra), M::int_arith_rt(vm, luaop, i1, i2));
+      std::int64_t r = 0;
+      if (M::int_arith_fast(luaop, i1, i2, &r))
+        set_int(&vm.s(ra), r);
+      else
+        set_int(&vm.s(ra), M::int_arith_rt(vm, luaop, i1, i2));
     }
   };
   auto op_bitwiseK = [&](int luaop) {
     std::int64_t i1 = 0;
     if (to_integer_ns(&vm.s(ci.base + b), &i1)) {
       ci.pc++;
-      set_int(&vm.s(ra), M::int_arith_rt(vm, luaop, i1, k[c].payload.i));
+      std::int64_t r = 0;
+      if (M::int_arith_fast(luaop, i1, k[c].payload.i, &r))
+        set_int(&vm.s(ra), r);
+      else
+        set_int(&vm.s(ra), M::int_arith_rt(vm, luaop, i1, k[c].payload.i));
     }
   };
   auto op_order = [&](bool (*raw)(VM&, const Value*, const Value*), int tm) {
@@ -1234,7 +1286,7 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       return;
     case P::OP_GETUPVAL: vm.s(ra) = upval_value(b); return;
     case P::OP_SETUPVAL: {
-      UpVal* uv = cl->upvals[b];
+      UpVal* uv = closure()->upvals[b];
       const Value val = vm.s(ra);
       state::uv_ref(uv) = val;  // 开态写 owner 线程栈；闭态写 uv->value
       // 参考 lvm.c:1303 的 `luaC_barrier(L, uv, s2v(ra))`：黑上值收白值时把
@@ -1366,10 +1418,17 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       unsigned hb = P::get_vb(i);
       unsigned asz = P::get_vc(i);
       if (hb > 0) hb = 1u << (hb - 1);
-      if (P::get_k(i)) {
-        asz += P::get_ax(code[ci.pc]) * (P::kMaxArgVC + 1);
-        ci.pc++;
-      }
+      // **EXTRAARG 是无条件消费的**，`k` 只说"高位非零"：`luaK_settablesize`
+      // 每次都写 `*(inst+1) = EXTRAARG`（本文件 code 侧），参考 lvm.c:1425 的
+      // `pc++` 也在 `if (TESTARG_k(i))` **外面**。本侧以前只在 k 时跳 ⇒ k=0 时
+      // EXTRAARG 被当成一条真指令取指分发，落到下面那个"永不执行"的空 case。
+      // 代价有两层：① 每个表构造白跑一次分发；② **计数钩子多数一条指令**——
+      // `local t = {1,2,3}` 两侧指令数就差 1/11（tools/perf/instr_audit.py 实测
+      // newtable 格 +9.08%，是它抓出来的第一条语义偏差）。
+      // 对照：**SETLIST 的 EXTRAARG 是条件发射**（lcode.c:1903 的 else 分支），
+      // 所以那边按 k 跳是对的，两条不许一起改。
+      if (P::get_k(i)) asz += P::get_ax(code[ci.pc]) * (P::kMaxArgVC + 1);
+      ci.pc++;  // 跳过 EXTRAARG（无条件，与参考同形）
       auto* t = vm.gc_.new_table(asz, hb);
       set_gc(&vm.s(ra), reinterpret_cast<GCObject*>(t));
       vm.top() = ra + 1;
@@ -1546,6 +1605,8 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
           ci.base = func + 1;
           ci.top = func + 1 + fsize;
           ci.p = p;
+          ci.code = p->src->code.data();  // 复用帧：派生指针跟着 p 一起换
+          ci.k = p->k.data();
           ci.pc = 0;
           // **不许改 nresults**：尾调用复用本帧，`nresults` 是**调用方要几个
           // 结果**（参考 luaD_pretailcall 的 Lua 分支从头到尾没碰 ci->nresults）。
@@ -1724,7 +1785,7 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
     }
     case P::OP_CLOSURE: {
       const RProto* sub = ci.p->p[bx];
-      pushclosure(vm, *sub, *cl, ci.base, ra);
+      pushclosure(vm, *sub, *closure(), ci.base, ra);
       // 参考的 checkGC(L, c) 宏在推进 GC **之前**做 L->top = (c)：新建的闭包
       // 此刻只存在于 ra 槽，而 ra 可能还在 top 之上（活区外），不抬 top 就等于
       // "标一个还没人引用的对象"→ 直接扫掉。漏掉这一步实测让 V35 的 __close
@@ -1775,7 +1836,9 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       if (!is_nil(&vm.s(ra))) {
         // luaG_errnnil：kname(cl->p, bx-1)——常量是串则取名，否则 "?"
         std::string name = "?";
-        if (bx > 0 && bx - 1 < static_cast<int>(k.size()) &&
+        // 冷路径（这是"全局已定义"的报错分支），要常量表**长度**就直接回源头拿：
+        // ci.k 只是 data()，不带 size。
+        if (bx > 0 && bx - 1 < static_cast<int>(ci.p->k.size()) &&
             is_string(&k[bx - 1]))
           name = std::string(vm.string_view_of(k[bx - 1]));
         vm.error("global '" + name + "' already defined");
@@ -1833,14 +1896,14 @@ inline void close_at_boundary(VM& vm, CallInfo& ci) {
 /// C++ 帧随 yield 解退），比较类也没人跳。只有"结果要落寄存器 / 要决定跳转"
 /// 的那几族需要补；普通 CALL 由 poscall 收尾，所以列不进表。
 inline void finish_op(VM& vm, CallInfo& ci, std::size_t k) {
-  const Instruction inst = ci.p->src->code[k];
+  const Instruction inst = ci.code[k];
   const int ra = ci.base + proto::get_a(inst);
   switch (proto::get_op(inst)) {
     case P::OP_MMBIN:
     case P::OP_MMBINI:
     case P::OP_MMBINK: {
       // 结果寄存器在**前一条**（OP_ADD 那族）的 A 域；元方法结果在栈顶。
-      const int res = ci.base + proto::get_a(ci.p->src->code[k - 1]);
+      const int res = ci.base + proto::get_a(ci.code[k - 1]);
       vm.s(res) = vm.s(vm.top() - 1);
       vm.top() -= 1;
       return;
@@ -2052,7 +2115,7 @@ inline void execute(VM& vm, std::size_t entry) {
         // 再中断一次——这与指令预算刻意不同（那个接住就是永久挂死）。
         vm.error("interrupted!", 1);
       }
-      const Instruction i = ci.p->src->code[k];
+      const Instruction i = ci.code[k];   // 一次加载（派生指针在推帧时算好）
       ci.pc = static_cast<std::uint32_t>(k + 1);
       step(vm, ci, i);
     } catch (const Raise& r) {

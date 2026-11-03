@@ -39,10 +39,20 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default="")
     ap.add_argument("--rounds", type=int, default=5)
-    ap.add_argument("--bin", default=os.path.join(ROOT, "build", "luacpp"))
-    ap.add_argument("--tag", default="ours")
+    # 可以重复：--bin=A --tag=base --bin=B --tag=fast。多个二进制时**同一个
+    # 语料上交替跑**，这样机器噪声对每一侧一样（切片 15 的教训：单跑的数字
+    # 能把 0% 的改动读成慢 12%）。
+    ap.add_argument("--bin", action="append", default=[])
+    ap.add_argument("--tag", action="append", default=[])
     ap.add_argument("--json", default="")
     a = ap.parse_args()
+
+    bins = a.bin or [os.path.join(ROOT, "build", "luacpp")]
+    tags = a.tag or ["ours"]
+    if len(tags) == 1 and len(bins) > 1:
+        tags = tags * len(bins)
+    if len(tags) != len(bins):
+        sys.exit("--bin 与 --tag 数量要配对（或只给一个 --tag）")
 
     names = sorted(f[:-4] for f in os.listdir(os.path.join(GEN, "ours"))
                    if f.endswith(".lua"))
@@ -50,44 +60,56 @@ def main():
         want = set(a.only.split(","))
         names = [n for n in names if n in want]
 
-    best = {n: {"ref": 1e9, a.tag: 1e9, "out": {}} for n in names}
+    best = {n: {"ref": 1e9, **{t: 1e9 for t in tags}} for n in names}
     bad = {}
     for _ in range(a.rounds):
         for n in names:
             d1, o1, rc1 = run([REF_LUA, os.path.join(GEN, "ref", n + ".lua")])
-            d2, o2, rc2 = run([a.bin, os.path.join(GEN, "ours", n + ".lua")])
-            if rc1 != 0 or rc2 != 0:
-                bad[n] = f"退出码 ref={rc1} {a.tag}={rc2} :: {o1[:60]!r} {o2[:60]!r}"
+            got = []
+            for b, t in zip(bins, tags):
+                d2, o2, rc2 = run([b, os.path.join(GEN, "ours", n + ".lua")])
+                got.append((t, d2, o2, rc2))
+            if rc1 != 0 or any(rc != 0 for _, _, _, rc in got):
+                bad[n] = f"退出码 ref={rc1} " + " ".join(
+                    f"{t}={rc}" for t, _, _, rc in got)
                 continue
-            if o1 != o2:
-                bad[n] = f"输出不同 ref={o1[:60]!r} {a.tag}={o2[:60]!r}"
+            if any(o != o1 for _, _, o, _ in got):
+                bad[n] = f"输出不同 ref={o1[:60]!r} " + " ".join(
+                    f"{t}={o[:60]!r}" for t, _, o, _ in got)
                 continue
             bad.pop(n, None)
             best[n]["ref"] = min(best[n]["ref"], d1)
-            best[n][a.tag] = min(best[n][a.tag], d2)
+            for t, d2, _, _ in got:
+                best[n][t] = min(best[n][t], d2)
 
-    rows = [(best[n][a.tag] / best[n]["ref"], n, best[n]) for n in names if n not in bad]
-    rows.sort(reverse=True)
-    print(f"\n{'bench':<12} {'ref(s)':>9} {a.tag:>10} {'比值':>8}")
-    print("-" * 44)
-    for r, n, b in rows:
-        print(f"{n:<12} {b['ref']:9.3f} {b[a.tag]:10.3f} {r:8.2f}x" +
-              ("   <<<" if r > 1.2 else ""))
+    rows = [(n, best[n]) for n in names if n not in bad]
+    hdr = f"{'bench':<12} {'ref(s)':>9}" + "".join(f" {t:>11}" for t in tags)
+    print("\n" + hdr + "".join(f" {'vs ref/' + t:>14}" for t in tags))
+    print("-" * (len(hdr) + 14 * len(tags)))
+
+    def key(row):
+        return max(row[1][t] / row[1]["ref"] for t in tags)
+
+    for n, b in sorted(rows, key=key, reverse=True):
+        cells = "".join(f" {b[t]:11.3f}" for t in tags)
+        ratios = "".join(f" {b[t] / b['ref']:13.2f}x" for t in tags)
+        print(f"{n:<12} {b['ref']:9.3f}{cells}{ratios}")
     if bad:
         print("\n无效格子（不参与汇总）：")
         for n, why in sorted(bad.items()):
             print(f"  {n:<12} {why}")
     if rows:
-        tr = sum(b["ref"] for _, _, b in rows)
-        to = sum(b[a.tag] for _, _, b in rows)
-        geo = 1.0
-        for r, _, _ in rows:
-            geo *= r
-        geo **= 1.0 / len(rows)
-        print(f"\n合计 ref={tr:.2f}s {a.tag}={to:.2f}s  总比值={to/tr:.2f}x  "
-              f"几何均值={geo:.2f}x  格子={len(rows)}")
+        tr = sum(b["ref"] for _, b in rows)
+        for t in tags:
+            to = sum(b[t] for _, b in rows)
+            geo = 1.0
+            for _, b in rows:
+                geo *= b[t] / b["ref"]
+            geo **= 1.0 / len(rows)
+            print(f"[{t}] 合计 ref={tr:.2f}s ours={to:.2f}s  总比值={to/tr:.2f}x  "
+                  f"几何均值={geo:.2f}x  格子={len(rows)}")
         if a.json:
-            json.dump({n: b for _, n, b in rows}, open(a.json, "w"), indent=1)
+            json.dump(dict(rows), open(a.json, "w"), indent=1)
 
 
 main()
