@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <unistd.h>
 #include <expected>
 #include <limits>
 #include <print>
@@ -4165,11 +4166,28 @@ int main() {
     // 所以**行号必须由这一批钉死**——这是 basediff docstring 里写的分工。
     // 原始字符串一律用 R"W3(...)W3"：默认的 R"(...)" 会被内容里的 `)"`
     // （例如 `load("return error('x')")` 结尾）提前终结，编译器就开始解析 Lua 代码。
-    auto fx = [](const char* name, std::string_view bytes) {
-      const std::string path = std::string("/tmp/opencode/vmw3_") + name;
+    // **落盘路径必须带进程号**。五个 negctl 分片会同时跑这份测试，而这些用例
+    // 要真的写文件（loadfile/dofile 的文件面）。固定路径下 `fopen(...,"wb")`
+    // 会 truncate，另一个进程此刻读到半截 ⇒ 偶发失败。实测症状：**只在 5 路
+    // 并发时**出现、每次恰好 367/368、单独复跑必过——查了三轮"机器太忙"都没
+    // 结论，最后是"共享路径"这一条解释得通。
+    const std::string kTmp =
+        "/tmp/opencode/vmw3_" +
+        std::to_string(static_cast<long>(::getpid())) + "_";
+    // 进程号让文件名每轮都新 ⇒ **必须自己收**，否则反复跑会往 /tmp 堆垃圾。
+    std::vector<std::string> created;
+    struct Cleanup {
+      std::vector<std::string>& v;
+      ~Cleanup() {
+        for (const std::string& p : v) std::remove(p.c_str());
+      }
+    } cleanup{created};
+    auto fx = [&created, &kTmp](const char* name, std::string_view bytes) {
+      const std::string path = kTmp + name;
       std::FILE* h = std::fopen(path.c_str(), "wb");
       std::fwrite(bytes.data(), 1, bytes.size(), h);
       std::fclose(h);
+      created.push_back(path);
       return "\"" + path + "\"";
     };
 
@@ -4272,7 +4290,7 @@ int main() {
           is_s(run(f, "local f1 = assert(loadfile(" +
                           fx("sheberr2.lua", "# a comment\nreturn error('E')") +
                           ")) local ok, e = pcall(f1) return e"),
-                   0, "/tmp/opencode/vmw3_sheberr2.lua:1: E") &&
+                   0, kTmp + "sheberr2.lua:1: E") &&
               is_i(run(f, "return assert(loadfile(" +
                               fx("bom1.lua", "\xEF\xBB\xBFreturn 239") + "))()"),
                    0, 239) &&
@@ -4281,7 +4299,8 @@ int main() {
               is_s(run(f, "local f1, e = loadfile(" + fx("syn1.lua", "return return") +
                              ") return type(f1) .. '|' .. e"),
                    0,
-                   "nil|/tmp/opencode/vmw3_syn1.lua:0: unexpected symbol near 'return'") &&
+                   "nil|" + kTmp +
+                       "syn1.lua:0: unexpected symbol near 'return'") &&
               // **BOM 只在读文件时跳**：loadfile 的 BOM 文件加载成功（上面那格），
               // 而 load 的同样字节是语法错（skipcomment 只在 luaL_loadfilex 里）。
               is_s(run(f, "local f1, e = load(\"\\xEF\\xBB\\xBFreturn 1\", \"c\") "
@@ -4297,8 +4316,8 @@ int main() {
                           fx("shebbin.lua", "#shebang line\n\x1bZZZjunk") +
                           ") return type(f1) .. '|' .. e"),
                0,
-               "nil|/tmp/opencode/vmw3_shebbin.lua: bad binary format "
-               "(not a binary chunk)") &&
+               "nil|" + kTmp +
+                   "shebbin.lua: bad binary format (not a binary chunk)") &&
               // 二进制判定**只看首字节**（不是四字节签名）：实测参考对 "\027x"
               // 也走 undump 并报 truncated chunk
               is_s(run(f, "local f1, e = load(\"\\027x\", \"c\") return type(f1) .. '|' .. e"),
@@ -4319,9 +4338,9 @@ int main() {
               is_s(run(f, "local ok, e = pcall(dofile, " +
                               fx("derr.lua", "return error('in-file')") +
                               ") return tostring(ok) .. '|' .. e"),
-                   0, "false|/tmp/opencode/vmw3_derr.lua:0: in-file") &&
-              is_s(run(f, "local ok, e = pcall(dofile, \"/tmp/opencode/vmw3_nope.lua\") return e"),
-                   0, "cannot open /tmp/opencode/vmw3_nope.lua: No such file or directory") &&
+                   0, "false|" + kTmp + "derr.lua:0: in-file") &&
+              is_s(run(f, "local ok, e = pcall(dofile, \"" + kTmp + "nope.lua\") return e"),
+                   0, "cannot open " + kTmp + "nope.lua: No such file or directory") &&
               is_s(run(f, "local ok, e = pcall(dofile, {}) return e"), 0,
                    "bad argument #1 to 'dofile' (string expected, got table)"));
 
@@ -4373,7 +4392,7 @@ int main() {
     CHECK("V134m load 失败返回 nil 且两个值",
           is_i(run(f, "local n = select('#', load(\"return return\")) return n"), 0, 2) &&
               is_s(run(f, "local f1 = load(\"return return\") return tostring(f1)"), 0, "nil") &&
-              is_i(run(f, "local n = select('#', loadfile(\"/tmp/opencode/vmw3_nope.lua\")) return n"),
+              is_i(run(f, "local n = select('#', loadfile(\"" + kTmp + "nope.lua\")) return n"),
                    0, 2));
 
     // ================= M6 波 5：utf8 库 + string.pack 三件套 =================
