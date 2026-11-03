@@ -1,0 +1,188 @@
+# tests/ffi_shapes/shapes.expected.toml — 形状语料的**期望判定**
+#
+# 三个约定，每条都有理由：
+#
+# 1. **偏移单位是位**（bit），与 `clang_Cursor_getOffsetOfField` 同单位。
+#    期望值本身来自**编译器的 `offsetof`（字节）× 8**（2026-11-03 用 clang 22
+#    在本机现量，见 tools/ffi/README 的再生成命令）。也就是说：期望值来自
+#    来源 B（编译器），被检对象是来源 A（libclang 的 ASTContext）。**两个独立
+#    来源对账**，不是把同一个数抄两遍。
+# 2. `verdict = "reject"` 的形状必须带 `reason`，且工具的拒绝原因码要**逐字**
+#    对上。工具不许"因为不认识就通过"，也不许"因为不认识就报一个自造的原因"。
+# 3. 每个形状都要被覆盖：语料里新增一个类型而这里没有条目 ⇒ 工具判红
+#    （"空清单/漏条目判红"，与 netcheck 的空语料判红同一条）。
+#
+# 平台：只保证 Linux x86-64（用户 2026-11-03 定："先目标 Linux，Windows 我什么都没测过"）。
+# 换平台/换编译器版本 ⇒ 期望值要重新现量，工具**不许**回退到本文件。
+
+[target]
+triple = "x86_64-pc-linux-gnu"
+std = "c++23"
+
+# ── 接受 ──────────────────────────────────────────────────────────────────
+[[shape]]
+name = "Clean"
+verdict = "accept"
+fields = ["x", "y"]
+offset_bits = { x = 0, y = 64 }
+size_bytes = 16
+align_bytes = 8
+
+[[shape]]
+name = "Nested"
+verdict = "accept"
+fields = ["a", "tail"]
+offset_bits = { a = 0, tail = 128 }
+size_bytes = 24
+align_bytes = 8
+
+[[shape]]
+name = "WithArray"
+verdict = "accept"
+fields = ["arr", "n"]
+offset_bits = { arr = 0, n = 128 }
+size_bytes = 20
+align_bytes = 4
+
+[[shape]]
+name = "WithPointer"
+verdict = "accept"
+fields = ["p", "name"]
+offset_bits = { p = 0, name = 64 }
+size_bytes = 16
+align_bytes = 8
+
+# 强类型标量：不是聚合体，但类型身份/大小要能报出来（脚本侧可做表键、参与 ==）
+[[shape]]
+name = "StrongEnum"
+verdict = "accept"
+kind = "strong-enum"
+size_bytes = 1
+align_bytes = 1
+
+# 普通 enum：底层类型是实现定义的（本机 4 字节）。期望值同样来自现量。
+[[shape]]
+name = "PlainEnum"
+verdict = "accept"
+kind = "plain-enum"
+size_bytes = 4
+align_bytes = 4
+
+# **这一格是整份语料里最值钱的一条**：字段清单必须含基类的 `b1`。
+# `clang -Xclang -ast-dump=json` 不输出基类说明符（实测 grep 计数 0），
+# 用它当源的实现在这里会**静默少一个字段**——正是"看起来在查、其实看不见"。
+[[shape]]
+name = "Derived"
+verdict = "accept"
+fields = ["b1", "d1"]
+offset_bits = { b1 = 0, d1 = 32 }
+size_bytes = 8
+align_bytes = 4
+
+# 空基类优化：sizeof 不是 8，`v` 的偏移不是 32 位。
+[[shape]]
+name = "FromEmpty"
+verdict = "accept"
+fields = ["v"]
+offset_bits = { v = 0 }
+size_bytes = 4
+align_bytes = 4
+
+# alignas(32)：偏移不能靠"前面字段大小之和"推。
+[[shape]]
+name = "Aligned"
+verdict = "accept"
+fields = ["c", "i"]
+offset_bits = { c = 0, i = 256 }
+size_bytes = 64
+align_bytes = 32
+
+# 模板别名 ⇒ 类型身份归一到 canonical（`Vec2F` 与 `VecT<float>` 是同一个类型）
+[[shape]]
+name = "Vec2F"
+verdict = "accept"
+canonical = "VecT<float>"
+fields = ["x", "y"]
+offset_bits = { x = 0, y = 32 }
+size_bytes = 8
+align_bytes = 4
+
+# 私有字段：AST **看得见** `hidden`（实测），所以"只暴露 public"是策略。
+# 期望：清单里只有 `shown`，但 sizeof 仍是 8（对象里有那 4 个字节）。
+[[shape]]
+name = "PrivateFields"
+verdict = "accept"
+fields = ["shown"]
+offset_bits = { shown = 32 }
+size_bytes = 8
+align_bytes = 4
+
+# ── 拒绝（每条一个原因码，工具必须点名）────────────────────────────────
+[[shape]]
+name = "Bits"
+verdict = "reject"
+reason = "bitfield"
+
+[[shape]]
+name = "AnonUnion"
+verdict = "reject"
+reason = "anonymous-member"
+
+[[shape]]
+name = "AnonStruct"
+verdict = "reject"
+reason = "anonymous-member"
+
+[[shape]]
+name = "NamedUnion"
+verdict = "reject"
+reason = "union-not-supported"
+
+[[shape]]
+name = "Packed"
+verdict = "reject"
+reason = "packed"
+
+[[shape]]
+name = "WithRef"
+verdict = "reject"
+reason = "reference-member"
+
+[[shape]]
+name = "WithConst"
+verdict = "reject"
+reason = "const-member"
+
+[[shape]]
+name = "FlexTail"
+verdict = "reject"
+reason = "flex-array"
+
+[[shape]]
+name = "Virtual"
+verdict = "reject"
+reason = "polymorphic"
+
+[[shape]]
+name = "HasString"
+verdict = "reject"
+reason = "nontrivial"
+
+# 短名冲突：脚本侧用短名（ADR-0015 决策 1），两个 `Tag` 必须报错，
+# 不许自动加后缀（那等于把冲突藏进脚本里）。
+[[shape]]
+name = "scene::Tag"
+verdict = "reject"
+reason = "short-name-collision"
+
+[[shape]]
+name = "render::Tag"
+verdict = "reject"
+reason = "short-name-collision"
+
+# 未实例化模板：`clang_Type_getSizeOf` 返回 **-1**（不是 0）。把负数当 0
+# 会造出"sizeof=0 的类型"，比报错更坏。
+[[shape]]
+name = "Uninstantiated"
+verdict = "reject"
+reason = "uninstantiated-template"
