@@ -113,6 +113,36 @@ target_link_libraries(ourparse PRIVATE lua_core)
 add_executable(astdump tools/m8/astdump.cpp)
 target_link_libraries(astdump PRIVATE lua_core)
 
+# M7 类型表对账器（tools/ffi/reconcile.py）的**来源 A**：libclang 游标遍历。
+# **为什么非得是 libclang，而不是省事的 `clang -Xclang -ast-dump=json`**：
+# JSON dump **不输出基类说明符**（`struct D : B` 里 `grep -c CXXBaseSpecifier` = 0，
+# clang 21/22 都一样，文本 dump 同样没有），拿它当字段清单的源，派生类型的基类
+# 字段会**静默消失**。libclang 的游标看得见。语料 `Derived` 那一格钉这件事。
+#
+# 找不到 libclang 时**不失败 configure**（本仓多数目标不需要它），但
+# `reconcile.py` 在缺 `shape_dump` 时**判红而不是跳过**——一张跑不了的网与一张
+# 不存在的网在输出上一模一样，静默跳过就是假绿。
+find_program(LLVM_CONFIG NAMES llvm-config llvm-config-22 llvm-config-21)
+if(LLVM_CONFIG)
+  execute_process(COMMAND ${LLVM_CONFIG} --includedir
+                  OUTPUT_VARIABLE CLANG_INC OUTPUT_STRIP_TRAILING_WHITESPACE)
+  execute_process(COMMAND ${LLVM_CONFIG} --libdir
+                  OUTPUT_VARIABLE CLANG_LIB OUTPUT_STRIP_TRAILING_WHITESPACE)
+  find_library(CLANG_LINK clang PATHS ${CLANG_LIB} NO_DEFAULT_PATH)
+endif()
+if(CLANG_LINK)
+  add_executable(shape_dump tools/ffi/shape_dump.cpp)
+  target_include_directories(shape_dump PRIVATE ${CLANG_INC})
+  target_link_directories(shape_dump PRIVATE ${CLANG_LIB})
+  target_link_libraries(shape_dump PRIVATE ${CLANG_LINK})
+  # libclang 自己的 Index.h 里有已废弃的声明，不是我们的代码问题
+  target_compile_options(shape_dump PRIVATE -Wno-deprecated-declarations)
+else()
+  message(STATUS
+    "没找到 libclang（llvm-config='${LLVM_CONFIG}'）：不建 shape_dump。"
+    "shape-reconcile 会判红，不会跳过。")
+endif()
+
 # 字节码互斥/往返检查驱动（tools/reftable/dumpdiff.py 调用）
 add_executable(ourdump tools/reftable/ourdump.cpp)
 target_link_libraries(ourdump PRIVATE lua_core)

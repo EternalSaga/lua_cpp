@@ -873,9 +873,11 @@ def main():
     if a.keep:
         print(f"转换后的文件在 {tmpdir}", file=sys.stderr)
     npass, rows = 0, []
+    by_path = {}
     for f in files:
         name, st, diffs = one(f, tmpdir, moddir)
         rows.append((name, st, diffs))
+        by_path[name] = f
         if st == "PASS":
             npass += 1
             print(f"✓ {name}")
@@ -883,6 +885,26 @@ def main():
             print(f"✗ {name} [{st}]")
             for d in diffs:
                 print(d)
+    # **红了就复跑一次，把"抖"与"回归"分开**（2026-11-03 现场：`test.sh full`
+    # 的降门档报过一次红，紧接着单独跑与整档重跑都是绿）。
+    # **不是**"重跑一遍就信第二次"——那会把真回归藏起来。做法与 negctl 的复跑
+    # 同一条：两次不一致就点名 `不可复现`、**仍然判红**，只是把"这是负载下的抖动
+    # 还是真回归"变成打在输出上的事实，而不是让下一个人自己猜（AGENTS §5：
+    # 假盲区的代价比假通过更坏，反过来也一样）。
+    flaky = []
+    for i, (name, st, diffs) in enumerate(rows):
+        if st in ("PASS", "VACUOUS", "HARNESS", "MEMLIMIT", "GATED", "MODULE"):
+            continue
+        _, st2, _ = one(by_path[name], tmpdir, moddir)
+        if st2 != st:
+            flaky.append(name)
+            rows[i] = (name, st, list(diffs) + [
+                f"  复跑不一致：首跑 {st}，复跑 {st2} ⇒ **判定不可复现**。"
+                f"先查当时的负载/内存帽/超时（TIMEOUT 与 RSS 看门狗在满载时最会抖），"
+                f"不要据此改判据"])
+    if flaky:
+        print("· " + str(len(flaky)) + " 格判为红 ⇒ 已复跑核可复现性："
+              + ", ".join(flaky))
     # ---- 账本分类：VACUOUS 拆成 MODULE / GATED / UNCLASSIFIED ----
     graph = coverage_graph(TESTS)
     passed = {name for name, st, _ in rows if st == "PASS"}
@@ -914,6 +936,11 @@ def main():
     if any(name in GATED_DIFF for name, st, _ in rows if st == "GATED"):
         _, detail = dlopen_gap()
         print(f"   dlopen 对照（attrib/main 的例外依据）：{detail}")
+    if flaky:
+        # 抖与回归**都判红**，但措辞不同：前者要查负载，后者要查代码。
+        # 把两者混成一句"需要处理"，下一个人只会重跑一遍然后忽略这条网。
+        print("   ✗ 判定不可复现：" + ", ".join(flaky) +
+              "（首跑与复跑结论不同；先查负载/帽/超时，别改判据）")
     if unclassified:
         print("   ✗ UNCLASSIFIED：" + ", ".join(sorted(unclassified)))
         print("     单跑没输出、没有 PASS 文件加载它、也不在 GATED 例外表里。"

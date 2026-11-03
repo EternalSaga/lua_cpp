@@ -12,7 +12,16 @@
 // 实测口径（clang 21/22，Linux x86-64，libclang 游标 API）：
 //   * `clang_Cursor_getOffsetOfField` 的单位是**位**（`Clean::y` = 64），
 //     而 `clang_Type_getSizeOf/getAlignOf` 的单位是**字节** ⇒ 混用会差 8 倍；
-//   * 算不出时返回**负数**（未实例化模板 -1、字段 -3、别名 -2）⇒ 不许当 0；
+//   * 算不出时返回**负的错误码**：字段偏移 -1=Invalid、字段对齐/大小 -3=Dependent
+//     ⇒ 不许当 0；
+//   * **别名是最大的坑**：`clang_Type_getSizeOf` 对 `using`/`typedef` 游标**恒返回
+//     0，而且不带错误码**（实测：连 `using AliasOfEmpty = Empty;` 这种指向
+//     `sizeof==1` 空结构体的别名也报 0）。所以"从别名取布局"会安静地拿到 0，
+//     看起来完全合法 ⇒ 必须顺着 canonical 解析到真正的记录（S25/S26 两格）。
+//   * **更危险的是模板声明本身**：它的游标类型是 Invalid，而
+//     `clang_Type_getSizeOf` 直接返回 **0**（实测，不是 -1）——0 看起来像
+//     "合法的空类型"。所以清单里另给 `cursor_type_invalid` 一个布尔位，
+//     下游必须看它，不许拿 size==0 当"空结构体"（S24 钉这件事）；
 //   * 位域宽度只有 `clang_getFieldDeclBitWidth` 有（AST JSON 里要挖 ConstantExpr）；
 //   * 匿名 union/struct 的名字是 `(anonymous union at 文件:行:列)` ⇒ 可检测；
 //   * `packed` 的字段偏移是 0/8/40 位（无 padding）、align=1 ⇒ 与"自然布局"不同，
@@ -77,12 +86,11 @@ struct Aligned {
   alignas(32) int i;
 };
 
-// S10 模板实例化：别名与实例的**类型身份**要归一到 canonical。
+// S10 模板实例化：模板本身没有布局（见 S24），别名要顺着 canonical 解析（S25/S26）。
 template <class T>
 struct VecT {
   T x, y;
 };
-using Vec2F = VecT<float>;
 
 // ── 拒绝：给不出正确答案的形状（每条一个原因码）────────────────────────
 
@@ -190,10 +198,18 @@ class PrivateFields {
   int shown;
 };
 
-// S24 未实例化模板：`clang_Type_getSizeOf` 返回 **-1**（不是 0）。
-//      期望：把负数当 0 会造出"sizeof=0 的类型"，必须显式拒绝。
-//      原因码 `uninstantiated-template`。
+// S24 未实例化模板：它的游标类型是 Invalid，size 报 **0**（不是负数）。
+//      期望：显式拒绝。原因码 `uninstantiated-template`。
 template <class T>
 struct Uninstantiated {
   T v;
 };
+
+// S25 别名指向**真实存在**的类型：必须顺着 canonical 解析到 `Empty` 再取布局。
+//      期望：accept，且字段/大小来自 `Empty`（不是别名自己的 0）。
+using AliasOfEmpty = Empty;
+
+// S26 别名指向**未实例化**的模板：canonical 在清单里找不到 ⇒ 拒绝。
+//      原因码 `alias-not-instantiated`。宿主真要注册它，得让那个实例化在
+//      AST 里真实存在（被用到），而不是只写一个 using。
+using Vec2F = VecT<float>;

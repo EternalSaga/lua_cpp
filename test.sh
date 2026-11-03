@@ -301,6 +301,10 @@ case "$MODE" in
     # （DIFF / TRANSFAIL / UNCLASSIFIED 才红），当场就能进闸，且每解决一个
     # GATED 只是把一格挪进 PASS，闸门不用改。
     step "m8diff" $PY tools/m8/m8diff.py
+    # **M7 类型表对账**（宿主形状 ↔ 编译器 ↔ 期望表三方，~2s）。它测的不是引擎，
+    # 是"类型表工具会不会看错宿主结构体"——所以判据面是语料 + 期望表，见
+    # tools/ffi/reconcile.py 头部。缺 libclang 时它**判红而不是跳过**。
+    step "shape-reconcile" $PY tools/ffi/reconcile.py
     ;;
   full)    say "完整性 + 资产预检";            gate
     step "hostsurface" $PY tools/hostsurface.py
@@ -364,6 +368,7 @@ case "$MODE" in
     # 提交可以带着全门回归过关。全门只跑常规构建：它测的是语义，asan 改的是
     # "看得见什么"（由上面两次 + 差分网覆盖）。实测 +19s。
     step "m8diff [全门]" $PY tools/m8/m8diff.py --gate=full
+    step "shape-reconcile" $PY tools/ffi/reconcile.py
     ;;
   negctl)
     # **10 分钟是硬上限**（用户 2026-11-02 定）：negctl 也用它，没有 30 分钟的
@@ -493,6 +498,13 @@ case "$MODE" in
     else
       say "SKIP: m8diff 负对照 [asan] —— 缺 build-asan/vmdriver（跑 ./build.sh asan）"
     fi
+    # 类型表对账器的负对照：七格里六格是"摘掉某条判据必须变红"，一格是基线必须绿。
+    # 它专门钉两件实测出来的坑——AST JSON 看不见基类、别名游标的 size 恒 0 且不带
+    # 错误码（见 tools/ffi/shape_dump.cpp 头部）。
+    if ! $PY tools/ffi/reconcile.py --negctl; then
+      bad "shape-reconcile 的负对照没过 ⇒ 字段清单/偏移/基类摊平可能是装饰"; exit 1
+    fi
+    ok "shape-reconcile 负对照（摘掉名字/偏移/位域/基类/空清单任一条都必须红）"
     if ! $PY tools/reftable/clidiff.py --negctl; then
       bad "clidiff 的负对照没过 ⇒ 那张网可能在比两坨空输出"; exit 1
     fi

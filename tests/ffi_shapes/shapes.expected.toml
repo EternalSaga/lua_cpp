@@ -97,15 +97,23 @@ offset_bits = { c = 0, i = 256 }
 size_bytes = 64
 align_bytes = 32
 
-# 模板别名 ⇒ 类型身份归一到 canonical（`Vec2F` 与 `VecT<float>` 是同一个类型）
+# 别名：**`clang_Type_getSizeOf` 对别名游标恒返回 0 且不带错误码**（实测，
+# 连 `using AliasOfEmpty = Empty;` 也是 0）。所以别名不能直接取布局，必须顺着
+# `canonical` 解析到真正的记录——这一格钉"解析成功"那条路。
+[[shape]]
+name = "AliasOfEmpty"
+verdict = "accept"
+resolved_from = "Empty"
+fields = []
+size_bytes = 1
+align_bytes = 1
+
+# 别名指向未实例化的模板：canonical 在清单里找不到 ⇒ 必须拒。
+# （`using Vec2F = VecT<float>;` **不会**实例化模板，AST 里没有 `VecT<float>`。）
 [[shape]]
 name = "Vec2F"
-verdict = "accept"
-canonical = "VecT<float>"
-fields = ["x", "y"]
-offset_bits = { x = 0, y = 32 }
-size_bytes = 8
-align_bytes = 4
+verdict = "reject"
+reason = "alias-not-instantiated"
 
 # 私有字段：AST **看得见** `hidden`（实测），所以"只暴露 public"是策略。
 # 期望：清单里只有 `shown`，但 sizeof 仍是 8（对象里有那 4 个字节）。
@@ -118,6 +126,23 @@ size_bytes = 8
 align_bytes = 4
 
 # ── 拒绝（每条一个原因码，工具必须点名）────────────────────────────────
+# 基类与空基类：它们**自己也是语料里的类型**，必须有条目（覆盖闭合是双向的：
+# 漏登记与漏检查，在输出上一模一样）。
+[[shape]]
+name = "Base"
+verdict = "accept"
+fields = ["b1"]
+offset_bits = { b1 = 0 }
+size_bytes = 4
+align_bytes = 4
+
+[[shape]]
+name = "Empty"
+verdict = "accept"
+fields = []
+size_bytes = 1
+align_bytes = 1
+
 [[shape]]
 name = "Bits"
 verdict = "reject"
@@ -184,5 +209,13 @@ reason = "short-name-collision"
 # 会造出"sizeof=0 的类型"，比报错更坏。
 [[shape]]
 name = "Uninstantiated"
+verdict = "reject"
+reason = "uninstantiated-template"
+
+# 模板本身（`Vec2F` 的模板）：与 S24 同一个理由。它的字段偏移是 -1(Invalid)、
+# 字段对齐是 -3(Dependent)，而**它自己的 size 报 0**（不是 -1）——0 看起来合法，
+# 所以 dumper 额外给 `cursor_type_invalid`，规则表看它而不是看 size==0。
+[[shape]]
+name = "VecT"
 verdict = "reject"
 reason = "uninstantiated-template"
