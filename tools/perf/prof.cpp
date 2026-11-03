@@ -72,6 +72,21 @@ void stop_and_dump(const char* path) {
   for (const auto ip : g_samples) std::fprintf(f, "%lx\n", static_cast<unsigned long>(ip));
   if (g_overflow != 0) std::fprintf(f, "overflow\n");
   std::fclose(f);
+  // 模块表：**没有它就认不出共享库里的样本**。这台机器没有 perf，而 addr2line
+  // 只认主程序；libc/libstdc++ 的地址在它眼里全是 `??:0`——曾经因此把
+  // "pcall 格 46% 的时间"整个看不见。symbolize.py 拿这份 maps 按模块分桶。
+  std::string mp = std::string(path) + ".maps";
+  std::FILE* m = std::fopen(mp.c_str(), "w");
+  if (m != nullptr) {
+    std::FILE* self = std::fopen("/proc/self/maps", "r");
+    if (self != nullptr) {
+      char buf[4096];
+      std::size_t n = 0;
+      while ((n = std::fread(buf, 1, sizeof buf, self)) > 0) std::fwrite(buf, 1, n, m);
+      std::fclose(self);
+    }
+    std::fclose(m);
+  }
   std::fprintf(stderr, "prof: %zu samples -> %s\n", g_samples.size(), path);
 }
 }  // namespace

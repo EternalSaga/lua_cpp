@@ -388,7 +388,15 @@ class CallStack {
 /// 活跃者，resume/yield 只切 cur 指针（main 的数据在协程运行期不动）。
 /// 共享态（GC/globals/元表/对象存储）在 VM，不在此。
 struct Thread {
-  std::vector<Value> stack{std::size_t(256)};  // 参考初始 stacksize
+  /// 初始栈槽数。**为什么不是参考的 256**：本方言的 `Value` 是 32 字节
+  /// （ADR-0008 的 16B 内联载荷），256 槽就是 **8KB 现alloc现清零**，而参考
+  /// 256 槽只要 4KB。实测每个 `coroutine.create` 的开销随这个数线性走
+  /// （256→139ms、128→96ms、64→69ms、32→58ms，6 万次创建），而协程跑起来
+  /// 之后 `ensure` 会按需翻倍扩，32 与 256 在"创建+跑一轮"的格子上测不出差别。
+  /// **栈的字节数不是可观测面**（AGENTS §7 已登记 `collectgarbage("count")`
+  /// 绝对值不可对拍；栈深度阈值锚在 kMaxStack，与初值无关），所以这里可以选。
+  /// 主线程也走这个初值：多出来的那几次 resize 是一次性的，startup 格实测不动。
+  std::vector<Value> stack{std::size_t(32)};
   CallStack cis;                             // 调用链（数据，非原生栈帧）
   int top = 0;                                 // 栈顶（索引）
   std::optional<PendingErr> pending;           // 展开中待处理的错误
@@ -401,7 +409,12 @@ struct Thread {
   /// 只留两头（内层 32 + 外层 32 + 总数）：`luaL_traceback` 折叠时中间那段
   /// 只打印 "(skipping N levels)"，从不读帧本身。
   std::vector<CallInfo> unwind_head;   // 先弹掉的（最内层）
-  std::deque<CallInfo> unwind_tail;    // 最后弹掉的（最外层）
+  /// 错死协程的帧快照。**为什么是 vector 而不是 deque**：`std::deque` 一构造就
+  /// 抢一个节点 + 一张 map（本仓 CallInfo 是 136 字节 ⇒ 节点 408B），而这块
+  /// 只有"协程错死"才用得到。实测每个 `coroutine.create` 因此多两次分配。
+  /// 上限 kUnwindKeep=32，`pop_front` 用 erase(begin()) 的 O(32) 挪动换掉
+  /// 常驻分配——**错误路径慢一点没关系，创建路径是热的**。
+  std::vector<CallInfo> unwind_tail;   // 最后弹掉的（最外层）
   int unwind_count = 0;                // 真实被弹掉的帧数
   /// 当前的错误处理函数（参考 `L->errfunc`：**栈槽号**，-1 = 没有）。
   /// 参考在 luaD_pcall 里把 msgh 的栈索引存进 L->errfunc，luaG_errormsg 在
@@ -653,7 +666,7 @@ struct VM {
     } else {
       t.unwind_tail.push_back(c);
       if (static_cast<int>(t.unwind_tail.size()) > kUnwindKeep)
-        t.unwind_tail.pop_front();
+        t.unwind_tail.erase(t.unwind_tail.begin());  // pop_front（≤32 项）
     }
   }
   /// 错误被保护点吃掉了（pcall/xpcall/续延）：快照作废。
