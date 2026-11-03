@@ -3502,6 +3502,50 @@ MUTATIONS = [
               "terminate（实测：terminate called after throwing 'lua::Raise'）",
         probes=["ffi-host"],
     ),
+    # ---- 交互档 REPL（M7 CLI 收尾）----
+    # 判据面是 `tools/replcheck.py`（kind=tool）。四条变异各打一个**独立的**
+    # 半边：表达式糖、续行、打印、严格档。四者互不覆盖——摘掉任意一条，
+    # 只有对应的那几个用例会红。
+    dict(
+        name="repl-no-expression-attempt",
+        file="src/main.cpp",
+        old='    int st = repl_load(vm, "return " + line + ";", func, err);',
+        new="    int st = 2;  // NEGCTL: 不试'整行是表达式'",
+        claim="提示符下敲 `1+1` 想看的就是 2。少了 addreturn 那一步，它是一条"
+              "语法错误（`unexpected symbol near '1'`）——而 REPL 与脚本最不一样"
+              "的地方正是这里",
+        # 这一条同时让 `replcheck --negctl` 的 N1（基线用例）红：N1 用的就是
+        # 那个用例。**加它是对的**——一把尺子的基线都过不了时，它自己的四格
+        # 自检本来就不该报绿。
+        probes=["replcheck", "replcheck-negctl"],
+    ),
+    dict(
+        name="repl-no-continuation",
+        file="src/main.cpp",
+        old="  return msg.size() >= kEof.size() &&",
+        new="  return false &&  // NEGCTL: 永不判'没写完'",
+        claim="续行靠'语法错误以 <eof> 结尾'判。摘掉之后多行函数/多行表全变成"
+              "一条语法错误——交互时输入一个跨行表是常态，不是边角",
+        probes=["replcheck"],
+    ),
+    dict(
+        name="repl-print-nothing",
+        file="src/main.cpp",
+        old="  if (n <= 0) return;",
+        new="  return;  // NEGCTL: 结果一律不打印",
+        claim="表达式的结果必须打出来，否则 `1+1` 在提示符下就是一条什么都不做的"
+              "语句——REPL 退化成只能看副作用",
+        probes=["replcheck"],
+    ),
+    dict(
+        name="repl-strict-mode",
+        file="src/main.cpp",
+        old='  func = load::load_text_chunk(vm, text, "=stdin", "t", err, false, &g_globals);',
+        new='  func = load::load_text_chunk(vm, text, "=stdin", "t", err, true, &g_globals);  // NEGCTL',
+        claim="交互档必须按非严格载入：严格是**逐 chunk** 生效的，而 REPL 一行一个"
+              "chunk ⇒ 每行都要重新 global 一遍。这条变异让'全局跨行'那格当场红",
+        probes=["replcheck"],
+    ),
     # ---------------- M7 FFI ----------------
     # 参数槽的类型检查是整个 FFI 的地基：少了它，"声明什么就只收什么"变成
     # "按签名的布局重新解释 payload"——字符串的 payload 是个指针，直接当整数

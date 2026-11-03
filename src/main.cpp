@@ -68,6 +68,13 @@ void message(const char* what) {
     std::fprintf(stderr, "%s\n", what);
 }
 
+/// REPL 的错误**不打 `progname:` 前缀**（参考的 `l_report` 也不打）：交互时那行
+/// 前缀纯是噪声，而错误本身已经自带 `stdin:N:` 位置与回溯。
+void repl_message(const char* what) {
+  if (what == nullptr) return;
+  std::fprintf(stderr, "%s\n", what);
+}
+
 /// 参考 `print_usage`（lua.c:90）：**先报 badoption，再打 usage 块**，两段都在
 /// stderr，退出码 1（参考 main:792 的 `result && status == LUA_OK` 这里走
 /// `args == has_error` 分支返回 0 ⇒ EXIT_FAILURE）。
@@ -572,16 +579,199 @@ int do_library(state::VM& vm, const char* spec) {
   return 0;
 }
 
+// ---------------------------------------------------------------------------
+// REPL（参考 lua.c 的 doREPL / pushline / addreturn / loadline / l_print）
+// ---------------------------------------------------------------------------
+
+/// 版本横幅。**刻意不与参考逐字同**：这不是 Lua，是 0-based 方言。
+/// clidiff 会把这一行归一化掉（那张网不比较版本行，见 AGENTS §2）。
+void print_version() {
+  std::printf("Luacpp 0.1 (Lua 5.5.1 dialect, 0-based)\n"
+              "Copyright (C) 1994-2026 Lua.org, PUC-Rio\n");
+  std::fflush(stdout);
+}
+
+/// 参考 `lua_stdin_is_tty`。**非 tty 时一个提示符都不许打**——提示符是 REPL 唯一
+/// 多出来的输出，管道跑的时候它会把输出污染成无法比对的东西（参考同规：
+/// `lua < file` 也不打提示符）。
+bool stdin_is_tty() { return isatty(fileno(stdin)) != 0; }
+
+/// 参考 `get_prompt`：`_PROMPT` / `_PROMPT2` 可以覆盖默认提示符（在 REPL 里
+/// 敲 `_PROMPT='x> '` 立刻生效）。不存在或不是串就用默认值。
+std::string prompt_for(state::VM& vm, const char* name, const char* dflt) {
+  if (vm.globals == nullptr) return dflt;
+  Value k;
+  vm.set_str(&k, name);
+  if (const Value* p = vm.gc_.t_get(vm.globals, k))
+    if (is_string(p)) return std::string(vm.string_view_of(*p));
+  return dflt;
+}
+
+/// 读一行（不含换行）。返回 false = EOF 且没读到任何字节。
+/// 最后一行没有换行符也算一行（`printf 'print(1)' | luacpp -i` 那种）。
+bool read_line(std::string& out) {
+  out.clear();
+  bool got = false;
+  for (int c = std::fgetc(stdin); c != EOF; c = std::fgetc(stdin)) {
+    got = true;
+    if (c == '\n') break;
+    out.push_back(static_cast<char>(c));
+  }
+  return got;
+}
+
+/// 参考 `incomplete`：语法错误的消息**以 `<eof>` 结尾** ⇒ 这一行还没写完。
+/// 我们的消息形如 `stdin:2: 'end' expected near <eof>`，同样以 `<eof>` 结尾。
+///
+/// **只喂语法错误给它**：一条运行期错误恰好以 "<eof>" 结尾（脚本自己 error 了
+/// 这么一串）会被误判成"没写完"，然后把用户卡在续行提示符里。所以 repl_load
+/// 只在 load 失败时用、且不区分错误种类——load 阶段的失败本来就都是语法/编译期。
+bool looks_incomplete(const std::string& msg) {
+  static constexpr std::string_view kEof = "<eof>";
+  return msg.size() >= kEof.size() &&
+         msg.compare(msg.size() - kEof.size(), kEof.size(), kEof) == 0;
+}
+
+/// 载入一段 REPL 输入。返回 0 = 可运行（`func` 有效）、1 = 没写完、2 = 错误
+/// （`err` 已填）。
+int repl_load(state::VM& vm, const std::string& text, int& func,
+              std::string& err) {
+  err.clear();
+  // **`strict = false` 是刻意的**：REPL 一律按非严格档载入（理由见 do_repl
+  // 的注释）。脚本档的默认值不变（仍是严格，ADR-0011）。
+  func = load::load_text_chunk(vm, text, "=stdin", "t", err, false, &g_globals);
+  if (func >= 0) return 0;
+  return looks_incomplete(err) ? 1 : 2;
+}
+
+/// REPL 版的 `report`：只换掉前缀（见 `repl_message` 的注释）。
+int repl_report(state::VM& vm, const Value& err) {
+  if (is_string(&err))
+    repl_message(std::string(vm.string_view_of(err)).c_str());
+  return 1;
+}
+
+/// 参考 `l_print`：每个结果转串、tab 分隔、结尾换行；**0 个结果什么都不打**。
+/// 转换走 `libs::tostring`（lauxlib 语义，认 `__tostring`/`__name`），
+/// **不是全局 `tostring`**——后者脚本能重定义，REPL 的输出不该被它劫持。
+void repl_print(state::VM& vm, int base, int n) {
+  if (n <= 0) return;
+  for (int i = 0; i < n; i++) {
+    if (i > 0) std::fputc('\t', stdout);
+    const Value s = libs::tostring(vm, vm.s(base + i));
+    const std::string_view sv = vm.string_view_of(s);
+    std::fwrite(sv.data(), 1, sv.size(), stdout);
+  }
+  std::fputc('\n', stdout);
+  std::fflush(stdout);
+}
+
+/// 跑一个已载入的 chunk 并把结果打出来。返回 0 = 成功。
+int repl_run(state::VM& vm, int func) {
+  // msgh 插在函数**之下**：与 run_loaded 同一条存活性理由（函数一开帧，
+  // func+1 就是它的第一个局部槽，msgh 放上面会被第一个赋值踩掉）。
+  vm.ensure(func + 2);
+  vm.s(func + 1) = vm.s(func);
+  state::set_cfunction(&vm.s(func), &cli_msghandler);
+  vm.top() = func + 2;
+  const auto r = vm.try_call(func + 1, 0, state::kMultRet, nullptr, func);
+  if (!r) {
+    vm.top() = func + 1;
+    const int rc = repl_report(vm, vm.s(static_cast<int>(r.error().value.raw())));
+    vm.top() = func;
+    return rc;
+  }
+  const int n = vm.top() - (func + 1);
+  try {
+    repl_print(vm, func + 1, n);
+  } catch (const Raise& e) {
+    // `__tostring` 自己报错。参考的 l_print 在这件事上是**未保护**的
+    // （错误会一路冒到 main 的 pcall 之外），本侧把它接住并当一条错误报掉：
+    // 一个打不出来的值不该让整个 REPL 结束。
+    vm.top() = func + 1;
+    const int rc = repl_report(vm, vm.s(static_cast<int>(e.err_value.raw())));
+    vm.top() = func;
+    return rc;
+  }
+  vm.top() = func;
+  return 0;
+}
+
+/// REPL 主循环。
+///
+/// **为什么 REPL 一律按非严格档跑**（而脚本档默认严格，ADR-0011）：
+/// 严格模式的约定是**逐 chunk** 生效——`global x` 只对**那一个 chunk** 有效。
+/// 而 REPL 是"一行一个 chunk"，于是严格档下每一行都要重新 `global` 一遍，
+/// `x = 1` 之后 `print(x)` 也过不去。那不是一种模式，那是惩罚。
+/// 参考 Lua 的 REPL 压根没有严格档，兼容档是它最接近的对应物。
+/// **脚本档的默认值不变**（仍是严格），这条只影响交互档；想测严格代码可以用
+/// `--strict`（见调用点）。
+int do_repl(state::VM& vm) {
+  const bool tty = stdin_is_tty();
+  std::string line;
+  for (;;) {
+    if (tty) {
+      std::fputs(prompt_for(vm, "_PROMPT", "> ").c_str(), stdout);
+      std::fflush(stdout);
+    }
+    if (!read_line(line)) {  // Ctrl-D
+      if (tty) std::fputc('\n', stdout);
+      return 0;
+    }
+    // 参考 pushline：行首的 `=` 是"打这个表达式的值"的糖（`=1+1`）。
+    if (!line.empty() && line[0] == '=') line = "return " + line.substr(1);
+    if (line.empty()) continue;
+
+    // ① 先试"这一行是个表达式"：`return <行>;` 能解析就打它的值。
+    //    少了这一步，`1+1` 在提示符下是语法错误——而提示符下敲 `1+1` 想看的
+    //    就是 2，这是 REPL 与脚本最不一样的地方（参考同规，addreturn）。
+    int func = -1;
+    std::string err;
+    int st = repl_load(vm, "return " + line + ";", func, err);
+    if (st == 0) {
+      repl_run(vm, func);
+      continue;
+    }
+    // ② 当语句载入；语法错误以 `<eof>` 结尾就继续读行（多行函数/表）。
+    std::string buf = line;
+    bool done = false;
+    while (!done) {
+      st = repl_load(vm, buf, func, err);
+      if (st == 0) {
+        repl_run(vm, func);
+        done = true;
+        break;
+      }
+      if (st == 2) {  // 真错误：报掉，丢掉这一行
+        repl_message(err.c_str());
+        done = true;
+        break;
+      }
+      // 没写完：续行。EOF 到了就直接报语法错（参考同样在 EOF 时把
+      // "unexpected symbol near <eof>" 打出来）。
+      if (tty) {
+        std::fputs(prompt_for(vm, "_PROMPT2", ">> ").c_str(), stdout);
+        std::fflush(stdout);
+      }
+      std::string more;
+      if (!read_line(more)) {
+        repl_message(err.c_str());
+        done = true;
+        break;
+      }
+      buf += '\n';
+      buf += more;
+    }
+  }
+}
+
 /// 参考 `pmain`（lua.c:731）里除 REPL/环境之外的全部动作。
 /// 返回 1 = 一切正常，0 = 出过错（参考把它当布尔交回 `main`）。
 /// **它现在跑在 `cli_pmain` 那个 C 帧里面**，见下面那段。
 int real_run(state::VM& vm, int argc, char** argv, const Args& a) {
 
-  if (a.version) {
-    // 刻意不与参考逐字同：这不是 Lua，是 0-based 方言。clidiff 归一化掉这一行。
-    std::printf("Luacpp 0.1 (Lua 5.5.1 dialect, 0-based)\n"
-                "Copyright (C) 1994-2026 Lua.org, PUC-Rio\n");
-  }
+  if (a.version) print_version();
+  bool banner_done = a.version;
 
   // 参考 lua.c:753-754：`LUA_GCRESTART` + `LUA_GCGEN`。**这条关掉的是
   // PLAN:502 记的已知偏差**（"库默认增量、CLI 默认分代"，之前没切，于是
@@ -655,8 +845,10 @@ int real_run(state::VM& vm, int argc, char** argv, const Args& a) {
     // 配管道 stdin 会**再跑一遍 stdin**（参考不跑）。tty ⇒ REPL（本刀未做）；
     // 非 tty ⇒ 把 stdin 当文件跑。
     if (isatty(fileno(stdin))) {
-      message("interactive mode is not implemented; pipe a script or give a file");
-      return 0;
+      // 参考 lua.c:761 的 tty 分支：**先 print_version 再进 REPL**（所以裸跑
+      // `lua` 会看到横幅）。这里与上面 a.version 那处不重复打。
+      if (!banner_done) print_version();
+      return do_repl(vm) == 0 ? 1 : 0;
     }
     std::string err;
     const int func =
@@ -675,11 +867,11 @@ int real_run(state::VM& vm, int argc, char** argv, const Args& a) {
   // 参考 lua.c:763：`-i` 在**脚本跑完之后**才进 REPL。所以这里的位置也必须在
   // 脚本之后 —— 在选项解析阶段就报错，会让 `lua -W -i script.lua`（官方
   // main.lua:205 那格）连脚本都不跑，形状与参考差得远。
-  if (a.interactive) {
-    if (rc == 1) {
-      message("interactive mode is not implemented; drop -i or pipe a script");
-      rc = 0;
-    }
+  if (a.interactive && rc == 1) {
+    // **`-i` 在脚本跑完之后**才进 REPL（参考 lua.c:763 的位置）。脚本出错时
+    // 不进（`rc == 1` 才进）——参考那里也只有 status == LUA_OK 才继续。
+    if (!banner_done) print_version();
+    if (do_repl(vm) != 0) rc = 0;
   }
   return rc;
 }

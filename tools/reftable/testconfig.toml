@@ -457,6 +457,21 @@ targets = ["ffi_host", "astdump"]
 note = "上面那把尺子自己的十格，含「借用与按值在清单里可区分」这一格"
 
 [[negctl.probes]]
+name = "replcheck"
+kind = "tool"
+path = "tools/replcheck.py"
+targets = ["luacpp"]
+note = "交互档 REPL：表达式糖、续行、打印、非严格档、非 tty 不打提示符"
+
+[[negctl.probes]]
+name = "replcheck-negctl"
+kind = "tool"
+path = "tools/replcheck.py"
+args = ["--negctl"]
+targets = ["luacpp"]
+note = "上面那把尺子自己的四格：期望值不符会红、多打一行会红、空语料判红"
+
+[[negctl.probes]]
 name = "load-upvals"
 kind = "driver"
 corpus = "load_upvals.lua"

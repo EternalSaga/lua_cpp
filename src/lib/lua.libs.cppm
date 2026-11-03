@@ -110,4 +110,12 @@ void traceback(state::VM& vm, std::string& out, const Value& msg,
 bool callmeta(state::VM& vm, const Value& v, std::string_view name,
               Value& out);
 
+/// `luaL_tolstring` 的对应物：把值转成串（走 `__tostring`、`__name`、数字强转、
+/// 其余回落到 `类型: 0x…`）。**REPL 打印结果的唯一入口**——参考的 `l_print`
+/// 用的也是 lauxlib 这一个，**不是全局 `tostring`**：后者脚本能重定义，而
+/// REPL 的输出不该被用户的同名函数劫持。
+/// **可能 raise**（`__tostring` 自己报错），调用方负责在保护边界内调它。
+/// 返回的 `Value` 一定是字符串（`tt::VSHRSTR`），调用方用 `string_view_of` 读。
+Value tostring(state::VM& vm, const Value& v);
+
 }  // namespace lua::libs

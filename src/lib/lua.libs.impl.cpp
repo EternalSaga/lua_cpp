@@ -5170,6 +5170,8 @@ bool callmeta(state::VM& vm, const Value& v, std::string_view name,
   return call_metafield(vm, v, name, out);
 }
 
+Value tostring(state::VM& vm, const Value& v) { return tostring_value(vm, v); }
+
 /// debug 库（ldblib.c 的 dblib，去掉 `debug` 那一格 REPL——HOST 口子）。
 /// **注册面 15/16**（波 2c 补上 sethook/gethook）。
 /// 注册顺序照参考的 `dblib` 数组：它决定这张表的哈希插入历史，而 `pairs(debug)`
