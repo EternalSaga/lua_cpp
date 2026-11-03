@@ -860,8 +860,94 @@ static void check_budget(embed::State& st) {
   // ⑪ 汇总用的静止态检查在 main 里（需要 before 快照）。
 }
 
+// ============================================================
+// 逐库可裁剪的装配（ADR-0008 档位节第 2 条）
+//
+// 判据的形状是**两半都要**：
+//   * 允许的必须**能用**，不只是"存在"——`assert(io ~= nil)` 用一张空表就能骗过；
+//   * 禁止的必须不在。
+// 只做后半，一个"什么都不开"的空 VM 也能全绿；只做前半，一个"全开"的 VM 也能
+// 全绿。这一族的负对照就是分别打这两半（`libs-mask-ignored` 打后半、
+// `libs-external-overpruned` 打前半）。
+// ============================================================
+static void check_libs_external(embed::State& st) {
+  const auto r = st.run(R"LUA(
+-- 允许的：存在**且能用**
+assert(type(print) == "function" and type(pcall) == "function")
+assert(type(select) == "function" and type(setmetatable) == "function")
+assert(type(tostring) == "function" and type(next) == "function")
+assert(table.concat({1, 2, 3}, ",") == "1,2,3")
+assert(string.rep("ab", 2) == "abab")
+assert(math.floor(2.5) == 2.0)
+assert(utf8.char(65) == "A")
+assert(type(coroutine.create) == "function")
+-- 禁止的：四处逃逸口都不在（理由见 libs::Lib::External 的注释）
+assert(io == nil, "io 不该在外部档里")
+assert(os == nil, "os 不该在外部档里")
+assert(debug == nil, "debug 不该在外部档里")
+assert(package == nil, "package 不该在外部档里")
+-- `require` 由 package 提供 ⇒ package 不在时它必须也不在。
+-- **这一条单独钉**：它是"删了 package 表但留下 require"这类半吊子实现的漏点，
+-- 而 require 能加载任意模块，等于把整个白名单绕过去。
+assert(require == nil, "require 不该在外部档里")
+print("libs external ok")
+)LUA", "@libs_external");
+  if (!r.ok) std::fprintf(stderr, "libs external: %s\n", r.message.c_str());
+  expect(r.ok, "外部档：白名单库在**且能用**，四处逃逸口（含 require）都不在");
+}
+
+/// 引擎档的**对照**：同一批名字必须全在。没有这一格，"白名单"与"什么都没开"
+/// 在外部档的断言上完全同形。
+static void check_libs_all(embed::State& st) {
+  const auto r = st.run(R"LUA(
+assert(type(io) == "table" and type(os) == "table")
+assert(type(debug) == "table" and type(package) == "table")
+assert(type(require) == "function")
+assert(table.concat({1, 2, 3}, ",") == "1,2,3")
+print("libs all ok")
+)LUA", "@libs_all");
+  if (!r.ok) std::fprintf(stderr, "libs all: %s\n", r.message.c_str());
+  expect(r.ok, "引擎档对照：io/os/debug/package/require 全在");
+}
+
+/// 读一个文件并跑它。`--run` 与外部档验收共用（同一段代码路径，不抄第二份）。
+static int run_file(embed::State& st, const char* path) {
+  std::FILE* f = std::fopen(path, "rb");
+  if (f == nullptr) {
+    std::fprintf(stderr, "ffi_host: 打不开 %s\n", path);
+    return 1;
+  }
+  std::string src;
+  char buf[4096];
+  for (std::size_t n = std::fread(buf, 1, sizeof buf, f); n;
+       n = std::fread(buf, 1, sizeof buf, f))
+    src.append(buf, n);
+  std::fclose(f);
+  const embed::Outcome o = st.run(src, std::string("@") + path);
+  if (!o.ok) {
+    std::fprintf(stderr, "ffi_host: %s\n", o.message.c_str());
+    return 1;
+  }
+  return 0;
+}
+
 int main(int argc, char** argv) {
-  embed::State st;   // 装配 + 标准库都在里面
+  // **先解析 `--libs=` 再构造 State**：库的装配发生在构造函数里，之后改不了。
+  // 这也正是"档位是装配参数、不是运行期开关"的体现——一个已经跑起来的 VM
+  // 不该能把 io 库变没（那会让刚写好的句柄悬空）。
+  embed::Lib which = embed::Lib::All;
+  bool external = false;
+  for (int i = 1; i < argc; i++) {
+    const std::string_view a(argv[i]);
+    if (a == "--libs=external") {
+      which = embed::Lib::External;
+      external = true;
+    } else if (a == "--libs=all") {
+      which = embed::Lib::All;
+      external = false;
+    }
+  }
+  embed::State st(which);   // 装配 + 选定档位的标准库都在里面
 
   st.Scalar<Entity>("entity");   // 类型必须在用到它之前注册
   st.Extern("make_entity", &make_entity);
@@ -937,25 +1023,35 @@ int main(int argc, char** argv) {
       return 0;
     }
     if (arg == "--run" && i + 1 < argc) {
-      std::FILE* f = std::fopen(argv[++i], "rb");
-      if (f == nullptr) {
-        std::fprintf(stderr, "ffi_host: 打不开 %s\n", argv[i]);
-        return 1;
-      }
-      std::string src;
-      char buf[4096];
-      for (std::size_t n = std::fread(buf, 1, sizeof buf, f); n;
-           n = std::fread(buf, 1, sizeof buf, f))
-        src.append(buf, n);
-      std::fclose(f);
-      const embed::Outcome o = st.run(src, std::string("@") + argv[i]);
-      if (!o.ok) {
-        std::fprintf(stderr, "ffi_host: %s\n", o.message.c_str());
-        return 1;
-      }
-      return 0;
+      const char* path = argv[++i];
+      // **顺序承重**：先验白名单，再跑脚本。反过来就变成"脚本跑通了，而 io
+      // 也还在"——那句话说明不了外部档的任何事。
+      if (external) check_libs_external(st);
+      return run_file(st, path);
     }
   }
+
+  if (external) {
+    // 外部档的独立入口（不带 --run）：只验白名单本身。
+    check_libs_external(st);
+    return g_fail == 0 ? 0 : 1;
+  }
+
+  // 引擎档的对照格。**必须与外部档那格成对**：只验"禁止的不在"，一个"什么都没
+  // 开"的空 VM 也全绿；只验"允许的在"，一个"全开"的 VM 也全绿。
+  check_libs_all(st);
+  //
+  // **外部档那格不能在同一个进程里验。** 我第一版就是这么写的（在同一进程再
+  // 装一台 `State(Lib::External)`），实测**当场坏掉**：`ffi_host:74: bad argument
+  // #1 to 'find' (string expected, got function)`。根因是
+  // `state::current_vm` 是 `inline thread_local VM*`（lua.state.cppm：error_fn 的
+  // 签名只有 Collector&，靠它找回 VM），**一个线程只认一台活跃 VM**——构造第二台
+  // 就会把第一台的指针顶掉，之后第一台的错误路径全走错。
+  //
+  // 所以外部档由**独立进程**验：`ffi_host --libs=external`，挂在 negctl 的
+  // `ffi-host-external` 探针上（`args`）。这也是本仓"一条判据必须真的有人跑它"
+  // 的直接应用——第一版把判据挂在命令行开关上，而探针跑的是无参 `ffi_host`，
+  // 于是那格**没有任何网会跑**。
 
   if (run_chunk(st, kScript, "@ffi_host") != 0) return 1;
   // 第二个 chunk = "下一帧"。宿主返回过一次之后，上一帧存下来的借用句柄

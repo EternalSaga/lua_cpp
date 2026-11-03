@@ -16,6 +16,7 @@
 // 于是这里加东西的门槛是明确的：**只有驱动真的要从模块外调，才许进接口**。
 // 标准库的 250 多个函数没有一个需要——它们只被 open() 自己注册进表。
 module;
+#include <cstdint>
 #include <initializer_list>
 #include <string>
 #include <string_view>
@@ -28,10 +29,61 @@ import lua.state;
 
 export namespace lua::libs {
 
-/// 装配全部标准库。顺序照参考的 luaL_openlibs（base, package, table, io, os,
-/// string, math, utf8, debug）——顺序进版本库的理由见实现里的注释：它决定
-/// loaded 表的哈希插入历史，而 pairs 顺序是可观测面（ADR-0009）。现状缺
-/// io/os 两档，其余已接上；后续波次补进实现文件。
+/// 标准库的**位掩码**（ADR-0008 档位节第 2 条："档位差异只体现在开了哪些库，
+/// 不体现为两台 VM"）。有了它，"外部用户脚本档"与"引擎内脚本档"就是同一台 VM
+/// 的两次装配，而不是两条代码路径——后者才是要防的东西（两条路径早晚各长一半）。
+///
+/// **`coroutine` 不在这张表里**：它在 `load::open` → `vm::setup` 的
+/// `register_coroutine_lib` 里与 base 桩一起装好，而 `libs::open` 是紧接着的
+/// 第二步。所以协程库**对所有档都在**——ADR 的档位表也没要求去掉它（它不碰
+/// 文件系统、不起进程、看不见别人的栈）。把它挪进来是纯粹的搬家，没有判据，
+/// 这一刀不做。
+enum class Lib : std::uint32_t {
+  None = 0,
+  Base = 1u << 0,
+  Package = 1u << 1,
+  Table = 1u << 2,
+  Io = 1u << 3,
+  Os = 1u << 4,
+  String = 1u << 5,
+  Math = 1u << 6,
+  Utf8 = 1u << 7,
+  Debug = 1u << 8,
+
+  All = (1u << 9) - 1,
+  /// 外部用户脚本档（ADR-0008 档位节）：不给 `io`/`os`/`debug`/`package`。
+  /// **四样各有理由**：`io` 读写宿主文件系统；`os` 起子进程、读时钟（`os.time`
+  /// 让脚本能测出自己被限流）；`debug` 能读**别的**脚本的栈与上值，还能改钩子
+  /// （那正是指令预算不能挂在钩子上的原因）；`package` 能加载任意模块。
+  External = Base | Table | String | Math | Utf8,
+};
+
+inline constexpr Lib operator|(Lib a, Lib b) {
+  return static_cast<Lib>(static_cast<std::uint32_t>(a) |
+                          static_cast<std::uint32_t>(b));
+}
+inline constexpr Lib operator&(Lib a, Lib b) {
+  return static_cast<Lib>(static_cast<std::uint32_t>(a) &
+                          static_cast<std::uint32_t>(b));
+}
+/// `set` 里有没有 `one`。`one` 必须是**单个位**：传组合（例如 `Lib::External`）
+/// 得到的是"这些位全都设置了没有"，那不是调用方想要的判据。
+inline constexpr bool has(Lib set, Lib one) { return (set & one) == one; }
+
+/// 装配 `which` 指定的那些标准库。
+///
+/// **装配顺序是固定的**，与 `which` 无关：base → package → table → io → os →
+/// string → math → utf8 → debug。两条理由都承重：
+/// ① base 必须最先——它建 `_G`/`_VERSION` 并登记 `loaded["_G"]`，后者是
+///    `pushglobalfuncname` 的搜索面（"`pcall(print, …)` 报 `'print'` 而不是
+///    `'_G.print'`"靠它）；
+/// ② 顺序决定 loaded 表的哈希插入历史，而 `pairs` 顺序是可观测面（ADR-0009）。
+///
+/// **Base 不会被隐式补上**：只选 `Lib::String` 得到的就是只有 string 的 VM。
+/// `Lib::All` 与 `Lib::External` 都含 Base，日常不需要关心这件事。
+void open(state::VM& vm, Lib which);
+
+/// 全开（引擎内脚本档，也是所有既有调用者的行为）。
 void open(state::VM& vm);
 
 /// 测试驱动专用：把某个库表的字段**复制**成扁平全局名（vmdiff 的语料与参考侧

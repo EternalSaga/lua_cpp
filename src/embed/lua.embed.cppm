@@ -44,6 +44,13 @@ export import lua.ffi;
 
 export namespace lua::embed {
 
+/// 标准库选择（ADR-0008 档位节第 2 条）。**导出成 `embed::Lib`**：宿主的词汇表
+/// 里不该出现 `lua::libs`——那个模块的门槛是"只有驱动真的要从模块外调，才许进
+/// 接口"，而"我要哪一档"是宿主**必须**能指定的东西，所以它属于窄接口。
+/// 只导出这一个名字（不 `export import lua.libs`），`open`/`alias_flat` 仍然
+/// 留在那个模块里。
+using Lib = libs::Lib;
+
 /// 一次宿主调用的结果。**只有值通道**：解释器的错误在这里是返回值，不是异常。
 struct Outcome {
   bool ok = true;
@@ -79,10 +86,22 @@ struct Idle {
 /// 一个解释器实例。拥有收集器、VM、语法树暂存区。
 class State {
  public:
-  /// 装配顺序是承重的：Collector 先于 VM 构造、后于 VM 析构（`~VM` 要跑
-  /// `__gc` 终结器，那时收集器必须还活着）。声明顺序即构造顺序，
-  /// 析构反序 ⇒ `arena_`、`vm_` 都在 `collector_` 之前走。
-  State();
+  /// `which` = 装配哪些标准库（ADR-0008 档位节第 2 条）。
+  ///
+  /// **这是"档位"这个概念的**唯一**实现**：引擎内脚本档 = `Lib::All`（默认），
+  /// 外部用户脚本档 = `Lib::External`（不给 io/os/debug/package）。两档是**同一台
+  /// VM 的两次装配**，不是两条代码路径——ADR 的原话是"档位差异只体现在开了哪些
+  /// 库"，说这句话的理由就是防后者。
+  ///
+  /// **为什么用位掩码而不是 `enum class Tier { Engine, External }`**：档位是宿主的
+  /// 策略，不是 VM 的知识。宿主完全可能想要"全开但不要 io"（引擎内跑只读配置）
+  /// 或"外部档 + debug"（开发期）。给一个位掩码，档位就只是两个**命名常量**；
+  /// 给一个 Tier 枚举，每次这种需求都要改 VM 侧的表。
+  ///
+  /// **装配顺序是承重的**：Collector 先于 VM 构造、后于 VM 析构（`~VM` 要跑
+  /// `__gc` 终结器，那时收集器必须还活着）。声明顺序即构造顺序，析构反序
+  /// ⇒ `vm_` 在 `collector_` 之前走。
+  explicit State(libs::Lib which = libs::Lib::All);
   State(const State&) = delete;
   State& operator=(const State&) = delete;
   ~State();
@@ -125,6 +144,8 @@ class State {
   Outcome run(std::string_view src, std::string_view chunkname);
 
   Idle idle();
+  /// 装配时选了哪些库（见构造参数）。宿主用它断言"我拿到的是这一档"。
+  libs::Lib libs_enabled() const { return which_; }
 
   /// 错误对象不是字符串时的固定文案（导出给宿主，别各抄一遍）。
   static constexpr std::string_view kNonStringError =
@@ -148,11 +169,17 @@ class State {
   gc::RootTable roots_;
   gc::Collector collector_{roots_};
   state::VM vm_;
+  /// 装配时选了哪些库。**暴露出来**是为了让宿主能断言自己拿到的是哪一档
+  /// （判据要能问"这真的是 External 吗"，而不是"我记得我传了 External"）。
+  libs::Lib which_ = libs::Lib::All;
 };
 
-inline State::State() : vm_(collector_) {
+inline State::State(libs::Lib which) : vm_(collector_), which_(which) {
   load::open(vm_);
-  libs::open(vm_);
+  // **`load::open` 与 `libs::open` 是两步，不是一回事**：前者建 VM（globals /
+  // loaded / base 桩 / **coroutine 库**），后者按掩码挂标准库。所以 coroutine
+  // 对所有档都在——它不在 `libs::Lib` 里，见那个枚举的注释。
+  libs::open(vm_, which);
 }
 
 inline State::~State() = default;  // 声明顺序保证 vm_ 先于 collector_ 析构

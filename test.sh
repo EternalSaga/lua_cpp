@@ -281,6 +281,10 @@ case "$MODE" in
     step "ffi_host[sample]" sh -c \
       "./build/ffi_host --run tests/m7/contract_sample.lua \
         | grep -q '^contract_sample ok\$'"
+    # **M7 验收项的那一半**：外部样例脚本在**白名单库档**下跑通（ADR-0008 档位节）。
+    # 判据在 `tests/m7/external_acceptance.sh` 里（两个标记都要 grep：只查脚本
+    # 跑通的话，一个"全开"的 VM 也能过——那正是这一档要防的）。
+    step "ffi_host[external]" tests/m7/external_acceptance.sh ./build
     step "fficontract" $PY tools/fficontract.py
     say "差分网（常规，$N_NETS 张）"
     for n in $NETS; do step "$n" $PY "tools/reftable/$n.py"; done
@@ -308,6 +312,9 @@ case "$MODE" in
       step "$d/ffi_host[sample]" sh -c \
         "./$d/ffi_host --run tests/m7/contract_sample.lua \
           | grep -q '^contract_sample ok\$'"
+      # 外部档（白名单库）：M7 验收项的另一半。**两个标记都要**——只 grep
+      # `contract_sample ok` 的话，一个"全开"的 VM 也能过。
+      step "$d/ffi_host[external]" tests/m7/external_acceptance.sh "./$d"
     done
     step "ffisigcheck" $PY tools/ffisigcheck.py
     # 契约清单自洽 + 脚本调用点静态校验（M7 追加项 ①②）。**两个构建都跑**：

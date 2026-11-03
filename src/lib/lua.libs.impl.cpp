@@ -6606,20 +6606,21 @@ inline void open_io(VM& vm) {
 
 }  // namespace iolib
 
-void open(VM& vm) {
-  open_base(vm);
-  // 顺序照参考的 luaL_openlibs：_G、coroutine（base 里 requiref）、package、
-  // table、io、os、string、math、utf8、debug。缺 io 一档，其余已接上，
-  // 所以 loaded 的哈希插入历史与参考**不完全同**（pairs(loaded) 的顺序因此不
-  // 保证一致；namediff 早就因此不放别名用例）。
-  open_package(vm);
-  open_table(vm);
-  iolib::open_io(vm);      // M6 第八批：io 库（全 userdata 的产品入口）
-  open_os(vm);      // M6 第七批：os 库（11 个，含 os.date 的格式校验）
-  open_string(vm);  // M6 第四批：string 库（含第五批的匹配器与 pack 三件套）
-  open_math(vm);    // M6 第六批：math 库（+ 本侧自己的随机数引擎，见 AGENTS §7）
-  open_utf8(vm);    // M6 波 5：utf8 库（标量版，SIMD 属 M7）
-  open_debug(vm);   // M6 波 2a：debug 的内省面 13 个（sethook/gethook 在波 2c）
+void open(VM& vm) { open(vm, Lib::All); }
+
+void open(VM& vm, Lib which) {
+  // **顺序固定、与 `which` 无关**（理由见接口注释）：base 最先，其余照参考的
+  // luaL_openlibs。每个库各自判一次位——漏判一个位就等于那个库永远开不出来，
+  // 而"某库缺失"在多数脚本里表现为一个难以定位的 nil。
+  if (has(which, Lib::Base)) open_base(vm);
+  if (has(which, Lib::Package)) open_package(vm);
+  if (has(which, Lib::Table)) open_table(vm);
+  if (has(which, Lib::Io)) iolib::open_io(vm);  // M6 第八批：io 库（全 userdata 的产品入口）
+  if (has(which, Lib::Os)) open_os(vm);     // M6 第七批：os 库（11 个，含 os.date 的格式校验）
+  if (has(which, Lib::String)) open_string(vm);  // M6 第四批：string 库（含第五批的匹配器与 pack 三件套）
+  if (has(which, Lib::Math)) open_math(vm);  // M6 第六批：math 库（+ 本侧自己的随机数引擎，见 AGENTS §7）
+  if (has(which, Lib::Utf8)) open_utf8(vm);  // M6 波 5：utf8 库（标量版，SIMD 属 M7）
+  if (has(which, Lib::Debug)) open_debug(vm);  // M6 波 2a：debug 的内省面 13 个（sethook/gethook 在波 2c）
 }
 
 }  // namespace lua::libs

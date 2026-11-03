@@ -539,6 +539,18 @@ src/core obj gc state vm ltm load lex parse ast proto code num str err lib
 
 ## 七、已知偏差（不修，但要知道）
 
+- **一个线程只认一台活跃 VM**（`state::current_vm` 是 `inline thread_local VM*`）。
+  构造第二个 `embed::State` 会把第一个的指针顶掉，之后第一台的错误路径全走错
+  ——实测症状是 `bad argument #1 to 'find' (string expected, got function)`，离
+  真正的原因很远。理由：`Collector::error_fn` 的签名只有 `Collector&`，靠这个
+  全局找回 VM。
+  **后果**：引擎不能在同一线程里同时开"UI 一台 + 玩法一台"。要那件事得先把
+  `current_vm` 换成显式传参（`error_fn` 那条回调是唯一的入口），那是 M8 之后的
+  活。**判据形态**：所有"另一档装配"的验证都必须是**独立进程**
+  （`ffi_host --libs=external`），不能在同一进程里再装一台。
+  这条是 2026-11-02 切片 16 当场撞出来的——我第一版就写了"两台 State 并存是
+  支持的"，实测立刻坏。
+
 - **`math.random` 用本侧自己的发生器，不与参考逐位同形**（M6 第六批的决策）。
   参考那台是 4×64 位状态、输出函数 `rotl(s1*5,7)*9`；本侧换确定性引擎（状态
   2×64 位，`randomseed()` 仍返回两个整数、重播仍复现本侧序列）。后果钉死到行：

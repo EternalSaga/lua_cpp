@@ -217,6 +217,13 @@ kind = "exe"
 target = "ffi_host"
 
 [[negctl.probes]]
+name = "ffi-host-external"
+kind = "exe"
+target = "ffi_host"
+args = ["--libs=external"]
+note = "外部用户脚本档：白名单库在且能用、io/os/debug/package/require 都不在。**必须是另一个进程**——current_vm 是 thread_local 单值，一个线程只认一台活跃 VM"
+
+[[negctl.probes]]
 name = "bar3-inv"
 kind = "driver"
 corpus = "bar3.lua"

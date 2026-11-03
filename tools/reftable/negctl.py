@@ -145,7 +145,10 @@ def probes(tmp):
     for p in CFG.get("negctl.probes"):
         name, kind = p["name"], p["kind"]
         if kind == "exe":
-            cmd = [os.path.join(ASAN, p["target"])]
+            # `args` 是给"同一个二进制、不同调用方式"的判据用的
+            # （例如 `ffi_host --libs=external` 是**另一档装配**，只有另一个
+            # 进程才能验）。**不接受 shell 串**：参数拆分的解释权不该交给 shell。
+            cmd = [os.path.join(ASAN, p["target"]), *p.get("args", [])]
         elif kind == "driver":
             cmd = [drv, *p.get("flags", []), os.path.join(tmp, p["corpus"])]
         elif kind == "caps":
@@ -3442,6 +3445,30 @@ MUTATIONS = [
               "（错误之后与成功之后不同形）。**这条不是预算引入的**，是预算的"
               "对照格 ⓪ 把它挖出来的",
         probes=["ffi-host"],
+    ),
+    # ---- 逐库可裁剪的装配（ADR-0008 档位节第 2 条）----
+    # 判据有两半，**各自独立**：允许的必须能用（`libs-external-overpruned` 打
+    # 这一半）、禁止的必须不在（`libs-mask-ignored` 打那一半）。只验一半的实现
+    # 各自都能骗过另一半的断言。
+    dict(
+        name="libs-mask-ignored",
+        file="src/lib/lua.libs.impl.cpp",
+        old="void open(VM& vm, Lib which) {",
+        new="void open(VM& vm, Lib which) {\n  which = Lib::All;  // NEGCTL: 忽略掩码，全开",
+        claim="档位差异必须真的落在'开了哪些库'上。忽略掩码 ⇒ 外部档拿到 io/os/"
+              "debug/package ⇒ 四处逃逸口全在，白名单形同虚设。这条变异的表现是"
+              "**外部档那格红**，而引擎档全绿（所以两档必须各有一个判据）",
+        probes=["ffi-host-external"],
+    ),
+    dict(
+        name="libs-external-overpruned",
+        file="src/lib/lua.libs.cppm",
+        old="  External = Base | Table | String | Math | Utf8,",
+        new="  External = Base | Table | String | Utf8,  // NEGCTL: 少给一个库",
+        claim="另一半：白名单里少一个库时，**'允许的能用'那半必须响**。只验"
+              "'禁止的不在'的实现，把白名单削成空集也能全绿——那是一个什么都"
+              "跑不了的外部档，与一个安全的外部档在输出上完全同形",
+        probes=["ffi-host-external"],
     ),
     # ---------------- M7 FFI ----------------
     # 参数槽的类型检查是整个 FFI 的地基：少了它，"声明什么就只收什么"变成
