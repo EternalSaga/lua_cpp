@@ -156,7 +156,16 @@ def probes(tmp):
         elif kind == "net":
             cmd = None
         elif kind == "tool":
-            cmd = [sys.executable, os.path.join(ROOT, p["path"]),
+            # **工具本身取主仓库那份，不取分片树里的副本**：`tool` 探针跑的是
+            # 仓库里的 Python 判据工具，它们不是被变异的对象（变异只碰 src/），
+            # 而 `tools/.refdir`（参考资产指针）**只在主仓库里有**——分片是
+            # `git worktree`，忽略文件不跟过去。用 `ROOT` 拼路径会让 m8diff 这类
+            # 工具在分片里 `FileNotFoundError: tools/.refdir`（2026-11-03 实测）。
+            # 与 AGENTS 的约定一致：HERE（工具/语料/参考资产）永远取本仓库，
+            # 只有被变异、被编译的源码树跟着 ROOT 走。
+            cmd = [sys.executable,
+                   os.path.join(os.path.dirname(os.path.dirname(HERE)),
+                                p["path"]),
                    *p.get("args", [])]
         else:  # _validate_probes 已经拦过；这里只是防御
             raise SystemExit(f"testconfig: 探针 {name} 的 kind 不认识：{kind}")

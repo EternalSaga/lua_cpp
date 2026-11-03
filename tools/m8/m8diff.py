@@ -495,8 +495,21 @@ CLI_TESTS = {
 # 每次运行都**现量一次**这个能力差（参考解释器能 dlopen 测试用 C 模块、本侧
 # 不能），量不出这个差就回去判红。`--negctl` 的 H/I/J 格钉着。
 GATED_DIFF = {
-    "attrib": "C 模块段要 package.loadlib 加载 libs/*.so；本工程明确不夹带 dlopen",
-    "main": "`-l lib2-v2` 要从 ./libs/?.so 加载 C 模块；同上",
+    # 名字 → (原因, 参考侧分叉行必须含的标记, 本侧最后一行必须含的标记)。
+    # 两个标记都是**判据的一部分**，缺一不可：
+    #   * 参考侧标记证明它确实走到了 C 模块那一步（`attrib` 成功加载 lib1.so
+    #     之后才打 "testing external strings"；`main` 的 `-l lib2-v2` 过了才会
+    #     打到 "testing warnings"）；
+    #   * 本侧标记证明**我们是在同一处断的**（main 是 `-l` 的 require 失败，
+    #     attrib 是 loadlib 那条 assert）。只看参考侧那一行不够：我们更早死掉时
+    #     输出是前缀，"参考侧下一行"照样会命中标记——实测 `warn` 的回归就这样
+    #     被吞过一次。加本侧标记之后，LUA_INIT/警告这类更早的回归会落回 DIFF。
+    "attrib": ("C 模块段要 package.loadlib 加载 libs/*.so；本工程明确不夹带 dlopen",
+               "testing external strings",
+               "CHUNK:272: assertion failed!"),
+    "main": ("`-l lib2-v2` 要从 ./libs/?.so 加载 C 模块；同上",
+             "testing warnings",
+             "error loading module 'lib2-v2'"),
 }
 
 # dlopen 能力差：None = 还没量。`(holds, detail)`。
@@ -536,19 +549,28 @@ def dlopen_gap():
 def _gate_note(name, la, lb, holds, detail):
     """`GATED_DIFF` 的**纯判定**（负对照直接打它，不跑差分）。
 
-    两个条件缺一不可：文件在名单里、**且**能力差现量成立。
+    三个条件缺一不可：文件在名单里、能力差现量成立、**且第一处分叉恰好落在
+    C 模块那一步**（参考侧那一行含登记过的标记）。第三条是防线：少了它，
+    同一文件里任何更早的回归都会被 GATED 吞掉。
     """
     if name not in GATED_DIFF or not holds:
         return None
-    # 第一处不同原样写进报告：谁都能看到比较是从哪一行开始分叉的。
+    reason, ref_marker, our_marker = GATED_DIFF[name]
+    # 第一处不同：参考侧那一行必须带登记过的标记。
     first = ""
     for i in range(max(len(la), len(lb))):
         x = la[i] if i < len(la) else "<无>"
         y = lb[i] if i < len(lb) else "<无>"
         if x != y:
+            if ref_marker not in x:
+                return None  # 分叉在 C 模块之前 ⇒ 不归这条例外管
             first = f"  第一处分叉：L{i + 1} 参考| {x[:90]} / 本侧| {y[:90]}"
             break
-    return [f"  原因：{GATED_DIFF[name]}",
+    # 本侧必须是**在 C 模块那一步**断的：尾部几行里要带登记标记
+    # （vmdriver 的 ERR 是最后一行；CLI 档是 `ERR` 之后还有一行 `RC`）。
+    if not any(our_marker in ln for ln in lb[-3:]):
+        return None
+    return [f"  原因：{reason}",
             f"  依据（本次现量）：{detail}",
             first]
 
@@ -712,8 +734,8 @@ def _negctl() -> int:
         print(f"  {'\u2713' if got == want else '\u2717'} {label} → {got}"
               f"（期望 {want}）")
 
-    def expect_gate(label, name, holds, want_gated):
-        got = _gate_note(name, ["a", "b"], ["a", "c"], holds, "probe")
+    def expect_gate(label, name, holds, want_gated, la, lb):
+        got = _gate_note(name, la, lb, holds, "probe")
         ok = (got is not None) == want_gated
         if not ok:
             fails.append(f"{label}: 期望 {'GATED' if want_gated else 'DIFF'}，"
@@ -744,13 +766,30 @@ def _negctl() -> int:
         fails.append("E coverage_graph 在真实目录上扫出空图 ⇒ 正则失效")
 
     # ---- H–K：全门结构性例外（dlopen）----
-    expect_gate("H 名单 + 能力差成立", "attrib", True, True)
-    expect_gate("I 能力差消失 ⇒ 回到 DIFF", "attrib", False, False)
-    expect_gate("J 不在名单 ⇒ 照红", "files", True, False)
+    # 分叉点用真实形状：`attrib` 的参考侧在成功加载 lib1.so 之后打
+    # "testing external strings"，本侧在 272 行断言失败。
+    H_REF = ["testing require", "testing external strings", "..."]
+    H_OUR = ["testing require", "ERR\tPRG: CHUNK:272: assertion failed!"]
+    expect_gate("H 名单 + 能力差 + 分叉在 C 模块处", "attrib", True, True,
+                H_REF, H_OUR)
+    expect_gate("I 能力差消失 ⇒ 回到 DIFF", "attrib", False, False,
+                H_REF, H_OUR)
+    expect_gate("J 不在名单 ⇒ 照红", "files", True, False, H_REF, H_OUR)
+    # K **参考侧分叉提前了** ⇒ 即使本侧确实死在 272 也必须判红：否则同一文件里
+    #   任何更早的回归（LUA_INIT chunk 名、警告拼接……）都会被 dlopen 吞掉。
+    EARLY = ["testing require", "testing option '-E'", "testing external strings"]
+    expect_gate("K 参考侧分叉在 C 模块之前 ⇒ 不许 GATED", "attrib", True, False,
+                EARLY, ["testing require", "ERR\tPRG: CHUNK:272: assertion failed!"])
+    # L **本侧不是死在 C 模块那一步**（比如 main 里警告前缀写错，死在 207）⇒
+    #   参考侧的分叉行仍会命中 "testing warnings"，但本侧标记对不上，必须判红。
+    expect_gate("L 本侧死因不是 C 模块 ⇒ 不许 GATED", "main", True, False,
+                ["testing stand-alone interpreter", "testing warnings"],
+                ["testing stand-alone interpreter",
+                 "ERR\tPRG: CHUNK:207: assertion failed!"])
     holds, detail = _probe_dlopen_gap()
-    print(f"  {'\u2713' if holds else '\u2717'} K 真实资产上的能力差：{detail}")
+    print(f"  {'\u2713' if holds else '\u2717'} M 真实资产上的能力差：{detail}")
     if not holds:
-        fails.append("K 参考能 dlopen、本侧不能——这个差没量出来 ⇒ "
+        fails.append("M 参考能 dlopen、本侧不能——这个差没量出来 ⇒ "
                      "attrib/main 的例外没有依据（先跑 fetch_tests.sh 编 libs）")
 
     # ---- F/G：**内存帽自己也要有负对照**（这两格要跑子进程，是本函数唯一的例外）
@@ -796,7 +835,7 @@ def _negctl() -> int:
         for x in fails:
             print("  " + x)
         return 1
-    print("m8diff 负对照：10/10 判定正确")
+    print("m8diff 负对照：12/12 判定正确")
     return 0
 
 
