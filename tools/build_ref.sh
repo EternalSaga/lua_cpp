@@ -14,6 +14,22 @@ cp "$REF_SRC/Makefile" "$BUILD/Makefile"
 cd "$BUILD"
 make -j"$(nproc)" linux >/dev/null 2>&1 || make -j"$(nproc)" posix >/dev/null
 [ -f src/liblua.a ] || { echo "liblua.a 未产出" >&2; exit 1; }
+# **参考 CLI 必须把 lua_* 导出到动态符号表**（`make linux` 带 `-Wl,-E`）。
+# 上面的 `|| make posix` 回退分支**没有** `-Wl,-E`，也没有 `-DLUA_USE_DLOPEN`：
+# 那样产出的 `src/lua` 加载不了 `libs/*.so`，于是 m8diff 里 `attrib`/`main` 的
+# 免罪依据（"参考能 dlopen、本侧不能"，每次现量）会消失，两格掉回 DIFF——
+# 红是对的，但报的是"例外没有依据"，看不出真正坏在参考构建的链接参数上。
+# 所以在这里当场量一次并说清原因（判据锚在现量的符号表上，不锚在 make 的退出码）。
+# **别写成 `nm … | grep -q`**：本脚本开了 `pipefail`，`grep -q` 命中后立刻关管道
+# ⇒ nm 收到 SIGPIPE（141）⇒ 整条管道非 0 ⇒ 判据**在正确的构建上假响**
+# （2026-11-03 自己踩的：警告一直打，手工跑同一条命令却是 OK）。
+if command -v nm >/dev/null 2>&1; then
+  dyn=$(nm -D --defined-only src/lua 2>/dev/null || true)
+  if ! grep -q ' T lua_newstate' <<<"$dyn"; then
+    echo "警告：$BUILD/src/lua **没有导出** lua_* 动态符号（缺 -Wl,-E，" >&2
+    echo "      多半是走了 posix 回退分支）。attrib/main 的 C 模块段将无法比对。" >&2
+  fi
+fi
 # refrun：锁死 hash 种子的参考侧 runner（见 tools/reftable/refrun.c 头部注释）。
 # 官方 CLI 每进程随机化 G->seed，而 pairs 顺序与带洞表 #t 都吃这颗种子——
 # 用 CLI 跑参考，ADR-0009 那两个对拍面就是空的。必须用 refrun。

@@ -9,7 +9,10 @@ URL="https://www.lua.org/tests/lua-5.5.1-tests.tar.gz"
 SHA256="da07b543872dc0bb2ff12aabd0c248578d78df3eb6b67efdc537a46d455c7f31"
 TARBALL="/tmp/opencode/lua-5.5.1-tests.tar.gz"
 if [ ! -f "$TARBALL" ] || ! echo "$SHA256  $TARBALL" | sha256sum -c --status 2>/dev/null; then
-  curl -fsSL -o "$TARBALL" "$URL"
+  # `--http1.1` 是实测加的（2026-11-03）：这台机器上 HTTP/2 拉这个大文件会
+  # `curl: (35) TLS connect error: ... unexpected eof while reading`，而同一条
+  # URL 加 --http1.1 一次就成（`https://www.lua.org/` 本身 200，不是断网）。
+  curl --http1.1 -fsSL --retry 3 --retry-delay 2 -o "$TARBALL" "$URL"
 fi
 echo "$SHA256  $TARBALL" | sha256sum -c - || { echo "sha256 不符" >&2; exit 1; }
 rm -rf "$DEST"

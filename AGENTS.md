@@ -644,4 +644,13 @@ src/core obj gc state vm ltm load lex parse ast proto code num str err lib
   `$TESTSDIR/ltests/`，59576 字节）。**错误被"更新"一次，就会更像真的**：
   新登记会盖掉旧的正确登记，而没人会去怀疑一条刚写下的结论。
 - 发现某条文档/注释是错的，**当场改掉并说明怎么错的**，别只在提交信息里提一句。
+- **新写的判据要双向验**：正确的东西上不许响、坏掉的东西上必须响。只验后一半，
+  判据就成了噪声发生器——而"永远响的警告"与"永远不响的判据"在后果上一模一样
+  （教会人忽略它）。现场（2026-11-03，`build_ref.sh` 的 `-Wl,-E` 自检）：写成
+  `if ! nm -D --defined-only src/lua | grep -q ' T lua_newstate'`，在**正确的构建**
+  上一直报警，手工跑同一条命令却是 OK。原因是脚本开了 `pipefail`：`grep -q`
+  命中后立刻关管道 ⇒ `nm` 收 SIGPIPE（141）⇒ 整条管道非 0。改成先
+  `dyn=$(nm … || true)` 再 `grep -q … <<<"$dyn"`，并拿一个**真的没导出符号**的
+  二进制（`refrun`）验过它会响。⇒ 在 `set -o pipefail` 的脚本里，
+  **`cmd | grep -q` 这条形状一律避免**（`grep -q` 是"提前退出"的，专治这种病）。
 - 派遣了子 agent 就别并发抢跑同一批文件，让它干完。
