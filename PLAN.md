@@ -105,7 +105,7 @@ lua.cli    解释器主程序
 | **M4** | codegen + 字节码格式 + loader/dumper——**M4a 字节码格式层 ✅**（ADR-0007；dump_tests 31/31 + dumpdiff 36/36 互斥）+ **M4b codegen 织入解析器 ✅**（lua.code 移植 lcode.c + codediff 1174 例零差异 + luacpp CLI 默认严格） | `luacpp -l` 输出可读 ✅；自举编译 M6 所需脚本（M4c loader 端到端待做） | 2 周 |
 | **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike）——**M5a VM 底座 ✅**（lua.state/ltm/vm/load 四模块：execute 单循环 + Lua→Lua 压 CI 续循环 + C 函数 run_c 再入 + 可恢复展开状态机 + ltm 元方法/字符串元表 + varinfo 命名回溯 + 端到端 vm_tests 93/93）；**M5b-1 同步 `__close`/TBC ✅**（tbclist + 展开边界关变量，vm_tests 99/99）；**M5c-1 协程壳 ✅**（Thread/Coroutine，resume/yield 切 `cur` 指针；create/resume/yield/status/wrap/running/isyieldable，vm_tests 115/115）；**M5c-2 Stage 1-2 ✅**（yield 可穿 pcall：续延挂 CallInfo + 错误展开 findpcall；`coroutine.close` 全语义含"关自己不返回"/"关错死协程返原错误"，vm_tests 136/136）；**M5c-2 Stage 3 ✅**（可恢复 `__close`：关闭循环改为**数据驱动**——tbclist 本身即待关清单，`CallInfo` 记 `close_level` + 被推迟的 return，重入本帧续关后补做 poscall，等价参考的 CIST_CLSRET + u2.nres；vm_tests 145/145）**M5b-2a GC 接线 ✅**（Closure/UpVal/Coroutine/RProto 纳入 allgc + 根钩子 + 遍历钩子 + `collectgarbage` + vmdriver `--gc-stress`；4000 例语料压力下零差异；vm_tests 162/162）；**M5b-2b 写屏障与安全点收口 ✅**（① 屏障静态审计 + ② 加载期锚点与安全点 + ③ `collectgarbage("param")` 量化编码 + ④ `--max-mem`/memcap + ⑤ 三色自检扩到闭包/上值/线程/proto + ⑥ negctl 固化；当场修掉 8 个真 bug，含 `StepResult` 哨兵从 M1a 起就与工作量计数撞号）；**M5b-3 `__gc` 终结器 ✅**（GCTM 真调 Lua 闭包：0 结果 / 不许 yield / 报错只警告 / 可复活；顺手修掉分代模式从 M5b-2a 起"线程被涂黑 → 主栈不是根"的真 bug，并补 `--gc-gen` 差分档；vm_tests 173/173） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧 ✅（尾调用 O(1) 10 万层；协程嵌套/`<close>` 跨 yield/yield 穿 pcall/coroutine.close/`__close` 中 yield ✅）；**M5 收官** | 4 周 ✅ |
 | **M6** | 标准库：base/string/utf8/table/math → io/os → debug/coroutine。**顺序由 triage.py 的缺口排名定**：print/assert/string/math → 加载与模块系统（load/require/package/loadfile/dofile，是一整块）→ table/pairs/next/coroutine → setmetatable/getmetatable/collectgarbage → io/os/debug。**定位（已定）**：标准库是**面向差分测试的薄壳**，生产路径走 FFI，所以"够用即可"是默认档，不追求性能与完备性——但**语义规格不许将就**（见下方两条红线）。**M6 追加（2026-10-30，RGL 用户层改判，见 ADR-0008 档位节）**：① `open()` 必须**逐库可裁剪**（外部脚本档不给 io/os/debug/package；别只留一个 `openall`——档位差异只能体现在"开了哪些库"，不能是两台 VM）；② debug 库的**计数钩子**要做，它是每帧指令预算的底座，但**超限策略不在 M6**（在 M7） | 各库单测 + triage 覆盖率上升 + **只开白名单库能跑通一份外部样例脚本** | 3 周 |
-| **M7** | 新 FFI + CLI（REPL、参数处理）+ **零拷贝验收基准进 CI**（ADR-0008：FFI 调用 ≤5ns+callee、Vec3 往返零分配、string_view 零拷贝）。**开工前先定 ADR-0008 的"开放提案"：可存储原生对象引用的三档生命周期（`borrowed`/`value`/`close`）**——含 `borrowed` 是否用世代句柄、`value` 门槛是否改 `trivially_copyable && trivially_destructible`、`close` 可否包引用计数（决定 `shared` 是否需第四档）。**M7 追加（2026-10-30 用户层改判，ADR-0008 档位节）**：① 宿主注册表 dump 出**机器可读清单**（注册表是契约唯一真相源，清单喂文档与校验器）；② **离线校验器最小版**——扫脚本调用点验名字存在 / 实参个数 / 参数形状。**为什么这条不能省**："契约破了编不过"是 C++ 脚本才有的性质，VM 动态派发下少传一个参数只有跑到才知道，没有这道离线检查那条优势在 Lua 层就是静默丢失；③ **每帧指令预算的策略层**（计数钩子的底座在 M6）：超限 Raise 落在哪、`<close>` 变量谁关、预算按帧如何 replenish | 嵌入示例：宿主注册 typed extern 并被脚本调用；microbench 达标；**外部样例脚本在四件隔离（白名单库 / 严格全局 / 内存上限 / 指令预算）下跑通且调用点被校验器验过** | 3 周（原 2 周，追加 ①②③）。**进度（2026-11-02/03）：追加项 ①②③ 全部完成**（①② = `VM::contract_json` + `tools/fficontract.py`，判据见 PLAN §4 切片 14 与 ADR-0015 §10；③ = 每帧指令预算，见切片 15）。四件硬隔离里**三件已成就**：严格全局 ✅、指令预算 ✅、**白名单库 ✅（切片 16：`Lib` 位掩码 + `Lib::External`）**；**宿主可设的内存上限 ❌**（只有测试工具里的 RLIMIT_AS，那不是产品能力）。所以验收项"外部样例脚本在四件隔离下跑通"**仍差最后一件**——脚本已在白名单库档下跑通（`tests/m7/external_acceptance.sh`），但在内存上限那一档下还做不到。剩余：内存上限的产品入口、libclang 类型表生成器、契约 B 静态检查、CLI REPL/`-i`、CLI SIGINT、零拷贝基准进 CI；另有一条新登记的限制——**一个线程只认一台活跃 VM**（AGENTS §7）。 |
+| **M7** | 新 FFI + CLI（REPL、参数处理）+ **零拷贝验收基准进 CI**（ADR-0008：FFI 调用 ≤5ns+callee、Vec3 往返零分配、string_view 零拷贝）。**开工前先定 ADR-0008 的"开放提案"：可存储原生对象引用的三档生命周期（`borrowed`/`value`/`close`）**——含 `borrowed` 是否用世代句柄、`value` 门槛是否改 `trivially_copyable && trivially_destructible`、`close` 可否包引用计数（决定 `shared` 是否需第四档）。**M7 追加（2026-10-30 用户层改判，ADR-0008 档位节）**：① 宿主注册表 dump 出**机器可读清单**（注册表是契约唯一真相源，清单喂文档与校验器）；② **离线校验器最小版**——扫脚本调用点验名字存在 / 实参个数 / 参数形状。**为什么这条不能省**："契约破了编不过"是 C++ 脚本才有的性质，VM 动态派发下少传一个参数只有跑到才知道，没有这道离线检查那条优势在 Lua 层就是静默丢失；③ **每帧指令预算的策略层**（计数钩子的底座在 M6）：超限 Raise 落在哪、`<close>` 变量谁关、预算按帧如何 replenish | 嵌入示例：宿主注册 typed extern 并被脚本调用；microbench 达标；**外部样例脚本在四件隔离（白名单库 / 严格全局 / 内存上限 / 指令预算）下跑通且调用点被校验器验过** | 3 周（原 2 周，追加 ①②③）。**进度（2026-11-03）：追加项 ①②③ 全部完成**（①② = `VM::contract_json` + `tools/fficontract.py`；③ = 每帧指令预算，见切片 15）。**四件硬隔离全部到齐**：严格全局 ✅、指令预算 ✅（切片 15）、白名单库 ✅（切片 16：`Lib` 位掩码 + `Lib::External`）、堆上限 ✅（切片 17：`State::set_memory_limit`）。**M7 验收项"外部样例脚本在四件隔离下跑通"已达成**——`tests/m7/external_acceptance.sh`：白名单库 + 严格全局 + 帽 83872B（实测用量 41936B）+ 预算 458 条指令（实测 229 条），quick/full 两档 × 两个构建都跑。剩余：libclang 类型表生成器、契约 B 静态检查、CLI REPL/`-i`、CLI SIGINT、零拷贝基准进 CI；另有一条已登记的限制——**一个线程只认一台活跃 VM**（AGENTS §7）。 |
 | **M8** | 测试套件转换（`tools/dialect_trans.py`，用官方 lua 跑转换脚本）+ 全量绿。**风险已前置**：`triage.py` 实测参考侧 29/34 文件加 3 行前缀即可独立跑（可逐文件差分，不必先建 all.lua harness）；官方套件本身跑在 5.5 `global` 严格模式，与本方言 ADR-0011 同向 | 官方套件（转换后）100% 通过；`api/` 部分按新 FFI 重写 | 3 周 |
 | **M9** | （独立项目）baseline copy-and-patch JIT，x86-64 先行 | deopt 一致性 fuzz：随机在 safepoint 强降，结果不变 | 另立项 |
 
@@ -3268,6 +3268,51 @@ lua.cli    解释器主程序
 >
 > 现在的账：变异 **280 条**（+2），三档全绿。
 
+> **M7 切片 17：堆上限的宿主入口（2026-11-03）**
+>
+> 四件硬隔离的最后一件，也是 M7 验收项缺的那一块。在此之前"内存上限"只活在
+> 测试工具里（`memcap.py` 用 `RLIMIT_AS`）——**那是判据不是产品能力**：宿主
+> 拿不到它，就没法给外部脚本一个配额。这句话是核对代码之后才写下的，切片 15
+> 的账里我一度以为它已经"有了"。
+>
+> 形状是 `Collector::set_mem_limit(n)` + `embed::State::set_memory_limit(n)`，
+> 0 = 不设限。语义照参考的"用户分配器返回 NULL"：超限按**分配失败**处理，于是
+> `reallocate` 里那条既有的"紧急全量 GC → 重试一次 → 仍不行才 not enough
+> memory"原样生效。**不新开第二条 OOM 通路**——两条早晚会有一条少做一步
+> （少记账、少抬根）。
+>
+> 三个不显然的决定：
+> ① **判据是增量不是总量**：只拦增长，释放与等长重分配永远放行。否则超限之后
+>    连"把内存还回去"都做不到，OOM 变成不可恢复的死结。
+> ② **OOM 可以被 `pcall` 接住**（参考同形），与指令预算**刻意不同**。预算接住 =
+>    永久挂死（所以做成接不住）；内存接住只是"每次分配都失败"，内存本身仍有界。
+>    把 CPU 也管住的是预算那一件，**两件互补而不是重复**。判据是格子 ⑤。
+> ③ **上限值不写死**：验收时先无帽跑一遍量出真实用量 `used` 与指令数 `ins`，
+>    再设 `2×used` / `2×ins` 跑第二遍。写死在这件事上尤其站不住——脚本会长、
+>    库会长、基线会涨，而**一个宽到测不出东西的帽与一个没有帽在输出上完全一样**
+>    （AGENTS §4 记过三次腐化）。
+>
+> **M7 验收项达成**：`contract_sample.lua` 在**四件同时在场**下跑通——白名单库
+> （切片 16）+ 严格全局 + 帽 83872B（实测用量 41936B）+ 预算 458 条指令
+> （实测 229 条）。`tests/m7/external_acceptance.sh` 的内容自动跟着升级。
+>
+> **三个自己抓自己的现场**：
+> ① **成功路径也在漏栈**。写格子 ③ 时发现 `idle().top` 从 0 变成 2：`State::run`
+>    用 `kMultRet` 调 `try_call` ⇒ **脚本的返回值留在栈上**，而宿主只拿得到
+>    `Outcome`（没有值的通道）⇒ 那些值谁也读不到，却一直是 GC 的根。与切片 15
+>    修的错误槽是同一族（"宿主读不到的东西留在栈上"）。
+> ② **加载期 OOM 穿到宿主**。`load::load_main` 原来在 try **外面**，帽设得比当前
+>    用量低时第一个分配就失败 ⇒ `terminate called after throwing 'lua::Raise'`。
+>    正是 ADR-0015 决策 11 明令禁止的形状。挪进 try，并顺带接住 `std::bad_alloc`
+>    （parser/arena 走 host 分配器，不归 Collector 管）。
+> ③ **格子 ⑥ 的帽按基线比例铺是错的**。基线 60KB 而这份脚本要 320KB，六档
+>    `base + base/div` 全太紧，一个 retry 都观察不到。改成**二分出最小可跑帽
+>    再密扫**（与 memcap.py 同一套办法）——实测最小可跑帽 1100011B，就在那一档
+>    观察到重试。**"按基线比例铺梯子"这个想法在 CPU/内存/并发三处都被证伪过了，
+>    这次是第四处。**
+>
+> 现在的账：变异 **283 条**（+3），三档全绿。
+
 > **三条流程级教训（都花了时间，都机制化了）**：
 > ① **"通过"必须是可失败的**。第一轮差分报"6 个文件通过"，实测其中 5 个是
 > **0 字节对 0 字节**：`api.lua`/`code.lua`/`memerr.lua` 开头就
@@ -3524,7 +3569,7 @@ lua::Extern("load_asset", &load_asset)
 | Raise 逃逸到非保护边界（析构器/FFI/宿主回调） | 中 | FFI 边界 catch-all 转错误值；clang-tidy 检查禁止边界外 `catch(Raise)`；析构器 noexcept 约定 |
 | **指令预算超限的 Raise 撞上 `__close`/`__gc` 执行中途**（半关闭的变量、不可重入的终结器） | 中 | 预算只在 VM 回边（安全点）触发；终结器与 `__close` 执行期**关钩子**（参考的 hook mask 同此选择）；配一条负对照——探针形如"`<close>` 里一个死循环"，看是否响 |
 | **配置层迁到本方言时 0-based 改号改错数据**（配置里的 `1` 有一部分是语义编号：枚举值、descriptor 槽号、美术手写的"第 3 帧"，机器分不出下标与编号） | 中 | 迁移前先普查 RGL 全部配置 `.lua` 并人工分类；转换脚本只动有标注的下标；**逐值比对**迁移前后配置读数（不是"跑起来不崩"）。排期见 RGL `docs/脚本长期规划.md` P4 |
-| 用户层四件隔离还没齐就宣称"能给外部用户用" | 中 | **2026-11-02/03 核对代码后的真相**：严格全局 ✅、每帧指令预算 ✅（切片 15）、白名单库 ✅（切片 16）、**宿主可设的内存上限 ❌**（`src/` 里没有这个入口，只有测试工具用 RLIMIT_AS——那是判据不是产品能力）。齐之前本文与 ADR-0008 档位节只写"引擎内脚本档可用" |
+| 用户层四件隔离已齐，但宣称"能给外部用户用"仍早 | 中 | **2026-11-03**：四件硬隔离全部到齐（严格全局 / 指令预算 / 白名单库 / 堆上限），验收脚本 `tests/m7/external_acceptance.sh` 在四件同时在场下跑通。**但"能用"还差**：CLI 的 REPL 与 SIGINT 未做、契约 B 静态检查未做、类型表生成器未做，且**一个线程只认一台活跃 VM**（AGENTS §7）。在此之前只写"引擎内脚本档可用" |
 | std::generator/expected 与协程 promise 组合的边角 bug | 低 | M0 冒烟已覆盖基本组合；M5 spike 覆盖深水区 |
 
 ## 9. 工具链
