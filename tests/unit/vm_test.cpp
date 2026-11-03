@@ -4698,22 +4698,29 @@ int main() {
     // 还要更多"再调 `errerr` ⇒ 三帧无限递归，合法程序直接 SIGSEGV：
     //   pcall(function() xpcall(loop, function (m) pcall(loop) end) end)
     // 参考侧正常收口：ERRERR 由**最内层** pcall 接住（`false, "error in
-    // error handling"`），外层 msgh 继续跑完并返回 15。
+    // error handling"`），外层 msgh 继续跑完并返回 15。**msgh 必须恰好进一次**
+    // ——数这个数是另一条独立判据：错误展开收栈时把保护点剪掉的话，ERRERR 会从
+    // try_call 的 catch 块里再抛一次，msgh 于是被反复重入（实测 h7 形状连打十几
+    // 行 `handler: find = nil`），而返回值**看起来仍然对**。
     auto r139 = run(f, R"(
+      local hits = 0
       local function loop (x,y,z) return 1 + loop(x, y, z) end
       local ok, res, msg = pcall(function()
         local r, m = xpcall(loop, function (m)
+          hits = hits + 1
           local r2, m2 = pcall(loop)
           assert(r2 == false and m2 == "error in error handling")
           return 15
         end)
         return r, m
       end)
-      return ok, res, msg
+      return ok, res, msg, hits
     )");
     CHECK("V139a 错误处理自己没栈：不崩，ERRERR 被最内层 pcall 接住",
           r139 && truthy(r139, 0, true) && truthy(r139, 1, false) &&
               is_i(r139, 2, 15));
+    CHECK("V139b msgh 恰好进入一次（错误展开不许把保护点剪掉）",
+          r139 && is_i(r139, 3, 1));
   }
 
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);

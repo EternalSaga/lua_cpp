@@ -479,6 +479,14 @@ targets = ["luacpp", "vmdriver"]
 note = "真解释器端到端：LUA_INIT 的 chunk 名、多段警告的拼接、readline 警告、arg 表"
 
 [[negctl.probes]]
+name = "m8-errors"
+kind = "tool"
+path = "tools/m8/m8diff.py"
+args = ["--only=errors", "--gate=full"]
+targets = ["vmdriver"]
+note = "errors.lua 全门：栈溢出段的 msgh/ERRERR 收口（对栈布局敏感，只能打官方文件本身）"
+
+[[negctl.probes]]
 name = "replcheck-negctl"
 kind = "tool"
 path = "tools/replcheck.py"

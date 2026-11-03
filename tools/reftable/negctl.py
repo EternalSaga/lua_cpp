@@ -3606,9 +3606,12 @@ MUTATIONS = [
         new="    // NEGCTL: 处理栈溢出时也收栈（会把保护点的槽剪掉）",
         claim="栈溢出期间保护点/错误对象可能就停在额外区（> kMaxStack）；收栈会把"
               "它们从数组里剪掉。之后 try_call 的 ensure(func+1) 在 catch 块里"
-              "重新报 stack overflow，ERRERR 便从内层 pcall 穿出去（errors.lua "
-              "全门 assert(msg == 15) 的同一现场，V139a 红）。",
-        probes=["vm_tests"],
+              "重新报 stack overflow，ERRERR 便从内层 pcall 穿出去，外层 xpcall "
+              "拿到的不是 msgh 的返回值（errors.lua 全门 assert(msg == 15)）。"
+              "**判据必须是 errors.lua 本身**：这个形状对栈布局敏感（V139 那种"
+              "多一层 pcall 的写法实测抓不到，换成 h7 也不稳定——摘掉 guard 后"
+              "返回值看起来仍然对，只有 msgh 被重入）。",
+        probes=["m8-errors"],
     ),
     # ---- CLI 的两处可观测形状（M8 全门 main.lua 现场）----
     # 判据面是 `m8-cli`（跑 m8diff 的 main/files：真解释器端到端）。
