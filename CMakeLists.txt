@@ -14,6 +14,33 @@ if(LUACPP_SANITIZERS)
   add_link_options(-fsanitize=address,undefined)
 endif()
 
+# ---------------------------------------------------------------------------
+# ThinLTO：**这不是"锦上添花的优化开关"，是把 modules 拿走的内联还回来。**
+#
+# 实测（2026-11-03，/tmp/opencode/perf，19 格语料，两侧同一份源码只差基常量 B，
+# 比值 = ours/ref）：不开 LTO 几何均值 **4.88x**，开了 **3.03x**。
+# 根因在反汇编里看得见：`VM::s(int)`、`VM::cis()`、`VM::top()`、`VM::pending()`、
+# `Collector::stress()/inv_check_on()/stopped()` 这些**一行的 getter**，跨模块
+# （lua.state / lua.gc → lua.vm）调用时 clang **不内联**，每条 VM 指令的骨架里
+# 就是 5-6 次真 `call`（`nm` 里它们是 `T` 不是 `W`）。C++20 modules 不把函数体
+# 序列化进 BMI 供消费者内联，而本项目的热路径**全部**由跨模块小 getter 拼成
+# （ADR-0013 的接口/实现分离同向加重它）。
+#
+# 代价实测：干净构建 10.0s → 10.8s（24 核）。所以没有理由不开。
+# 关掉它只有一种正当场景：怀疑 LTO 本身引入的误编译要 A/B。
+#   cmake -DLUACPP_LTO=OFF …
+# ---------------------------------------------------------------------------
+option(LUACPP_LTO "ThinLTO（跨模块内联，实测 4.88x→3.03x，见上方注释）" ON)
+if(LUACPP_LTO)
+  include(CheckIPOSupported)
+  check_ipo_supported(RESULT LUACPP_IPO_OK OUTPUT LUACPP_IPO_MSG LANGUAGES CXX)
+  if(LUACPP_IPO_OK)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
+  else()
+    message(WARNING "LUACPP_LTO=ON 但工具链不支持 IPO，退回不内联：${LUACPP_IPO_MSG}")
+  endif()
+endif()
+
 # 模块粒度宁粗勿细（PLAN §3）；标准库走各 .cppm 的 GMF #include，无 import std
 add_library(lua_core STATIC)
 target_sources(lua_core PUBLIC FILE_SET CXX_MODULES FILES
@@ -91,6 +118,12 @@ add_executable(code_tests tests/unit/code_test.cpp)
 target_link_libraries(code_tests PRIVATE lua_core)
 
 # 差分 harness 本侧驱动（tools/reftable/difftest.py 调用）
+# 采样剖析器（**测量装置，不进 ./test.sh**，与 ffi_bench 同一档）。
+# -no-pie：运行期地址 == 文件 vaddr，addr2line 可以直接吃采样出来的 RIP。
+add_executable(prof tools/perf/prof.cpp)
+target_link_libraries(prof PRIVATE lua_core)
+target_link_options(prof PRIVATE -no-pie)
+
 add_executable(ourdriver tools/reftable/ourdriver.cpp)
 target_link_libraries(ourdriver PRIVATE lua_core)
 
