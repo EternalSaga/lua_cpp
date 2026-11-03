@@ -105,7 +105,7 @@ lua.cli    解释器主程序
 | **M4** | codegen + 字节码格式 + loader/dumper——**M4a 字节码格式层 ✅**（ADR-0007；dump_tests 31/31 + dumpdiff 36/36 互斥）+ **M4b codegen 织入解析器 ✅**（lua.code 移植 lcode.c + codediff 1174 例零差异 + luacpp CLI 默认严格） | `luacpp -l` 输出可读 ✅；自举编译 M6 所需脚本（M4c loader 端到端待做） | 2 周 |
 | **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike）——**M5a VM 底座 ✅**（lua.state/ltm/vm/load 四模块：execute 单循环 + Lua→Lua 压 CI 续循环 + C 函数 run_c 再入 + 可恢复展开状态机 + ltm 元方法/字符串元表 + varinfo 命名回溯 + 端到端 vm_tests 93/93）；**M5b-1 同步 `__close`/TBC ✅**（tbclist + 展开边界关变量，vm_tests 99/99）；**M5c-1 协程壳 ✅**（Thread/Coroutine，resume/yield 切 `cur` 指针；create/resume/yield/status/wrap/running/isyieldable，vm_tests 115/115）；**M5c-2 Stage 1-2 ✅**（yield 可穿 pcall：续延挂 CallInfo + 错误展开 findpcall；`coroutine.close` 全语义含"关自己不返回"/"关错死协程返原错误"，vm_tests 136/136）；**M5c-2 Stage 3 ✅**（可恢复 `__close`：关闭循环改为**数据驱动**——tbclist 本身即待关清单，`CallInfo` 记 `close_level` + 被推迟的 return，重入本帧续关后补做 poscall，等价参考的 CIST_CLSRET + u2.nres；vm_tests 145/145）**M5b-2a GC 接线 ✅**（Closure/UpVal/Coroutine/RProto 纳入 allgc + 根钩子 + 遍历钩子 + `collectgarbage` + vmdriver `--gc-stress`；4000 例语料压力下零差异；vm_tests 162/162）；**M5b-2b 写屏障与安全点收口 ✅**（① 屏障静态审计 + ② 加载期锚点与安全点 + ③ `collectgarbage("param")` 量化编码 + ④ `--max-mem`/memcap + ⑤ 三色自检扩到闭包/上值/线程/proto + ⑥ negctl 固化；当场修掉 8 个真 bug，含 `StepResult` 哨兵从 M1a 起就与工作量计数撞号）；**M5b-3 `__gc` 终结器 ✅**（GCTM 真调 Lua 闭包：0 结果 / 不许 yield / 报错只警告 / 可复活；顺手修掉分代模式从 M5b-2a 起"线程被涂黑 → 主栈不是根"的真 bug，并补 `--gc-gen` 差分档；vm_tests 173/173） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧 ✅（尾调用 O(1) 10 万层；协程嵌套/`<close>` 跨 yield/yield 穿 pcall/coroutine.close/`__close` 中 yield ✅）；**M5 收官** | 4 周 ✅ |
 | **M6** | 标准库：base/string/utf8/table/math → io/os → debug/coroutine。**顺序由 triage.py 的缺口排名定**：print/assert/string/math → 加载与模块系统（load/require/package/loadfile/dofile，是一整块）→ table/pairs/next/coroutine → setmetatable/getmetatable/collectgarbage → io/os/debug。**定位（已定）**：标准库是**面向差分测试的薄壳**，生产路径走 FFI，所以"够用即可"是默认档，不追求性能与完备性——但**语义规格不许将就**（见下方两条红线）。**M6 追加（2026-10-30，RGL 用户层改判，见 ADR-0008 档位节）**：① `open()` 必须**逐库可裁剪**（外部脚本档不给 io/os/debug/package；别只留一个 `openall`——档位差异只能体现在"开了哪些库"，不能是两台 VM）；② debug 库的**计数钩子**要做，它是每帧指令预算的底座，但**超限策略不在 M6**（在 M7） | 各库单测 + triage 覆盖率上升 + **只开白名单库能跑通一份外部样例脚本** | 3 周 |
-| **M7** | 新 FFI + CLI（REPL、参数处理）+ **零拷贝验收基准进 CI**（ADR-0008：FFI 调用 ≤5ns+callee、Vec3 往返零分配、string_view 零拷贝）。**开工前先定 ADR-0008 的"开放提案"：可存储原生对象引用的三档生命周期（`borrowed`/`value`/`close`）**——含 `borrowed` 是否用世代句柄、`value` 门槛是否改 `trivially_copyable && trivially_destructible`、`close` 可否包引用计数（决定 `shared` 是否需第四档）。**M7 追加（2026-10-30 用户层改判，ADR-0008 档位节）**：① 宿主注册表 dump 出**机器可读清单**（注册表是契约唯一真相源，清单喂文档与校验器）；② **离线校验器最小版**——扫脚本调用点验名字存在 / 实参个数 / 参数形状。**为什么这条不能省**："契约破了编不过"是 C++ 脚本才有的性质，VM 动态派发下少传一个参数只有跑到才知道，没有这道离线检查那条优势在 Lua 层就是静默丢失；③ **每帧指令预算的策略层**（计数钩子的底座在 M6）：超限 Raise 落在哪、`<close>` 变量谁关、预算按帧如何 replenish | 嵌入示例：宿主注册 typed extern 并被脚本调用；microbench 达标；**外部样例脚本在四件隔离（白名单库 / 严格全局 / 内存上限 / 指令预算）下跑通且调用点被校验器验过** | 3 周（原 2 周，追加 ①②③）。**进度（2026-11-03）：追加项 ①②③ 全部完成**（①② = `VM::contract_json` + `tools/fficontract.py`；③ = 每帧指令预算，见切片 15）。**四件硬隔离全部到齐**：严格全局 ✅、指令预算 ✅（切片 15）、白名单库 ✅（切片 16：`Lib` 位掩码 + `Lib::External`）、堆上限 ✅（切片 17：`State::set_memory_limit`）。**M7 验收项"外部样例脚本在四件隔离下跑通"已达成**——`tests/m7/external_acceptance.sh`：白名单库 + 严格全局 + 帽 83872B（实测用量 41936B）+ 预算 458 条指令（实测 229 条），quick/full 两档 × 两个构建都跑。剩余：libclang 类型表生成器、契约 B 静态检查、CLI SIGINT（REPL 已完成，见 §4 切片 18）、零拷贝基准进 CI；另有一条已登记的限制——**一个线程只认一台活跃 VM**（AGENTS §7）。 |
+| **M7** | 新 FFI + CLI（REPL、参数处理）+ **零拷贝验收基准进 CI**（ADR-0008：FFI 调用 ≤5ns+callee、Vec3 往返零分配、string_view 零拷贝）。**开工前先定 ADR-0008 的"开放提案"：可存储原生对象引用的三档生命周期（`borrowed`/`value`/`close`）**——含 `borrowed` 是否用世代句柄、`value` 门槛是否改 `trivially_copyable && trivially_destructible`、`close` 可否包引用计数（决定 `shared` 是否需第四档）。**M7 追加（2026-10-30 用户层改判，ADR-0008 档位节）**：① 宿主注册表 dump 出**机器可读清单**（注册表是契约唯一真相源，清单喂文档与校验器）；② **离线校验器最小版**——扫脚本调用点验名字存在 / 实参个数 / 参数形状。**为什么这条不能省**："契约破了编不过"是 C++ 脚本才有的性质，VM 动态派发下少传一个参数只有跑到才知道，没有这道离线检查那条优势在 Lua 层就是静默丢失；③ **每帧指令预算的策略层**（计数钩子的底座在 M6）：超限 Raise 落在哪、`<close>` 变量谁关、预算按帧如何 replenish | 嵌入示例：宿主注册 typed extern 并被脚本调用；microbench 达标；**外部样例脚本在四件隔离（白名单库 / 严格全局 / 内存上限 / 指令预算）下跑通且调用点被校验器验过** | 3 周（原 2 周，追加 ①②③）。**进度（2026-11-03）：追加项 ①②③ 全部完成**（①② = `VM::contract_json` + `tools/fficontract.py`；③ = 每帧指令预算，见切片 15）。**四件硬隔离全部到齐**：严格全局 ✅、指令预算 ✅（切片 15）、白名单库 ✅（切片 16：`Lib` 位掩码 + `Lib::External`）、堆上限 ✅（切片 17：`State::set_memory_limit`）。**M7 验收项"外部样例脚本在四件隔离下跑通"已达成**——`tests/m7/external_acceptance.sh`：白名单库 + 严格全局 + 帽 83872B（实测用量 41936B）+ 预算 458 条指令（实测 229 条），quick/full 两档 × 两个构建都跑。剩余：libclang 类型表生成器、契约 B 静态检查、零拷贝基准进 CI（CLI 的 REPL 与 SIGINT 都已完成，见 §4 切片 18/19）；另有一条已登记的限制——**一个线程只认一台活跃 VM**（AGENTS §7）。 |
 | **M8** | 测试套件转换（`tools/dialect_trans.py`，用官方 lua 跑转换脚本）+ 全量绿。**风险已前置**：`triage.py` 实测参考侧 29/34 文件加 3 行前缀即可独立跑（可逐文件差分，不必先建 all.lua harness）；官方套件本身跑在 5.5 `global` 严格模式，与本方言 ADR-0011 同向 | 官方套件（转换后）100% 通过；`api/` 部分按新 FFI 重写 | 3 周 |
 | **M9** | （独立项目）baseline copy-and-patch JIT，x86-64 先行 | deopt 一致性 fuzz：随机在 safepoint 强降，结果不变 | 另立项 |
 
@@ -3349,6 +3349,48 @@ lua.cli    解释器主程序
 > 进程，下一步做。
 >
 > 现在的账：变异 **287 条**（+4），三档全绿。
+
+> **M7 CLI 收尾②：SIGINT（2026-11-03）**
+>
+> REPL 做完之后 Ctrl-C 还会直接结束进程，手用必然撞到。
+>
+> **设计上比参考更安全的一处**：参考的 `laction` 在信号处理器里 arm 一个计数
+> 钩子（`lua_sethook` → `settraps` 遍历 CallInfo 链），而链是 `std::deque`——
+> 处理器撞上 `push_back` 的中间态就是 UB。本侧把"要中断"降成一个
+> `std::atomic<bool>`，处理器里**只有一次原子写 + 一次 sigaction**，逐指令路径
+> 自己读它。`static_assert(is_always_lock_free)` 钉死——非 lock-free 的 atomic
+> 会在处理器里取锁，那是死锁的直接来源。
+>
+> **为什么那个读必须常开、而且必须便宜**：先量了两个备选——全程挂 trap（让
+> `trace_exec` 每指令跑一次）0.547s → 0.637s，**贵 16%**；而一个 relaxed 原子读
+> + 一个几乎不可能跳的分支是 **0.520/0.529/0.524/0.528（基线 0.524–0.551，
+> 测不出差别）**。所以常开，不让所有人替"只有 Ctrl-C 才会变真"的东西付 16%。
+>
+> 四条语义，各有判据：① 中断是普通错误、**能被 `pcall` 接住**（参考同规）；
+> ② **第二次 Ctrl-C 直接结束进程**（处理器换成 `SIG_DFL`）——这是给"被 pcall
+> 吞掉的死循环"留的后门，没有它 `while true do pcall(f) end` 就再也停不下来；
+> ③ **提示符处按 Ctrl-C 只丢半行**，这要求 `install_sigint` 不带 `SA_RESTART`，
+> 而 `fgetc` 一被打断就返回 EOF 并置 `EINTR` ⇒ `read_line` **必须把 EINTR 与
+> 真 EOF 分开**，否则按一下 Ctrl-C 就把 REPL 关了；④ REPL 每次中断之后重新装回
+> 处理器（否则 ② 会咬到自己）。
+>
+> 判据 `tools/sigintcheck.py`：三格，每格都先确认"**发信号之前进程真的在跑**"
+> （跑循环的靠它在 stdout 打的那行 `started` 定位）——少了这条，测试就退化成
+> "发了信号，然后断言某件事"，而那件事可能本来就会发生。空闲那格的主判据是
+> "进程还活着"而不是"下一条命令打出 2"：后者有时序（信号可能在进阻塞读之前就
+> 到），会被误判成失败。
+>
+> **同批修掉一条只在并发下出现的假失败**（这条比 SIGINT 更值得记，因为它坑了
+> 我两轮）：`test.sh negctl` 的源码档间歇报"1 个探针在干净构建上稳定失败"，
+> **永远是 `vm_tests`、永远 367/368、单独复跑必过**。前两次我都归因成"机器太忙"
+> ——都没有证据，也都没解释"为什么总是同一份、同一个数"。根因是
+> `vm_test.cpp` 的 `fx()` 把 loadfile 语料写到**固定路径**
+> `/tmp/opencode/vmw3_<name>`，而五个分片同时跑这份测试，`fopen(...,"wb")` 是
+> truncate ⇒ 另一个进程读到半截文件，`V134g loadfile` 失败。
+> **先复现再改**：把路径改回固定值，5 路并发 20 轮 ⇒ 第 16 轮命中、红的正是
+> V134g；改成进程号前缀之后 5 路并发 **200 次运行 0 命中**。
+> 方法论：**症状的形状比"机器忙不忙"有用得多**——"只在并发时、总是同一份、
+> 复跑就过"指向**进程间共享状态**，而"机器太忙"解释不了"总是同一份"。
 
 > **三条流程级教训（都花了时间，都机制化了）**：
 > ① **"通过"必须是可失败的**。第一轮差分报"6 个文件通过"，实测其中 5 个是
