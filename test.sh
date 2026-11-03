@@ -357,6 +357,13 @@ case "$MODE" in
     # 且 `--negctl` 的 F/G 两格钉着"帽真的拦得住跑飞的"与"不许误杀"）。
     step "m8diff" $PY tools/m8/m8diff.py
     step "m8diff [asan]" env LUACPP_BUILD=build-asan $PY tools/m8/m8diff.py
+    # **全门也要进闸**（2026-11-03）：上面两次跑的是**降门档**（官方自己的
+    # "跑别人的测试快一点"），`_soft/_port` 会把 errors/files/big 的关键段整段
+    # 跳过——降门"25/34"与全门"25/34"在数字上恰好同值，但覆盖的是**两批不同
+    # 的段落**（降门多 attrib、全门多 big/verybig/errors/files）。只跑降门 =
+    # 提交可以带着全门回归过关。全门只跑常规构建：它测的是语义，asan 改的是
+    # "看得见什么"（由上面两次 + 差分网覆盖）。实测 +19s。
+    step "m8diff [全门]" $PY tools/m8/m8diff.py --gate=full
     ;;
   negctl)
     # **10 分钟是硬上限**（用户 2026-11-02 定）：negctl 也用它，没有 30 分钟的

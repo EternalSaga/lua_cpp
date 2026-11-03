@@ -4691,6 +4691,31 @@ int main() {
           has_err(r, "v137c:") && !has_err(r, "vmtest:"));
   }
 
+  // ---- errerr：错误处理自己没栈了（"error in error handling"） ----
+  {
+    // 回归动机（M8 全门 errors.lua，2026-11-03）：`errerr` 原来是
+    // `new_string` + `push`，而 `push` 又走 `ensure`，`ensure` 看到"额外区
+    // 还要更多"再调 `errerr` ⇒ 三帧无限递归，合法程序直接 SIGSEGV：
+    //   pcall(function() xpcall(loop, function (m) pcall(loop) end) end)
+    // 参考侧正常收口：ERRERR 由**最内层** pcall 接住（`false, "error in
+    // error handling"`），外层 msgh 继续跑完并返回 15。
+    auto r139 = run(f, R"(
+      local function loop (x,y,z) return 1 + loop(x, y, z) end
+      local ok, res, msg = pcall(function()
+        local r, m = xpcall(loop, function (m)
+          local r2, m2 = pcall(loop)
+          assert(r2 == false and m2 == "error in error handling")
+          return 15
+        end)
+        return r, m
+      end)
+      return ok, res, msg
+    )");
+    CHECK("V139a 错误处理自己没栈：不崩，ERRERR 被最内层 pcall 接住",
+          r139 && truthy(r139, 0, true) && truthy(r139, 1, false) &&
+              is_i(r139, 2, 15));
+  }
+
   std::print("=== M5a vm: {}/{} ===\n", g_passed, g_total);
   return g_passed == g_total ? 0 : 1;
 }

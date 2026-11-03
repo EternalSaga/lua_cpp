@@ -3570,6 +3570,73 @@ MUTATIONS = [
               "——最容易被当成'正常退出'而没人发现",
         probes=["sigintcheck"],
     ),
+    # ---- errerr / 栈溢出的错误处理（M8 全门 errors.lua 现场）----
+    # 判据面是 vm_tests 的 V139a（一个合法程序，修复前直接 SIGSEGV）。
+    # 两条各打一半：① 错误路径自己压栈 ⇒ errerr→push→ensure→errerr 无限递归；
+    # ② 处理栈溢出期间收栈 ⇒ 把保护点的槽剪掉，ERRERR 从内层 pcall 穿出去。
+    dict(
+        name="errerr-allocates-on-full-stack",
+        file="src/state/lua.state.cppm",
+        old="""    if (static_cast<int>(cur->thread.stack.size()) <= kMaxStack) {
+      // 正常区还有空间：top+1 <= kMaxStack 时 push 一定成功。
+      if (cur->thread.top < kMaxStack) {
+        push(msg);
+        throw Raise{SlotIndex{cur->thread.top - 1}, DeoptReason::Error};
+      }
+      // 正常区刚好用满（top == kMaxStack）：**不能走 push**——那会触发
+      // `ensure` 的 "stack overflow"，而不是 ERRERR。先扩到带预留槽的大小。
+      cur->thread.stack.resize(
+          static_cast<std::size_t>(kMaxStack + kErrStackSpace + 1));
+    }
+    constexpr int kSlot = kMaxStack + kErrStackSpace;
+    s(kSlot) = msg;
+    throw Raise{SlotIndex{kSlot}, DeoptReason::Error};""",
+        new="""    push(msg);  // NEGCTL: 错误路径自己压栈（push→ensure→errerr 无限递归）
+    throw Raise{SlotIndex{cur->thread.top - 1}, DeoptReason::Error};""",
+        claim="`errerr` 只在'栈已经到顶'时被调用；那一刻 push 会走 ensure，而 "
+              "ensure 看到'额外区还要更多'又调 errerr ⇒ 三帧无限递归，一个合法"
+              "程序就把进程打成 SIGSEGV（V139a 修复前实测 rc=139）。消息串必须"
+              "是装配期预 intern 的，载荷放进 ensure 特意留的那一格。",
+        probes=["vm_tests"],
+    ),
+    dict(
+        name="shrink-stack-during-stack-error",
+        file="src/state/lua.state.cppm",
+        old="    if (inuse > kMaxStack) return;  // 还在额外区里用着，别收",
+        new="    // NEGCTL: 处理栈溢出时也收栈（会把保护点的槽剪掉）",
+        claim="栈溢出期间保护点/错误对象可能就停在额外区（> kMaxStack）；收栈会把"
+              "它们从数组里剪掉。之后 try_call 的 ensure(func+1) 在 catch 块里"
+              "重新报 stack overflow，ERRERR 便从内层 pcall 穿出去（errors.lua "
+              "全门 assert(msg == 15) 的同一现场，V139a 红）。",
+        probes=["vm_tests"],
+    ),
+    # ---- CLI 的两处可观测形状（M8 全门 main.lua 现场）----
+    # 判据面是 `m8-cli`（跑 m8diff 的 main/files：真解释器端到端）。
+    dict(
+        name="luainit-chunkname-commandline",
+        file="src/main.cpp",
+        old="      } else if (do_string(vm, init, false, init_name) != 0) {",
+        new="      } else if (do_string(vm, init, false) != 0) {  // NEGCTL: 丢掉 LUA_INIT 的 chunk 名",
+        claim="`LUA_INIT` 的 chunk 名是 `=LUA_INIT`（或 `=LUA_INIT_5_5`），会进"
+              "错误消息前缀；退回默认的 `=(command line)` 之后，main.lua 的"
+              "`LUA_INIT:1: msg` 那格找不到消息",
+        probes=["m8-cli"],
+    ),
+    dict(
+        name="warn-prefix-per-part",
+        file="src/main.cpp",
+        old="""  if (!g_warn_cont) {
+    std::fputs("Lua warning: ", stderr);
+    g_warn_cont = true;
+  }""",
+        new="""  // NEGCTL: 每一段都重新打前缀（参考是 warnfon/warnfcont 状态机）
+  std::fputs("Lua warning: ", stderr);
+  g_warn_cont = true;""",
+        claim="参考的多段警告只在前缀打一次（`warnfon` → `warnfcont`）："
+              "`warn('a','b','c')` 输出 `Lua warning: abc`。每段都打前缀会让"
+              "readline 那条三段警告变成三行，main.lua 断言整条消息时红。",
+        probes=["m8-cli"],
+    ),
     # ---------------- M7 FFI ----------------
     # 参数槽的类型检查是整个 FFI 的地基：少了它，"声明什么就只收什么"变成
     # "按签名的布局重新解释 payload"——字符串的 payload 是个指针，直接当整数

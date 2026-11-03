@@ -3031,6 +3031,9 @@ inline void setup(VM& vm) {
   });
   // OOM 消息必须在"还可能 OOM 之前"备好——参考 luaS_init 的 G->memerrmsg。
   vm.gc_.init_memerrmsg();
+  // `errerr`（"error in error handling"）同样发生在"错误处理自己没栈了"的时刻，
+  // 消息串必须提前备好——那条路径不许分配（见 init_errerrmsg 的注释）。
+  vm.gc_.init_errerrmsg();
   vm.gc_.init_mode_name();  // 弱表判据要在标记期读 "__mode"，同样必须提前备好
   // 锚点表同理，而且更严格：**建表本身就是一次可失败分配**，若把它推迟到
   // 第一次 anchor_obj，那次紧急回收恰好发生在"正要被锚的对象还没进表"的时刻

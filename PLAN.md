@@ -2626,6 +2626,59 @@ lua.cli    解释器主程序
 >   进程停在增量模式，同一个形状**不触发**（实测）。这类"前置状态"要在
 >   语料注释里写清楚，否则负对照会假绿。
 
+> **M8 波 22（2026-11-03）：全门 21/34 → 25/34，0 个 DIFF —— 只有一个真 bug**
+>
+> 起因是用户问"还有多少测试过不了"。查下来全门 6 个红里只有 `errors` 是
+> **产品**问题，其余是转换器/预言机/已登记例外。逐条收口：
+>
+> * **`errerr` 在栈顶分配**（真 bug）。`luaD_errerr` 原来写
+>   `new_string("error in error handling") + push`，而 `push` 走 `ensure`，
+>   `ensure` 看到"额外区还要更多"又调 `errerr` ⇒ **errerr/ensure/push 三帧
+>   无限递归**。一个合法程序直接 SIGSEGV（rc=139）：
+>   `pcall(function() xpcall(深递归, function (m) pcall(深递归) end) end)`。
+>   修法照参考（它的 `luaD_errerr` 也是"写一个字再抛"，只是数组多用
+>   `EXTRA_STACK=5` 格）：消息串装配期预 intern（`init_errerrmsg`，与 memerrmsg
+>   同族），`ensure` 在扩到 ERRORSTACKSIZE 时**多留一格**给 errerr 当预留槽，
+>   业务代码写不进去（上限仍是 `n > ERRORSTACKSIZE ⇒ errerr`）。
+> * **处理栈溢出期间不许收栈**（参考 ldo.c:419 的 `inuse <= MAXSTACK`）。
+>   我们的 `shrink_stack` 无条件夹到 kMaxStack，把内层 pcall 的**边界槽**
+>   （在额外区里）剪掉了；于是 `try_call` 的 `ensure(func+1)` 在 catch 块里
+>   重新报 stack overflow，ERRERR 从内层 pcall 穿出去，冒充外层 xpcall 的
+>   结果（errors.lua 全门 `assert(msg == 15)`）。次序也照参考改成
+>   "seterrorobj（降 top）→ shrinkstack"，否则 inuse 还停在溢出高度，第二次
+>   溢出的计数从 999966 变 1000166。
+> * **`errors` 余下两件**：① 转换器把 `l1`（currentline 派生）当计数 +1，
+>   而 `stack` 表里也是方言行号 ⇒ HAND 补一条；② 输出里的绝对深度
+>   999965/999966 是 AGENTS §7 的已登记偏差，norm 只掩计数——深度机制本身由
+>   `cstack.lua` 的 `final count: 250044` 逐字节钉着。
+> * **`big` / `verybig` 是转换器，不是引擎**：两处的生成串里是参考写法的源码
+>   （`format` 的哪个实参是键、`b[1]`/`b[#b-1]`/`xxxx(3)`）。HAND 各补一条，
+>   实测改完两侧逐字节相同。`big` 另需按 all.lua:178 放进 `coroutine.wrap`
+>   （它末尾 `coroutine.yield'b'` 是设计；单跑时**参考也**报 "outside a
+>   coroutine"）。降门档（`_soft`）连协程都不起、什么都不打印，这样 VACUOUS
+>   判据才仍然认得出"没跑"。
+> * **`files` / `main` 必须用真解释器跑**（CLI_TESTS）。`refrun`/`vmdriver`
+>   没有 `arg` 表、没有"用 progname 起子进程"。新增：stdin 给**空管道**
+>   （`/dev/null` 可 seek，参考侧自己就先在 files.lua:272 断言失败）、
+>   `-e "dofile(prelude)"` 注入 gates（`-e` 在方言里是严格 chunk，直接赋值
+>   会报未声明）、本侧用 `exec -a` 包装脚本带 `--lua55-compat`（progname 起
+>   的子进程也要非严格档）、`cwd=TESTS`（官方套件本来就是从测试目录跑）。
+> * **`attrib`/`main` 的 GATED 是量出来的，不是认领的**：`_probe_dlopen_gap()`
+>   每次跑都做一次真 `package.loadlib("libs/lib1.so")`，参考 `LOADED`、本侧
+>   `NO` 才允许记 GATED，报告里打出这条依据和第一处分叉。`fetch_tests.sh`
+>   现在负责编 `libs/*.so`——不编的话参考侧在 attrib:272 就中止，
+>   **整段 C 模块测试根本没被比较过**（以前就是这样，假覆盖）。
+> * **顺带抓出的两个 CLI 可观测面**（`main.lua` 全门）：① `LUA_INIT` 的
+>   chunk 名是 `=LUA_INIT`/`=LUA_INIT_5_5`，以前一律 `=(command line)`，
+>   官方断言 `LUA_INIT:1: msg` 直接过不了；② 多段警告的前缀只该打一次
+>   （`warn("a","b","c")` ⇒ `Lua warning: abc`），以前每段都打。
+> * **判据的判据**：m8diff 的 `--negctl` 从 7 格扩到 10 格（H–J 打
+>   `_gate_note`：名单+能力差 ⇒ GATED、能力差消失 ⇒ DIFF、不在名单 ⇒ DIFF；
+>   K 在真实资产上量能力差）。negctl 新增 4 条变异：`errerr` 分配、
+>   溢出期间收栈、`LUA_INIT` chunk 名、警告前缀；新增 `m8-cli` 探针
+>   （真解释器端到端）。`test.sh full` 加 `m8diff --gate=full`（+19s）——
+>   只跑降门的话全门回归可以带着过关。
+
 > **negctl 提速（2026-11-02 晚）：24 分钟 → 13.2 分钟，分片真并发**
 >
 > 用户否过"顺序切块"：那不减总墙钟，只把 600s 的挂死阈值摊开。现在的做法：

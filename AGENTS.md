@@ -68,13 +68,16 @@
 与未覆盖混进同一标签，于是 25/34 低报了实际覆盖。
 
 **`N/34` 不带门档就没有意义**：`--gate=reduced`（默认，官方自己的降门档，
-`_soft/_port/_nomsg = true`）与 `--gate=full`（三门全开）实测差 4 格
-（**25 → 21**）。此前 PRELUDE 把三个门写死成 true，于是"25 PASS"的真实含义是
-"25 个文件在降门档下逐字节同形"，而**全门那 20/34 只能靠手改源码得到**——
-手改的临时态没人复现。现在是一条命令，且门档名打在输出行上，藏不掉。
-默认留降门是因为全门下 `errors`/`attrib`/`files`/`main`/`big` 会因**已经登记的原因**
-红（绝对栈深度阈值、缺 `libs/names.lua`、缺 CLI 宿主）；把已知例外混进提交门槛
-就是再造一个"永远红的判据"。
+`_soft/_port/_nomsg = true`）与 `--gate=full`（三门全开）**覆盖的不是同一批段落**
+（降门多 `attrib`、全门多 `big`/`verybig`/`errors`/`files`）。实测（2026-11-03）
+两档都是 **25/34**、0 个 DIFF，数字同值纯属巧合。此前 PRELUDE 把三个门写死成
+true，于是"25 PASS"的真实含义是"25 个文件在降门档下逐字节同形"，而**全门那
+20/34 只能靠手改源码得到**——手改的临时态没人复现。现在是一条命令，且门档名打在
+输出行上，藏不掉。全门剩下 9 个的账：`attrib`/`main` GATED（**每次现量** dlopen
+能力差，不是认领）、`api`/`code`/`memerr` GATED（ltests 门后）、
+`bwcoercion`/`tracegc` MODULE、`all` HARNESS、`heavy` MEMLIMIT。
+默认仍留降门（快一半），但**提交门槛 `test.sh full` 两档都跑**——只跑降门等于
+"全门回归可以带着过关"。
 
 ```bash
 ./test.sh check      # 完整性 + 资产预检（秒级，不建不跑）

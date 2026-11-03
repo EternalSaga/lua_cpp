@@ -368,6 +368,13 @@ int cli_msghandler(state::VM& vm, int base, int narg) {
 /// 启动 `@off`）。**库本身不打印**（`warn_fn` 默认 nullptr ⇒ 静默丢弃），
 /// 打印是宿主的事，所以两侧默认都不出声；CLI 在这里把它接上。
 bool g_warn_on = true;
+/// 当前是否处在**同一条**警告的中段（参考 warnfcont 的状态：`Lua warning: `
+/// 前缀只在一条消息的**开头**打一次，后续片段直接续写）。
+///
+/// 这一格以前是错的：`warn("a","b","c")` 实测打出
+/// `Lua warning: aLua warning: bLua warning: c`，而参考是 `Lua warning: abc`。
+/// 单实参的警告看不出来，`main.lua` 的 readline 警告是三段拼的，当场暴露。
+bool g_warn_cont = false;
 void cli_warn(state::VM&, const std::string& msg, bool tocont) {
   // 控制消息：只在 tocont==0 且首字符是 '@' 时生效（实测 checkcontrol 的判据），
   // 且**永不打印**。
@@ -377,7 +384,15 @@ void cli_warn(state::VM&, const std::string& msg, bool tocont) {
     return;
   }
   if (!g_warn_on) return;
-  std::fprintf(stderr, "Lua warning: %s%s", msg.c_str(), tocont ? "" : "\n");
+  if (!g_warn_cont) {
+    std::fputs("Lua warning: ", stderr);
+    g_warn_cont = true;
+  }
+  std::fputs(msg.c_str(), stderr);
+  if (!tocont) {  // 最后一段：补换行，下一条重新打前缀
+    std::fputc('\n', stderr);
+    g_warn_cont = false;
+  }
 }
 
 /// 严格模式的**免声明名单**：从"此刻真的装上了哪些全局"推导，不是手写清单。
@@ -481,13 +496,19 @@ int run_loaded(state::VM& vm, int func, int narg) {
   return report(vm, vm.s(static_cast<int>(r.error().value.raw())));
 }
 
-/// 参考 `dostring`：`-e` 的 chunkname 是 "=(command line)"，mode 是 "t"
+/// 参考 `dostring`：chunkname 默认是 "=(command line)"，mode 是 "t"
 /// （**文本 only**：命令行上给二进制没意义）。
-int do_string(state::VM& vm, const char* src, bool strict) {
+///
+/// `LUA_INIT` 走的是同一套，但 chunkname 不同（参考 lua.c:392-397）：
+/// 命中 `LUA_INIT_5_5` 时 `"=LUA_INIT_5_5"`、回落到 `LUA_INIT` 时
+/// `"=LUA_INIT"`。**这条进可观测面**：`LUA_INIT` 里报错的消息前缀就是它
+/// （官方 main.lua:171 断言消息以 `LUA_INIT:1: ` 开头），以前一律写成
+/// `(command line)`，那一格直接过不了。
+int do_string(state::VM& vm, const char* src, bool strict,
+              const char* chunkname = "=(command line)") {
   std::string err;
   const int func =
-      load::load_text_chunk(vm, src, "=(command line)", "t", err, strict,
-                                &g_globals);
+      load::load_text_chunk(vm, src, chunkname, "t", err, strict, &g_globals);
   if (func < 0) {
     message(err.c_str());
     return 1;
@@ -765,7 +786,21 @@ int repl_run(state::VM& vm, int func) {
 /// 参考 Lua 的 REPL 压根没有严格档，兼容档是它最接近的对应物。
 /// **脚本档的默认值不变**（仍是严格），这条只影响交互档；想测严格代码可以用
 /// `--strict`（见调用点）。
-int do_repl(state::VM& vm) {
+int do_repl(state::VM& vm, bool no_env) {
+  // 参考 lua.c:702 的 `lua_initreadline`：REPL 开始时尝试加载 readline 库，
+  // 失败就发一条警告（`unable to load readline library '<name>'`）。本侧没有
+  // readline；**只在 `LUA_READLINELIB` 被显式指定时**按同样的形状警告——
+  // 参考不指定时用的是默认 "libreadline.so"，本机装了它所以不警告；我们也
+  // 不警告才对得上。（这是个宿主能力缺口，不是语言语义：什么时候接 readline
+  // 由 CLI 那一刀决定，M8 的 `main.lua` 只钉"警告的形状"。）
+  // `-E` 会把 `l_getenv` 换成 no_getenv，参考于是看不到这个变量 ⇒ 这里同规。
+  if (!no_env) {
+    if (const char* rl = std::getenv("LUA_READLINELIB")) {
+      cli_warn(vm, "unable to load readline library '", true);
+      cli_warn(vm, rl, true);
+      cli_warn(vm, "'", false);
+    }
+  }
   const bool tty = stdin_is_tty();
   std::string line;
   for (;;) {
@@ -876,14 +911,17 @@ int real_run(state::VM& vm, int argc, char** argv, const Args& a) {
   // `-E` 已经把它整个关掉（参考把 l_getenv 换成 no_getenv）。
   if (!a.no_env) {
     const char* init = nullptr;
-    if (const char* v = std::getenv("LUA_INIT_5_5"))
+    const char* init_name = "=LUA_INIT";
+    if (const char* v = std::getenv("LUA_INIT_5_5")) {
       init = v;
-    else if (const char* v = std::getenv("LUA_INIT"))
+      init_name = "=LUA_INIT_5_5";
+    } else if (const char* v = std::getenv("LUA_INIT")) {
       init = v;
+    }
     if (init != nullptr) {
       if (init[0] == '@') {  // @file：加载并运行那个文件（参考同规）
         if (do_file_as_init(vm, init + 1) != 0) return 0;
-      } else if (do_string(vm, init, false) != 0) {
+      } else if (do_string(vm, init, false, init_name) != 0) {
         return 0;
       }
     }
@@ -927,7 +965,7 @@ int real_run(state::VM& vm, int argc, char** argv, const Args& a) {
       // 参考 lua.c:761 的 tty 分支：**先 print_version 再进 REPL**（所以裸跑
       // `lua` 会看到横幅）。这里与上面 a.version 那处不重复打。
       if (!banner_done) print_version();
-      return do_repl(vm) == 0 ? 1 : 0;
+      return do_repl(vm, a.no_env) == 0 ? 1 : 0;
     }
     std::string err;
     const int func =
@@ -950,7 +988,7 @@ int real_run(state::VM& vm, int argc, char** argv, const Args& a) {
     // **`-i` 在脚本跑完之后**才进 REPL（参考 lua.c:763 的位置）。脚本出错时
     // 不进（`rc == 1` 才进）——参考那里也只有 status == LUA_OK 才继续。
     if (!banner_done) print_version();
-    if (do_repl(vm) != 0) rc = 0;
+    if (do_repl(vm, a.no_env) != 0) rc = 0;
   }
   return rc;
 }

@@ -2249,6 +2249,45 @@ HAND = {
         # 转换器把它减了 1；参考值 3 才是对的。
         ("assert(a == 2)", "assert(a == 3)", 1),
     ],
+    # `big.lua` 用 `string.format` 现造一段**嵌套源码**。转换器不进字符串、
+    # 也分不清 format 的哪个实参是键——第一个 `lim-1` 是 `X[...]` 的**下标**
+    # （方言要 −1），第二个 `lim-2` 是**值**（不动）。机械规则两头都会错：
+    # 都不改 ⇒ `X[lim-1] == lim-2` 恒假；都改 ⇒ 变成查倒数第三个元素。
+    "big": [
+        ('("assert(X[%d] == %d)"):format(lim - 1, lim - 2)',
+         '("assert(X[%d] == %d)"):format(lim - 2, lim - 2)', 1),
+    ],
+    # `verybig.lua` 的 `prog = [[ … ]]` 是**完整的程序源码**（运行期写到临时文件
+    # 再 dofile）。转换器把字符串一律当不透明数据，所以里面三处索引还是参考写法。
+    # 这不是"漏改"——字符串里绝大多数内容就是数据，只有这一处是代码；
+    # 逐条人工给，和 db.lua 的嵌套源码同一个做法。
+    "verybig": [
+        ('assert(b[1] == "a10" and b[2] == 5 and b[#b-1] == "a50009")',
+         'assert(b[0] == "a10" and b[1] == 5 and b[#b-2] == "a50009")', 1),
+        ('assert(xxxx(3) == "a11")', 'assert(xxxx(2) == "a11")', 1),
+    ],
+    # `main.lua` 里也有**字符串里的嵌套源码**：`prepfile` 把字符串写成临时
+    # 文件、再用 progname 跑它，另有几段直接进 shell（`echo "…" | lua`）。
+    # 转换器一律不进字符串，所以 `arg` 的索引全是参考的 0/±1 基。
+    # `#arg` 是计数，两侧同值，不动。
+    "main": [
+        ("RUN('echo \"print(arg[1])\" | lua - -h > %s', out)",
+         "RUN('echo \"print(arg[0])\" | lua - -h > %s', out)", 1),
+        ('RUN(\'env LUA_INIT="X=tonumber(arg[1])" lua %s 3.2 > %s\', prog, out)',
+         'RUN(\'env LUA_INIT="X=tonumber(arg[0])" lua %s 3.2 > %s\', prog, out)', 1),
+        ("RUN('echo \"print(...)\" | lua -e \"arg[1] = 100\" - > %s', out)",
+         "RUN('echo \"print(...)\" | lua -e \"arg[0] = 100\" - > %s', out)", 1),
+        # `local a = [[ … ]]`：整段是程序（prepfile(a) 之后用 progname 跑）。
+        # 位置平移 −1；期望值（'a'/'b'/'c'/'--'/"-e "/undef）是数据，不动。
+        ("  assert(#arg == 3 and arg[1] == 'a' and\n"
+         "         arg[2] == 'b' and arg[3] == 'c')\n"
+         "  assert(arg[-1] == '--' and arg[-2] == \"-e \" and arg[-3] == '%s')\n"
+         "  assert(arg[4] == undef and arg[-4] == undef)\n",
+         "  assert(#arg == 3 and arg[0] == 'a' and\n"
+         "         arg[1] == 'b' and arg[2] == 'c')\n"
+         "  assert(arg[-2] == '--' and arg[-3] == \"-e \" and arg[-4] == '%s')\n"
+         "  assert(arg[3] == undef and arg[-5] == undef)\n", 1),
+    ],
     # `__pairs` 自定义迭代器交回的键**不是表键**（表是空的），是迭代器自己造的
     # 序号：参考写 `return foo, x, 0` 然后 foo 交回 1,2,3…。方言无法知道这种
     # 合成键要不要平移，所以这里保留原值（PLAN 登记的 nextvar 人工分支）。
@@ -2318,6 +2357,13 @@ HAND = {
          "local x = D.upvalueid(function () return debug end, 0)", 1),
         # 消息里 `%d+` 抓的行号与 currentline **都是方言坐标**，相减的偏移
         # 不变（-2）；转换器把位置侧当计数又 +1 了。
+        # （2026-11-03）同一个错法的第二种形状：`stack` 表里装的是从 traceback
+        # 里 `:(%d+):` 抓出来的行号，`l1` 是 `debug.getinfo(...).currentline + 2`
+        # ——两者都在方言坐标里，比较时不该再补。`stack[i]` 被正确平移成
+        # `stack[i-1]`（下标空间），`l1` 却被 `pos-to-count` 加了 1，于是循环
+        # 永远停不下来，撞到下一行 `assert(stack[i] == l)`（errors.lua 全门）。
+        ("  while stack[((i) - 1)] ~= ((l1) + 1) do",
+         "  while stack[((i) - 1)] ~= (l1) do", 1),
         ('  assert(tonumber(line) == ((debug.getinfo(1, "l").currentline - 2) + 1))',
          '  assert(tonumber(line) == debug.getinfo(1, "l").currentline - 2)', 1),
         # `xpcall(string.find, …)` 的返回值穿过 xpcall：首值是方言位置（0），

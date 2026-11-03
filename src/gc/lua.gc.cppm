@@ -1733,6 +1733,24 @@ class Collector {
     set_gc(&memerrmsg_, o);
     has_memerrmsg_ = true;
   }
+  /// 参考 `luaD_seterrorobj` 的 `LUA_ERRERR` 分支：`error in error handling`。
+  ///
+  /// **与 memerrmsg 同一个道理，而且更硬**：`errerr` 只在"栈已经到顶"或
+  /// "msgh 嵌套快把原生栈吃完"时被调用，那一刻再 `new_string` 一次就可能
+  /// 触发回收（回收自己也要栈/内存），更糟的是 `vmdriver` 实测过
+  /// `errerr → push → ensure → errerr` 的无限递归，进程直接 SIGSEGV。
+  /// 所以这条串必须在装配期就 intern 好、挂成常驻根，抛错路径全程零分配。
+  void init_errerrmsg() {
+    if (has_errerrmsg_) return;
+    obj::TString* ts = new_string("error in error handling");
+    GCObject* o = reinterpret_cast<GCObject*>(ts);
+    add_root(o);  // 常驻根：错误处理路径任何时刻都要能用
+    set_gc(&errerrmsg_, o);
+    has_errerrmsg_ = true;
+  }
+  bool has_errerrmsg() const { return has_errerrmsg_; }
+  const Value& errerrmsg() const { return errerrmsg_; }
+
   obj::TString* mode_name_ = nullptr;  // 预 intern 的 "__mode"（见 init_mode_name）
   bool has_memerrmsg() const { return has_memerrmsg_; }
   const Value& memerrmsg() const { return memerrmsg_; }
@@ -2695,6 +2713,8 @@ class Collector {
   /// MINORMAJOR/MAJORMINOR），实测读回 20/50/68/250/200/9600
   Value memerrmsg_{};       // init_memerrmsg 填；见 raise_oom 注释
   bool has_memerrmsg_ = false;
+  Value errerrmsg_{};       // init_errerrmsg 填；见 errerr 注释（零分配要求）
+  bool has_errerrmsg_ = false;
   std::uint8_t gcparams_[6] = {  // 6 == LUA_GCPN
       code_param(20), code_param(50), code_param(68),
       code_param(250), code_param(200), code_param(9600)};

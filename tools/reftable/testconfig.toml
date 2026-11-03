@@ -471,6 +471,14 @@ targets = ["luacpp"]
 note = "Ctrl-C：死循环能中断且 REPL 活着、脚本档非零退出、空闲提示符只丢半行"
 
 [[negctl.probes]]
+name = "m8-cli"
+kind = "tool"
+path = "tools/m8/m8diff.py"
+args = ["--only=main,files", "--gate=full"]
+targets = ["luacpp", "vmdriver"]
+note = "真解释器端到端：LUA_INIT 的 chunk 名、多段警告的拼接、readline 警告、arg 表"
+
+[[negctl.probes]]
 name = "replcheck-negctl"
 kind = "tool"
 path = "tools/replcheck.py"

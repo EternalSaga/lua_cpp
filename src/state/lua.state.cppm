@@ -601,33 +601,49 @@ struct VM {
   const Value& s(int i) const { return cur->thread.stack[static_cast<std::size_t>(i)]; }
   /// luaD_growstack：只增不减；越限报 "stack overflow"（参考 MAXSTACK）。
   /// 越限时的**额外区**是规格的一部分（ldo.c:377-385）：先把栈扩到
-  /// ERRORSTACKSIZE（MAXSTACK + 2*LUA_MINSTACK），再报错——msgh/traceback
-  /// 需要那 40 格才跑得起来（errors.lua 的 "stack overflow" 段）。已经在那片
+  /// ERRORSTACKSIZE（MAXSTACK + STACKERRSPACE=200），再报错——msgh/traceback
+  /// 需要那片空间才跑得起来（errors.lua 的 "stack overflow" 段）。已经在那片
   /// 额外区里还要更多 ⇒ `errerr`（"error in error handling"）。
   void ensure(int n) {
-    if (n > static_cast<int>(cur->thread.stack.size())) {
-      if (n > kMaxStack) {
-        if (static_cast<int>(cur->thread.stack.size()) > kMaxStack) errerr();
-        if (cur->thread.stack.size() <
-            static_cast<std::size_t>(kMaxStack + kErrStackSpace))
-          cur->thread.stack.resize(
-              static_cast<std::size_t>(kMaxStack + kErrStackSpace));
-        error("stack overflow");
-      }
-      int ns = static_cast<int>(cur->thread.stack.size());
-      while (ns < n) ns *= 2;
-      // **夹到 MAXSTACK**（参考 luaD_growstack 的 `if (newsize > MAXSTACK)
-      // newsize = MAXSTACK;`）。不夹的话栈会长到 2 的幂（1048576），
-      // "stack overflow" 的实际触发点上移——cstack.lua 的
-      // `final count: 250044` 实测变成 262140。
-      if (ns > kMaxStack) ns = kMaxStack;
-      cur->thread.stack.resize(static_cast<std::size_t>(ns));  // 索引免疫搬移（宪法 3）
+    const int size = static_cast<int>(cur->thread.stack.size());
+    // **已经在错误额外区**（size = ERRORSTACKSIZE + 1；多出来的那一格是
+    // `errerr` 的预留槽，见 errerr 的注释）。额外区里还能用
+    // [kMaxStack, ERRORSTACKSIZE)，再往上就是"错误处理时又出错"。
+    //
+    // 这一档必须**先于** `n <= size` 判断：多出来的那一格不让业务代码拿到，
+    // 否则 errerr 的载荷会被下一次 push 盖掉。
+    if (size > kMaxStack) {
+      if (n > kMaxStack + kErrStackSpace) errerr();
+      return;
     }
+    if (n <= size) return;
+    if (n > kMaxStack) {
+      // 普通增长越界：先扩到 ERRORSTACKSIZE，**再 +1 给 errerr 留一格**
+      // （`errerr` 不许 ensure：那一格保证永远在 size 之内、又永远被这里的
+      // 上限挡住，业务代码写不进来）。
+      cur->thread.stack.resize(
+          static_cast<std::size_t>(kMaxStack + kErrStackSpace + 1));
+      error("stack overflow");
+    }
+    int ns = size;
+    while (ns < n) ns *= 2;
+    // **夹到 MAXSTACK**（参考 luaD_growstack 的 `if (newsize > MAXSTACK)
+    // newsize = MAXSTACK;`）。不夹的话栈会长到 2 的幂（1048576），
+    // "stack overflow" 的实际触发点上移——cstack.lua 的
+    // `final count: 250044` 实测变成 262140。
+    if (ns > kMaxStack) ns = kMaxStack;
+    cur->thread.stack.resize(static_cast<std::size_t>(ns));  // 索引免疫搬移（宪法 3）
   }
-  /// luaD_shrinkstack（ldo.c:1105）：错误处理完把"错误额外区"收回去。
-  /// 不收的话栈尺寸一直停在 ERRORSTACKSIZE（> kMaxStack），下一次 `ensure`
-  /// 直接走 errerr 分支——实测 `pcall(深度递归)` 之后 `xpcall(…, msgh)`
-  /// 立刻返回 "error in error handling"（err-top 探针）。
+  /// luaD_shrinkstack（ldo.c:419）：错误处理完把"错误额外区"收回去。
+  /// 不收的话栈尺寸一直停在 ERRORSTACKSIZE（> kMaxStack），一直白占着。
+  ///
+  /// **处理栈溢出期间不许收**（参考同一条判据 `inuse <= MAXSTACK`）：此刻
+  /// 保护点的槽号与错误对象可能就停在额外区（> kMaxStack），把数组缩到
+  /// kMaxStack 就是把它们当场剪掉。实测症状（2026-11-03）：`xpcall(深递归,
+  /// handler)` 的 handler 里再 `pcall(深递归)`，内层 pcall 的边界在额外区；
+  /// 收栈之后 `ensure(func+1)` 重新报 "stack overflow"，于是 ERRERR 从
+  /// `try_call` 的 **catch 块里**再抛一次，谁都不接，最后冒充外层 xpcall 的
+  /// 错误（`errors.lua` 全门 `assert(msg == 15)` 的现场）。
   void shrink_stack() {
     Thread& t = cur->thread;
     if (static_cast<int>(t.stack.size()) <= kMaxStack) return;
@@ -636,18 +652,46 @@ struct VM {
       if (ci.top > inuse) inuse = ci.top;
     inuse += 1;
     if (inuse < kMinStack) inuse = kMinStack;
-    int want = inuse * 2;
-    if (want > kMaxStack) want = kMaxStack;
+    if (inuse > kMaxStack) return;  // 还在额外区里用着，别收
+    const int max = (inuse > kMaxStack / 3) ? kMaxStack : inuse * 3;
+    if (static_cast<int>(t.stack.size()) <= max) return;
+    int want = (inuse > kMaxStack / 2) ? kMaxStack : inuse * 2;
     if (want < static_cast<int>(t.stack.size()))
       t.stack.resize(static_cast<std::size_t>(want));
   }
   /// luaD_errerr（ldo.c:215）：**不再跑 msgh**、直接以 LUA_ERRERR 抛出。
+  ///
+  /// **这条路径不许分配，也不许 ensure。** 它被调用的时刻恰恰是"栈已经到顶"
+  /// 或"msgh 嵌套快把原生栈吃完"——再 `new_string`/`push` 一次，就是
+  /// push → ensure → errerr 的无限递归。实测症状：`pcall` 里套一个
+  /// `xpcall(深递归, function (m) pcall(深递归) end)` 直接把进程打成 SIGSEGV
+  /// （asan 的栈就是 errerr/ensure/push 三帧循环）。
+  ///
+  /// **参考也是"写一个字再抛"**（ldo.c:215 的 `luaD_errerr`：`luaS_newliteral`
+  /// + `setsvalue2s(L, L->top.p, msg); L->top.p++`），只是它的数组永远比逻辑
+  /// 大小多 `EXTRA_STACK=5` 格，所以"不 grow 直接写 top"总是合法。本侧的数组
+  /// 没有那 5 格，于是用两条等价路径：
+  ///   * 还没进错误额外区且正常区没满：普通压栈（`ensure` 不会越界）；
+  ///   * 正常区刚好用满 / 额外区已满：消息放进 `ensure` 特意留下的**预留槽**
+  ///     （kMaxStack + kErrStackSpace）。那一格永远在 size 之内（resize 时
+  ///     +1），又永远被 ensure 的上限挡住（业务代码写不进来）。
+  /// 消息串本身在装配期预 intern 并挂成常驻根（`init_errerrmsg`）⇒ 零分配。
   [[noreturn]] void errerr() {
-    obj::TString* ts = gc_.new_string("error in error handling");
-    Value v;
-    set_gc(&v, reinterpret_cast<GCObject*>(ts));
-    push(v);
-    throw Raise{SlotIndex{cur->thread.top - 1}, DeoptReason::Error};
+    const Value& msg = gc_.errerrmsg();
+    if (static_cast<int>(cur->thread.stack.size()) <= kMaxStack) {
+      // 正常区还有空间：top+1 <= kMaxStack 时 push 一定成功。
+      if (cur->thread.top < kMaxStack) {
+        push(msg);
+        throw Raise{SlotIndex{cur->thread.top - 1}, DeoptReason::Error};
+      }
+      // 正常区刚好用满（top == kMaxStack）：**不能走 push**——那会触发
+      // `ensure` 的 "stack overflow"，而不是 ERRERR。先扩到带预留槽的大小。
+      cur->thread.stack.resize(
+          static_cast<std::size_t>(kMaxStack + kErrStackSpace + 1));
+    }
+    constexpr int kSlot = kMaxStack + kErrStackSpace;
+    s(kSlot) = msg;
+    throw Raise{SlotIndex{kSlot}, DeoptReason::Error};
   }
   void push(const Value& v) {
     ensure(cur->thread.top + 1);
@@ -1232,17 +1276,23 @@ struct VM {
       // （参考在这一段里仍然让 __close 的错误走 msgh）。
       cur->thread.errfunc = old_errfunc;
       // 错误被这个保护点吃住了（线程还活着）⇒ 展开快照作废。
-      clear_unwind();
-      shrink_stack();  // luaD_pcall：错误处理后收回错误额外区
-      // **把 top 收回到函数槽**（参考 luaD_pcall 的 `luaD_seterrorobj(status,
-      // oldtop)`，oldtop = savestack(func)）。不收回的后果（实测 so2）：
-      // 栈溢出被 pcall 吃掉后，top 还停在 kMaxStack 附近，紧接着 xpcall 调
-      // msgh（call1 从「当前 top」往上搭）又撞一次 "stack overflow"，而这次
-      // 没有任何保护点 ⇒ 整个 chunk 被打死（errors.lua 的 stack overflow 段）。
+      //
+      // **先把错误值搬进 C++ 局部，再收栈。** `errerr` 的载荷放在
+      // ERRORSTACKSIZE 那个预留槽（见 VM::errerr），而 shrink_stack 会把栈
+      // 收到 kMaxStack 以下——先收再读就是越界读。搬出来之后到
+      // `s(func) = err` 之间没有任何会调 Collector 的操作（只有 vector 的
+      // resize），所以这个 Value 不会在没根的状态下被回收。
       const Value err = s(eslot);
-      ensure(func + 1);
+      clear_unwind();
+      // **次序照抄参考 luaD_pcall（ldo.c:1092-1094）**：closeprotected →
+      // seterrorobj（值搬到 func、**top 收回到 func+1**）→ shrinkstack。
+      // 收栈必须按**收回后的** inuse 算：先收栈再降 top 的话，inuse 还停在
+      // 溢出的高度，于是栈永远收不回去——实测第二次 "stack overflow" 的
+      // 计数从 999966 变成 1000166（errors.lua 的三次重复）。
       s(func) = err;
-      top() = func + 1;  // 错误对象就在 func，top = func+1
+      top() = func + 1;
+      shrink_stack();  // luaD_pcall：错误处理后收回错误额外区
+      ensure(func + 1);  // 收栈不会切掉 func（inuse 从 func+1 起算），这里是保险
       return std::unexpected(Error{SlotIndex{func}, r.reason});
     }
   }
