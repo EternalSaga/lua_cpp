@@ -3580,33 +3580,39 @@ MUTATIONS = [
         probes=["sigintcheck"],
     ),
     # ---- errerr / 栈溢出的错误处理（M8 全门 errors.lua 现场）----
-    # 判据面是 vm_tests 的 V139a（一个合法程序，修复前直接 SIGSEGV）。
-    # 两条各打一半：① 错误路径自己压栈 ⇒ errerr→push→ensure→errerr 无限递归；
-    # ② 处理栈溢出期间收栈 ⇒ 把保护点的槽剪掉，ERRERR 从内层 pcall 穿出去。
+    # 判据面是 `m8-errors`（m8diff --only=errors --gate=full，跑官方文件本身）。
+    # 只有一条变异有判据（下面那条 `shrink-stack-during-stack-error`）：修复前的
+    # SIGSEGV 是**三件事的合取**，拆开之后"errerr 自己分配/压栈"这一半单独摘掉
+    # 已经压不出任何差别——实测记在下面那条的 uncatchable 里，别当"测过了"。
     dict(
         name="errerr-allocates-on-full-stack",
         file="src/state/lua.state.cppm",
-        old="""    if (static_cast<int>(cur->thread.stack.size()) <= kMaxStack) {
-      // 正常区还有空间：top+1 <= kMaxStack 时 push 一定成功。
-      if (cur->thread.top < kMaxStack) {
-        push(msg);
-        throw Raise{SlotIndex{cur->thread.top - 1}, DeoptReason::Error};
-      }
-      // 正常区刚好用满（top == kMaxStack）：**不能走 push**——那会触发
-      // `ensure` 的 "stack overflow"，而不是 ERRERR。先扩到带预留槽的大小。
-      cur->thread.stack.resize(
-          static_cast<std::size_t>(kMaxStack + kErrStackSpace + 1));
-    }
-    constexpr int kSlot = kMaxStack + kErrStackSpace;
-    s(kSlot) = msg;
-    throw Raise{SlotIndex{kSlot}, DeoptReason::Error};""",
-        new="""    push(msg);  // NEGCTL: 错误路径自己压栈（push→ensure→errerr 无限递归）
-    throw Raise{SlotIndex{cur->thread.top - 1}, DeoptReason::Error};""",
-        claim="`errerr` 只在'栈已经到顶'时被调用；那一刻 push 会走 ensure，而 "
-              "ensure 看到'额外区还要更多'又调 errerr ⇒ 三帧无限递归，一个合法"
-              "程序就把进程打成 SIGSEGV（V139a 修复前实测 rc=139）。消息串必须"
-              "是装配期预 intern 的，载荷放进 ensure 特意留的那一格。",
-        probes=["vm_tests"],
+        old="""    const Value& msg = gc_.errerrmsg();
+    if (static_cast<int>(cur->thread.stack.size()) <= kMaxStack) {""",
+        new="""    const Value& msg = gc_.errerrmsg();
+    if (true) {  // NEGCTL: 走 push 那一条（错误路径自己压栈）""",
+        claim="错误处理路径不许分配、不许再 ensure（AGENTS §4.4 的同一条纪律）。",
+        # **等价变异（2026-11-03 实测，三个形状全压不出差别）**：
+        #   1. 把 errerr 换成 `push(msg)` + 原样抛出：h5、V139a/b、errors.lua
+        #      全门**全部照旧**。原因——现在的 `ensure` 把数组扩到"errerr 触发
+        #      阈值 +1"，而 push 只有在 `top == size` 时才会再撞 errerr；gdb 实
+        #      测 errerr 触发时 top=1000195/1000196 < size=1000201 ⇒ push 直接成功。
+        #   2. 连"去掉那个 +1"一起摘（= 修复前的 ensure + 修复前的 errerr）：h5
+        #      仍然不崩，errors.lua 全门仍然 PASS。
+        #   3. 三处一起摘（再加"溢出期间收栈"）：h5 不崩，但 errors.lua 红——
+        #      那个红是**收栈**单独就能造出来的（见下一条），不是这一半。
+        # 也就是说修复前的 rc=139 是合取：收栈 bug 把 top 停在数组末尾，push 才
+        # 真的绕回 errerr。机制的"缺席必挂"由下一条承担；这一半留作 OOM 路径的
+        # 纪律（与 init_memerrmsg 同族），**没有自己的判据**。
+        # 预留槽的越界写同样追不到：`std::vector` 的容量富余 ⇒ asan 看不见
+        # （实测摘掉 +1 之后 asan 档 vm_tests 370/370 全绿；与 3814 行那条
+        # 已登记的 uncatchable 同一个道理）。零分配那一半要压出来需要"第 N 次
+        # 分配恰好失败"的确定性探针（债-6b），而这份语料光栈数组就要 ~16MB，
+        # 内存帽的窗口不可能稳定命中。
+        uncatchable="等价变异：`ensure` 把数组扩到阈值+1 ⇒ errerr 触发时 top 恒 "
+                    "< size，`push` 必成功（gdb 实测 top=1000196/size=1000201）。"
+                    "修复前的 SIGSEGV 需要与 shrink_stack 的 bug 合取，那一半由 "
+                    "`shrink-stack-during-stack-error` 承担判据",
     ),
     dict(
         name="shrink-stack-during-stack-error",

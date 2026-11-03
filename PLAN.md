@@ -2672,12 +2672,43 @@ lua.cli    解释器主程序
 >   chunk 名是 `=LUA_INIT`/`=LUA_INIT_5_5`，以前一律 `=(command line)`，
 >   官方断言 `LUA_INIT:1: msg` 直接过不了；② 多段警告的前缀只该打一次
 >   （`warn("a","b","c")` ⇒ `Lua warning: abc`），以前每段都打。
-> * **判据的判据**：m8diff 的 `--negctl` 从 7 格扩到 10 格（H–J 打
->   `_gate_note`：名单+能力差 ⇒ GATED、能力差消失 ⇒ DIFF、不在名单 ⇒ DIFF；
->   K 在真实资产上量能力差）。negctl 新增 4 条变异：`errerr` 分配、
->   溢出期间收栈、`LUA_INIT` chunk 名、警告前缀；新增 `m8-cli` 探针
->   （真解释器端到端）。`test.sh full` 加 `m8diff --gate=full`（+19s）——
->   只跑降门的话全门回归可以带着过关。
+> * **判据的判据**：m8diff 的 `--negctl` 从 7 格扩到 12 格（H–L 打 `_gate_note`：
+>   名单 + 能力差 + **两侧都死在 C 模块那一步** ⇒ GATED，任一条件不成立 ⇒ DIFF；
+>   M 在真实资产上量能力差）。negctl 新增 4 条变异（`errerr` 分配、溢出期间
+>   收栈、`LUA_INIT` chunk 名、警告前缀）与两个探针 `m8-cli`（真解释器端到端）、
+>   `m8-errors`（errors.lua 全门）。`test.sh full` 加 `m8diff --gate=full`（+19s）
+>   ——只跑降门的话全门回归可以带着过关。
+>
+> **M8 波 22 补（2026-11-03）：两条新变异被实测降级——一条换判据、一条登记压不到**
+>
+> 跑 `./test.sh negctl` 时这两条各暴露一件事，都不是"网有洞"，是**变异本身不成立**：
+>
+> * `shrink-stack-during-stack-error` 原来挂 `vm_tests`，报"无人抓到"（复跑一致，
+>   不是 flake）。查下来：摘掉 guard 之后 `errors.lua` 全门**稳定**红在
+>   `assert(msg == 15)`，但 V139 那种"外面再包一层 pcall"的写法走不到收栈那一步
+>   （`inuse > kMaxStack` 不成立）；换成顶层写法（h7）行为又随内联而变——加一行
+>   `fprintf` 就从"看起来正确"翻成"msgh 被反复重入"。**看代码生成的判据不能当
+>   负对照**（AGENTS §5 的 flake 教训），所以改挂 `m8-errors`：跑官方文件本身，
+>   语义判据，不依赖布局。
+> * `errerr-allocates-on-full-stack` 同样"无人抓到"，而这次是**等价变异**，三个
+>   形状全压不出差别：① 把 errerr 换成 `push(msg)` ⇒ h5 / V139a/b / errors.lua
+>   全门全部照旧；② 连"去掉预留槽那个 +1"一起摘（= 修复前的 ensure + 修复前的
+>   errerr）⇒ 仍然不崩、仍然 PASS；③ 三处一起摘（再加溢出期间收栈）⇒ h5 不崩，
+>   errors.lua 红，但那个红是收栈单独就能造出来的。gdb 给了原因：现在 `ensure`
+>   把数组扩到"errerr 触发阈值 +1"，而 push 只在 `top == size` 时才再撞 errerr，
+>   实测 errerr 触发时 top=1000196 / size=1000201 ⇒ push 必成功。**修复前那个
+>   SIGSEGV 是合取**：收栈 bug 把 top 停在数组末尾，push 才绕得回去。
+>   预留槽的越界写也追不到（`std::vector` 容量富余，asan 档 vm_tests 370/370 全绿，
+>   与 `result-fail-second-slot-unensured` 同一条已登记的 uncatchable）；零分配
+>   那一半要压出来需要"第 N 次分配恰好失败"的确定性探针（债-6b），而这份语料
+>   光栈数组就 ~16MB，内存帽的窗口不可能稳定命中。
+>   ⇒ 登记 `uncatchable=`，并把 `errerr`/`ensure` 的注释从"再 push 就是无限递归"
+>   改成带条件的说法（**这条注释此前把合取写成了单因**，照着它写负对照必然扑空）。
+>
+> 一条可复用的判据：**写负对照之前先问"摘掉之后是哪个可观测量会变"**，并且**手工
+> 施加变异跑一遍**再登记（这两条都是跑工具才发现的，读代码读不出来）。机制本身
+> 保留——它照抄参考的边界纪律（`luaD_errerr` 也是"写一个字再抛"），与
+> `init_memerrmsg` 同族；删实现只在"机制是本仓自造的余量"时才做。
 
 > **negctl 提速（2026-11-02 晚）：24 分钟 → 13.2 分钟，分片真并发**
 >

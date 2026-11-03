@@ -611,7 +611,10 @@ struct VM {
     // [kMaxStack, ERRORSTACKSIZE)，再往上就是"错误处理时又出错"。
     //
     // 这一档必须**先于** `n <= size` 判断：多出来的那一格不让业务代码拿到，
-    // 否则 errerr 的载荷会被下一次 push 盖掉。
+    // 否则 errerr 的载荷会被下一次 push 盖掉。**这条是边界纪律，不是量出来的**：
+    // 实测把 +1 去掉之后 asan 档 vm_tests 370/370 全绿——`std::vector` 的容量
+    // 富余让那一格越界写追不到（与 `result-fail-second-slot-unensured` 同一条
+    // 已登记的 uncatchable）。
     if (size > kMaxStack) {
       if (n > kMaxStack + kErrStackSpace) errerr();
       return;
@@ -661,11 +664,20 @@ struct VM {
   }
   /// luaD_errerr（ldo.c:215）：**不再跑 msgh**、直接以 LUA_ERRERR 抛出。
   ///
-  /// **这条路径不许分配，也不许 ensure。** 它被调用的时刻恰恰是"栈已经到顶"
-  /// 或"msgh 嵌套快把原生栈吃完"——再 `new_string`/`push` 一次，就是
-  /// push → ensure → errerr 的无限递归。实测症状：`pcall` 里套一个
-  /// `xpcall(深递归, function (m) pcall(深递归) end)` 直接把进程打成 SIGSEGV
-  /// （asan 的栈就是 errerr/ensure/push 三帧循环）。
+  /// **这条路径不许分配，也不许 ensure**（AGENTS §4.4 的同一条纪律：报错的路径
+  /// 自己再分配，就可能触发回收/再失败）。
+  ///
+  /// **但"再 push 一次就是 errerr→ensure→errerr 无限递归"这句要说清条件**
+  /// （2026-11-03 把它写成负对照时实测出来的）：修复前确实如此——`pcall` 里套
+  /// `xpcall(深递归, function (m) pcall(深递归) end)` 直接 SIGSEGV（rc=139，
+  /// asan 的栈就是 errerr/ensure/push 三帧循环）。**那是合取**：当时
+  /// `shrink_stack` 在处理栈溢出期间也收栈，把保护点剪掉，top 被留在数组末尾，
+  /// push 才真的越不过去。现在 `ensure` 把数组扩到"errerr 的触发阈值 +1"，
+  /// 而 push 只在 `top == size` 时才会再撞 errerr；gdb 实测 errerr 触发时
+  /// top=1000196 / size=1000201 ⇒ 单独把这里换成 `push` **压不出任何差别**
+  /// （h5、V139a/b、errors.lua 全门全部照旧）。所以这条机制的"缺席必挂"由
+  /// `shrink-stack-during-stack-error` 承担，本函数自己的两条负对照登记为
+  /// `uncatchable`（理由与实测三条都在 negctl.py 那条里），**别当"测过了"**。
   ///
   /// **参考也是"写一个字再抛"**（ldo.c:215 的 `luaD_errerr`：`luaS_newliteral`
   /// + `setsvalue2s(L, L->top.p, msg); L->top.p++`），只是它的数组永远比逻辑
