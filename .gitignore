@@ -9,3 +9,8 @@ __pycache__/
 # 当前插桩了哪些站点。入库必然与 src/ 状态漂移（AGENTS §4"推导值不落盘"同一条）。
 src/core/lua.negctl_gen.h
 build-entt/
+
+# 性能测量的输出（run_bench --json 的落点）。会漂的数字不落盘（AGENTS §4"推导值不落盘"）。
+/tools/perf/out-*.json
+/*.json
+!compile_commands.json
