@@ -8,6 +8,10 @@ repository = "https://github.com/example/luapp"
 
 languages = ["languages/luapp"]
 
+[lib]
+kind = "Rust"
+version = "0.7.0"
+
 # 本地语法仓库由 editors/install.sh 生成（git init + commit）。
 # 它和上游 tree-sitter-lua 同一份文法，只是把 grammar 名改成 luapp，
 # 这样 Zed 编译时的 `--export=tree_sitter_luapp` 和 parser.c 的符号一致。

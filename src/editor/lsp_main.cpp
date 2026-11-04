@@ -179,6 +179,7 @@ struct Document {
   std::vector<FieldUse> field_uses;
   std::vector<Outline> outline;
   bool has_collective_global = false;
+  bool has_ast = false;
 
   Document(std::string u, std::string p, std::string t, std::int64_t ver)
       : uri(std::move(u)), path(std::move(p)), text(std::move(t)),
@@ -212,8 +213,20 @@ struct Document {
   }
 
   const Token* token_at(std::size_t off) const {
+    // **start 优先**：LSP 的 position 是"字符之间"的位置，`off` 落在
+    // 上一个 token 的 end 与下一个 token 的 start 上是同一个数。先看
+    // start==off 的 token，否则 `print(x)` 里 hover `x` 会命中 '('
+    // （'(' 的 end == x 的 start），表现为"变量上没反应、往右一格才有"。
     for (const auto& t : tokens)
-      if (t.start <= off && off <= t.end) return &t;
+      if (t.start == off && t.kind == lua::lex::TK_NAME) return &t;
+    for (const auto& t : tokens)
+      if (t.start < off && off < t.end) return &t;
+    for (const auto& t : tokens)
+      if (t.end == off && t.kind == lua::lex::TK_NAME) return &t;
+    for (const auto& t : tokens)
+      if (t.start == off) return &t;
+    for (const auto& t : tokens)
+      if (t.end == off) return &t;
     return nullptr;
   }
 
@@ -328,6 +341,7 @@ struct Document {
     field_uses.clear();
     outline.clear();
     has_collective_global = false;
+    has_ast = false;
 
     // 内置全局（推导自实际装配的库）。
     const std::size_t n = text.size();
@@ -346,6 +360,7 @@ struct Document {
     lua::parse::Parser p(text, "@" + path, arena, opts);
     auto chunk = p.parse_chunk();
     if (chunk) {
+      has_ast = true;
       Walker w{*this, **chunk};
       w.run();
     }
@@ -853,7 +868,7 @@ void Server::publish(Document& d) {
   } else {
     scan_unknown = true;
   }
-  if (scan_unknown && !d.has_collective_global) {
+  if (scan_unknown && d.has_ast && !d.has_collective_global) {
     // strict 解析只报第一个未声明名字；其余同类错误按 token 扫描补全。
     // 语法错误不扫（那时每个标识符都可能只是被错误结构牵连）。
     std::set<std::string> seen;
