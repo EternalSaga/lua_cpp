@@ -1401,8 +1401,30 @@ def sweep_strays(label, kill=True):
         except OSError:
             cmd = ""
         if kill:
+            # **只有孤儿自己是进程组组长时才 killpg。**
+            #
+            # 现场（2026-11-04，`./test.sh negctl` 两次红）：并行分片里
+            # 1/2/4 的日志是 **0 字节**，而 3/5 完整 —— `>file 2>&1` 下 Python
+            # 是块缓冲，**只有 SIGKILL 才会一个字节都不留**。代码里唯一的
+            # SIGKILL 就是这里，而 `negctl_fan` 起分片时**没有 setsid**，所以
+            # 每个分片都和 `test.sh` 同一个进程组；某个分片先跑完，它的收尾
+            # 清扫若扫到一条"pgid 恰好等于我们这一组"的孤儿（本会话早先在前台
+            # 手跑、父进程已退出被 systemd 收养的二进制完全可能是这样），
+            # `killpg` 就把**兄弟分片连同它自己**一起端掉。症状极具误导性：
+            # 看起来像 OOM，而系统级与 cgroup 级的 oom_kill 计数**都是 0**。
+            #
+            # 判据：孤儿的 pgid == pid ⇒ 它是组长，killpg 只影响它这一组；
+            # 否则只能杀它自己（它的子进程留给下一轮/系统）。**宁可漏杀，
+            # 不许杀掉自己这一组** —— 漏杀下一轮还会扫到，自毁当场丢结论。
             try:
-                os.killpg(os.getpgid(pid), signal.SIGKILL)
+                own_group = os.getpgid(pid) == pid
+            except OSError:
+                own_group = False
+            try:
+                if own_group:
+                    os.killpg(pid, signal.SIGKILL)
+                else:
+                    os.kill(pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 try:
                     os.kill(pid, signal.SIGKILL)
