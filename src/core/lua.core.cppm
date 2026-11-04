@@ -150,6 +150,11 @@ struct alignas(16) Value {
     void* p;
     std::int64_t i;
     double n;
+    /// 16B 命名视图，**不是向量算术的机制**：全仓库零使用点 —— 聚合体按值
+    /// 进出走的是 `raw[]` + memcpy（`ffi::Aggregate<T>`，M7 第三刀 `688f541`）。
+    /// 这个成员的作用是让 union 恰好 16B、并把"为什么 16B"写在类型里。
+    /// 16B payload 真正承重的是 `Borrowed<T>`（ptr + epoch，见 ADR-0008 订正）。
+    /// 删它**不会**让 `Value` 变小（`raw[2]` 本来就是 16B）。
     float f4[4];
     std::uint64_t raw[2];
     constexpr Payload() : raw{0, 0} {}
