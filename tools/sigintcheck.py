@@ -157,7 +157,52 @@ def case_idle_prompt():
     return c
 
 
-CASES = [case_repl_loop, case_script_loop, case_idle_prompt]
+# 每种**回边形状**一条。为什么必须分别测：Ctrl-C 的安全点是挂在控制流转移处的
+# （与参考 `updatetrap` 同规），**每一条回边都是一个独立的挂点**，漏一条就是那种
+# 循环静默不可中断。而 A/B 只覆盖了 `while true do end`（一条 JMP 回边）。
+#
+# 实测（2026-11-04）：泛型 for 就是这么漏的 —— `OP_TFORPREP` 把 TFORCALL/
+# TFORLOOP **融合**了，后续迭代从 `OP_TFORCALL` 重新进入，只挂在 `OP_TFORLOOP`
+# 上就永不触发。那个 bug 活到手工试了五种循环形状才发现，当时仓库里没有任何网
+# 能发现它（`clidiff` 明确不收 SIGINT）。
+LOOP_SHAPES = [
+    ("数字 for（OP_FORLOOP 回边）", "local s = 0 for i = 1, 1e12 do s = s + i % 7 end"),
+    ("泛型 for（OP_TFORCALL 的融合回边）", "for i in function() return 1 end do end"),
+    ("while + 条件跳转（OP_TESTSET/TEST + 伴随 JMP）",
+     "local x = true while x do if x then end end"),
+    ("repeat 的 JMP 回边", "repeat until false"),
+]
+
+
+def case_loop_shapes():
+    """D：另外四种回边形状，每一种都必须能中断。"""
+    c = Case("D 四种回边形状：每一种都要能中断")
+    for name, body in LOOP_SHAPES:
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "spin.lua")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write('print("started")\n' + body + "\n")
+            p = spawn([path])
+            line = p.stdout.readline()
+            # **非空判据**：没跑到循环里就发信号，这一格等于没测。
+            if not c.check(line.strip() == "started",
+                           f"{name}：没等到 started（拿到 {line!r}）"):
+                reap(p, c)
+                continue
+            if not c.check(p.poll() is None,
+                           f"{name}：发信号前进程已退出 ⇒ 这一格什么都不测"):
+                reap(p, c)
+                continue
+            p.send_signal(signal.SIGINT)
+            out, err, rc, timedout = reap(p, c, timeout=5)
+            c.check(not timedout,
+                    f"{name}：Ctrl-C 之后仍在跑（这条回边没有安全点）")
+            c.check("interrupted!" in err, f"{name}：stderr 没有 interrupted!")
+            c.check(rc != 0, f"{name}：退出码 {rc}（中断应非零）")
+    return c
+
+
+CASES = [case_repl_loop, case_script_loop, case_idle_prompt, case_loop_shapes]
 
 
 def verdict(cases):

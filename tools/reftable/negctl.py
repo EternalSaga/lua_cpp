@@ -3075,10 +3075,12 @@ MUTATIONS = [
         old="""  void restart() {
     set_debt(0);
     stopped_ = false;
+    refresh_urgent_();
   }""",
         new="""  void restart() {
     debt_ = 0;  // NEGCTL: 直接清零（破坏 totalbytes-debt 不变式）
     stopped_ = false;
+    refresh_urgent_();
   }""",
         claim="LUA_GCRESTART 必须走 luaE_setdebt：直接 debt_=0 会把 "
               "collectgarbage(\"count\") 改写成初值（gc.lua 的 steps 段 600KB→17GB）",
@@ -3562,8 +3564,10 @@ MUTATIONS = [
     dict(
         name="sigint-ignored",
         file="src/vm/lua.vm.cppm",
-        old="      if (vm.interrupt_requested.load(std::memory_order_relaxed)) {",
-        new="      if (false) {  // NEGCTL: 不看中断标志",
+        old="inline void check_interrupt(VM& vm) {\n"
+            "  if (vm.interrupt_requested.load(std::memory_order_relaxed)) {",
+        new="inline void check_interrupt(VM& vm) {\n"
+            "  if (false) {  // NEGCTL: 不看中断标志",
         claim="中断请求必须有人看。摘掉之后 Ctrl-C 对正在跑的 Lua 代码完全没有"
               "作用（信号处理器只翻了一个没人读的标志）⇒ 死循环停不下来，"
               "判据的表现是**超时**",
@@ -5179,6 +5183,18 @@ MUTATIONS = [
         claim="read_number 的前缀窗口是 200（liolib.c 的 L_MAXLENNUM）：1001 位的"
               "数字必须**读失败并只吃掉前 200 字节**。放大窗口之后它能整段解析出来。",
         probes=["io-plain"],
+    ),
+    dict(
+        name="interrupt-forloop-no-check",
+        file="src/vm/lua.vm.cppm",
+        old="      check_interrupt(vm);  // 参考：FORLOOP 结尾 updatetrap「allows a signal to break the loop」",
+        new="      // NEGCTL: FORLOOP 不再查中断（纯数字 for 会静默不可中断）",
+        claim="Ctrl-C 挂在**控制流转移处**（与参考 updatetrap 同规），每一条回边是"
+              "一个独立挂点。去掉 FORLOOP 这一个 ⇒ 纯数字 for 的死循环再不响应 "
+              "Ctrl-C，而 while/repeat/泛型 for 照常 —— 所以判据必须**逐形状**过；"
+              "只测 `while true do end` 的旧网会全绿（实测泛型 for 的融合回边就是"
+              "这么漏掉的，见 sigintcheck 的 LOOP_SHAPES）。",
+        probes=["sigintcheck"],
     ),
 ]
 

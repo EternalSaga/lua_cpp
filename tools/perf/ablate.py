@@ -41,17 +41,17 @@ VM = "src/vm/lua.vm.cppm"
 # 所以每一项单独摘掉都省，合起来才是"折成一个标志"这个改造的上限。
 CHECKS = {
     "gc-flags": (
-        "    if ((vm.gc_.stress() || vm.gc_.inv_check_on()) && !vm.gc_.stopped()) {",
+        "    if (vm.gc_.urgent()) {",
         "    if (false) {",
-        "循环头的 GC 三标志 stress()/inv_check_on()/stopped()"),
+        "循环头的 GC 派生位 urgent()（三标志折一，见债-P4 第二刀）"),
     "pending": (
         "    if (vm.pending().has_value()) {",
         "    if (false) {",
         "循环头的 pending().has_value()（值驱动展开状态机入口）"),
     "interrupt": (
-        "      if (vm.interrupt_requested.load(std::memory_order_relaxed)) {",
-        "      if (false) {",
-        "每轮的中断原子读（Ctrl-C 检查点）"),
+        "  if (vm.interrupt_requested.load(std::memory_order_relaxed)) {",
+        "  if (false) {",
+        "中断检查（已从循环头挪到 check_interrupt，挂在控制流转移处）"),
     "yield-pc": (
         "    if (ci.yield_pc >= 0) {",
         "    if (false) {",

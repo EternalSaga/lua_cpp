@@ -903,6 +903,41 @@ int main() {
     CHECK("T33e 且锚确实生效（下一轮仍活着）", f.c.in_allgc(victim));
   }
 
+  {
+    // T34：循环头的派生位 `urgent_` 必须跟着三个标志走。
+    //
+    // 为什么这条必须有：`execute` 的循环头**每条字节码**只读一次 `urgent()`，
+    // 而它是 `(stress_ || inv_check_) && !stopped_` 的**缓存**（债-P4 第二刀：
+    // 三次字段读 + 两次短路求值 → 一次 load，实测省 3 条机器指令/字节码）。
+    // 缓存漏刷新**不会崩、也不改变正常模式的任何输出**（正常模式它恒假），只会
+    // 让 `--gc-stress`/`--inv-check` 静默变成空转 —— 那是"判据永远不响"那一类，
+    // 比没有判据更糟。所以每个写者都要在这里过一遍。
+    Fixture f;
+    // **先确保 GC 在跑**：`urgent_` 的表达式里带 `!stopped_`，而 Fixture 默认
+    // 把 GC 停掉（确定性优先）。不先 restart，下面每条断言都会因为
+    // `stopped_ == true` 而恒假——那种测试绿得再稳也只是空转。
+    f.c.restart();
+    CHECK("T34 初始 urgent 为假", !f.c.urgent());
+    f.c.set_stress(true);
+    CHECK("T34 set_stress(true) 后 urgent 为真", f.c.urgent());
+    f.c.stop(true);
+    CHECK("T34 stop 之后 urgent 为假（stress 也得让路）", !f.c.urgent());
+    // step_bytes 内部会临时解除 stopped：出来必须还原（漏了还原这条会红）。
+    f.c.step_bytes(0);
+    CHECK("T34 step_bytes 的临时解除不会把 urgent 留成真", !f.c.urgent());
+    f.c.restart();
+    CHECK("T34 restart 之后 urgent 恢复为真", f.c.urgent());
+    f.c.set_stress(false);
+    CHECK("T34 set_stress(false) 后 urgent 为假", !f.c.urgent());
+    f.c.set_inv_check(true, 1);
+    CHECK("T34 set_inv_check(true) 后 urgent 为真", f.c.urgent());
+    f.c.stop(true);
+    CHECK("T34 stop 之后 inv_check 那条也让路", !f.c.urgent());
+    f.c.set_inv_check(false, 1);
+    f.c.restart();
+    CHECK("T34 全关 + restart 之后 urgent 为假", !f.c.urgent());
+  }
+
   std::print("== M1 GC: {}/{} ==\n", g_passed, g_total);
   return g_passed == g_total ? 0 : 1;
 }

@@ -782,10 +782,31 @@ class Collector {
   void set_inv_check(bool on, unsigned stride = 1) {
     inv_check_ = on;
     inv_check_stride_ = stride == 0 ? 1 : stride;
+    refresh_urgent_();
   }
   bool stress() const { return stress_; }
-  void stop(bool s = true) { stopped_ = s; }
+  void stop(bool s = true) { stopped_ = s; refresh_urgent_(); }
   bool stopped() const { return stopped_; }
+
+  // ---------- 循环头的"本轮要不要停下来看 GC"（债-P4 第二刀） ----------
+  /// `execute` 的循环头**每条字节码**都要问一次这件事。原来问的是
+  /// `(stress() || inv_check_on()) && !stopped()` —— 三次字段读 + 两次短路
+  /// 求值，消融实测值 **7 条机器指令/字节码**（占当时 63 条欠账的 11%）。
+  ///
+  /// 折成一个**派生位** `urgent_` 后只剩一次 load + 一次分支。派生位由
+  /// 下面这几个写者维护，**没有别的写者**（2026-11-04 全量核过：运行期只有
+  /// `collectgarbage("stop")`/`"restart"` 两处会改，其余是启动期与 `"step"`
+  /// 的临时态）。
+  ///
+  /// **为什么不用"把三个字段折成位掩码"那种写法**：掩码只省一次 load，
+  /// 仍要两次测试；派生位是"算一次、读很多次"，而读者是热路径、写者全是
+  /// 冷路径。**代价是漏一个写者就静默失效**——`--gc-stress` 不推进、
+  /// `--inv-check` 不自检，而这两种失效 `./test.sh full` 都拦不住（自检本来
+  /// 就是 debug 档才开）。所以每个写者都配了一条负对照：摘掉它的
+  /// `refresh_urgent_()` ⇒ 对应探针必红。
+  bool urgent() const { return urgent_; }
+  /// 重算派生位。**每个写者末尾必须调**（见 `urgent()` 的注释）。
+  void refresh_urgent_() { urgent_ = (stress_ || inv_check_) && !stopped_; }
   /// **内部停步**（参考 GCSTPGC/GCSTPCLS：跑终结器时 GC 整个停掉）。
   /// 与"用户 stop"分开是**可观测**的：参考 `lua_gc` 只在内部停步时返回 -1，
   /// `luaB_collectgarbage` 的 checkvalres 于是让整条调用**不返回值** ⇒
@@ -796,7 +817,7 @@ class Collector {
   void set_pause(int percent) { gcpause_ = percent; }
   State state() const { return state_; }
   Kind kind() const { return kind_; }
-  void set_stress(bool on) { stress_ = on; }
+  void set_stress(bool on) { stress_ = on; refresh_urgent_(); }
 
   // ---------- collectgarbage（lapi.c lua_gc 的其余分支） ----------
   /// LUA_GCRESTART：luaE_setdebt(g,0) + 清 gcstp。
@@ -807,6 +828,7 @@ class Collector {
   void restart() {
     set_debt(0);
     stopped_ = false;
+    refresh_urgent_();
   }
   /// LUA_GCISRUNNING：gcrunning(g) 是 "gcstp == 0"（lgc.h:216）——问的是
   /// "有没有被停掉"，不是"这一轮扫完了没"
@@ -817,6 +839,7 @@ class Collector {
   bool step_bytes(std::int64_t n) {
     bool old = stopped_;
     stopped_ = false;
+    refresh_urgent_();  // 临时解除期间派生位跟着变（终结器会重入 VM）
     // 同上：改债要保 `totalbytes_ - debt_` 不变（参考 lua_gc 的 LUA_GCSTEP
     // 也是 luaE_setdebt）。
     set_debt((n <= 0) ? 0 : debt_ - n);
@@ -826,6 +849,7 @@ class Collector {
       work = true;
     }
     stopped_ = old;
+    refresh_urgent_();
     return work && state_ == State::Pause;
   }
 
@@ -2709,6 +2733,9 @@ class Collector {
   bool load_stress_ = false;  // 加载期安全点强制推进（缺口 ② 的负对照机关）
   bool anchor_built_ = false;  // 锚点表已在装配期建好
   bool inv_check_ = false;  // 三色不变式自检（vmdriver --inv-check）
+  /// 循环头的派生位：`(stress_ || inv_check_) && !stopped_`。见 `urgent()`
+  /// 的注释 —— **只许由 `refresh_urgent_()` 写**，不许直接赋值。
+  bool urgent_ = false;
   /// 默认值照 lstate.c:380-385（LUAI_GCPAUSE/GCMUL/GCSTEPSIZE/GENMINORMUL/
   /// MINORMAJOR/MAJORMINOR），实测读回 20/50/68/250/200/9600
   Value memerrmsg_{};       // init_memerrmsg 填；见 raise_oom 注释

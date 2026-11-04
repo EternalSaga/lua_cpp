@@ -1126,6 +1126,32 @@ inline std::string mask_string(int mask) {
 }  // namespace hook
 
 // ---------- 指令分发（luaV_execute 的 step） ----------
+/// **Ctrl-C 的安全点**。只在**控制流转移处**调用（与参考 `updatetrap` 同规）。
+///
+/// 参考的 `laction` 在处理器里 `lua_sethook(..., MASKCOUNT, 1)`，然后由
+/// `updatetrap(ci)` 在 `OP_JMP`/`dojump`/`OP_FORLOOP`/`OP_CALL` 等处把
+/// `ci->u.l.trap` 刷进局部 `trap`，`vmfetch` 每条指令查那个局部。
+/// **它并不是"真正的异步中断"**——信号处理器只翻一个位，解释器在安全点发现它；
+/// 这是唯一可行的形状，因为响应中断要跑 `__close`/元方法/报错，而那些都要求
+/// "Lua 栈对得上某个完整的程序点"，信号可能落在 `OP_ADD` 做了一半的时候。
+///
+/// 覆盖完备性：任何**循环**都必然经过 `OP_FORLOOP`/`OP_TFORLOOP`/`OP_JMP`
+/// 之一（循环 = 回边），任何**递归**都必然经过 `OP_CALL`/`OP_TAILCALL`。
+/// 所以"每条指令查"与"转移处查"覆盖的是同一个可中断集合，区别只在普通指令上
+/// 省掉那次原子读（消融实测 4-5 条机器指令/字节码）。
+///
+/// **别再挪回循环头**：那条路径每条字节码都要付，而中断是只有 Ctrl-C 才会
+/// 变真的东西。
+inline void check_interrupt(VM& vm) {
+  if (vm.interrupt_requested.load(std::memory_order_relaxed)) {
+    vm.interrupt_requested.store(false, std::memory_order_relaxed);
+    // `error()` 走普通错误展开 ⇒ **能被 pcall 接住**（参考同规：`lstop` 用
+    // 的是 `luaL_error`）。接住之后脚本照常跑，下一次 Ctrl-C 再中断一次——
+    // 这与指令预算刻意不同（那个接住就是永久挂死）。
+    vm.error("interrupted!", 1);
+  }
+}
+
 inline void step(VM& vm, CallInfo& ci, Instruction i) {
   const int op = P::get_op(i);
   const int a = P::get_a(i);
@@ -1156,8 +1182,10 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
   auto docondjump = [&](bool cond) {
     if (cond != static_cast<bool>(P::get_k(i)))
       ci.pc++;  // 跳过伴随 JMP
-    else
+    else {
       ci.pc += P::get_sj(code[ci.pc]) + 1;
+      check_interrupt(vm);  // 条件跳转的"跳了"那一支是回边的候选
+    }
   };
   // 原始算术：int/int → int；number/number → float；否则落到伴随 MMBIN。
   // 两条路各有一个 `*_arith_fast`：op 在调用点是编译期常量，走 fast 就能折成
@@ -1569,7 +1597,7 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
     case P::OP_TBC:
       M::register_tbc(vm, ra);  // luaF_newtbcupval
       return;
-    case P::OP_JMP: ci.pc += P::get_sj(i); return;
+    case P::OP_JMP: ci.pc += P::get_sj(i); check_interrupt(vm); return;
     case P::OP_EQ: docondjump(equalobj(vm, &vm.s(ra), &vm.s(ci.base + b))); return;
     case P::OP_LT: op_order(lessthan, M::TmLt); return;
     case P::OP_LE: op_order(lessequal, M::TmLe); return;
@@ -1599,15 +1627,18 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       else {
         vm.s(ra) = *rb;
         ci.pc += P::get_sj(code[ci.pc]) + 1;
+        check_interrupt(vm);
       }
       return;
     }
     case P::OP_CALL: {
       if (b != 0) vm.top() = ra + b;  // else 前一条指令置 top（MULTRET）
       precall(vm, ra, c - 1);
+      check_interrupt(vm);  // 递归里没有回边，只有 CALL —— 参考同规
       return;
     }
     case P::OP_TAILCALL: {
+      check_interrupt(vm);  // 尾递归 = 没有回边的循环，只有 TAILCALL
       int nb = b;
       const int nparams1 = c;
       const int delta = nparams1 ? ci.nextraargs + nparams1 : 0;
@@ -1744,6 +1775,7 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       } else if (floatforloop(vm, ra)) {
         ci.pc -= bx;
       }
+      check_interrupt(vm);  // 参考：FORLOOP 结尾 updatetrap「allows a signal to break the loop」
       return;
     }
     case P::OP_FORPREP:
@@ -1772,7 +1804,10 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
           rethrow_escape(r.error());
         // 到 TFORLOOP
         const Instruction li = code[ci.pc++];
-        if (!is_nil(&vm.s(nbase + 3))) ci.pc -= P::get_bx(li);  // 参考只判 nil
+        if (!is_nil(&vm.s(nbase + 3))) {  // 参考只判 nil
+          ci.pc -= P::get_bx(li);
+          check_interrupt(vm);  // 融合块里也有回边
+        }
       }
       return;
     }
@@ -1785,11 +1820,17 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       if (auto r = execute(vm, vm.cis().size() - 1); !r)  // 同上：OP_TFORCALL
         rethrow_escape(r.error());
       const Instruction li = code[ci.pc++];
-      if (!is_nil(&vm.s(ra + 3))) ci.pc -= P::get_bx(li);
+      if (!is_nil(&vm.s(ra + 3))) {
+        ci.pc -= P::get_bx(li);
+        check_interrupt(vm);  // 泛型 for 的后续迭代走这里（TFORPREP 是融合首轮）
+      }
       return;
     }
     case P::OP_TFORLOOP:
-      if (!is_nil(&vm.s(ra + 3))) ci.pc -= bx;
+      if (!is_nil(&vm.s(ra + 3))) {
+        ci.pc -= bx;
+        check_interrupt(vm);
+      }
       return;
     case P::OP_SETLIST: {
       unsigned n = P::get_vb(i);
@@ -1989,7 +2030,13 @@ inline void finish_op(VM& vm, CallInfo& ci, std::size_t k) {
     // 中间进来）的解法就是 ldo.c:455 的
     //   L->top.p = ci->top.p;  /* protect entire activation register */
     // 本处照抄，扫完还原。
-    if ((vm.gc_.stress() || vm.gc_.inv_check_on()) && !vm.gc_.stopped()) {
+    // 三个标志折成 Collector 里的**一个派生位**（债-P4 第二刀）：原来这里是
+    // 两次短路求值 + 三次字段读，而它**每条字节码**都要过一遍 —— 消融实测
+    // 值 7 条机器指令。现在是一次 load + 一次分支。
+    // **派生位由所有写者维护**（`Collector::refresh_urgent_`）；漏掉一个写者
+    // 就是那档调试机制静默变成空转（`--gc-stress` 不推进 / `--inv-check` 不
+    // 自检），所以每个写者都配了一条负对照。
+    if (vm.gc_.urgent()) {
       const int saved = vm.top();
       const int frame_top = vm.cis().back().top;
       struct Restore {
@@ -2141,16 +2188,6 @@ inline void finish_op(VM& vm, CallInfo& ci, std::size_t k) {
     std::size_t k = ci.pc;
     try {
       if (ci.trap) k = hook::trace_exec(vm, ci);
-      // **Ctrl-C 的检查点**（见 `VM::interrupt_requested` 的注释）：这里是
-      // 本 VM 唯一的逐指令位置，所以中断也只能挂在这里。`acquire` 不必：
-      // 只关心"看到过"，不关心它之前写了什么。
-      if (vm.interrupt_requested.load(std::memory_order_relaxed)) {
-        vm.interrupt_requested.store(false, std::memory_order_relaxed);
-        // `error()` 走普通错误展开 ⇒ **能被 pcall 接住**（参考同规：
-        // `lstop` 用的是 luaL_error）。接住之后脚本照常跑，下一次 Ctrl-C
-        // 再中断一次——这与指令预算刻意不同（那个接住就是永久挂死）。
-        vm.error("interrupted!", 1);
-      }
       const Instruction i = ci.code[k];   // 一次加载（派生指针在推帧时算好）
       ci.pc = static_cast<std::uint32_t>(k + 1);
       step(vm, ci, i);
