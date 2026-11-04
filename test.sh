@@ -597,7 +597,7 @@ case "$MODE" in
     if ! $PY tools/ffi/reconcile.py --negctl; then
       bad "shape-reconcile 的负对照没过 ⇒ 字段清单/偏移/基类摊平可能是装饰"; exit 1
     fi
-    ok "shape-reconcile 负对照（摘掉名字/偏移/位域/基类/空清单任一条都必须红）"
+    ok "shape-reconcile 负对照（摘掉名字/偏移/位域/基类/空清单/别名重叠任一条都必须红）"
     if ! $PY tools/reftable/clidiff.py --negctl; then
       bad "clidiff 的负对照没过 ⇒ 那张网可能在比两坨空输出"; exit 1
     fi

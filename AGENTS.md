@@ -653,4 +653,10 @@ src/core obj gc state vm ltm load lex parse ast proto code num str err lib
   `dyn=$(nm … || true)` 再 `grep -q … <<<"$dyn"`，并拿一个**真的没导出符号**的
   二进制（`refrun`）验过它会响。⇒ 在 `set -o pipefail` 的脚本里，
   **`cmd | grep -q` 这条形状一律避免**（`grep -q` 是"提前退出"的，专治这种病）。
+- **不要在 `test.sh` 运行期间编辑 `test.sh`**（2026-11-04 现犯）：bash 是**按文件
+  偏移增量读取**脚本的，不是先整份解析。改完之后它读到的是"半新半旧"的字节，
+  症状是**跑完最后一步之后**报 `syntax error near unexpected token ';;'`
+  （而 `bash -n test.sh` 当场是绿的——因为文件已经改完、静止了）。这一档已经跑完的
+  步骤结论仍然有效，但退出码是错的 ⇒ 只能整档重跑。与"跑 negctl 期间不许碰工作树"
+  同一类：**正在执行的东西只读**。
 - 派遣了子 agent 就别并发抢跑同一批文件，让它干完。

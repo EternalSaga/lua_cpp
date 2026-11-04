@@ -102,8 +102,9 @@ struct Bits {
   int tail;
 };
 
-// S12 匿名 union：字段名是空串，脚本侧无法命名；而且它让"按字节相等"
-//      与"哪个成员活跃"脱钩。原因码 `anonymous-member`。
+// S12 匿名 union（**异型**）：int 与 float 叠在同一块字节上 ⇒ 类型双关，
+//      脚本读一个写另一个会看到"魔法联动"，而这不是别名（别名是同型同址）。
+//      原因码 `union-not-supported`。
 struct AnonUnion {
   union {
     int as_int;
@@ -112,7 +113,8 @@ struct AnonUnion {
   int after;
 };
 
-// S13 匿名 struct：同上。原因码 `anonymous-member`。
+// S13 匿名 struct：成员是**不同偏移**的普通字段（`&AnonStruct::lo` 合法），
+//      没有任何歧义 ⇒ 接受。
 struct AnonStruct {
   struct {
     int lo;
@@ -203,6 +205,21 @@ class PrivateFields {
 template <class T>
 struct Uninstantiated {
   T v;
+};
+
+// S27 glm 式匿名 union：成员是**同一类型的别名**（x/r/s 都是 T，同址）。
+//      这是"半自动"那一档：人选定一套别名（x/y/z），工具验证存在性 + 不重叠。
+//      与 S12 的区别是**同型 vs 异型**，不是"匿名与否"。
+struct AliasUnion {
+  union {
+    float x, r, s;
+  };
+  union {
+    float y, g, t;
+  };
+  union {
+    float z, b, p;
+  };
 };
 
 // S25 别名指向**真实存在**的类型：必须顺着 canonical 解析到 `Empty` 再取布局。

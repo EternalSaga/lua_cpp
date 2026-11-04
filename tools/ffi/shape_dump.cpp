@@ -54,6 +54,13 @@ std::string LayoutErrorName(long long v) {
   }
 }
 
+/// 尾部 `}`/`]` 之类的噪声去掉：`union (anonymous at …)` 就判成匿名。
+static bool SpellingIsAnonymous(const std::string& n) {
+  return n.empty() || n.rfind("union (anonymous", 0) == 0 ||
+         n.rfind("struct (anonymous", 0) == 0 ||
+         n.rfind("(anonymous", 0) == 0 || n.rfind("(unnamed", 0) == 0;
+}
+
 const char* AccessName(CXCursor c) {
   switch (clang_getCXXAccessSpecifier(c)) {
     case CX_CXXPublic: return "public";
@@ -325,12 +332,44 @@ enum CXChildVisitResult Visit(CXCursor c, CXCursor, CXClientData) {
         return CXChildVisit_Continue;
       },
       &ctx);
-  // 匿名记录里，**没有被任何字段的类型指到的**那些才是匿名成员
-  for (const CXCursor& ar : r.anon_records) {
-    bool named_by_field = false;
-    for (const Field& f : r.fields)
-      if (clang_equalCursors(f.decl, ar) != 0) { named_by_field = true; break; }
-    if (!named_by_field) r.has_anonymous_member = true;
+  // 匿名记录：**下钻**把它注入的成员平铺进来（glm 式同型别名靠这一步才看得见）。
+  // 偏移用 `clang_Type_getOffsetOf(父类型, 成员名)`——匿名成员的注入名在父作用域
+  // 里是可解析的（实测 `union { float x, r; };` 的 x、r 都报 0，同级 tail 报 32）。
+  {
+    struct AnonCtx {
+      CXType parent;
+      Record* r;
+    } actx{clang_getCursorType(c), &r};
+    for (const CXCursor& ar : r.anon_records) {
+      bool named_by_field = false;
+      for (const Field& f : r.fields)
+        if (clang_equalCursors(f.decl, ar) != 0) { named_by_field = true; break; }
+      if (named_by_field) continue;   // 有名字的字段（`union {…} u;`）：不是注入
+      r.has_anonymous_member = true;  // 只作诊断；**不再是拒绝理由**
+      clang_Type_visitFields(
+          clang_getCursorType(ar),
+          +[](CXCursor f, CXClientData d) {
+            auto* x = static_cast<AnonCtx*>(d);
+            std::string nm = Str(clang_getCursorSpelling(f));
+            if (SpellingIsAnonymous(nm)) return CXVisit_Continue;  // 再深一层先不管
+            CXType ft = clang_getCursorType(f);
+            Field fd;
+            fd.name = nm;
+            fd.type = Str(clang_getTypeSpelling(ft));
+            fd.type_kind = TypeKind(ft);
+            fd.offset = clang_Type_getOffsetOf(x->parent, nm.c_str());
+            fd.offset_err = LayoutErrorName(fd.offset);
+            fd.align = clang_Type_getAlignOf(ft);
+            int bw = clang_getFieldDeclBitWidth(f);
+            fd.bits = bw > 0 ? bw : 0;
+            fd.is_const = clang_isConstQualifiedType(ft) != 0;
+            fd.access = AccessName(f);  // 下钻出来的成员也要带可见性
+            fd.decl = clang_getTypeDeclaration(ft);
+            x->r->fields.push_back(std::move(fd));
+            return CXVisit_Continue;
+          },
+          &actx);
+    }
   }
   // 模板声明本身没有布局，但**必须**出现在清单里（它的 size 是负错误码，
   // 把负数当 0 会造出"sizeof=0 的类型"——语料 S24 钉的就是这件事）
@@ -339,6 +378,139 @@ enum CXChildVisitResult Visit(CXCursor c, CXCursor, CXClientData) {
 }
 
 }  // namespace
+
+
+// ===================== 按**类型名**取形状（--type=NAME）=====================
+//
+// 为什么需要这个入口（2026-11-04 实测 `glm::vec3`）：游标遍历看不见两样东西——
+//   * **别名**：`glm::vec3` 是 `typedef vec<3,float,defaultp> vec3`，它的游标
+//     类型是 Typedef，`clang_Type_getSizeOf` 对 typedef **恒返回 0 且不带错误码**；
+//   * **实例化**：`vec<3,float,defaultp>` 不是游标遍历里的声明（`using` 也不实例化）。
+// 正确入口是"按名字找到声明 → 取 canonical 类型 → 用 **类型** 的 API 问布局"：
+// `clang_Type_getSizeOf/getAlignOf`（canonical 上是对的）、`clang_Type_visitFields`、
+// `clang_visitCXXBaseClasses`。
+//
+// 匿名聚合体要**下钻**：`glm::vec<3,float>` 的字段是三个匿名 union，真正的名字
+// （x/r/s）在 union 里面。下钻之后 x、r、s 都落在同一个偏移上——这正是"同一块
+// 字节的两套别名"，工具必须把它如实报出来（该选哪一套是**策略**，见 reconcile）。
+
+static std::vector<std::string> g_want_types;
+
+static void AddFieldsOfType(CXType t, long long parent_off, Record& r) {
+  struct Ctx {
+    long long off;
+    Record* r;
+  } ctx{parent_off, &r};
+  clang_Type_visitFields(
+      t,
+      +[](CXCursor f, CXClientData d) {
+        auto* x = static_cast<Ctx*>(d);
+        std::string nm = Str(clang_getCursorSpelling(f));
+        CXType ft = clang_getCursorType(f);
+        long long own = clang_Cursor_getOffsetOfField(f);
+        // 匿名聚合体：**透明**（它的成员就注入在外层），下钻而不是当成一个字段。
+        // 不下钻的话 glm::vec3 会只剩三个叫 "union (anonymous …)" 的字段。
+        if (SpellingIsAnonymous(nm) || clang_Cursor_isAnonymous(f) != 0) {
+          AddFieldsOfType(ft, x->off + (own < 0 ? 0 : own), *x->r);
+          return CXVisit_Continue;
+        }
+        Field fd;
+        fd.name = nm;
+        fd.type = Str(clang_getTypeSpelling(ft));
+        fd.type_kind = TypeKind(ft);
+        fd.offset = own < 0 ? own : x->off + own;
+        fd.offset_err = LayoutErrorName(fd.offset);
+        fd.align = clang_Type_getAlignOf(ft);
+        fd.align_err = LayoutErrorName(fd.align);
+        int bw = clang_getFieldDeclBitWidth(f);
+        fd.bits = bw > 0 ? bw : 0;
+        fd.is_const = clang_isConstQualifiedType(ft) != 0;
+        fd.access = AccessName(f);
+        fd.decl = clang_getTypeDeclaration(ft);
+        if (clang_equalCursors(fd.decl, clang_getNullCursor()) == 0)
+          fd.decl_kind = Str(clang_getCursorKindSpelling(clang_getCursorKind(fd.decl)));
+        x->r->fields.push_back(std::move(fd));
+        return CXVisit_Continue;
+      },
+      &ctx);
+}
+
+static void EmitByName(CXTranslationUnit tu, const std::string& want) {
+  // 找声明：名字匹配，且是 typedef / struct / class / 别名模板
+  struct Find {
+    const std::string* want;
+    CXCursor hit;
+    bool ok;
+  } find{&want, clang_getNullCursor(), false};
+  CXClientData pfind = &find;
+  clang_visitChildren(
+      clang_getTranslationUnitCursor(tu),
+      +[](CXCursor c, CXCursor, CXClientData d) {
+        auto* f = static_cast<Find*>(d);
+        CXCursorKind k = clang_getCursorKind(c);
+        if (k != CXCursor_TypedefDecl && k != CXCursor_StructDecl &&
+            k != CXCursor_ClassDecl && k != CXCursor_TypeAliasDecl)
+          return CXChildVisit_Recurse;
+        // **限定名匹配**：游标拼名只有 `vec3`，命名空间在语义父节点上。
+        // 只按裸名匹配会让 `--type=glm::vec3` 永远找不到（实测第一版就栽在这）。
+        const std::string bare = Str(clang_getCursorSpelling(c));
+        const std::string ns = NamespaceOf(c);
+        const std::string qual = ns.empty() ? bare : ns + "::" + bare;
+        if (bare == *f->want || qual == *f->want) {
+          f->hit = c;
+          f->ok = true;
+          return CXChildVisit_Break;  // 第一个够用（同一文件里不应有重名）
+        }
+        return CXChildVisit_Recurse;
+      },
+      pfind);
+  if (!find.ok) {
+    std::fprintf(stderr, "shape_dump: 找不到类型 `%s`（--type 只认声明，不认表达式）\n",
+                 want.c_str());
+    std::exit(3);
+  }
+  CXType decl_type = clang_getCursorType(find.hit);
+  CXType canon = clang_getCanonicalType(decl_type);
+  CXCursor canon_decl = clang_getTypeDeclaration(canon);
+
+  Record r;
+  r.name = Str(clang_getCursorSpelling(find.hit));  // 裸名；命名空间单独存
+  r.ns = NamespaceOf(find.hit);
+  r.location = LocationOf(find.hit);
+  r.canonical = Str(clang_getTypeSpelling(canon));
+  r.type_kind = TypeKind(canon);
+  r.cursor_kind = KindSpelling(find.hit);
+  r.is_alias = (clang_getCursorKind(find.hit) == CXCursor_TypedefDecl ||
+                clang_getCursorKind(find.hit) == CXCursor_TypeAliasDecl);
+  r.is_template = (clang_getCursorKind(find.hit) == CXCursor_ClassTemplate);
+  r.cursor_type_invalid = (canon.kind == CXType_Invalid);
+  r.size = clang_Type_getSizeOf(canon);
+  r.align = clang_Type_getAlignOf(canon);
+
+  struct BaseCtx {
+    CXCursor parent;
+    Record* r;
+  } bctx{canon_decl, &r};
+  clang_visitCXXBaseClasses(
+      canon,
+      +[](CXCursor b, CXClientData d) {
+        auto* x = static_cast<BaseCtx*>(d);
+        Base base;
+        CXType bt = clang_getCursorType(b);
+        base.name = Str(clang_getTypeSpelling(bt));
+        base.type_kind = TypeKind(bt);
+        base.offset = clang_equalCursors(x->parent, clang_getNullCursor())
+                          ? -1
+                          : clang_getOffsetOfBase(x->parent, b);
+        base.offset_err = LayoutErrorName(base.offset);
+        base.virtual_base = clang_isVirtualBase(b) != 0;
+        x->r->bases.push_back(std::move(base));
+        return CXVisit_Continue;
+      },
+      &bctx);
+  AddFieldsOfType(canon, 0, r);
+  g_records.push_back(std::move(r));
+}
 
 int main(int argc, char** argv) {
   std::vector<std::string> args;
@@ -351,12 +523,19 @@ int main(int argc, char** argv) {
     } else if (a.rfind("-I", 0) == 0 || a.rfind("-std=", 0) == 0 ||
                a.rfind("-D", 0) == 0) {
       args.push_back(a);
+    } else if (a.rfind("--type=", 0) == 0) {
+      g_want_types.push_back(a.substr(7));
+    } else if (a == "--type" && i + 1 < argc) {
+      g_want_types.push_back(argv[++i]);
     } else {
       file = argv[i];
     }
   }
   if (file == nullptr) {
-    std::fprintf(stderr, "用法：shape_dump [-I dir]... [-std=...] <文件.hpp>\n");
+    std::fprintf(stderr,
+                 "用法：shape_dump [-I dir]... [-std=...] [--type=NAME]... <文件.hpp>\n"
+                 "  --type=NAME  按**类型名**取形状（解析 canonical、下钻匿名聚合体）；\n"
+                 "               不带它则倒出**目标文件里**的所有声明。\n");
     return 2;
   }
   args.insert(args.begin(), "-x");
@@ -375,7 +554,12 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "shape_dump: 解析失败（%s）\n", file);
     return 1;
   }
-  clang_visitChildren(clang_getTranslationUnitCursor(tu), Visit, nullptr);
+  if (g_want_types.empty()) {
+    clang_visitChildren(clang_getTranslationUnitCursor(tu), Visit, nullptr);
+  } else {
+    // 类型模式**不看**文件过滤（`InTarget`）：宿主类型多半声明在别人的头里
+    for (const auto& w : g_want_types) EmitByName(tu, w);
+  }
 
   std::sort(g_records.begin(), g_records.end(), [](const Record& a, const Record& b) {
     return std::tie(a.ns, a.name, a.location) < std::tie(b.ns, b.name, b.location);

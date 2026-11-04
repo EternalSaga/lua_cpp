@@ -1,0 +1,19 @@
+# 真实宿主类型（不是语料里手造的）：vecmath 的 Vec3 注册的就是 `glm::vec3`。
+#
+# 这一份的作用是把**第三方库升级**变成闸门上的红：glm 哪天改了 vec3 的布局
+# （比如换成 SIMD 打包）或加了分量，这里的偏移/大小/别名分组就对不上。
+#
+# 它是"半自动"档的活样本：三个匿名 union，每个里面是同型别名（x/r/s 都是 float
+# 且在同一个偏移）。脚本侧选一套（x/y/z），工具验存在性 + 每组恰选一个 + 不重叠。
+[target]
+triple = "x86_64-pc-linux-gnu"
+std = "c++23"
+
+[[shape]]
+name = "glm::vec3"
+verdict = "accept"
+fields = ["x", "y", "z"]
+offset_bits = { x = 0, y = 32, z = 64 }
+aliases = { "0" = ["r", "s", "x"], "32" = ["g", "t", "y"], "64" = ["b", "p", "z"] }
+size_bytes = 12
+align_bytes = 4

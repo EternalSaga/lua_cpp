@@ -148,15 +148,31 @@ name = "Bits"
 verdict = "reject"
 reason = "bitfield"
 
+# 匿名 union **异型**（int / float 同址）⇒ 类型双关，不是别名。
 [[shape]]
 name = "AnonUnion"
 verdict = "reject"
-reason = "anonymous-member"
+reason = "union-not-supported"
 
+# 匿名 struct **不同偏移**的普通字段 ⇒ 没有歧义，接受。
 [[shape]]
 name = "AnonStruct"
-verdict = "reject"
-reason = "anonymous-member"
+verdict = "accept"
+fields = ["lo", "hi"]
+offset_bits = { lo = 0, hi = 32 }
+size_bytes = 8
+align_bytes = 4
+
+# glm 式：**同型别名**同址（x/r/s 都是 float 且都在 0）⇒ 半自动那一档。
+# `aliases` 是工具必须如实报出来的别名分组；`fields` 是人选定的一套。
+[[shape]]
+name = "AliasUnion"
+verdict = "accept"
+fields = ["x", "y", "z"]
+offset_bits = { x = 0, y = 32, z = 64 }
+aliases = { "0" = ["r", "s", "x"], "32" = ["g", "t", "y"], "64" = ["b", "p", "z"] }
+size_bytes = 12
+align_bytes = 4
 
 [[shape]]
 name = "NamedUnion"

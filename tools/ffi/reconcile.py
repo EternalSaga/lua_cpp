@@ -47,13 +47,14 @@ DEFAULT_EXPECT = os.path.join(ROOT, "tests", "ffi_shapes", "shapes.expected.toml
 
 
 # ------------------------------------------------------------------ 来源 A
-def run_dump(dump_bin, corpus):
+def run_dump(dump_bin, corpus, types=None):
     if not os.path.exists(dump_bin):
         raise SystemExit(
             f"缺 {dump_bin}：shape_dump 需要 libclang（llvm-config 找得到吗？）。\n"
             f"  构建：cmake --build {BUILD} --target shape_dump\n"
             f"  **这张网跑不了就是红**——静默跳过等于没有这张网。")
-    r = subprocess.run([dump_bin, corpus], capture_output=True, text=True)
+    cmd = [dump_bin] + [f"--type={t}" for t in (types or [])] + [corpus]
+    r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         raise SystemExit(f"shape_dump 失败（rc={r.returncode}）：{r.stderr[:400]}")
     return json.loads(r.stdout)
@@ -104,8 +105,8 @@ def gen_probe(corpus, a_types, fields_of):
         name = t["name"]
         if t.get("is_template") or t.get("cursor_type_invalid"):
             continue  # 模板声明本身不能被实例化使用（S24 的拒绝理由正是这个）
-        if t.get("is_alias") or t.get("is_template"):
-            continue  # 别名/模板没有布局（这正是它们被拒的理由）
+        if t.get("is_template") or (t.get("is_alias") and t.get("size_bytes", 0) <= 0):
+            continue  # 模板/拿不到布局的别名没有布局（这正是它们被拒的理由）
         qual = full_name(t)
         if "(" in qual:
             continue  # 匿名嵌套记录：名字不能出现在表达式里
@@ -174,12 +175,25 @@ RULES = [
     # 连别名到 `sizeof==1` 的空结构体也是 0）。所以别名只能靠 `canonical` 解析；
     # 解析不到（如 `using Vec2F = VecT<float>;`——using **不实例化**模板）就拒。
     # 判据由 `reconcile` 传进来的 `alias_resolvable` 决定，不看 size。
+    # 别名：**`clang_Type_getSizeOf` 对别名游标恒返回 0 且不带错误码**（实测，
+    # 连别名到 `sizeof==1` 的空结构体也是 0）。所以"别名能注册"的条件是布局
+    # **真的拿到了**——要么顺着 canonical 解析到了清单里的记录（`_alias_resolved`），
+    # 要么按类型取（`--type`）时 canonical 自己就有布局（size > 0）。
     ("alias-not-instantiated",
-     lambda a, b: a.get("is_alias") and not a.get("_alias_resolved")),
-    ("anonymous-member",
-     lambda a, b: a.get("has_anonymous_member")),
+     lambda a, b: a.get("is_alias") and not a.get("_alias_resolved")
+     and a.get("size_bytes", 0) <= 0),
+    # **匿名不是拒绝理由**（2026-11-04 实测 `glm::vec3`）：它的字段是三个匿名
+    # union，成员 x/r/s 是**同型同址的别名**。判据要落在"同址的成员类型是否相同"：
+    #   · 同型同址 ⇒ 别名（半自动那一档：人选定一套，工具验存在性 + 不重叠）
+    #   · 异型同址 ⇒ 类型双关（`int` 与 `float` 叠着），脚本读一个写另一个会看到
+    #     魔法联动 ⇒ 拒绝。
+    ("union-not-supported",
+     lambda a, b: any(len({t for _, t in g}) > 1
+                      for g in offset_groups(a).values() if len(g) > 1)),
     ("bitfield",
      lambda a, b: any(f.get("bitwidth") for f in a.get("fields", []))),
+    # 字段**本身**是 union 类型（有名字的那种，如 `union {…} u;`）：脚本读到的是
+    # 一个"哪个成员活跃"未知的值，也是拒绝。
     ("union-not-supported",
      lambda a, b: any(f.get("decl_kind") == "UnionDecl"
                       for f in a.get("fields", []))),
@@ -201,6 +215,16 @@ RULES = [
     ("nontrivial",
      lambda a, b: b and not b.get("tc", 0)),
 ]
+
+
+def offset_groups(a_type):
+    """偏移 → [(名字, 类型串)]。同址多个成员就是"别名或双关"，靠类型区分。"""
+    g = {}
+    for f in a_type.get("fields", []):
+        if f.get("anonymous"):
+            continue
+        g.setdefault(f["offset_bits"], []).append((f["name"], f.get("type", "")))
+    return g
 
 
 def verdict_of(a, b, names_seen_once, rules=None):
@@ -287,8 +311,29 @@ def reconcile(a_types, b, expected, *, check_names=True, check_offsets=True,
         fields = full_fields(a, by_name) if flatten_bases else a.get("fields", [])
         got = [f["name"] for f in fields if f["access"] == "public"]
         want_fields = e.get("fields", [])
-        if check_names and got != want_fields:
-            problems.append(f"{name}: 字段清单 {got}，期望 {want_fields}")
+        if check_names:
+            if "aliases" in e:
+                # **半自动档**（glm 式同型别名）：AST 会列出全部别名（x/r/s），
+                # 而注册只能选一套。所以这里不是"相等"而是三条：
+                #   ① 选定的名字都在 AST 里；
+                #   ② 每个别名组**恰好选一个**（少选 = 脚本拿不到那个分量）；
+                #   ③ 不同组之间不许选到同一个偏移（重叠，另有一条判据）。
+                present = {f["name"] for f in fields if f["access"] == "public"}
+                missing = [n for n in want_fields if n not in present]
+                if missing:
+                    problems.append(f"{name}: 选定的字段 {missing} 在 AST 里不存在"
+                                    f"（AST 有 {sorted(present)}）")
+                for off, members in offset_groups(a).items():
+                    if len(members) < 2:
+                        continue
+                    chosen = [n for n, _ in members if n in want_fields]
+                    if len(chosen) != 1:
+                        problems.append(
+                            f"{name}: 偏移 {off}bit 的别名组 "
+                            f"{sorted(n for n, _ in members)} 选了 {chosen}"
+                            f"（必须恰好一个）")
+            elif got != want_fields:
+                problems.append(f"{name}: 字段清单 {got}，期望 {want_fields}")
         if check_sizes:
             for key, akey in (("size_bytes", "size_bytes"),
                               ("align_bytes", "align_bytes")):
@@ -314,6 +359,30 @@ def reconcile(a_types, b, expected, *, check_names=True, check_offsets=True,
             if bf.get("size") is not None and a.get("size_bytes") != bf["size"]:
                 problems.append(f"{name}: sizeof A={a.get('size_bytes')} 而编译器"
                                 f"={bf['size']} ⇒ AST 与 ABI 不一致")
+        # **选定的别名集不许重叠**：x 与 r 同址，两个都注册 ⇒ 脚本改一个另一个
+        # 跟着变（同一块字节两个名字）。这条是"半自动"档的核心判据。
+        if check_names:
+            seen_off = {}
+            for f in fields:
+                if f["name"] not in want_fields:
+                    continue
+                prev = seen_off.get(f["offset_bits"])
+                if prev is not None:
+                    problems.append(
+                        f"{name}: `{prev}` 与 `{f['name']}` 同在偏移 "
+                        f"{f['offset_bits']}bit ⇒ 重叠（同一块字节两个名字）")
+                seen_off[f["offset_bits"]] = f["name"]
+        # 别名分组：期望表写了 `aliases` 就必须与 AST 报出来的一致——
+        # 这是"工具真的看见别名了"的判据（看不见别名时它会把 x 与 r 当成两个
+        # 独立字段，重叠判据也就永远不会响）。
+        if "aliases" in e:
+            got_groups = {}
+            for off, members in offset_groups(a).items():
+                if len(members) > 1:
+                    got_groups[str(off)] = sorted(n for n, _ in members)
+            want_groups = {str(k): sorted(v) for k, v in e["aliases"].items()}
+            if got_groups != want_groups:
+                problems.append(f"{name}: 别名分组 {got_groups}，期望 {want_groups}")
     return problems
 
 
@@ -430,12 +499,60 @@ def _negctl():
     if not (ok1 and ok2):
         fails.append("N6 判定开关改变了基线结论")
 
+    # ---- 半自动档（glm 式同型别名）的三条判据 ----
+    alias_shape = {"ns": "", "name": "AliasUnion", "bases": [], "size_bytes": 8,
+                   "align_bytes": 4,
+                   "fields": [
+                       {"name": n, "type": "float", "access": "public",
+                        "offset_bits": off, "align_bytes": 4}
+                       for n, off in (("x", 0), ("r", 0), ("y", 32), ("g", 32))]}
+    exp_alias = [{"name": "AliasUnion", "verdict": "accept", "fields": ["x", "y"],
+                  "offset_bits": {"x": 0, "y": 32},
+                  "aliases": {"0": ["r", "x"], "32": ["g", "y"]},
+                  "size_bytes": 8, "align_bytes": 4}]
+    empty_b = {"facts": {}, "offsets": {}}
+    got = reconcile([alias_shape], empty_b, exp_alias)
+    ok = not got
+    print(f"  {'✓' if ok else '✗'} N7 别名形状：每个别名组恰好选一个 ⇒ 绿")
+    if not ok:
+        fails.append(f"N7 合法的别名选择被判红：{got[:1]}")
+    # 选了两套别名（x 与 r 同址）⇒ **重叠**判据必须响
+    got = reconcile([alias_shape], empty_b,
+                    [dict(exp_alias[0], fields=["x", "r"])])
+    ok = any("重叠" in m for m in got)
+    print(f"  {'✓' if ok else '✗'} N8 选了同址的两个别名 ⇒ 重叠必须红")
+    if not ok:
+        fails.append("N8 同址两个别名没被判重叠 ⇒ '改一个另一个跟着变'会进脚本")
+    # 漏选一个分量（只有 x、没有 y）⇒ 别名组判据必须响
+    got = reconcile([alias_shape], empty_b, [dict(exp_alias[0], fields=["x"])])
+    ok = any("别名组" in m for m in got)
+    print(f"  {'✓' if ok else '✗'} N9 漏选一个分量 ⇒ 别名组判据必须红")
+    if not ok:
+        fails.append("N9 漏选分量没被判红 ⇒ 脚本会静默拿不到 y")
+    # 异型同址（int/float）= 类型双关：**摘掉规则必须红**
+    mixed = {"ns": "", "name": "AnonUnion", "bases": [], "size_bytes": 8,
+             "align_bytes": 4,
+             "fields": [
+                 {"name": "as_int", "type": "int", "access": "public",
+                  "offset_bits": 0, "align_bytes": 4},
+                 {"name": "as_float", "type": "float", "access": "public",
+                  "offset_bits": 0, "align_bytes": 4}]}
+    exp_mixed = [{"name": "AnonUnion", "verdict": "reject",
+                  "reason": "union-not-supported"}]
+    ok1 = not reconcile([mixed], empty_b, exp_mixed)
+    got2 = reconcile([mixed], empty_b, exp_mixed,
+                     rules=[r for r in RULES if r[0] != "union-not-supported"])
+    ok2 = any("AnonUnion" in m for m in got2)
+    print(f"  {'✓' if ok1 and ok2 else '✗'} N10 异型同址：规则在 ⇒ 绿，摘掉 ⇒ 必红")
+    if not (ok1 and ok2):
+        fails.append("N10 类型双关的拒绝判据不承重")
+
     if fails:
         print("shape-reconcile 负对照失败：")
         for x in fails:
             print("  " + x)
         return 1
-    print("shape-reconcile 负对照：7/7 判定正确")
+    print("shape-reconcile 负对照：10/10 判定正确")
     return 0
 
 
@@ -450,32 +567,50 @@ def main():
     if a.negctl:
         return _negctl()
 
-    with open(a.expected, "rb") as h:
-        expected = tomllib.load(h)["shape"]
-    aobj = run_dump(SHAPE_DUMP, a.corpus)
-    if a.dump_a:
-        print(json.dumps(aobj, ensure_ascii=False, indent=1))
-        return 0
-    a_types = aobj["types"]
-    by_name = {t["name"]: t for t in a_types}
-    fields_of = {t["name"]: full_fields(t, by_name) for t in a_types}
+    jobs = [(a.corpus, None, a.expected)]
+    # **真实宿主类型**：`glm::vec3`（vecmath 的 Vec3 注册的就是它）。
+    # 单独一个 job，因为它要走 `--type=NAME`（游标遍历看不见 typedef/实例化）。
+    glm_hpp = os.path.join(ROOT, "tests", "ffi_shapes", "glm_vec3.hpp")
+    glm_exp = os.path.join(ROOT, "tests", "ffi_shapes", "glm.expected.toml")
+    if os.path.exists(glm_hpp) and os.path.exists(glm_exp):
+        jobs.append((glm_hpp, ["glm::vec3"], glm_exp))
 
-    src = gen_probe(a.corpus, a_types, fields_of)
-    with tempfile.TemporaryDirectory(prefix="shaperecon.") as td:
-        b, err = run_probe(src, os.path.dirname(a.corpus), td)
-    if not b.get("facts"):
-        print("B（编译器侧）没产出：探针编译失败\n" + err[:1200])
-        return 1
-
-    problems = reconcile(a_types, b, expected)
-    print(f"shape-reconcile: A={len(a_types)} 个类型, "
-          f"B={len(b['facts'])} 个有布局事实, 期望表 {len(expected)} 条")
-    if problems:
+    total, bad = 0, 0
+    detail = []
+    for corpus, types, exp_path in jobs:
+        with open(exp_path, "rb") as h:
+            expected = tomllib.load(h)["shape"]
+        aobj = run_dump(SHAPE_DUMP, corpus, types)
+        if a.dump_a:
+            print(json.dumps(aobj, ensure_ascii=False, indent=1))
+            continue
+        a_types = aobj["types"]
+        by_name = {t["name"]: t for t in a_types}
+        fields_of = {t["name"]: full_fields(t, by_name) for t in a_types}
+        src = gen_probe(corpus, a_types, fields_of)
+        with tempfile.TemporaryDirectory(prefix="shaperecon.") as td:
+            b, err = run_probe(src, os.path.dirname(corpus), td)
+        if not b.get("facts"):
+            print(f"[{os.path.basename(corpus)}] B（编译器侧）没产出：探针编译失败\n"
+                  + err[:1200])
+            return 1
+        total += len(expected)
+        problems = reconcile(a_types, b, expected)
+        detail.append(f"  [{os.path.basename(corpus)}] A={len(a_types)} 类型 / "
+                      f"B={len(b['facts'])} 布局 / 期望 {len(expected)} 格")
+        bad += len(problems)
         for p in problems:
             print("  ✗ " + p)
-        print(f"== shape-reconcile: {len(problems)} 处不一致 ==")
+
+    if a.dump_a:
+        return 0
+    print("shape-reconcile：")
+    for d in detail:
+        print(d)
+    if bad:
+        print(f"== shape-reconcile: {bad} 处不一致 ==")
         return 1
-    print(f"== shape-reconcile: {len(expected)} 格全部对账通过 ==")
+    print(f"== shape-reconcile: {total} 格全部对账通过 ==")
     return 0
 
 
