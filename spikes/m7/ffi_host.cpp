@@ -1172,14 +1172,14 @@ int main(int argc, char** argv) {
   // （否则 registered_id 当场炸——这是刻意的，静默当成未知类型等于
   // `b.pos` 返回一个没有身份的值）。
   st.Aggregate<Vec3>("Vec3")
-      .Field("x", &Vec3::x)
-      .Field("y", &Vec3::y)
-      .Field("z", &Vec3::z);
+      .Field<&Vec3::x>()
+      .Field<&Vec3::y>()
+      .Field<&Vec3::z>();
   st.Borrowable<Body>("Body")
-      .Field("pos", &Body::pos)
-      .Field("hp", &Body::hp)
-      .Field("shots", &Body::shots)
-      .Field("alive", &Body::alive);
+      .Field<&Body::pos>()
+      .Field<&Body::hp>()
+      .Field<&Body::shots>()
+      .Field<&Body::alive>();
   st.Extern("body_of", &body_of);
   st.Extern("make_vec3", &make_vec3);
   st.Extern("vec3_len2", &vec3_len2);

@@ -753,13 +753,58 @@ inline void ensure_meta(VM& vm, std::uint32_t id) {
   vm.gc_.t_set(t, k, v);
 }
 
-/// 注册之后拿到的 builder：`.Field("x", &T::x)` 声明可访问的字段。
-/// **偏移由成员指针在编译期给出**，手抄的只有名字——那正是将来 AST 生成器
-/// 接管并对账的那一份。
+/// 从**成员指针**取成员名（编译期，零外部工具）。
+///
+/// 语料里那条缺口是"宿主结构体改名字段 ⇒ 脚本静默拿到 nil 字段"——根因是
+/// 注册时**手抄**了一个字符串。把名字从成员指针推出来之后，名字与成员是同一个
+/// 东西，改名字段连编译都过不去（老名字的成员指针不存在）。
+///
+/// 实现靠 `__PRETTY_FUNCTION__`：clang 给的是
+///   `constexpr std::string_view member_name() [M = &glm::vec<3, float, ...>::x]`
+/// ——取最后一个 `::` 之后、`]` 之前。**这是编译器特定文本**，所以下面有一条
+/// 编译期自检（`member_name` 与 `member_name<&X::y>` 的结果必须与预期逐字相等），
+/// 换编译器/换标准库实现时它在**编译期**响，而不是在运行期给出错误的名字。
+template <auto M>
+constexpr std::string_view member_name() {
+  constexpr std::string_view p = __PRETTY_FUNCTION__;
+  const auto close = p.rfind(']');
+  const auto sep = p.rfind("::", close);
+  if (close == std::string_view::npos || sep == std::string_view::npos) return {};
+  return p.substr(sep + 2, close - sep - 2);
+}
+
+// **编译期自检**：`member_name` 依赖 `__PRETTY_FUNCTION__` 的文本形状，那是
+// 编译器特定的。这里钉住两个普通成员；换编译器/换实现导致解析错时会**编不过**，
+// 而不是在运行期把字段名注册成一段垃圾（那会安静得多）。
+namespace detail {
+struct MemberNameProbe {
+  int x;
+  float y;
+};
+static_assert(member_name<&MemberNameProbe::x>() == "x");
+static_assert(member_name<&MemberNameProbe::y>() == "y");
+}  // namespace detail
+
+/// 注册之后拿到的 builder：`.Field<&T::x>()` 声明可访问的字段。
+/// **偏移由成员指针在编译期给出，名字也由成员指针推出来**——两样都不是手抄的。
+/// 想给脚本换一个名字时用 `.FieldAs<&T::x>("health")`，那是**故意的改名**，
+/// 与"手抄抄错"在代码上长得不一样。
 template <class T>
 class TypeBuilder {
  public:
   TypeBuilder(VM& vm, std::uint32_t id) : vm_(&vm), id_(id) {}
+
+  /// 名字 = 成员名（推荐写法）。
+  template <auto M>
+  TypeBuilder& Field() {
+    return Field(member_name<M>(), M);
+  }
+
+  /// 显式改名：脚本侧看到 `name`，但偏移仍来自成员指针。
+  template <auto M>
+  TypeBuilder& FieldAs(std::string_view name) {
+    return Field(name, M);
+  }
 
   template <class F>
   TypeBuilder& Field(std::string_view name, F T::*member) {

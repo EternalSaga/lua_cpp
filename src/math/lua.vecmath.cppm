@@ -114,9 +114,9 @@ inline void open(state::VM& vm) {
   // 1. 类型身份：`Vec3` 这个名字进注册表，字段表给 `.x/.y/.z`。
   //    12 字节、平凡可复制 ⇒ 按值进出、零分配（ADR-0008 决策 1）。
   ffi::Aggregate<glm::vec3>(vm, "Vec3")
-      .Field("x", &glm::vec3::x)
-      .Field("y", &glm::vec3::y)
-      .Field("z", &glm::vec3::z);
+      .Field<&glm::vec3::x>()
+      .Field<&glm::vec3::y>()
+      .Field<&glm::vec3::z>();
 
   // 2. 名字空间表。new_table 之后**立刻**上锚：下面每一步都可能分配。
   obj::Table* lib = vm.gc_.new_table(0, 14);

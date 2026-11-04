@@ -3682,6 +3682,28 @@ MUTATIONS = [
         probes=["m8-cli"],
     ),
     # ---------------- M7 FFI ----------------
+    # **字段名必须是成员名本身**（2026-11-04）：注册时那个字符串以前是手抄的
+    # （`.Field("x", &T::x)`），宿主改名字段 ⇒ 脚本静默拿到 nil 字段。现在名字
+    # 从成员指针推（`.Field<&glm::vec3::x>()`，靠 `__PRETTY_FUNCTION__`），
+    # 改名字段连编译都过不去。下面这条变异**模拟"手抄并且抄错"**：把推导换成
+    # 一个写死的错名字——编得过（`member_name` 自己的 static_assert 仍然成立），
+    # 但注册出来的字段名全是错的，`v.x` 变成 nil。
+    dict(
+        name="extern-field-name-hand-copied",
+        file="src/ffi/lua.ffi.cppm",
+        old="""  template <auto M>
+  TypeBuilder& Field() {
+    return Field(member_name<M>(), M);
+  }""",
+        new="""  template <auto M>
+  TypeBuilder& Field() {
+    return Field("field", M);  // NEGCTL: 退回"手抄一个名字"
+  }""",
+        claim="字段名从成员指针推，与偏移同一个来源；手抄的字符串会让『宿主"
+              "结构体改名字段』变成运行期静默 nil（`v.x` 拿不到值，但注册成功、"
+              "不报错）。",
+        probes=["ffi-host"],
+    ),
     # 参数槽的类型检查是整个 FFI 的地基：少了它，"声明什么就只收什么"变成
     # "按签名的布局重新解释 payload"——字符串的 payload 是个指针，直接当整数
     # 读出来就是一个巨大的数，`pcall` 还会返回 true。**值比对型测试对此失明**
