@@ -620,7 +620,10 @@ state::VM* volatile g_vm_for_signal = nullptr;
 /// 参考的 `laction` 在处理器里 arm 一个计数钩子——那要遍历 CallInfo 链
 /// （`settraps`），而链是 `std::deque`：处理器撞上 `push_back` 的中间态就是
 /// UB。本侧把"要中断"这件事降成一个字，由逐指令路径自己看（`execute` 里那个
-/// relaxed 读）。**代价实测为零**（见 `VM::interrupt_requested` 的注释）。
+/// relaxed 读）。**代价不是零**：债-P4 用指令计数称出来是每条字节码 4 条机器
+/// 指令（占本侧比参考多出来的那 103 条的 3.9%）。原来这里写"实测为零"，是把
+/// "低于那次 A/B 的 ~3% 噪声底"当成了"没有代价"——详见
+/// `VM::interrupt_requested` 的订正。
 ///
 /// 置回 `SIG_DFL` 是**故意**的，与参考同规：第二次 Ctrl-C 直接结束进程。
 /// 于是"被 pcall 吞掉的死循环"仍然杀得掉——没有这个后门，一个
