@@ -2082,6 +2082,12 @@ inline void finish_op(VM& vm, CallInfo& ci, std::size_t k) {
       }
       continue;
     }
+    // **两个"重入本帧"的检查折成一次分支**。它们都是"-1 = 没有、>= 0 = 要处理"
+    // 的整数，以前各带一个每指令分支。债-P4 称量：这两个一起摘掉省 47 条机器
+    // 指令/字节码（该还的账的 46%），是循环头里最大的一块 —— 而且**不需要新增
+    // 任何置位点**，只是把两次判断折成一次。语义逐条不变：close_level 那一支
+    // 结尾本来就 continue，永远走不到 yield_pc 那一支，合在外层不影响顺序。
+    if (ci.close_level >= 0 || ci.yield_pc >= 0) [[unlikely]] {
     if (ci.close_level >= 0) {  // M5c-2 Stage 3：重入卡在关闭中的帧
       // 内层的 __close 帧跑完弹栈后，控制权回到本帧。此时 close_tbc 的 C++
       // 循环已经没了，但 tbclist 还在，所以从数据续关即可。
@@ -2131,6 +2137,7 @@ inline void finish_op(VM& vm, CallInfo& ci, std::size_t k) {
       }
       continue;
     }
+    }  // 合并分支收尾
     std::size_t k = ci.pc;
     try {
       if (ci.trap) k = hook::trace_exec(vm, ci);

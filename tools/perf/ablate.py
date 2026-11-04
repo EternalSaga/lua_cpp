@@ -64,8 +64,21 @@ CHECKS = {
 
 # 交叉验证：多项**一起**摘。它们不可加（摘掉一个之后编译器能顺手剪掉别的），
 # 所以"合起来值多少"必须单独称。
-EXTRA = [("loophead-all", [(old, new) for old, new, _ in CHECKS.values()],
-          "循环头 5 个检查**一起**摘（看它们是否重叠）")]
+EXTRA = [
+    ("loophead-all", [(old, new) for old, new, _ in CHECKS.values()],
+     "循环头 5 个检查**一起**摘（看它们是否重叠）"),
+    # 按"改造风险"分组称，不是按功能称：
+    #   低频组 = 只在控制流转移处检查就够了（参考也是这么干的：它的 trap 只在
+    #            跳转/Protect 处刷新）。**不需要新增任何置位点。**
+    #   合并组 = 两个">= 0 就处理"的整数，可以折成一次分支。也**不新增置位点**。
+    #   pending 单独一组：它只能靠置位点，是最贵的那类改法。
+    ("rare-only", [(CHECKS[k][0], CHECKS[k][1]) for k in ("gc-flags", "interrupt")],
+     "低频组：GC 三标志 + 中断原子读（可只在控制流转移处查）"),
+    ("mergeable", [(CHECKS[k][0], CHECKS[k][1]) for k in ("close-level", "yield-pc")],
+     "合并组：close_level + yield_pc（两个「>= 0 就处理」的整数）"),
+    ("pending-only", [(CHECKS["pending"][0], CHECKS["pending"][1])],
+     "pending 单独（只能靠置位点，改法最贵）"),
+]
 
 
 def perf_instructions(binary, script):
