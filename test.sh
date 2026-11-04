@@ -217,6 +217,32 @@ mem_jobs_per_tree() {
   echo "$per"
 }
 
+# 并行分片要 N 棵 asan 树。**磁盘不足时的失败长得很像 OOM**——2026-11-04
+# 现场：`/tmp` 是 16G tmpfs，被历次留下的临时构建树吃掉只剩 3.7GB，
+# negctl 连红三次，每次都是"随机几片日志 0 字节"，我先按 OOM 查了两轮
+# （`/proc/vmstat` 与 cgroup 的 `oom_kill` 都是 0）、又按 killpg 查了一轮，
+# 都不是。真相是 `df -h /tmp`。⇒ **先量再开工，让失败因为对的理由响。**
+#
+# 阈值**现量**：拿本仓 `build-asan` 的实际大小当一棵树的估计（实测 457MB），
+# 乘 2 留余量。写死的常数会随着库变大而失效（AGENTS 记过三次）。
+negctl_require_space() {
+  local workers="${NEGCTL_WORKERS:-5}" per need base avail_mb
+  per=$(du -sm build-asan 2>/dev/null | cut -f1)
+  [ -z "$per" ] && per=600
+  need=$(( workers * per * 2 ))
+  base=$(dirname "$NEGCTL_TREES")
+  avail_mb=$(df -Pm "$base" 2>/dev/null | awk 'NR==2 {print $4}')
+  [ -z "$avail_mb" ] && { echo "量不到 $base 的可用空间"; return 1; }
+  if [ "$avail_mb" -lt "$need" ]; then
+    echo "磁盘空间不足：$NEGCTL_TREES 需要 ≥${need}MB" \
+         "(${workers} 棵 × ${per}MB × 2)，实际 ${avail_mb}MB"
+    echo "  **这不是 OOM**：分片日志会变成 0 字节、随机死几片，和内存问题长得一样。"
+    echo "  先清临时构建树：du -sh $base/* | sort -hr | head"
+    return 1
+  fi
+  echo "  可用 ${avail_mb}MB ≥ 需要 ${need}MB（${workers} 棵 × ${per}MB × 2）"
+}
+
 negctl_prepare_trees() {
   local n="$1" i d pids=()
   git worktree prune
@@ -382,6 +408,8 @@ case "$MODE" in
     say "负对照：插桩档 + 源码变异档（缺一档就不是全量）"
     if [ "${NEGCTL_WORKERS:-5}" -gt 1 ]; then
       step "工作树预检（并行分片要求工作区 == HEAD）" negctl_require_clean
+      if [ ${#FAILS[@]} -gt 0 ]; then summary; exit 1; fi
+      step "磁盘空间预检（\${NEGCTL_WORKERS} 棵 asan 树）" negctl_require_space
       if [ ${#FAILS[@]} -gt 0 ]; then summary; exit 1; fi
     fi
     step "插桩生成器" $PY tools/reftable/negctl_instrument.py --all
