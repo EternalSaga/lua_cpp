@@ -1,0 +1,14 @@
+-- 一个最小的 .luapp 示例（严格模式：未声明的全局要写 global）
+global greeting
+greeting = "hello"
+
+local function greet(name)
+  local line = greeting .. ", " .. name
+  print(line)
+  return line
+end
+
+local names = {"zed", "luapp"}
+for i = 0, #names - 1 do
+  greet(names[i])
+end

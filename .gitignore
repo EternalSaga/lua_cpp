@@ -14,3 +14,14 @@ build-entt/
 /tools/perf/out-*.json
 /*.json
 !compile_commands.json
+
+# 编辑器集成（LUACPP_WITH_EDITOR=ON）的独立构建树与 Rust 中间产物
+build-editor/
+editors/zed/target/
+editors/tree-sitter-luapp/*.wasm
+editors/tree-sitter-luapp/src/output.wasm
+build-editor-asan/
+
+# Zed 安装 dev extension 时在源码目录里生成的产物
+editors/zed/extension.wasm
+editors/zed/grammars/

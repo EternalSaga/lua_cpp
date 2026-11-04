@@ -94,6 +94,21 @@ target_link_libraries(ffi_bench PRIVATE lua_core)
 add_executable(vecmath_bench tools/perf/bg/vecmath_bench.cpp)
 target_link_libraries(vecmath_bench PRIVATE lua_core)
 
+# 编辑器集成（LSP / DAP）。**默认关**：主构建与 ./test.sh 仍然零外部依赖；
+# 这一档需要 vcpkg 的 nlohmann-json（JSON 只在这一档里用，不污染解释器核心）。
+#   cmake -S . -B build-editor -G Ninja -DCMAKE_CXX_COMPILER=clang++ \
+#     -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLUACPP_WITH_EDITOR=ON \
+#     -DCMAKE_TOOLCHAIN_FILE=$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake
+option(LUACPP_WITH_EDITOR "构建 luapp-lsp / luapp-dap（需要 vcpkg 的 nlohmann-json）" OFF)
+if(LUACPP_WITH_EDITOR)
+  find_package(nlohmann_json CONFIG REQUIRED)
+  add_executable(luapp-lsp src/editor/lsp_main.cpp)
+  target_link_libraries(luapp-lsp PRIVATE lua_core nlohmann_json::nlohmann_json)
+
+  add_executable(luapp-dap src/editor/dap_main.cpp)
+  target_link_libraries(luapp-dap PRIVATE lua_core nlohmann_json::nlohmann_json)
+endif()
+
 # M7 spike：加速通道（Lua 编排 + C++ 批量）。**默认关**：主构建不依赖任何外部库，
 # 所以 ./test.sh 不需要 vcpkg。需要时用 vcpkg 的 toolchain 打开：
 #   cmake -S . -B build-entt -G Ninja -DCMAKE_CXX_COMPILER=clang++ \

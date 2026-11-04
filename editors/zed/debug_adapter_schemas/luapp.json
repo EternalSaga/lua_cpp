@@ -1,0 +1,39 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Luapp debug configuration",
+  "type": "object",
+  "properties": {
+    "program": {
+      "type": "string",
+      "description": "Path to the .luapp script to debug",
+      "default": "$ZED_FILE"
+    },
+    "cwd": {
+      "type": "string",
+      "description": "Working directory used to resolve relative module paths",
+      "default": "$ZED_WORKTREE_ROOT"
+    },
+    "args": {
+      "type": "array",
+      "description": "Command-line arguments exposed through the arg table",
+      "items": { "type": "string" },
+      "default": []
+    },
+    "stopOnEntry": {
+      "type": "boolean",
+      "description": "Stop on the first executable line",
+      "default": false
+    },
+    "strict": {
+      "type": "boolean",
+      "description": "Parse in the dialect's default strict mode (undeclared globals are errors)",
+      "default": true
+    },
+    "noDebug": {
+      "type": "boolean",
+      "description": "Run without installing the line hook",
+      "default": false
+    }
+  },
+  "required": ["program"]
+}

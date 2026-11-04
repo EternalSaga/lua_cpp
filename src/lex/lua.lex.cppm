@@ -76,6 +76,10 @@ struct SyntaxError {
   std::int64_t line;
   std::string body;     // "msg near 'tok'"（不含 chunk:line: 前缀）
   std::string message;  // 完整渲染
+  /// 出错 token 的字节区间（半开）。**编辑器面**（LSP/DAP/高亮）用它把
+  /// 0-based 行号落到精确的列上；差分网只看 message，不受影响。
+  /// 0/0 = 这条错误没有 token 位置（例如语义错误通道），调用方按行首处理。
+  std::size_t offset = 0, end = 0;
 };
 
 struct Token {
@@ -190,6 +194,9 @@ class Lexer {
     e.line = last_line_;
     e.body = std::move(msg);
     e.message = chunkid_ + ":" + std::to_string(e.line) + ": " + e.body;
+    // 语义错误没有 near token；用最后消费的 token 的位置兜底（编辑器面）。
+    e.offset = t_.offset;
+    e.end = t_.end;
     return e;
   }
   /// error_expected 用：以任意 token 渲染（不含 near）。
@@ -266,6 +273,8 @@ class Lexer {
     e.body = std::move(msg);
     if (token != 0) e.body += " near " + txt_token(token);
     e.message = chunkid_ + ":" + std::to_string(e.line) + ": " + e.body;
+    e.offset = tok_start_;
+    e.end = cur_off();
     return e;
   }
 

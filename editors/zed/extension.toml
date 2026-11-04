@@ -1,0 +1,24 @@
+id = "luapp"
+name = "Luapp"
+description = "Luapp (0-based Lua 5.5 dialect) support: syntax highlighting, language server and debugger."
+version = "0.1.0"
+schema_version = 1
+authors = ["lua_cpp contributors"]
+repository = "https://github.com/example/luapp"
+
+languages = ["languages/luapp"]
+
+# 本地语法仓库由 editors/install.sh 生成（git init + commit）。
+# 它和上游 tree-sitter-lua 同一份文法，只是把 grammar 名改成 luapp，
+# 这样 Zed 编译时的 `--export=tree_sitter_luapp` 和 parser.c 的符号一致。
+# 发布到 GitHub 后把 repository 换成远程 URL 即可。
+[grammars.luapp]
+repository = "file:///home/robin/.local/share/luapp/tree-sitter-luapp"
+rev = "master"
+
+[language_servers.luapp-lsp]
+name = "Luapp LSP"
+languages = ["Luapp"]
+
+[debug_adapters.luapp]
+schema_path = "debug_adapter_schemas/luapp.json"
