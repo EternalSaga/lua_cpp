@@ -283,6 +283,12 @@ SCALE = {"loop": 4000000, "empty": 8000000, "call": 2000000, "arith_int": 200000
 # 不该和解释吞吐混进同一个几何均值——run_bench 里单独看它的绝对值。
 
 
+if os.environ.get("PERF_AUDIT"):
+    # 审计档：计数钩子只能按**步长 1** 数准（见 instr_audit.py 的说明），于是
+    # 语料必须缩小，否则每条指令一次钩子会把审计拖成几分钟。
+    SCALE = {k: max(200, v // 100) for k, v in SCALE.items()}
+
+
 def render(src, base, n):
     r = src.replace("{B}", str(base)).replace("{N}", str(n))
     r = r.replace("{R}", str(max(1, n // 1000) if n > 1000 else 1))

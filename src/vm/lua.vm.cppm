@@ -16,6 +16,8 @@
 // 则重抛给 C 调用方——pcall 即 C 函数 try/catch）。
 module;
 #include <atomic>
+#include <expected>
+#include <optional>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -835,14 +837,37 @@ inline void run_c(VM& vm) {
   poscall(vm, n);
 }
 
-inline void execute(VM& vm, std::size_t entry);  // 前向
+/// 跑本 `entry` 之上的 CI 链。**返回非空 = "raw_unwind 那一族（yield /
+/// `co.close()` 关自己 / 预算硬中止）逃出了本循环"**：帧还活着、不许跑错误
+/// 展开，要交给最近的协程边界。
+///
+/// **为什么是返回值而不是异常**（2026-11-04，实测）：以前这里"接住再重抛"，
+/// 于是协程每次 yield 要走**两趟**找处理器。改成值通道之后
+/// `coroutine.resume`+`yield` 一次往返 **856µs → 251µs（3.4x，6 万次）**，
+/// `error()`+pcall 接住也顺带省 22%（同一条路上少一趟）。
+/// 指令条数两侧逐字不变（`tools/perf/instr_audit.py`），省的是纯机制开销。
+///
+/// `[[nodiscard]]` 是**机制而不是提醒**：忘记传播 = 让出之后继续跑字节码，
+/// 那是静默的栈损坏，不是会响的错。所以让编译器拦下它。
+/// 值通道 → 异常通道的转换点。**单独成函数且 noinline**：`vmcall` 会被内联进
+/// `step` 的 OP_TAILCALL，而 `vararg` 格（大量尾调用）实测因为这里在调用者里
+/// 物化了一个 `Error` 局部 + 一个抛出点，整体慢 6.8%（21 轮）。挪出来之后
+/// 热路径只剩"一个不返回的 call"，异常表归 helper。
+[[gnu::noinline]] [[noreturn]] inline void rethrow_escape(const Error& e) {
+  throw Raise{e.value, e.deopt};
+}
+[[nodiscard]] inline Expected<void> execute(VM& vm, std::size_t entry);  // 前向
 
 inline int vmcall(VM& vm, int func, int narg, int nresults, int nccmt0 = 0) {
   vm.ensure(func + narg + 2);
   vm.top() = func + narg + 1;
   const std::size_t entry = vm.cis().size();
   precall(vm, func, nresults, nccmt0);
-  execute(vm, entry);
+  // **本函数是库与宿主的边界**（`VM::call_fn` 的落点），所以值通道到此转回
+  // 异常：我们的调用者是**任意的 C++ 帧**（`table.sort` 的内部、宿主写的 FFI
+  // 回调），它们只认异常这一种语言。协程边界不是——`resume_into` 就在本文件，
+  // 它直接吃 `execute` 的返回值，那一趟异常因此整个省掉。
+  if (auto r = execute(vm, entry); !r) rethrow_escape(r.error());
   return vm.top() - func;
 }
 
@@ -1741,7 +1766,10 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
         vm.s(nbase + 3) = vm.s(nbase);
         vm.top() = nbase + 3 + 3;
         precall(vm, nbase + 3, P::get_c(ni));
-        execute(vm, vm.cis().size() - 1);  // 迭代器调用（可含 C）
+        // 迭代器调用（可含 C）。让出必须从这里抛出去，否则 `step` 会当
+        // "迭代器正常返回"接着跑后面的 TFORLOOP —— 静默错。
+        if (auto r = execute(vm, vm.cis().size() - 1); !r)
+          rethrow_escape(r.error());
         // 到 TFORLOOP
         const Instruction li = code[ci.pc++];
         if (!is_nil(&vm.s(nbase + 3))) ci.pc -= P::get_bx(li);  // 参考只判 nil
@@ -1754,7 +1782,8 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       vm.s(ra + 3) = vm.s(ra);
       vm.top() = ra + 3 + 3;
       precall(vm, ra + 3, c);
-      execute(vm, vm.cis().size() - 1);
+      if (auto r = execute(vm, vm.cis().size() - 1); !r)  // 同上：OP_TFORCALL
+        rethrow_escape(r.error());
       const Instruction li = code[ci.pc++];
       if (!is_nil(&vm.s(ra + 3))) ci.pc -= P::get_bx(li);
       return;
@@ -1947,7 +1976,7 @@ inline void finish_op(VM& vm, CallInfo& ci, std::size_t k) {
   }
 }
 
-inline void execute(VM& vm, std::size_t entry) {
+[[nodiscard]] inline Expected<void> execute(VM& vm, std::size_t entry) {
   while (vm.cis().size() > entry) {
     // GC 压力模式（M5b-2a）：每个循环头强制推进一步。循环头是"上一条指令已
     // 做完、结果已入栈"的点，与参考 checkGC 的落点同构；非压力模式空转。
@@ -2008,7 +2037,7 @@ inline void execute(VM& vm, std::size_t entry) {
         } catch (const Raise& r) {
           // __close 里 yield：close_level/cont_errval 已备好，恢复后重入本
           // 帧续关（见 ci.is_c 分支）；yield 本身原样上抛给 resume
-          if (raw_unwind(r.reason)) throw;
+          if (raw_unwind(r.reason)) return std::unexpected(Error{r.err_value, r.reason});
           prot_ci.close_level = -1;
           vm.pending() = state::PendingErr{static_cast<int>(r.err_value.raw()),
                                          r.reason};
@@ -2037,7 +2066,7 @@ inline void execute(VM& vm, std::size_t entry) {
         try {
           close_at_boundary(vm, ci);
         } catch (const Raise& r) {
-          if (raw_unwind(r.reason)) throw;  // 又一个 yield：继续等重入
+          if (raw_unwind(r.reason)) return std::unexpected(Error{r.err_value, r.reason});  // 又一个 yield：继续等重入
           ci.close_level = -1;
           vm.pending() = state::PendingErr{static_cast<int>(r.err_value.raw()),
                                          r.reason};
@@ -2047,7 +2076,7 @@ inline void execute(VM& vm, std::size_t entry) {
       try {
         run_c(vm);
       } catch (const Raise& r) {
-        if (raw_unwind(r.reason)) throw;  // 协程 yield：原样上抛
+        if (raw_unwind(r.reason)) return std::unexpected(Error{r.err_value, r.reason});  // 协程 yield：原样上抛
         vm.pending() = state::PendingErr{static_cast<int>(r.err_value.raw()),
                                        r.reason};
       }
@@ -2059,7 +2088,7 @@ inline void execute(VM& vm, std::size_t entry) {
       try {
         M::close_tbc(vm, ci.close_level, nullptr);
       } catch (const Raise& r) {
-        if (raw_unwind(r.reason)) throw;  // 又一个 __close 里 yield：继续上抛
+        if (raw_unwind(r.reason)) return std::unexpected(Error{r.err_value, r.reason});  // 又一个 __close 里 yield：继续上抛
         // 报错：本帧即将被弹掉，剩余 tbc 交给展开状态机按 level 续关
         ci.close_level = -1;
         ci.ret_n = -1;
@@ -2074,7 +2103,7 @@ inline void execute(VM& vm, std::size_t entry) {
         try {
           finish_return(vm, ci);
         } catch (const Raise& r) {
-          if (raw_unwind(r.reason)) throw;
+          if (raw_unwind(r.reason)) return std::unexpected(Error{r.err_value, r.reason});
           vm.pending() = state::PendingErr{static_cast<int>(r.err_value.raw()),
                                          r.reason};
         }
@@ -2096,7 +2125,7 @@ inline void execute(VM& vm, std::size_t entry) {
         finish_op(vm, ci, static_cast<std::size_t>(yk));
       } catch (const Raise& r) {
         if (r.reason == DeoptReason::Yield) ci.yield_pc = yk;  // 又让出：下次再补
-        if (raw_unwind(r.reason)) throw;
+        if (raw_unwind(r.reason)) return std::unexpected(Error{r.err_value, r.reason});
         vm.pending() = state::PendingErr{static_cast<int>(r.err_value.raw()),
                                        r.reason};
       }
@@ -2122,11 +2151,12 @@ inline void execute(VM& vm, std::size_t entry) {
       // 记住被打断的指令（参考 savedpc-1）：元方法 yield 出去时，本帧的
       // C++ 栈解退，resume 后靠这个下标补做 finish_op。
       if (r.reason == DeoptReason::Yield) ci.yield_pc = static_cast<int>(k);
-      if (raw_unwind(r.reason)) throw;  // 协程 yield：原样上抛
+      if (raw_unwind(r.reason)) return std::unexpected(Error{r.err_value, r.reason});  // 协程 yield：原样上抛
       vm.pending() = state::PendingErr{static_cast<int>(r.err_value.raw()),
                                      r.reason};
     }
   }
+  return {};
 }
 
 // ---------- base 桩库（M6 正式 base 库落地后迁入 lua.lib） ----------
@@ -2568,6 +2598,14 @@ inline std::pair<Kind, int> resume_into(VM& vm, Coroutine* c,
   vm.clear_unwind();  // 上一轮残留（若有）不能带进这次运行
   std::vector<Value> out;
   Kind kind;
+  // **两条通道都要接**（`esc` 把二者归一，下面那串 if 不必写两遍）：
+  //   * 续跑：`execute` 直接把 raw_unwind 那一族当数据交回 → 全程不抛；
+  //   * 首跑：`callk` → `call_fn` → `vmcall`，而 vmcall 是库/宿主的边界，
+  //     它把值通道转回了异常 → 仍走 catch。
+  // ⇒ **首跑比续跑多付一趟展开**。没给首跑也开值通道，是因为那要在 VM 上再
+  // 加一个"可让出且交回 Expected"的入口（`callk` 的函数指针也得换签名），
+  // 而首跑每个协程只有一次。留作现账，不是漏改。
+  std::optional<Error> esc;
   try {
     if (first) {  // 首跑：co 栈空，body 在槽 0，cis 基 = 0
       c->entry = 0;
@@ -2583,11 +2621,17 @@ inline std::pair<Kind, int> resume_into(VM& vm, Coroutine* c,
       vm.top() = c->yield_base;
       for (const auto& a : args) vm.push(a);
       poscall(vm, static_cast<int>(args.size()));
-      execute(vm, c->entry);
+      if (auto r = execute(vm, c->entry); !r) esc = r.error();
     }
-    kind = Kind::Returned;
-    for (int i = 0; i < vm.top(); i++) out.push_back(vm.s(i));
+    if (!esc) {
+      kind = Kind::Returned;
+      for (int i = 0; i < vm.top(); i++) out.push_back(vm.s(i));
+    }
   } catch (const Raise& r) {
+    esc = Error{r.err_value, r.reason};
+  }
+  if (esc) {
+    const Raise r{esc->value, esc->deopt};
     if (r.reason == DeoptReason::Yield) {
       kind = Kind::Yielded;
       vm.clear_unwind();  // 线程还活着：展开快照作废

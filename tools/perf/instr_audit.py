@@ -22,8 +22,15 @@ REF_LUA = os.path.join(open(os.path.join(ROOT, "tools", ".refdir")).read().strip
 OUR_LUA = os.path.join(ROOT, os.environ.get("LUACPP_BUILD_NAME", "build"), "luacpp")
 GEN = os.environ.get("PERF_GEN", os.path.join("/tmp", "opencode", "perf", "gen"))
 
+# **步长必须是 1。** 实测（2026-11-04）步长 1000 时计数钩子会**每次调用 Lua
+# 函数只触发一次**：`for i=1,1000 do s = f(s) end` 真值是 7010 条指令，按步长
+# 1000 数出来是 1,001,000（虚高 143 倍），而纯 FORLOOP 只虚高 2 倍。也就是说
+# 虚高倍数**随形状变**，两侧同形时比值仍然对（EXTRAARG 那条偏差就是这么抓到
+# 的），但绝对值没有意义，且"每格差几条"这种判据会被彻底淹没。
+# 步长 1 数得准（7010 / 1009 都对），代价是每条指令一次钩子 ⇒ 语料要缩小
+# （gen_bench.py 的 PERF_AUDIT=1）。
 PRE = ('local n = 0\n'
-       'debug.sethook(function() n = n + 1000 end, "c", 1000)\n')
+       'debug.sethook(function() n = n + 1 end, "c", 1)\n')
 POST = '\ndebug.sethook()\nprint("N", n)\n'
 
 
@@ -60,10 +67,10 @@ def main():
             bad += 1
             continue
         d = (o - r) / max(1, r)
-        flag = "" if abs(d) <= 0.02 else "   <<< 比值不可信（两侧指令数不同）"
-        bad += abs(d) > 0.02
+        flag = "" if d == 0 else "   <<< 比值不可信（两侧指令数不同）"
+        bad += d != 0
         print(f"{n:<12} {r:14d} {o:14d} {100*d:+7.2f}%{flag}")
-    print(f"\n{'两测的指令数逐格相等（±2%）' if bad == 0 else f'{bad} 格不等'}")
+    print(f"\n{'两测的指令数逐格相等（步长 1，要求精确相等）' if bad == 0 else f'{bad} 格不等'}")
     return 1 if bad else 0
 
 

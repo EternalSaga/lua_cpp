@@ -23,6 +23,19 @@ python3 tools/perf/run_bench.py --only=loop,call --bin=build/luacpp
 
 比值的目标线来自 PLAN §0：**不慢于参考 20%** ⇒ 比值 ≤ 1.2。
 
+### `instr_audit.py`：验"两侧做的是同一份工作"
+
+它数的是**Lua 字节码条数**（不是机器指令），是这一夜唯一抓到真语义偏差的判据
+（`OP_NEWTABLE` 不恒消费 `EXTRAARG` ⇒ 计数钩子多数一条）。
+
+**一条踩过的坑：计数钩子的步长必须是 1。** 步长 1000 时，"循环里调用 Lua 函数"
+这种形状**每次调用只触发一次**：`for i=1,1000 do s = f(s) end` 真值 7,010 条，
+按 1000 数出来 1,001,000（虚高 143 倍），而纯 FORLOOP 只虚高 2 倍 ——
+**虚高倍数随形状变**。两侧同形时比值仍对（所以 EXTRAARG 那条抓到了），但绝对值
+无意义，"每格差几条"会被淹没。步长 1 数得准，代价是每条指令一次钩子，
+所以审计用的语料要缩小：`PERF_AUDIT=1 PERF_GEN=… python3 tools/perf/gen_bench.py`。
+判据也相应收紧成**逐格精确相等**（不再是 ±2%）。
+
 ### 格子太短就不能进结论
 
 ref 侧短于 ~20ms 的格子，**噪声能到 30%**：实测同一对二进制、`array` 格在 5 轮
@@ -42,10 +55,61 @@ python3 tools/perf/micro_ops.py [本侧二进制]      # MICRO_N 改迭代数
 `coroutine.create`（曾 20x）与 `coroutine.resume`/`yield`（39x）都是这张表抓的，
 它们在混合负载里从来没露过头。它的输出是**路线图**，不是判据。
 
-## 慢在哪
+## 慢在哪：优先用 `perf`
 
-这台机器没有 `perf` 二进制，所以自带一个采样剖析器：`ITIMER_PROF` 以 1kHz 抓
-RIP，离线 `addr2line` 符号化。
+**2026-11-04 起这台机器有 `perf` 了**（`dev-util/perf`，6.19.12 跑在 7.2.13 内核上，
+版本不匹配但用户态计数正常）。`kernel.perf_event_paranoid = 2` 就够 —— 它禁的是
+内核态测量，我们要的正是用户态，**不需要 sudo、不需要改 sysctl**。
+
+### 先标定，再用（计数器不可信时它会给"自信的错数"）
+
+```bash
+# 一条每轮恰好 1 个周期的寄存器依赖链：期望 instructions≈3e8、cycles≈1e8
+clang -O1 calib2.c -o calib2 && perf stat -e cycles,instructions,branches ./calib2
+```
+
+实测 300,127,144 / 100,808,575 / 100,027,666 —— **三项都精确到个位**，所以这里的
+数可以信。顺带纠正一个直觉：Zen 5 上 `add reg,[mem]` 这种内存读-改-写能跑到
+~1 轮/周期，`loop.lua` 的 IPC 5.4 是真的，不是计数器坏了。
+
+### 最该看的一个数：**每条字节码的机器指令数**
+
+这是 `perf` 相对采样剖析器的决定性优势 —— 它把"慢"拆成两个独立的乘法因子：
+
+```
+耗时 = 字节码条数 × 每条字节码的机器指令数 ÷ (频率 × IPC)
+        └─ instr_audit.py ─┘  └──────── perf stat -e instructions,cycles ────────┘
+```
+
+```bash
+perf stat -e instructions,cycles build/luacpp /tmp/opencode/perf/gen/ours/loop.lua
+perf stat -e instructions,cycles $REF_LUA     /tmp/opencode/perf/gen/ref/loop.lua
+# 记得减掉进程启动的常数：再测一次 startup.lua
+```
+
+2026-11-04 实测（`loop` 格，12,049,000 条字节码，已减启动常数）：
+
+| | 机器指令/字节码 | IPC |
+|---|---|---|
+| 参考 | 36.4 | 5.96 |
+| 本侧 | **148.7** | 5.38 |
+
+⇒ **IPC 基本持平，差距几乎全在"每条字节码干了多少机器活"**。这一条把整晚的诊断
+翻了面：之前一直按"分发被真调用/异常开销拖慢"（那是 IPC 低的样子）来找，实际是
+指令数多 4.1 倍。找方向应该用 `perf annotate` 看热块里到底哪几十条指令在跑，
+而不是继续猜调用开销。
+
+### `perf record -g`：自带调用链
+
+下面那个自写的采样剖析器**只有叶子地址，没有调用栈**，所以"谁调用了它"这类问题
+全靠读代码回答。`perf record -g` + `perf report` 直接给。共享库符号它也认得 ——
+自写剖析器里 `nm -D` 按"不超过它的最大导出符号"猜出来的名字是**假的**
+（`authdes_getucred`、`__floatbitintsf`、`_IO_proc_open` 全是编的，只有模块名可信）。
+
+## 自写的采样剖析器（`perf` 之前的替代品，仍留着）
+
+`ITIMER_PROF` 以 1kHz 抓 RIP，离线 `addr2line` 符号化。留着是因为它不依赖 perf
+（换机器还能用），且 `--filter` 按源行聚合有时更直接。
 
 ```bash
 ninja -C build prof
