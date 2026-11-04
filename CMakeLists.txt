@@ -65,6 +65,7 @@ target_sources(lua_core PUBLIC FILE_SET CXX_MODULES FILES
   src/load/lua.load.cppm
   src/lib/lua.libs.cppm
   src/ffi/lua.ffi.cppm
+  src/math/lua.vecmath.cppm
   src/embed/lua.embed.cppm
 )
 
@@ -89,6 +90,9 @@ target_link_libraries(ffi_host PRIVATE lua_core)
 # "窄接口够不够用"这条判据会被一次 import lua.state 悄悄废掉。
 add_executable(ffi_bench spikes/m7/ffi_bench.cpp)
 target_link_libraries(ffi_bench PRIVATE lua_core)
+# vecmath 的测量装置（tools/perf/bg/）：**不进 ./test.sh**，与 ffi_bench 同一档。
+add_executable(vecmath_bench tools/perf/bg/vecmath_bench.cpp)
+target_link_libraries(vecmath_bench PRIVATE lua_core)
 
 # M7 spike：加速通道（Lua 编排 + C++ 批量）。**默认关**：主构建不依赖任何外部库，
 # 所以 ./test.sh 不需要 vcpkg。需要时用 vcpkg 的 toolchain 打开：
