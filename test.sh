@@ -130,15 +130,79 @@ gate() {   # 资产/清单不齐就别跑：在那种树上跑网只会给出假
 NEGCTL_WORKERS=${NEGCTL_WORKERS:-5}
 NEGCTL_TREES=${NEGCTL_TREES:-/tmp/opencode/negctl-trees}
 
+# ---------------------------------------------------------------- 分片看守
+# 分片日志**必须无缓冲**：被信号杀掉时，块缓冲的 stdout 会整块丢掉 ⇒ 日志 0 字节，
+# "停在哪一条变异上"就没了。2026-11-04 两次排查都栽在这里（上一次真因是磁盘吃满，
+# 这一次只是撞了绝对上限）。`PYTHONUNBUFFERED` 让 python 逐行刷。
+export PYTHONUNBUFFERED=1
+
+# **挂死判据 = 静默多久，不是总共跑了多久**（2026-11-04）。
+# `NEGCTL_STEP_TIMEOUT=600` 一直标着"挂死探测，不是限速器"，但模块集变大
+# （vecmath + glm 进了 lua_core）之后源码档实测 **642.5s** ⇒ 它变成了限速器，
+# 而且是**随机杀几片**、被杀的日志还 0 字节——"机器慢"与"某片挂死"在输出上
+# 一模一样。真挂死的签名是**日志停止增长**，所以主判据换成静默时长：
+#   · 静默 NEGCTL_STALL_S（默认 240s，远大于单条变异最坏耗时）⇒ 判挂死、
+#     杀掉、并把"静默了多久 + 最后一行"写进日志；
+#   · 绝对上限 3600s 只做**兜底**（防止某片慢得离谱把整档拖死），不再当限速器。
+NEGCTL_STALL_S=${NEGCTL_STALL_S:-240}
+
+negctl_watch() {  # $1=日志 $2=pid $3=分片号
+  # **采样用 0.5 秒的刻度，不按 1 秒**：采样与写入如果同频（都是 1 秒），
+  # 相位会锁死，于是"每拍都只多一行"和"一拍都没多"在采样点上长得一样。
+  # 半秒刻度下，任何 ≤1 秒一次的写入都会在两拍之内被看见。
+  # （自测第二格早先"误杀"过——但那次是**自测自己写错**：生产者没重定向到
+  #  日志文件，日志恒空，看守杀得完全正确。别把自测的 bug 记成判据的 bug。）
+  local log="$1" pid="$2" tag="$3" size last=-1 idle=0
+  local limit=$((NEGCTL_STALL_S * 2))
+  while kill -0 "$pid" 2>/dev/null; do
+    size=$(stat -c%s "$log" 2>/dev/null || echo 0)
+    if [ "$size" = "$last" ]; then
+      idle=$((idle + 1))
+      if [ "$idle" -ge "$limit" ]; then
+        {
+          echo ""
+          echo "— 分片 $tag **静默 $((idle / 2))s**（上面最后一行就是它停住的地方）⇒ 按挂死杀掉"
+          echo "  候选真因：某条变异的探针卡住 / 构建卡住 / 机器被别的活占满"
+          echo "  注意：这条判据是'没进展'，不是'跑得久'——跑得久允许，没声不许。"
+        } >>"$log"
+        kill -TERM "$pid" 2>/dev/null
+        sleep 3
+        kill -KILL "$pid" 2>/dev/null
+        return 1
+      fi
+    else
+      idle=0; last=$size
+    fi
+    sleep 0.5
+  done
+  return 0
+}
+
+# 起一片 + 挂上看守。$1=label $2=分片号 $3=总片数 $4.. =命令
+#
+# **pid 用全局变量回传，不用 `echo`**：`pids+=("$(negctl_shard …)")` 会在
+# **子 shell** 里执行函数，于是 `$!` 属于那个已经退出的子 shell，父 shell 的
+# `wait` 会报 "not a child of this process" ⇒ 每一片都被记成失败（而实际可能
+# 全绿）。这类"把并行改坏"的错不会在 syntax check 里露头。
+NEGCTL_LAST_PID=
+NEGCTL_LAST_WATCH=
+negctl_shard() {
+  local label="$1" i="$2" n="$3"; shift 3
+  local log="/tmp/opencode/negctl.$label.$i.log"
+  ( exec "$@" --chunk="$i/$n" ) >"$log" 2>&1 &
+  NEGCTL_LAST_PID=$!
+  negctl_watch "$log" "$NEGCTL_LAST_PID" "$i" &
+  NEGCTL_LAST_WATCH=$!
+}
+
 # 并发跑 N 份 negctl，每份 `--chunk=i/N`。判据仍是**每个分片自己的退出码**：
 # 任何一个非 0，整档非 0——"都跑完了"不等于"都过了"。
 negctl_fan() {
   local n="$1" label="$2"; shift 2
   local i pids=() fails=() rc=0
   for i in $(seq 1 "$n"); do
-    ( exec timeout "$STEP_TIMEOUT" "$@" --chunk="$i/$n" ) \
-      >"/tmp/opencode/negctl.$label.$i.log" 2>&1 &
-    pids+=($!)
+    negctl_shard "$label" "$i" "$n" timeout -k 5 "$STEP_TIMEOUT" "$@"
+    pids+=("$NEGCTL_LAST_PID")
   done
   for i in "${!pids[@]}"; do
     wait "${pids[$i]}" || fails+=("$((i+1))")
@@ -157,10 +221,9 @@ negctl_fan_trees() {
   local n="$1" label="$2"; shift 2
   local i pids=() fails=() rc=0
   for i in $(seq 1 "$n"); do
-    ( exec env NEGCTL_ROOT="$NEGCTL_TREES/w$i" timeout "$STEP_TIMEOUT" \
-        "$@" --chunk="$i/$n" --jobs=3 ) \
-      >"/tmp/opencode/negctl.$label.$i.log" 2>&1 &
-    pids+=($!)
+    negctl_shard "$label" "$i" "$n" env NEGCTL_ROOT="$NEGCTL_TREES/w$i" \
+      timeout -k 5 "$STEP_TIMEOUT" "$@" --jobs=3
+    pids+=("$NEGCTL_LAST_PID")
   done
   for i in "${!pids[@]}"; do
     wait "${pids[$i]}" || fails+=("$((i+1))")
@@ -404,7 +467,9 @@ case "$MODE" in
     # 分片是**并发**的，且源码档每片一棵独立树——墙钟真的除以 N。
     # 单步阈值仍是挂死探测（600s），不是限速器；要临时调整用
     # `NEGCTL_STEP_TIMEOUT=… ./test.sh negctl`。
-    STEP_TIMEOUT=${NEGCTL_STEP_TIMEOUT:-600}
+    # **不再是限速器**（2026-11-04 实测源码档 642.5s）：主判据换成
+    # `negctl_watch` 的静默时长；这个值只是"某片慢得离谱"的兜底。
+    STEP_TIMEOUT=${NEGCTL_STEP_TIMEOUT:-3600}
     say "负对照：插桩档 + 源码变异档（缺一档就不是全量）"
     if [ "${NEGCTL_WORKERS:-5}" -gt 1 ]; then
       step "工作树预检（并行分片要求工作区 == HEAD）" negctl_require_clean
@@ -557,6 +622,42 @@ case "$MODE" in
       exit 1
     fi
     ok "超时杀整组 + 孤儿清扫（含各自负对照）"
+    # **分片看守的双向自检**（2026-11-04）：静默 ⇒ 必须杀；持续有输出 ⇒ 不许杀。
+    # 这条判据的用处是把「机器慢」与「某片挂死」分开——两个方向都得验，
+    # 否则「永远杀」与「永远不杀」在输出上都像通过。
+    negctl_watch_selftest() {
+      local d pid rc=0
+      d=$(mktemp -d /tmp/opencode/wsel.XXXXXX) || return 1
+      local NEGCTL_STALL_S=3      # 动态作用域：negctl_watch 读的就是它
+      : >"$d/silent.log"
+      sleep 30 & pid=$!
+      negctl_watch "$d/silent.log" "$pid" 1 >/dev/null 2>&1
+      local r1=$?
+      kill -KILL "$pid" 2>/dev/null
+      if [ "$r1" -ne 1 ] || ! grep -q "静默" "$d/silent.log"; then
+        echo "   ✗ 静默分片没被判成挂死（rc=$r1，末行：$(tail -1 "$d/silent.log")）"
+        rc=1
+      else
+        echo "   ✓ 静默 ⇒ 判挂死，且日志里留下「静默 Ns」"
+      fi
+      : >"$d/chatty.log"
+      ( for i in $(seq 1 8); do echo "进展 $i"; sleep 1; done ) >"$d/chatty.log" & pid=$!
+      negctl_watch "$d/chatty.log" "$pid" 2 >/dev/null 2>&1
+      local r2=$?
+      wait "$pid" 2>/dev/null
+      if [ "$r2" -ne 0 ] || grep -q "静默" "$d/chatty.log"; then
+        echo "   ✗ 有进展的分片被误杀（rc=$r2）"
+        rc=1
+      else
+        echo "   ✓ 持续有进展 ⇒ 不误杀（跑 8s > 静默阈值 3s）"
+      fi
+      rm -rf "$d"
+      return $rc
+    }
+    if ! negctl_watch_selftest; then
+      bad "分片看守自测失败 ⇒ 静默分片不再被判挂死，或跑得久的分片被误杀"; exit 1
+    fi
+    ok "分片看守（静默判挂死 / 有进展不误杀）"
     echo "== test.sh selftest: 全过 =="
     exit 0
     ;;
