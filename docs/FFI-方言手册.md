@@ -5,6 +5,8 @@
 
 > 本文所有可观察行为都是**实测**的（探针 `/tmp/opencode/ffidoc/probe.cpp`，
 > 一次性程序，不入库），除非某条明说是推断。测不出来的一律标"未验"。
+> **例外（而且是更好的一种）**：§10 的类型表数值与坑表由**入库的工具**现量
+> （`tools/ffi/reconcile.py` + `tests/ffi_shapes/`），谁都能复跑。
 
 ---
 
@@ -51,10 +53,10 @@ static ffi::Result<Borrowed<Transform>, Err> transform_of(Ent e) { /* … */ }
 int main() {
   embed::State st;                                  // 拥有 Collector + VM
   st.Scalar<Ent>("entity");                         // 强类型标量
-  st.Aggregate<Vec3>("Vec3")                        // 聚合体：字段偏移来自成员指针
-      .Field("x", &Vec3::x).Field("y", &Vec3::y).Field("z", &Vec3::z);
+  st.Aggregate<Vec3>("Vec3")                        // 聚合体：名与偏移都来自成员指针
+      .Field<&Vec3::x>().Field<&Vec3::y>().Field<&Vec3::z>();
   st.Borrowable<Transform>("Transform")
-      .Field("x", &Transform::x);
+      .Field<&Transform::x>();
   st.Extern("transform_of", &transform_of);
   st.Extern("compact", &compact, {.invalidates_borrows = true});   // 契约 B
 
@@ -158,8 +160,15 @@ b.nope                         -- ✅ nil（读未知字段与表一致）
 温床。而且**这和 C++ 是同一条规则**：`get_vec3().x = 5` 在 C++ 里也编译不过
 （prvalue 不能当左值）。要改就整体写回：`b.pos = make_vec3(...)`。
 
-**偏移不手抄**：`.Field("x", &Vec3::x)` 用成员指针在编译期算偏移。**只有名字是
-手抄的** —— 而那正是将来 AST 生成器接管并与源码对账的那一份。
+**名与偏移都不手抄**：`.Field<&Vec3::x>()` 的名字从**成员指针**推出来（编译期
+`__PRETTY_FUNCTION__`），偏移也是成员指针算的。
+⇒ 宿主改字段名，老名字的成员指针不存在 ⇒ **编不过**，不是运行期静默 nil
+（`.Field("x", &T::x)` 那个旧写法有这个毛病，已废弃）。
+想给脚本换名字用 `.FieldAs<&T::x>("health")` —— 那是**故意的改名**，与"抄错"在
+代码上长得不一样；推导本身有编译期自检（换编译器导致解析错会**编不过**）。
+
+**还没覆盖的是"数量"**：宿主**加**了一个字段而注册表没跟上，编译期看不出来
+（没有反射），靠 `tools/ffi/reconcile.py` 的对账抓（§10）。
 
 **每次字段访问是一次元方法调用**（`t.pos.x` 是两次）。实测（-O2 干净构建，三轮
 一致，已扣掉空循环基线 ~23 ns）：**一次字段读净成本 ≈ 102–106 ns**，而
@@ -305,6 +314,8 @@ error in host function 'compact'
 | 11 | 断言里裸读借用，报的是裸错误而不是我写的格号 | 借用若失效，`b.x` 自己就抛了，`assert` 拿不到条件值 | 读包在 `pcall` 里 |
 | 12 | 借用失效的两种文案不一样 | 字段路径带类型名（`a stale 'Body' borrow`），参数路径不带（`got a stale borrow`） | 断言用**精确相等**，别拿一条的子串去匹配另一条 |
 | 13 | **`if b then` 恒真**，"取不到对象"那个分支永远进不去 | 空借用**不是 nil**，而 Lua 侧没有 `is_null` 原语 | 用 `Result<Borrowed<T>,E>` 表达"没有"（失败给 `nil, code`），于是 `if b then` 自然正确 |
+| 15 | 宿主给字段改名，脚本静默拿到 nil 字段 | 注册时的名字是**手抄**的字符串 | 已修：`.Field<&T::x>()` 从成员指针推名（§5） |
+| 16 | 选了同址的两个别名，改一个另一个跟着变 | 同一块字节两个名字（`x` 与 `r` 都是 `float` 且在偏移 0） | 由 `tools/ffi/reconcile.py` 的"别名组恰好选一个 + 不许重叠"抓（§10） |
 | 14 | 字段路径的报错**没有 `文件:行:` 前缀**（已修） | 那 14 条错误全传 `skip=2`，而 `pos_prefix` 数 CallInfo 时栈顶是 `__index`/`__newindex` 那个 **C 帧**（`is_c` ⇒ 返回空串）。`skip=1` 才是触发元方法的 Lua 那一行 | 已修成 `skip=1`，并由 `extern-field-error-loses-position` 钉住。**同文件的 `bad argument #N to 'f'` 一直是 `skip=1`**，所以这是漏了不是刻意 |
 
 ---
@@ -320,7 +331,7 @@ error in host function 'compact'
 | 5 | `tostring(聚合体)` 打有效字节的 hex（`Vec3:0000803f0000004000004040`，24 个 hex 字符 = `sizeof(Vec3)` 的 12 字节） | 端序相关、对用户无意义、字段多的结构体不可读 | 任何 `print(v)` | **要填**：定成 `Vec3(x=1, y=2, z=3)` 之类（字段名现成，就在字段表里）。ADR 的开放项 #2 早就记了"稳定、不带地址"，但 hex 也不带地址，得把规格写死 |
 | 6 | `tostring(借用)` 只有 `Transform(borrowed)`，没有身份 | 调试时看不出是哪个实体 | 排障 | 建议带宿主提供的身份：`Transform(entity 7)`，靠一个可选的 `tostring` 回调（宿主注册）。**未定** |
 | 7 | 字段访问 ~200 ns/次（元方法） | 无内联缓存 | 脚本里密集读字段 | 后续一刀（ADR 决策 8 的第二档）。**先有真实消费者再做**，否则优化的是没人走的路径 |
-| 8 | 类型表由手写注册，字段名手抄 | 偏移来自成员指针（可信），**只有名字手抄** | 宿主结构体改名 ⇒ 脚本静默拿到 nil 字段 | **要填**：libclang 生成 + 与源码逐字段对账。它同时是 §9-10 那个离线校验器的输入 |
+| 8 | ~~类型表由手写注册，字段名手抄~~ | **已解决两半**：名字从成员指针推（编译期，§5）；布局与字段清单由 `tools/ffi/reconcile.py` 三方对账（含真实 `glm::vec3`，§10） | 宿主**加**字段而注册表没跟上 ⇒ 对账抓；改名字段 ⇒ 编不过 | **剩一段**：运行时注册表 ↔ AST 的自动闭环（要宿主能 dump 契约清单，§10.6）。**不做生成器**（理由见 §10.5） |
 | 9 | 插件（`.so` 自注册）未做 | 只有静态注册；`lua_core` 还是静态库 | RGL 真正接入时 | 有消费者再做。它要把 `lua_core` 改共享库，是动构建的不可逆动作 |
 | 10 | 宿主注册表没有机器可读清单 / 没有离线校验器 | 无 | "契约破了编不过"是 C++ 才有的性质，VM 动态派发下少传一个参数**只有跑到才知道** | **M7 计划内**（PLAN §4 的 ①②）。这条不能省，否则 FFI 的类型身份在脚本层就是装饰 |
 | 11 | **Lua 侧没有判空借用的原语** | 只能碰字段接错误，或宿主另开谓词 | 任何返回 `Borrowed<T>` 的函数 + 脚本想写 `if 有对象 then` | **建议填，但先定形状**：要么每个类型注册一个显式宿主谓词，要么把"用 `Result<Borrowed<T>,E>` 表达没有"升格成**规范**（推荐这条：零新机制，`if b then` 自然正确）。定了就把 §6.1 的"推荐"改成"必须" |
@@ -328,19 +339,126 @@ error in host function 'compact'
 
 ---
 
-## 10. 一页速查
+## 10. 类型表：自动化的边界（三档）与对账
+
+**先定边界再谈自动化**（2026-11-04 用户定："不想手抄，但对自动化到什么程度要把控
+好——大部分情况下不会去绑特别复杂的模板库"）。所以"自动化"只承诺到平凡聚合体，
+其余一律**显式拒绝并给原因码**，不猜、不静默跳过。
+
+| 档 | 判据 | 人写什么 |
+|---|---|---|
+| 全自动 | 平凡聚合体：public、标准布局、字段是标量 / 已注册聚合体 / 指针 | 什么都不写 |
+| 半自动 | **同型同址的别名**（`glm::vec3` 的 `x/r/s` 都是 `float` 且在偏移 0） | 选哪一套（`x/y/z`）；工具验三件事 |
+| 拒绝 | 位域、**异型同址（类型双关）**、引用、const、柔性数组、多态、非平凡、packed、未实例化模板、解析不了的别名 | —— |
+
+半自动那三件事：① 选的名字在 AST 里**存在**；② **每个别名组恰好选一个**（漏选
+`y` = 脚本拿不到 `y`）；③ **选定的字段不许同址重叠**（选 `x` 又选 `r` = 同一块
+字节两个名字，改一个另一个跟着变）。
+
+注意**"匿名"本身不是拒绝理由**：`glm::vec3` 的字段就是三个匿名 union。判据落在
+"同址成员的类型是否相同"——同型=别名（可选一套），异型=类型双关（`int` 与
+`float` 叠着，拒绝）。
+
+### 10.1 怎么跑
+
+```bash
+python3 tools/ffi/reconcile.py            # 语料 29 格 + 真实类型 glm::vec3，~1s
+python3 tools/ffi/reconcile.py --negctl   # 自检 10 格：摘掉任一判据必须红
+```
+
+进了 `./test.sh quick` / `full`（缺 libclang 时**判红而不是跳过**——跑不了的网与
+不存在的网在输出上一模一样）。
+
+三方对账：
+
+| 来源 | 是什么 | 谁给 |
+|---|---|---|
+| **A** | libclang 的 AST：名字、基类、位域宽度、按目标 ABI 算的偏移 | `tools/ffi/shape_dump.cpp` |
+| **B** | **编译器自己**：`sizeof`/`alignof`/`offsetof`/`<type_traits>` 判定 | `reconcile.py` 现场生成的探针 |
+| **E** | 期望表 `tests/ffi_shapes/*.expected.toml` | 人写，**数值来自 B 的现量** |
+
+A 与 B 必须一致（AST 不可信时要能发现）；A∪B 推出的判定必须等于 E；语料与期望表
+必须**双向覆盖**（新增形状没条目也红）。
+
+### 10.2 加一个宿主类型（三步）
+
+1. 写期望：`size_bytes`/`align_bytes`/`offset_bits`/`fields`；有别名就写
+   `aliases` 分组。**数值从编译器现量**——对账要验的正是"AST 有没有跟编译器对不上"，
+   期望再抄 AST 就成了实现的复述。
+2. 类型放哪儿：语料形状进 `tests/ffi_shapes/shapes.hpp`；真实第三方类型单独一个
+   `xxx.hpp`（照 `glm_vec3.hpp`，注意里面那行 `sizeof` 是**强制实例化**用的）。
+   **活样本**：`src/math/lua.vecmath.cppm` 的 `Vec3` 注册（半自动档：选 `x/y/z`）
+   ↔ `tests/ffi_shapes/glm_vec3.hpp` + `glm.expected.toml`（对账输入）。
+3. `reconcile.py` 的 `jobs` 加一路；真实类型走 `--type=NAME`。
+
+### 10.3 实测坑表（这些是写工具时才撞出来的，读代码读不出来）
+
+| # | 现象 | 为什么 | 怎么办 |
+|---|---|---|---|
+| 1 | `clang -Xclang -ast-dump=json` 里**没有基类** | 实测 `struct D : B` 的 `grep -c CXXBaseSpecifier` = 0（clang 21/22，JSON 与文本 dump 都一样） | 用 libclang 游标（它看得见 `CXX base class specifier`）。语料 `Derived` 钉它，负对照 N4 钉"不摊平基类必须红" |
+| 2 | typedef 的 `getSizeOf` **恒 0，且不带错误码** | 连 `using A = Empty;`（`sizeof==1`）也报 0 | 走 `clang_getCanonicalType`；语料 `AliasOfEmpty` / `Vec2F` 两格 |
+| 3 | 游标遍历看不见 `vec<3,float,defaultp>` | 实例化不是"声明" | `--type=NAME`：canonical + `clang_Type_visitFields` / `clang_visitCXXBaseClasses`（按**类型**工作） |
+| 4 | 只写 `glm::vec3 keep();` 时布局是 Incomplete（-2） | 声明一个返回类型**不实例化**模板 | 夹具里写 `sizeof`（`glm_vec3.hpp` 的 `static_assert` 顺带钉住 12 字节） |
+| 5 | **结构化绑定数不了字段** | `glm::vec3` 含匿名成员，绑定不合法（"cannot bind … because it has an anonymous union member"） | 字段数只能靠 AST；别指望 C++ 侧反射 |
+| 6 | 位域宽度、匿名成员的注入名：AST JSON 里都没有 | JSON 不写 `width`，也不写注入名 | 用 `clang_getFieldDeclBitWidth`、`clang_Type_getOffsetOf(父类型, 注入名)` |
+| 7 | clang 22 里 `clang_Type_getNumFields`、`clang_Cursor_getNumAnnotations` **已不存在** | libclang 的 C API 在漂移（注解那两个历史上也只对 Objective-C 有效） | 别把语义放在 `__attribute__((annotate))` 上（见 10.4） |
+
+### 10.4 为什么不用 C++ 的"注解"传语义
+
+`__attribute__((annotate("…")))` 是 C++ 里唯一的自定义载荷，但三条实测堵死它：
+libclang **没有 API 读**（clang 21/22 连符号都没有）；AST JSON 里只有位置、**没有
+字符串**，而且宏展开后位置指向**宏定义**那一行（两个不同函数指向同一处）；字符串
+没有类型检查，拼错不响。
+
+⇒ 语义放**类型**（`Borrowed<T>`/`Result<T,E>`/强类型标量）与 **traits 特化**
+（编译期 `static_assert` 可查、改名会失配），annotate 只当"能 grep 的注释"。
+
+### 10.5 不做什么：生成器
+
+名字与偏移都已经由成员指针给出（§5），"缺字段 / 布局变"靠对账就够。生成器多买到
+的只是"少写几行 `.Field<&T::f>()`"，代价是一个入库文件 + 防漂移 + 评审。等真出现
+40 字段的平凡结构体，从同一个 AST 倒 `.Field` 链只是加一个输出模式，不是重构。
+
+### 10.6 改了 FFI 之后，跑哪些判据
+
+| 判据 | 管什么 | 在哪 |
+|---|---|---|
+| `tools/ffi/reconcile.py` | 宿主结构体的**形状/布局/字段清单**（含真实 `glm::vec3`） | `./test.sh quick` / `full` |
+| `build/ffi_host` | 运行时语义：参数形状、借用 epoch、预算、帽、`<close>` | `./test.sh quick`（直接跑）＋ negctl 的 `ffi-host` 探针 |
+| `tools/ffisigcheck.py` | 宿主**签名**与声明的一致性（C++ 侧那份） | `./test.sh quick` |
+| `tools/fficontract.py` | 契约清单自洽 + **脚本调用点**（实参个数、字面量冒充外部类型） | `./test.sh quick` / `full` |
+| `tests/m7/external_acceptance.sh` | 四件隔离（白名单库 / 严格全局 / 帽 / 预算）下跑通外部脚本 | `./test.sh quick` / `full` |
+| `tools/hostsurface.py` | 宿主只 `import lua.embed`（窄接口够不够用） | `./test.sh check` |
+| `tools/reftable/iodiff.py` | userdata 四条机制（`__index`/`__close`/`__gc`/`__tostring`） | 差分网（quick / full） |
+
+### 10.7 还没闭环的一段
+
+现在对账的是"AST ↔ 编译器 ↔ 期望表"，**运行时注册表还没拉进来**。要闭环，得让
+宿主侧能 dump 自己的契约清单（`ffi_host` 有 `--dump-contract`，`vecmath_bench`
+还没有）。那之后才能自动抓"注册了 x/y/z 但 glm 改了布局"和"注册漏了 y"。
+
+---
+
+## 11. 一页速查
 
 ```cpp
 // 装配
 embed::State st;
 st.Scalar<MyEnum>("name");            // 强类型标量：可做键、参与 ==
-st.Aggregate<T>("name").Field("f", &T::f);   // 按值、不可改字段、不可做键
-st.Borrowable<T>("name").Field("f", &T::f);  // 可改字段、跨宿主调用即过期
+st.Aggregate<T>("name").Field<&T::f>();      // 按值、不可改字段、不可做键
+st.Borrowable<T>("name").Field<&T::f>();     // 可改字段、跨宿主调用即过期
+// 改名：.FieldAs<&T::f>("health")   —— 故意的改名，与"抄错"不同
 st.Extern("fn", &fn, {.invalidates_borrows = true});   // 会毁对象就标
 
 // 失败：返回码，不抛异常
 ffi::Result<T, E>          // 成功 1 值 / 失败 (nil, code)
 ffi::Result<void, E>       // 成功 true   / 失败 (nil, code)
+```
+
+```bash
+# 类型表对账：AST ↔ 编译器 ↔ 期望表（宿主结构体有没有变）
+python3 tools/ffi/reconcile.py           # 30 格，~1s，进了 ./test.sh quick/full
+python3 tools/ffi/reconcile.py --negctl  # 自检 10 格：摘掉任一判据必须红
 ```
 
 ```lua
