@@ -128,6 +128,18 @@ class State {
   ffi::TypeBuilder<T> Borrowable(std::string_view name) {
     return ffi::Borrowable<T>(vm_, name);
   }
+  /// >16B 的平凡值类型（`glm::mat4`）：按值进出，VM/GC 持有一个 UData 拷贝。
+  /// **不可变**——`=` 共享同一个 box，要改就返回新值。
+  template <class T>
+  ffi::TypeBuilder<T> Boxed(std::string_view name) {
+    return ffi::Boxed<T>(vm_, name);
+  }
+  /// 宿主对象的成员函数：`w:inc()`。`T` 必须已经 `Borrowable<T>`。
+  template <auto M>
+  void Method(std::string_view type_name, std::string_view method_name,
+              ffi::Attrs attrs = {}) {
+    ffi::Method<M>(vm_, type_name, method_name, attrs);
+  }
   /// 把一个 C++ 函数接进全局表。签名支持的类型见 `lua.ffi`；**不支持的在
   /// 编译期就编不过**（判据：`tools/ffisigcheck.py`）。
   template <class R, class... A>

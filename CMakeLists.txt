@@ -94,6 +94,10 @@ target_link_libraries(ffi_bench PRIVATE lua_core)
 add_executable(vecmath_bench tools/perf/bg/vecmath_bench.cpp)
 target_link_libraries(vecmath_bench PRIVATE lua_core)
 
+# object_host：选定类型 + 成员函数 + boxed Mat4 的最小验收（spike，不进 ./test.sh）。
+add_executable(object_host spikes/m7/object_host.cpp)
+target_link_libraries(object_host PRIVATE lua_core)
+
 # 编辑器集成（LSP / DAP）。**默认关**：主构建与 ./test.sh 仍然零外部依赖；
 # 这一档需要 vcpkg 的 nlohmann-json（JSON 只在这一档里用，不污染解释器核心）。
 #   cmake -S . -B build-editor -G Ninja -DCMAKE_CXX_COMPILER=clang++ \

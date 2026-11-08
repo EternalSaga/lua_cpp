@@ -524,9 +524,13 @@ inline Value tostring_value(VM& vm, const Value& v) {
         // 借用值目前没有可读字段（字段访问那一刀之后才有），所以只能说
         // "这是一个借来的 Transform"。
         s = n + "(borrowed)";
-      } else if (v.tt == tt::VEXTERN_AGG) {
+      } else if (v.tt == tt::VEXTERN_AGG || v.tt == tt::VEXTERN_BOX) {
         static constexpr char kHex[] = "0123456789abcdef";
-        const auto* p = reinterpret_cast<const unsigned char*>(&v.payload);
+        const auto* p =
+            v.tt == tt::VEXTERN_AGG
+                ? reinterpret_cast<const unsigned char*>(&v.payload)
+                : reinterpret_cast<const unsigned char*>(
+                      obj::getudatamem(obj::gco2u(v.payload.gc)));
         const std::size_t bytes = vm.extern_type_size(v.type_id);
         s = n + ":";
         for (std::size_t i = 0; i < bytes; i++) {

@@ -210,16 +210,31 @@ struct Arg {
     if constexpr (std::is_enum_v<T>) {
       if (v.tt == tt::VEXTERN && v.type_id == want)
         return static_cast<T>(v.payload.i);
-    } else {
+    } else if constexpr (sizeof(T) <= 16) {
       static_assert(std::is_trivially_copyable_v<T> &&
-                        std::is_trivially_destructible_v<T> &&
-                        sizeof(T) <= 16,
-                    "外部聚合体必须 trivially copyable + destructible 且 <=16B"
+                        std::is_trivially_destructible_v<T>,
+                    "外部聚合体必须 trivially copyable + destructible"
                     "（ADR-0015 决策 3：门槛是类型性质，不是字节数）");
       T out{};
       if (v.tt == tt::VEXTERN_AGG && v.type_id == want) {
         std::memcpy(&out, v.payload.raw, sizeof(T));
         return out;
+      }
+    } else {
+      // >16B 的平凡类型走 boxed 值：Value 里是指向 UData 的指针，字节在
+      // UData payload。这里只读、不分配（参数读出来就拷进 C++ 栈）。
+      static_assert(std::is_trivially_copyable_v<T> &&
+                        std::is_trivially_destructible_v<T>,
+                    "boxed 值必须 trivially copyable + destructible"
+                    "（非平凡类型的拷贝有析构器，那是 close 的语义）");
+      if (v.tt == tt::VEXTERN_BOX && v.type_id == want) {
+        const obj::Udata* u = obj::gco2u(v.payload.gc);
+        if (u->len == sizeof(T)) {
+          T out{};
+          std::memcpy(&out, obj::getudatamem(const_cast<obj::Udata*>(u)),
+                      sizeof(T));
+          return out;
+        }
       }
     }
     bad_type(vm, bad_arg_message(vm, vm.extern_type_name(want), v, idx, name));
@@ -304,11 +319,21 @@ struct Ret {
   static int put(VM& vm, int slot, T x, std::uint32_t want) {
     if constexpr (std::is_enum_v<T>) {
       set_extern(&vm.s(slot), want, static_cast<std::int64_t>(x));
-    } else {
+    } else if constexpr (sizeof(T) <= 16) {
       static_assert(std::is_trivially_copyable_v<T> &&
-                        std::is_trivially_destructible_v<T> && sizeof(T) <= 16,
-                    "外部聚合体必须 trivially copyable + destructible 且 <=16B");
+                        std::is_trivially_destructible_v<T>,
+                    "外部聚合体必须 trivially copyable + destructible");
       set_extern_agg(&vm.s(slot), want, &x, sizeof(T));
+    } else {
+      // 计算出来的 >16B 值必须由 VM/GC 拥有：C++ 那边没有对象能借给
+      // `Borrowed<T>`（宿主临时值在 extern 返回时就析构）。这里分配一个
+      // UData、把结果拷进去，再写进结果槽——槽在调用帧内，写完即有根。
+      static_assert(std::is_trivially_copyable_v<T> &&
+                        std::is_trivially_destructible_v<T>,
+                    "boxed 值必须 trivially copyable + destructible");
+      obj::Udata* u = vm.gc_.new_udata(sizeof(T), 0);
+      std::memcpy(obj::getudatamem(u), &x, sizeof(T));
+      set_extern_box(&vm.s(slot), want, obj::obj2gco(u));
     }
     return 1;
   }
@@ -389,10 +414,12 @@ consteval bool supported_impl() {
       // 最容易犯的错——ADR-0015 说类型表生成器要从"签名闭合"出发，闭合判据
       // 漏掉一整类就不闭合了。
       // 注意 `bool` 在第一支就返回了，这里排除算术类型不会误伤它。
+      // ≤16B 走内联聚合，>16B 走 boxed 值；两条都是"按值进出"，区别只在
+      // payload 形态。门槛仍是类型性质，不是字节数（ADR-0015 决策 3）。
       return !std::is_arithmetic_v<D> && !std::is_pointer_v<D> &&
              !std::is_null_pointer_v<D> && !std::is_member_pointer_v<D> &&
              std::is_trivially_copyable_v<D> &&
-             std::is_trivially_destructible_v<D> && sizeof(D) <= 16;
+             std::is_trivially_destructible_v<D>;
     }
   }
 }
@@ -569,6 +596,14 @@ inline const unsigned char* field_base(VM& vm, const Value& o,
                                        std::string_view fname) {
   if (o.tt == tt::VEXTERN_AGG)
     return reinterpret_cast<const unsigned char*>(&o.payload) + off;
+  if (o.tt == tt::VEXTERN_BOX) {
+    // boxed 值不可变（写路径在 `c_extern_newindex` 拒绝），但字段读可以。
+    // UData 的 payload 是 memcpy 进去的字节，不保证按字段类型对齐，所以
+    // 调用方仍然先 memcpy 到对齐临时量再解释（与聚合体同一条）。
+    return reinterpret_cast<const unsigned char*>(
+               obj::getudatamem(obj::gco2u(o.payload.gc))) +
+           off;
+  }
   if (o.tt == tt::VEXTERN_BORROW) {
     if (o.payload.raw[1] != vm.borrow_epoch)
       vm.error(std::string("attempt to ") + action + " a stale '" +
@@ -605,42 +640,70 @@ inline int c_extern_index(VM& vm, int base, int narg) {
     set_nil(&vm.s(base));
     return 1;
   }
-  const FieldInfo* f = vm.find_extern_field(o.type_id, VM::string_view_of(k));
+  const std::string_view name = VM::string_view_of(k);
+  const FieldInfo* f = vm.find_extern_field(o.type_id, name);
   if (f == nullptr) {
+    // 方法：`w:inc()` 编译成 `w.inc(w)`。这里返回**未绑定**的 C 函数，
+    // 冒号调用把 w 当第一个实参传回去。字段优先于方法（数据名不该被行为
+    // 静默遮住）。
+    const Value* m = vm.find_extern_method(o.type_id, name);
+    if (m != nullptr) {
+      vm.s(base) = *m;
+      return 1;
+    }
     set_nil(&vm.s(base));
     return 1;
   }
   // 先 memcpy 到对齐的临时量再解释：字段在宿主结构里的对齐不保证满足
   // （packed / 位域边界），直接 reinterpret_cast 读是 UB。
+  // >16B 的 boxed 字段（如宿主里的 glm::mat4）要更大的缓冲：小的走栈上
+  // 16B，大的才分配；字段读是热路径，别为常见形状付一次堆分配。
+  const std::uint32_t nbytes = field_bytes(vm, *f);
   unsigned char tmp[16] = {};
-  std::memcpy(tmp, field_base(vm, o, f->offset, "read", f->name),
-            field_bytes(vm, *f));
+  std::vector<unsigned char> big;
+  const unsigned char* src = tmp;
+  if (nbytes <= sizeof(tmp)) {
+    std::memcpy(tmp, field_base(vm, o, f->offset, "read", f->name), nbytes);
+  } else {
+    big.resize(nbytes);
+    std::memcpy(big.data(), field_base(vm, o, f->offset, "read", f->name),
+                nbytes);
+    src = big.data();
+  }
   using K = FieldInfo::Kind;
   switch (f->kind) {
     case K::Integer: {
       std::int64_t v;
-      std::memcpy(&v, tmp, 8);
+      std::memcpy(&v, src, 8);
       set_int(&vm.s(base), v);
       break;
     }
     case K::Number: {
       double v;
-      std::memcpy(&v, tmp, 8);
+      std::memcpy(&v, src, 8);
       set_flt(&vm.s(base), v);
       break;
     }
     case K::Float: {
       float v;
-      std::memcpy(&v, tmp, 4);
+      std::memcpy(&v, src, 4);
       set_flt(&vm.s(base), static_cast<double>(v));
       break;
     }
     case K::Boolean:
-      set_bool(&vm.s(base), tmp[0] != 0);
+      set_bool(&vm.s(base), src[0] != 0);
       break;
     default: {
       const std::uint32_t tid = f->type_id;
-      set_extern_agg(&vm.s(base), tid, tmp, vm.extern_type_size(tid));
+      if (vm.extern_type_boxed(tid)) {
+        // 字段读出一个 boxed 值：分配 UData 拷贝。`new_udata` 之后立刻
+        // 写进结果槽（已生根），中间只有 memcpy。
+        obj::Udata* u = vm.gc_.new_udata(nbytes, 0);
+        std::memcpy(obj::getudatamem(u), src, nbytes);
+        set_extern_box(&vm.s(base), tid, obj::obj2gco(u));
+      } else {
+        set_extern_agg(&vm.s(base), tid, src, nbytes);
+      }
       break;
     }
   }
@@ -675,6 +738,11 @@ inline int c_extern_newindex(VM& vm, int base, int narg) {
                  "' of a '" + std::string(vm.typename_of(o)) + "' value",
              /*skip=*/1);
   if (o.tt == tt::VEXTERN_AGG) reject_copy_assign(vm, name, o);
+  if (o.tt == tt::VEXTERN_BOX)
+    vm.error("cannot assign to field '" + std::string(name) + "' of a '" +
+                 std::string(vm.typename_of(o)) +
+                 "' value (boxed values are immutable; return a new value)",
+             /*skip=*/1);
   if (o.tt != tt::VEXTERN_BORROW)
     vm.error("cannot assign to a '" + std::string(vm.typename_of(o)) +
                  "' value (it has no fields)",
@@ -685,7 +753,10 @@ inline int c_extern_newindex(VM& vm, int base, int narg) {
              /*skip=*/1);
 
   const Value& v = vm.s(base + 2);
+  const std::uint32_t nbytes = field_bytes(vm, *f);
   unsigned char tmp[16] = {};
+  std::vector<unsigned char> big;
+  const unsigned char* src = tmp;
   using K = FieldInfo::Kind;
   switch (f->kind) {
     case K::Integer:
@@ -722,19 +793,31 @@ inline int c_extern_newindex(VM& vm, int base, int narg) {
       tmp[0] = (v.tt == tt::VTRUE) ? 1 : 0;
       break;
     default: {
-      if (v.tt != tt::VEXTERN_AGG || v.type_id != f->type_id)
+      if (!((v.tt == tt::VEXTERN_AGG || v.tt == tt::VEXTERN_BOX) &&
+            v.type_id == f->type_id))
         vm.error("cannot store a '" + std::string(vm.typename_of(v)) +
                      "' into field '" + std::string(name) + "'",
                  /*skip=*/1);
       const std::uint32_t n = vm.extern_type_size(f->type_id);
-      std::memcpy(tmp, &v.payload, n);
+      if (n <= sizeof(tmp)) {
+        if (v.tt == tt::VEXTERN_AGG)
+          std::memcpy(tmp, v.payload.raw, n);
+        else
+          std::memcpy(tmp,
+                      obj::getudatamem(obj::gco2u(v.payload.gc)), n);
+      } else {
+        big.resize(n);
+        // 聚合体不可能 >16B（Aggregate 的静态门槛），所以这里必是 boxed。
+        std::memcpy(big.data(), obj::getudatamem(obj::gco2u(v.payload.gc)), n);
+        src = big.data();
+      }
       break;
     }
   }
   // 借用可写：直接落进宿主对象（这就是借用存在的理由）
   std::memcpy(const_cast<unsigned char*>(
                   field_base(vm, o, f->offset, "write", name)),
-              tmp, field_bytes(vm, *f));
+              src, nbytes);
   return 0;
 }
 
@@ -831,7 +914,10 @@ class TypeBuilder {
     } else if constexpr (std::is_same_v<D, bool>) {
       f.kind = FieldInfo::Boolean;
     } else {
-      static_assert(sizeof(D) <= 16, "字段是聚合体时必须也放得进 16B payload");
+      static_assert(std::is_trivially_copyable_v<D> &&
+                        std::is_trivially_destructible_v<D>,
+                    "外部字段类型必须 trivially copyable + destructible"
+                    "（≤16B 内联，>16B 走 boxed 值）");
       f.kind = FieldInfo::Extern;
       // 字段类型没注册 → 当场炸（registered_id 负责）。静默当成未知类型
       // 等于 `t.pos` 返回一个没有身份的值。
@@ -898,6 +984,31 @@ TypeBuilder<T> Aggregate(state::VM& vm, std::string_view name) {
   const std::uint32_t id =
       vm.register_extern_type(name, /*scalar=*/false,
                               static_cast<std::uint32_t>(sizeof(T)));
+  vm.bind_extern_type(std::type_index(typeid(T)), id);
+  ensure_meta(vm, id);
+  return TypeBuilder<T>(vm, id);
+}
+
+/// 注册一个 **>16B 的平凡值类型**（`glm::mat4` 这一档）：按值进出，但值
+/// 不在 `Value` 的 16B payload 里，而是**由 VM 持有一个 UData 拷贝**。
+///
+/// 为什么必须是 VM 拥有：`mul(a,b)` 的结果是宿主函数的临时值，extern 一返回
+/// 就析构；返回 `Borrowed<T>` 指向它是当场悬垂。宿主 arena 只是把"谁拥有"
+/// 换成宿主池子，仍然要解决"Lua 还引用着吗"——那就是 GC 的活。
+///
+/// **不可变**：Lua 的 `=` 不能挂深拷贝，`a = b` 共享同一个 UData 是安全的
+/// 唯一前提。字段写入被拒绝；要改就返回新值（`mat4.with_column(...)`）。
+template <class T>
+TypeBuilder<T> Boxed(state::VM& vm, std::string_view name) {
+  static_assert(!std::is_enum_v<T>, "enum class 请用 ffi::Scalar 注册");
+  static_assert(std::is_trivially_copyable_v<T>,
+                "boxed 值必须 trivially copyable（ADR-0015 决策 3）");
+  static_assert(std::is_trivially_destructible_v<T>,
+                "有析构器的类型不能按值拷：那是 close 的语义");
+  static_assert(sizeof(T) > 16, "<=16B 用 ffi::Aggregate（内联、零分配）");
+  const std::uint32_t id = vm.register_extern_type(
+      name, /*scalar=*/false, static_cast<std::uint32_t>(sizeof(T)),
+      /*boxed=*/true);
   vm.bind_extern_type(std::type_index(typeid(T)), id);
   ensure_meta(vm, id);
   return TypeBuilder<T>(vm, id);
@@ -1130,6 +1241,105 @@ void Extern(state::VM& vm, std::string_view name, R (*fn)(A...),
     c.invalidates_borrows = attrs.invalidates_borrows;
     vm.record_contract(std::move(c));
   }
+}
+
+// ---------------------------------------------------------------------------
+// 成员函数：`w:inc()` 的形状
+//
+// 成员函数 = **第一个参数是显式 self 的自由函数**。这里不发明第二套调用约定，
+// 只是把 `+[](Borrowed<T> self, A... a) { return self->f(a...); }` 自动生成，
+// 并登记进**类型的方法表**（不是全局）。`__index` 查不到字段时返回这个未绑定
+// 的 C 函数，Lua 的冒号调用把 w 当第一个实参传回来。
+//
+// **只支持从 `Borrowable<T>` 借用的对象**：值类型（Vec4）没有稳定地址，
+// 值/借用混合的语义已经由类型名分开（`T` vs `TRef`）。
+// ---------------------------------------------------------------------------
+namespace detail {
+
+template <class>
+struct MemberClass;
+template <class T, class R, class... A>
+struct MemberClass<R (T::*)(A...)> { using type = T; };
+template <class T, class R, class... A>
+struct MemberClass<R (T::*)(A...) const> { using type = T; };
+template <class T, class R, class... A>
+struct MemberClass<R (T::*)(A...) noexcept> { using type = T; };
+template <class T, class R, class... A>
+struct MemberClass<R (T::*)(A...) const noexcept> { using type = T; };
+
+template <class T, auto M, class R, class... A>
+void method_register(VM& vm, std::string_view tmp, std::string_view method_name,
+                     Attrs attrs, R (T::*)(A...)) {
+  Extern(vm, tmp,
+         +[](Borrowed<T> self, A... a) -> R { return (self.p->*M)(a...); },
+         attrs);
+  Value k;
+  vm.set_str(&k, tmp);
+  const Value* f = vm.gc_.t_get(vm.globals, k);
+  if (f == nullptr) {
+    std::fprintf(stderr, "lua.ffi: 成员函数注册失败（临时全局丢失）\n");
+    std::abort();
+  }
+  Value fn = *f;  // 拷贝：下面的 t_set 可能触发扩容/GC
+  vm.add_extern_method(
+      vm.extern_type_id(std::type_index(typeid(Borrowed<T>))), method_name, fn);
+  Value nilv;
+  set_nil(&nilv);
+  vm.gc_.t_set(vm.globals, k, nilv);
+}
+template <class T, auto M, class R, class... A>
+void method_register(VM& vm, std::string_view tmp, std::string_view method_name,
+                     Attrs attrs, R (T::*)(A...) const) {
+  Extern(vm, tmp,
+         +[](Borrowed<T> self, A... a) -> R { return (self.p->*M)(a...); },
+         attrs);
+  Value k;
+  vm.set_str(&k, tmp);
+  const Value* f = vm.gc_.t_get(vm.globals, k);
+  if (f == nullptr) {
+    std::fprintf(stderr, "lua.ffi: 成员函数注册失败（临时全局丢失）\n");
+    std::abort();
+  }
+  Value fn = *f;
+  vm.add_extern_method(
+      vm.extern_type_id(std::type_index(typeid(Borrowed<T>))), method_name, fn);
+  Value nilv;
+  set_nil(&nilv);
+  vm.gc_.t_set(vm.globals, k, nilv);
+}
+template <class T, auto M, class R, class... A>
+void method_register(VM& vm, std::string_view tmp, std::string_view method_name,
+                     Attrs attrs, R (T::*)(A...) noexcept) {
+  method_register<T, M>(vm, tmp, method_name, attrs,
+                        static_cast<R (T::*)(A...)>(M));
+}
+template <class T, auto M, class R, class... A>
+void method_register(VM& vm, std::string_view tmp, std::string_view method_name,
+                     Attrs attrs, R (T::*)(A...) const noexcept) {
+  method_register<T, M>(vm, tmp, method_name, attrs,
+                        static_cast<R (T::*)(A...) const>(M));
+}
+
+}  // namespace detail
+
+/// 把一个 C++ 成员函数登记成 Lua 方法。`T` 必须已经 `Borrowable<T>`。
+///
+/// 用法：`ffi::Method<&Widget::inc>(vm, "Widget", "inc");`
+/// Lua：`w:inc()`。重载成员函数需要显式 `static_cast` 选一个签名。
+template <auto M>
+void Method(state::VM& vm, std::string_view type_name,
+            std::string_view method_name, Attrs attrs = {}) {
+  using T = typename detail::MemberClass<decltype(M)>::type;
+  const std::uint32_t id = vm.extern_type_id(std::type_index(typeid(Borrowed<T>)));
+  if (id == 0) {
+    std::fprintf(stderr,
+                 "lua.ffi: Method 的宿主类型 '%.*s' 未注册（先 Borrowable<T>）\n",
+                 static_cast<int>(type_name.size()), type_name.data());
+    std::abort();
+  }
+  static std::uint64_t seq = 0;
+  std::string tmp = "__method_" + std::to_string(seq++);
+  detail::method_register<T, M>(vm, tmp, method_name, attrs, M);
 }
 
 }  // namespace lua::ffi

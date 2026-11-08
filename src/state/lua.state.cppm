@@ -977,11 +977,18 @@ struct VM {
     std::string name;   ///< 短名（脚本侧 `type()` 返回它，全局唯一）
     bool scalar = true; ///< 标量可按值做表键；聚合体禁止（决策 2）
     std::uint32_t size = 0;  ///< 聚合体的字节数（tostring 只打有效字节）
+    /// `size > 16` 且按值注册的类型走进 UData（`VEXTERN_BOX`）。与 `scalar`
+    /// 分开是因为「大小」决定 payload 形态，「能否做键」是另一条规则。
+    bool boxed = false;
     std::vector<FieldInfo> fields;
     /// 该类型的共享元表（只装 `__index` / `__newindex` 两个轻 C 函数）。
     /// **必须进 `mark_roots_vm`**：C++ 侧这个裸指针 GC 看不见，不标根就是
     /// "回收元表 → 字段访问静默失效或 UAF"。
     obj::Table* meta = nullptr;
+    /// 每类型的方法表（名字 → 未绑定的 C 函数）。`w:inc()` 编译成
+    /// `w.inc(w)`：`__index` 在字段查不到时返回这里的函数，冒号调用把 w 当
+    /// 第一个实参传回 thunk。**同样必须进 `mark_roots_vm`**。
+    obj::Table* methods = nullptr;
   };
   using ExternField = FieldInfo;
   std::vector<ExternType> extern_types;
@@ -1143,7 +1150,8 @@ struct VM {
   /// 注册一个外部类型。**重名当场炸**：短名唯一是 ADR-0015 决策 1 的硬要求，
   /// 而"后注册覆盖先注册"会让行为取决于插件加载顺序。
   std::uint32_t register_extern_type(std::string_view name, bool scalar,
-                                     std::uint32_t size = 0) {
+                                     std::uint32_t size = 0,
+                                     bool boxed = false) {
     for (const auto& t : extern_types) {
       if (t.name == name) {
         std::fprintf(stderr,
@@ -1152,7 +1160,12 @@ struct VM {
         std::abort();
       }
     }
-    extern_types.push_back(ExternType{std::string(name), scalar, size});
+    ExternType t;
+    t.name = std::string(name);
+    t.scalar = scalar;
+    t.size = size;
+    t.boxed = boxed;
+    extern_types.push_back(std::move(t));
     return static_cast<std::uint32_t>(extern_types.size());  // id 从 1 起
   }
   void bind_extern_type(std::type_index ti, std::uint32_t id) {
@@ -1169,6 +1182,32 @@ struct VM {
       if (f.name == name) return &f;
     return nullptr;
   }
+  /// 方法表：`w:inc()` 的查找面。字段优先、方法其次（字段是数据，方法是
+  /// 行为；同名时字段胜出，避免注册顺序决定行为）。
+  void add_extern_method(std::uint32_t id, std::string_view name,
+                         const Value& fn) {
+    if (id == 0 || id > extern_types.size()) return;
+    ExternType& t = extern_types[id - 1];
+    if (t.methods == nullptr) {
+      t.methods = gc_.new_table(0, 4);
+      // **赋值后立刻有根**：`mark_roots_vm` 会标它。`t_set` 可能分配/触 GC，
+      // 所以必须在它之前把裸指针挂进注册项（就是这一行）。
+    }
+    Value k;
+    set_str(&k, name);
+    gc_.t_set(t.methods, k, fn);
+  }
+  const Value* find_extern_method(std::uint32_t id, std::string_view name) {
+    if (id == 0 || id > extern_types.size()) return nullptr;
+    obj::Table* t = extern_types[id - 1].methods;
+    if (t == nullptr) return nullptr;
+    Value k;
+    // 名字通常已经是 interned 短串（来自脚本的 key），`set_str` 命中现有项，
+    // 不新建字符串；首次遇到时最多做一次表查找/插入。GC 非移动 ⇒ 返回的
+    // Value* 在本次 `__index` 调用内稳定。
+    set_str(&k, name);
+    return gc_.t_get(t, k);
+  }
   void add_extern_field(std::uint32_t id, FieldInfo f) {
     extern_types[id - 1].fields.push_back(std::move(f));
   }
@@ -1184,6 +1223,10 @@ struct VM {
   std::uint32_t extern_type_size(std::uint32_t id) const {
     if (id == 0 || id > extern_types.size()) return 0;
     return extern_types[id - 1].size;
+  }
+  bool extern_type_boxed(std::uint32_t id) const {
+    if (id == 0 || id > extern_types.size()) return false;
+    return extern_types[id - 1].boxed;
   }
   std::string_view extern_type_name(std::uint32_t id) const {
     if (id == 0 || id > extern_types.size()) return "extern";
@@ -1700,9 +1743,13 @@ inline void mark_roots_vm(gc::Collector& c) {
   c.mark(vm->package);  // require 的 searchers 要从这里读 package.path/cpath
   c.mark(vm->preload);
   for (obj::Table* t : vm->mt) c.mark(t);
-  // 外部类型的共享元表：C++ 侧只存裸指针，不标根就会被回收（负对照
-  // extern-meta-not-rooted）。
-  for (const auto& et : vm->extern_types) c.mark(et.meta);
+  // 外部类型的共享元表与方法表：C++ 侧只存裸指针，不标根就会被回收
+  // （负对照 extern-meta-not-rooted）。方法表是 `w:inc()` 的查找面，漏标
+  // 的后果是方法函数被回收 → 冒号调用静默变成 nil。
+  for (const auto& et : vm->extern_types) {
+    c.mark(et.meta);
+    c.mark(et.methods);
+  }
   // 参考用 luaC_fix 让这 25 个元方法名永不被回收（ltm.c:51）；本侧的等价
   // 做法是当根——效果同为"永不回收"，代价是每轮多标一次。
   for (obj::TString* s : vm->tmname) c.mark(s);

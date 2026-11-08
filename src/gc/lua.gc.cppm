@@ -523,9 +523,9 @@ class Collector {
           extern_name_fn != nullptr ? extern_name_fn(key.type_id) : "external";
       raise_error(("table index is a borrowed '" + n + "' value").c_str());
     }
-    if (key.tt == tt::VEXTERN_AGG) {
-      // 聚合体不能当表键（ADR-0015 决策 2）：按值哈希要求它与 `==` 完全一致
-      // （含浮点 NaN 那类边角），按身份又会出现"a == b 但占两个键"。
+    if (key.tt == tt::VEXTERN_AGG || key.tt == tt::VEXTERN_BOX) {
+      // 聚合体/boxed 值不能当表键（ADR-0015 决策 2）：按值哈希要求它与 `==`
+      // 完全一致（含浮点 NaN 那类边角），按身份又会出现"a == b 但占两个键"。
       // 名字要问 VM 的注册表——gc 在 state 之下，拿不到，所以走装配期注入。
       const std::string n =
           extern_name_fn != nullptr ? extern_name_fn(key.type_id) : "external";

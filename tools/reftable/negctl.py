@@ -3748,8 +3748,8 @@ MUTATIONS = [
     dict(
         name="extern-meta-not-rooted",
         file="src/state/lua.state.cppm",
-        old="  for (const auto& et : vm->extern_types) c.mark(et.meta);",
-        new="  // NEGCTL: 不标根",
+        old="    c.mark(et.meta);",
+        new="    // NEGCTL: 不标根",
         claim="外部类型的共享元表是 C++ 侧的裸指针，GC 只能靠根钩子看见它。"
               "不标根 ⇒ 一轮全量回收之后字段访问拿到的是已释放对象。",
         probes=["ffi-host"],
@@ -3902,7 +3902,7 @@ MUTATIONS = [
     dict(
         name="extern-agg-table-key-allowed",
         file="src/gc/lua.gc.cppm",
-        old="    if (key.tt == tt::VEXTERN_AGG) {",
+        old="    if (key.tt == tt::VEXTERN_AGG || key.tt == tt::VEXTERN_BOX) {",
         new="    if (false) {",
         claim="聚合体做表键必须报错：按值哈希要求它与 `==` 完全一致，按身份又会"
               "出现 a == b 却占两个键。摘掉之后写入静默成功，判据是宿主脚本里"

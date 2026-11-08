@@ -113,6 +113,14 @@ inline constexpr std::uint8_t VEXTERN_AGG = variant(TEXTERN, 1);   ///< ≤16B �
 /// 创建时的**epoch**。类别必须编进 tag：gc 要在拿不到 VM 注册表的情况下
 /// 拒绝它当表键，ffi 要在那里做 epoch 检查。
 inline constexpr std::uint8_t VEXTERN_BORROW = variant(TEXTERN, 2);
+/// VM 拥有的 **boxed 值**（>16B 的平凡外部类型，如 `glm::mat4`）。
+/// payload 指向一个 `Udata`，字节在 UData 的 payload 里；**带 collectable 位**，
+/// 所以 GC 会沿这个 Value 标记 UData。生命周期归 GC，不归宿主——这正是
+/// `Borrowed<T>` 不能表达"计算结果"的原因（宿主临时值一返回就析构）。
+///
+/// **不可变**：Lua 的 `=` 不能挂深拷贝，共享同一个 box 是安全的唯一前提。
+/// 字段写入因此必须拒绝；要改就返回一个新值。
+inline constexpr std::uint8_t VEXTERN_BOX = ctb(variant(TEXTERN, 3));
 inline constexpr std::uint8_t VFALSE = variant(TBOOLEAN, 0);
 inline constexpr std::uint8_t VTRUE = variant(TBOOLEAN, 1);
 inline constexpr std::uint8_t VNUMINT = variant(TNUMBER, 0);
@@ -219,6 +227,15 @@ inline void set_extern_agg(Value* o, std::uint32_t type_id, const void* data,
   o->type_id = type_id;
 }
 
+/// boxed 值（>16B 平凡外部类型）：payload 指向一个 UData，UData 的 payload
+/// 里是 `sizeof(T)` 个字节。**带 collectable 位**，GC 沿 Value 标记 UData。
+/// **不在这里分配**：调用方先 `new_udata`、填字节，再立刻写进一个已生根的槽。
+inline void set_extern_box(Value* o, std::uint32_t type_id, GCObject* box) {
+  o->payload.gc = box;
+  o->tt = tt::VEXTERN_BOX;
+  o->type_id = type_id;
+}
+
 /// 外部值的相等与哈希：**只有这一份实现**（gc 的表键与 vm 的 `==` 共用）。
 /// 两处各写一遍迟早漂移，而漂移的后果是"能当键但 `==` 说不相等"。
 inline bool extern_equal(const Value& a, const Value& b) {
@@ -228,6 +245,10 @@ inline bool extern_equal(const Value& a, const Value& b) {
   if (a.tt == tt::VEXTERN_AGG)
     return a.payload.raw[0] == b.payload.raw[0] &&
            a.payload.raw[1] == b.payload.raw[1];
+  // boxed 值是不可变对象：`a = b` 共享同一个 box，所以按身份比就等价于
+  // "同一个值"。两个分别算出来的相同矩阵是**两个值**（`equals` 比内容）。
+  if (a.tt == tt::VEXTERN_BOX)
+    return a.payload.raw[0] == b.payload.raw[0];
   return a.payload.i == b.payload.i;
 }
 inline std::uint64_t extern_hash(const Value& k) {
@@ -236,6 +257,8 @@ inline std::uint64_t extern_hash(const Value& k) {
   if (k.tt == tt::VEXTERN_AGG)
     return (k.payload.raw[0] * 0x9E3779B97F4A7C15ull) ^
            ((k.payload.raw[1] + 0x9E3779B97F4A7C15ull) << 1);
+  if (k.tt == tt::VEXTERN_BOX)
+    return k.payload.raw[0] >> 4;  // 身份 = UData 地址
   return static_cast<std::uint64_t>(k.payload.i) * 0x9E3779B97F4A7C15ull;
 }
 

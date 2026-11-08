@@ -210,6 +210,7 @@ inline bool equalobj(VM& vm, const Value* t1, const Value* t2, bool raw = false)
              obj::gco2ts(gc_value(t2))->view();
     case tt::VEXTERN:      // 外部值：payload + 类型身份（同 equalkey，同一实现）
     case tt::VEXTERN_AGG:
+    case tt::VEXTERN_BOX:  // boxed 值：不可变对象，按身份（UData 地址）
       return extern_equal(*t1, *t2);
     case tt::ctb(tt::VTABLE): {
       if (gc_value(t1) == gc_value(t2)) return true;
