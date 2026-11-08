@@ -284,8 +284,48 @@ local q = widget(9)              -- 不 close 也可以；GC 兜底 __gc
   都成立。`OwnedRef<T>` 是给 `close` 这种要控制块的函数用的参数类型。
 - `lua::Object` 是**可选**公共基类（虚析构）。有虚基类 ⇒ 非 standard-layout；
   这类对象用成员函数访问数据，`.Field<&T::x>()` 会 static_assert。
-- 已知缺口：方法和 `close` 还没有进 `contract_json`；`shared`（C++/Lua 共主、
-  引用计数）没做，有真实消费者再定。
+- 已知缺口：`shared`（C++/Lua 共主、引用计数）的细节见 §6.3；Owned 对象有
+  虚基类时非 standard-layout，字段用方法访问。
+
+### 6.3 C++/Lua 共主：`SharedType` / `Shared`
+
+C++ 和 Lua **同时持有**一个对象时，用 shared 档：
+
+```cpp
+class Widget : public lua::SharedObject<Widget> {   // 可选：enable_shared_from_this + 标记
+ public:
+  explicit Widget(std::int64_t n);
+  void inc();
+  ~Widget();
+};
+
+ffi::Shared<Widget> widget_new(std::int64_t n) {
+  return ffi::Shared<Widget>::make(n);   // std::make_shared
+}
+
+st.SharedType<Widget>("Widget");
+st.Extern("widget", &widget_new);
+st.Method<&Widget::inc>("Widget", "inc");
+st.Close<Widget>("Widget");
+```
+
+```lua
+local w = widget(5)
+w:inc()
+w:close()        -- 只释放 Lua 这一份；C++ 还持有则对象继续活
+```
+
+- `Ret<Shared<T>>` 把 `std::shared_ptr<T>` **复制**进 UData 控制块；C++ 侧自己的
+  `shared_ptr` 不受影响。Lua 的 close/`__gc` 只 release 自己那份。
+- `SharedRef<T>` 同时给宿主对象指针和一份 aliasing `shared_ptr`，宿主可以
+  `keep(w.owner)` 留住它。
+- **一个 box = 一个 Lua 引用**：`local a = w` 共用同一个控制块，所以
+  `a:close()` 也会关掉 `w`。Lua 赋值不可拦截，这是必然结果。
+- 推荐继承 `lua::SharedObject<T>`（`std::enable_shared_from_this` + 标记），
+  避免 C++ 从裸指针再造第二个 `shared_ptr`（double free）。不强制，但强烈建议。
+- `type()` 仍是短名；`tostring` 是 `T(shared)`；契约清单的 type 项有
+  `"ownership":"shared"`。
+
 
 ---
 
@@ -388,7 +428,7 @@ error in host function 'compact'
 | 11 | **Lua 侧没有判空借用的原语** | 只能碰字段接错误，或宿主另开谓词 | 任何返回 `Borrowed<T>` 的函数 + 脚本想写 `if 有对象 then` | **建议填，但先定形状**：要么每个类型注册一个显式宿主谓词，要么把"用 `Result<Borrowed<T>,E>` 表达没有"升格成**规范**（推荐这条：零新机制，`if b then` 自然正确）。定了就把 §6.1 的"推荐"改成"必须" |
 | 12 | 事件通道（C++ 持有 Lua 回调） | **不做**（无调用方） | — | 决策记在 ADR-0015 §11c：走"引擎发事件名 + Lua 自己的表派发"，于是持久根/句柄/重绑**全都不需要** |
 | 13 | ~~方法 / `close` 不在 `contract_json`~~ | **已填**：清单新增 `"methods"`（owner/name/arity/params/returns/error/…）；`fficontract` 按接收者类型查 `o:m()`，类型推不出来时只在同名方法签名唯一的情况下查 arity | 临时全局名已经 `pop_contract()` 弹掉 | 剩余：接收者经表/局部间接传递时仍推不出类型（与全局函数同一类盲区，保守跳过） |
-| 14 | `shared`（C++/Lua 共主、引用计数）没做 | 只有 borrow / 值 / owned 三档 | C++ 和 Lua 同时持有一个对象 | 有真实消费者再定；`OwnedType` 是"唯一主人"语义，`close` 后所有别名失效 |
+| 14 | ~~`shared`（C++/Lua 共主、引用计数）没做~~ | **已填**：`SharedType<T>` / `Shared<T>` / `SharedRef<T>`；控制块里放 `shared_ptr`，close/`__gc` 只释放 Lua 那份 | C++ 和 Lua 同时持有一个对象 | 一个 box = 一个 Lua 引用；别名共享控制块，`a:close()` 会关掉 `w`（Lua 赋值不可拦截） |
 | 15 | Owned 对象的字段偏移 | `.Field` 要求 standard-layout；`lua::Object` 有虚析构 ⇒ 不满足 | 想用 `w.x` 直接读写 Owned 对象的数据 | 用成员函数访问（`w:get()`/`w:set()`）；要做字段就得加 accessor thunk 档 |
 
 ---
@@ -503,6 +543,7 @@ st.Aggregate<T>("name").Field<&T::f>();      // 按值、不可改字段、不�
 st.Boxed<T>("name");                         // >16B 平凡值：VM 拥有、不可变
 st.Borrowable<T>("name").Field<&T::f>();     // 可改字段、跨宿主调用即过期
 st.OwnedType<T>("name");                     // VM 拥有 + close/__gc
+st.SharedType<T>("name");                    // C++/Lua 共主（shared_ptr）
 st.Method<&T::f>("name", "f");               // 成员函数：w:f()
 st.Close<T>("name");                         // 给 OwnedType 登记 w:close()
 // 改名：.FieldAs<&T::f>("health")   —— 故意的改名，与"抄错"不同

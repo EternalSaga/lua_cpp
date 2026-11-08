@@ -513,7 +513,9 @@ inline Value tostring_value(VM& vm, const Value& v) {
               : std::string(buf, num::float_tostr(v.payload.n, buf, sizeof(buf)));
       break;
     case tt::TSTRING: s = std::string(obj::gco2ts(gc_value(&v))->view()); break;
-    case tt::TEXTERN: {
+    case tt::TEXTERN:
+    case tt::TEXTERN_OWNED:
+    case tt::TEXTERN_SHARED: {
       // 稳定、不带地址（ADR-0015 开放项 2）。标量：`entity:1024`。
       // 聚合体：`Vec3:cdcc2c40...`——**字段访问那一刀之前只能打字节**，
       // 因为没有字段表就不知道 `float x` 在哪、是什么类型。这不是最终形态，
@@ -527,6 +529,8 @@ inline Value tostring_value(VM& vm, const Value& v) {
       } else if (v.tt == tt::VEXTERN_OWNED) {
         // 不打地址；VM 拥有的对象与借用在脚本侧的区别只有生命周期。
         s = n + "(owned)";
+      } else if (v.tt == tt::VEXTERN_SHARED) {
+        s = n + "(shared)";
       } else if (v.tt == tt::VEXTERN_AGG || v.tt == tt::VEXTERN_BOX) {
         static constexpr char kHex[] = "0123456789abcdef";
         const auto* p =

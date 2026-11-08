@@ -956,7 +956,10 @@ struct VM {
       case tt::TFUNCTION: return "function";
       case tt::TUSERDATA: return "userdata";
       case tt::TTHREAD: return "thread";
-      case tt::TEXTERN: return "extern";  // 无 VM 上下文时的兜底（有 VM 走成员版）
+      case tt::TEXTERN:
+      case tt::TEXTERN_OWNED:
+      case tt::TEXTERN_SHARED:
+        return "extern";  // 无 VM 上下文时的兜底（有 VM 走成员版）
       default: return "no value";  // LUA_TUPVAL 等内部类型不外露
     }
   }
@@ -983,6 +986,8 @@ struct VM {
     /// VM 拥有的对象（`ffi::OwnedType<T>`）：句柄指 UData 控制块，`__gc`/
     /// `__close` 由 FFI 装进共享元表。与 boxed 分开：boxed 是不可变值。
     bool owned = false;
+    /// C++/Lua 共主（`ffi::SharedType<T>`）：控制块里放 shared_ptr。
+    bool shared = false;
     std::vector<FieldInfo> fields;
     /// 该类型的共享元表（只装 `__index` / `__newindex` 两个轻 C 函数）。
     /// **必须进 `mark_roots_vm`**：C++ 侧这个裸指针 GC 看不见，不标根就是
@@ -1179,7 +1184,8 @@ struct VM {
   std::uint32_t register_extern_type(std::string_view name, bool scalar,
                                      std::uint32_t size = 0,
                                      bool boxed = false,
-                                     bool owned = false) {
+                                     bool owned = false,
+                                     bool shared = false) {
     for (const auto& t : extern_types) {
       if (t.name == name) {
         std::fprintf(stderr,
@@ -1194,6 +1200,7 @@ struct VM {
     t.size = size;
     t.boxed = boxed;
     t.owned = owned;
+    t.shared = shared;
     extern_types.push_back(std::move(t));
     return static_cast<std::uint32_t>(extern_types.size());  // id 从 1 起
   }
@@ -1261,6 +1268,10 @@ struct VM {
     if (id == 0 || id > extern_types.size()) return false;
     return extern_types[id - 1].owned;
   }
+  bool extern_type_shared(std::uint32_t id) const {
+    if (id == 0 || id > extern_types.size()) return false;
+    return extern_types[id - 1].shared;
+  }
   std::string_view extern_type_name(std::uint32_t id) const {
     if (id == 0 || id > extern_types.size()) return "extern";
     return extern_types[id - 1].name;
@@ -1271,7 +1282,10 @@ struct VM {
   /// 不可能知道"这个 id 叫什么"，只能回 "extern"——那会让
   /// `attempt to call a extern value` 这种消息失去全部诊断价值。
   std::string_view typename_of(const Value& v) const {
-    if (tt::novariant(v.tt) == tt::TEXTERN) return extern_type_name(v.type_id);
+    const std::uint8_t nv = tt::novariant(v.tt);
+    if (nv == tt::TEXTERN || nv == tt::TEXTERN_OWNED ||
+        nv == tt::TEXTERN_SHARED)
+      return extern_type_name(v.type_id);
     // 变体（标量/聚合体）不影响类型名，所以判 novariant 而不是 ==
     return typename_of(v.tt);
   }
@@ -1300,6 +1314,8 @@ struct VM {
         return obj::gco2u(gc_value(&o))->metatable;
       case tt::TSTRING: return mt[tt::TSTRING];  // 字符串共享元表
       case tt::TEXTERN:
+      case tt::TEXTERN_OWNED:
+      case tt::TEXTERN_SHARED:
         // 外部值按**类型 id** 共享元表（同字符串按类型共享那张的思路）。
         // 没有这一格它会掉进 default 去读 `mt[12]`——那是个恒空的槽，
         // 后果不是崩，是 `t.x` 安静地报 "attempt to index a Transform value"。
@@ -1537,6 +1553,15 @@ inline std::string VM::contract_json() const {
     if (i) j += ',';
     j += "{\"name\":\"" + esc(t.name) + "\",";
     j += t.scalar ? "\"kind\":\"scalar\"" : "\"kind\":\"aggregate\"";
+    // 所有权档也进清单：Lua 侧 `type()` 仍是短名，但宿主的校验器/文档能
+    // 区分 value / owned / shared；消费方不认识的字段会被忽略（向后兼容）。
+    j += ",\"ownership\":\"";
+    if (t.scalar) j += "scalar";
+    else if (t.boxed) j += "value";
+    else if (t.owned) j += "owned";
+    else if (t.shared) j += "shared";
+    else j += "aggregate";
+    j += '"';
     // **`size` 只在按值聚合体上有意义**：`register_extern_type` 只有
     // `Aggregate<T>` 传 sizeof(T)，标量与"只可借用"的类型（Borrowable）留 0。
     // 消费方别把 0 读成"零字节对象"——它的意思是"没记"。（要真尺寸就去问 C++，

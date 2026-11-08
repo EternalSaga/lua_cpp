@@ -212,6 +212,7 @@ inline bool equalobj(VM& vm, const Value* t1, const Value* t2, bool raw = false)
     case tt::VEXTERN_AGG:
     case tt::VEXTERN_BOX:    // boxed 值：不可变对象，按身份（UData 地址）
     case tt::VEXTERN_OWNED:  // VM 拥有对象：同一个控制块 = 同一个对象
+    case tt::VEXTERN_SHARED: // 共主对象：同一个控制块 = 同一个对象
       return extern_equal(*t1, *t2);
     case tt::ctb(tt::VTABLE): {
       if (gc_value(t1) == gc_value(t2)) return true;
@@ -264,7 +265,9 @@ inline bool rawequalobj(const Value* t1, const Value* t2) {
     case tt::TSTRING:
       return obj::gco2ts(gc_value(t1))->view() ==
              obj::gco2ts(gc_value(t2))->view();
-    case tt::TEXTERN:  // 标量与聚合体都走这一条（novariant 已合并两者）
+    case tt::TEXTERN:
+    case tt::TEXTERN_OWNED:
+    case tt::TEXTERN_SHARED:
       return extern_equal(*t1, *t2);
     default:
       return gc_value(t1) == gc_value(t2);

@@ -146,7 +146,14 @@ class State {
   ffi::TypeBuilder<T> OwnedType(std::string_view name) {
     return ffi::OwnedType<T>(vm_, name);
   }
-  /// 给 OwnedType 的对象登记 `o:close()`（幂等；`<close>`/`__gc` 同一控制块）。
+  /// C++/Lua 共主对象：`T` 用 `std::shared_ptr` 交接，Lua 的 close/`__gc`
+  /// 只释放自己那一份。
+  template <class T>
+  ffi::TypeBuilder<T> SharedType(std::string_view name) {
+    return ffi::SharedType<T>(vm_, name);
+  }
+  /// 给 OwnedType / SharedType 的对象登记 `o:close()`
+  /// （幂等；`<close>`/`__gc` 同一控制块）。
   template <class T>
   void Close(std::string_view type_name,
              std::string_view method_name = "close") {

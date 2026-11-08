@@ -524,7 +524,7 @@ class Collector {
       raise_error(("table index is a borrowed '" + n + "' value").c_str());
     }
     if (key.tt == tt::VEXTERN_AGG || key.tt == tt::VEXTERN_BOX ||
-        key.tt == tt::VEXTERN_OWNED) {
+        key.tt == tt::VEXTERN_OWNED || key.tt == tt::VEXTERN_SHARED) {
       // 聚合体/boxed 值不能当表键（ADR-0015 决策 2）：按值哈希要求它与 `==`
       // 完全一致（含浮点 NaN 那类边角），按身份又会出现"a == b 但占两个键"。
       // 名字要问 VM 的注册表——gc 在 state 之下，拿不到，所以走装配期注入。
@@ -1380,7 +1380,9 @@ class Collector {
       case tt::TBOOLEAN:  // hashboolean(t,p) = hashpow2(t, p)，p ∈ {0,1}
         return t->node +
                ((key.tt == tt::VTRUE ? 1u : 0u) & pw2);
-      case tt::TEXTERN: {
+      case tt::TEXTERN:
+      case tt::TEXTERN_OWNED:
+      case tt::TEXTERN_SHARED: {
         // 外部值按 (类型身份, 值) 哈希。**必须带 type_id**：否则 entity(5) 与
         // 另一个类型的 5 会撞成同一个键——那是静默的语义错误，不是性能问题。
         // 聚合体在这里是**读**路径（`t[v]` 取不到就返回 nil，与参考对表键的
@@ -1417,7 +1419,9 @@ class Collector {
         auto* tb = obj::gco2ts(gc_value(&k2));
         return ta == tb ? true : eqstr_keys(k1, k2);  // 短串指针即内容
       }
-      case tt::TEXTERN:  // 按值相等：payload + 类型身份（与 vm 的 == 同一实现）
+      case tt::TEXTERN:
+      case tt::TEXTERN_OWNED:
+      case tt::TEXTERN_SHARED:
         return extern_equal(k1, k2);
       default:
         return gc_value(&k1) == gc_value(&k2);

@@ -127,7 +127,17 @@ inline constexpr std::uint8_t VEXTERN_BOX = ctb(variant(TEXTERN, 3));
 ///
 /// 与 `VEXTERN_BOX` 的区别：BOX 是不可变值（`a = b` 共享是值语义的全部）；
 /// OWNED 是可变的宿主对象，字段可写，`close` 之后所有别名一起失效。
-inline constexpr std::uint8_t VEXTERN_OWNED = ctb(variant(TEXTERN, 4));
+/// OWNED/SHARED 用**独立 base type**，不挤 TEXTERN 的 2-bit variant（bits 4-5
+/// 只有 0..3；`variant(TEXTERN,4)` 会溢出到 collectable 位，`ctb` 变成空操作，
+/// 负对照也就变成等价变异）。base 值是 13/14，`novariant` 各自返回它们；
+/// 所有"外部值"的 novariant 分支都要一起列上。
+inline constexpr std::uint8_t TEXTERN_OWNED = 13;
+inline constexpr std::uint8_t TEXTERN_SHARED = 14;
+inline constexpr std::uint8_t VEXTERN_OWNED = ctb(variant(TEXTERN_OWNED, 0));
+/// **C++/Lua 共主**的共享对象句柄（`ffi::SharedType<T>` / `ffi::Shared<T>`）：
+/// payload 指向 UData 里的 `{shared_ptr<void>, p, closed}`。C++ 与 Lua 各持
+/// 一份 shared_ptr；Lua 的 close/`__gc` 释放自己那份，C++ 还持有则对象继续活。
+inline constexpr std::uint8_t VEXTERN_SHARED = ctb(variant(TEXTERN_SHARED, 0));
 inline constexpr std::uint8_t VFALSE = variant(TBOOLEAN, 0);
 inline constexpr std::uint8_t VTRUE = variant(TBOOLEAN, 1);
 inline constexpr std::uint8_t VNUMINT = variant(TNUMBER, 0);
@@ -251,6 +261,14 @@ inline void set_extern_owned(Value* o, std::uint32_t type_id,
   o->type_id = type_id;
 }
 
+/// 共享对象句柄：payload 指向 UData 里的控制块（shared_ptr + p + closed）。
+inline void set_extern_shared(Value* o, std::uint32_t type_id,
+                              GCObject* ctrl) {
+  o->payload.gc = ctrl;
+  o->tt = tt::VEXTERN_SHARED;
+  o->type_id = type_id;
+}
+
 /// 外部值的相等与哈希：**只有这一份实现**（gc 的表键与 vm 的 `==` 共用）。
 /// 两处各写一遍迟早漂移，而漂移的后果是"能当键但 `==` 说不相等"。
 inline bool extern_equal(const Value& a, const Value& b) {
@@ -262,7 +280,8 @@ inline bool extern_equal(const Value& a, const Value& b) {
            a.payload.raw[1] == b.payload.raw[1];
   // boxed 值是不可变对象：`a = b` 共享同一个 box，所以按身份比就等价于
   // "同一个值"。两个分别算出来的相同矩阵是**两个值**（`equals` 比内容）。
-  if (a.tt == tt::VEXTERN_BOX || a.tt == tt::VEXTERN_OWNED)
+  if (a.tt == tt::VEXTERN_BOX || a.tt == tt::VEXTERN_OWNED ||
+      a.tt == tt::VEXTERN_SHARED)
     return a.payload.raw[0] == b.payload.raw[0];
   return a.payload.i == b.payload.i;
 }
@@ -272,7 +291,8 @@ inline std::uint64_t extern_hash(const Value& k) {
   if (k.tt == tt::VEXTERN_AGG)
     return (k.payload.raw[0] * 0x9E3779B97F4A7C15ull) ^
            ((k.payload.raw[1] + 0x9E3779B97F4A7C15ull) << 1);
-  if (k.tt == tt::VEXTERN_BOX || k.tt == tt::VEXTERN_OWNED)
+  if (k.tt == tt::VEXTERN_BOX || k.tt == tt::VEXTERN_OWNED ||
+      k.tt == tt::VEXTERN_SHARED)
     return k.payload.raw[0] >> 4;  // 身份 = UData 地址
   return static_cast<std::uint64_t>(k.payload.i) * 0x9E3779B97F4A7C15ull;
 }

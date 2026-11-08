@@ -3803,6 +3803,39 @@ MUTATIONS = [
               "摘掉 closed 检查之后 `o:close(); o:get()` 解引用已释放对象。",
         probes=["object-host"],
     ),
+    # shared 的 UData 也只能从 Value 到达：Value 必须 collectable。
+    dict(
+        name="extern-shared-not-collectable",
+        file="src/core/lua.core.cppm",
+        old="inline constexpr std::uint8_t VEXTERN_SHARED = ctb(variant(TEXTERN_SHARED, 0));",
+        new="inline constexpr std::uint8_t VEXTERN_SHARED = variant(TEXTERN_SHARED, 0);",
+        claim="shared 句柄的 UData 只由 Value 引用；Value 不带 collectable 位 ⇒ "
+              "一轮 GC 之后控制块被回收，下一次方法调用/__gc 是 UAF。",
+        probes=["object-host"],
+    ),
+    # shared 的 close 必须释放 Lua 那一份 shared_ptr；不释放就是引用计数泄漏。
+    # C++ 还持有的时候看不出来，只有 C++ 也放手之后 destroy 计数才响。
+    dict(
+        name="extern-shared-close-not-released",
+        file="src/ffi/lua.ffi.cppm",
+        old="  c->owner.reset();  // 释放 Lua 这一份；C++ 还持有则对象继续活",
+        new="  // NEGCTL: 不释放 Lua 这一份",
+        claim="shared 的 close/__gc 必须 reset 控制块里的 shared_ptr。摘掉之后"
+              "C++ 放手、Lua 也 close 了，对象仍被控制块钉住 ⇒ 析构计数不涨。",
+        probes=["object-host"],
+    ),
+    # close 之后 shared 句柄的 p 是 nullptr；必须靠 closed 检查拦下解引用。
+    dict(
+        name="extern-shared-closed-check-ignored",
+        file="src/ffi/lua.ffi.cppm",
+        old="      if (!c->closed && c->p != nullptr)\n"
+            "        return Borrowed<T>{static_cast<T*>(c->p)};",
+        new="      if (true)\n"
+            "        return Borrowed<T>{static_cast<T*>(c->p)};  // NEGCTL",
+        claim="shared 的 close 只释放引用并置 p=null；句柄还在直到 GC。"
+              "摘掉 closed 检查之后 close 后的方法调用解引用 nullptr。",
+        probes=["object-host"],
+    ),
     # 方法表是 C++ 侧裸指针，必须进 mark_roots_vm；否则 `w:inc()` 的函数
     # 对象被回收，字段读还正常（元表另有一条根），行为看起来只是"方法没了"。
     dict(
@@ -3963,7 +3996,7 @@ MUTATIONS = [
         name="extern-agg-table-key-allowed",
         file="src/gc/lua.gc.cppm",
         old="    if (key.tt == tt::VEXTERN_AGG || key.tt == tt::VEXTERN_BOX ||\n"
-            "        key.tt == tt::VEXTERN_OWNED) {",
+            "        key.tt == tt::VEXTERN_OWNED || key.tt == tt::VEXTERN_SHARED) {",
         new="    if (false) {",
         claim="聚合体做表键必须报错：按值哈希要求它与 `==` 完全一致，按身份又会"
               "出现 a == b 却占两个键。摘掉之后写入静默成功，判据是宿主脚本里"

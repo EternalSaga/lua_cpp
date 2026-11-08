@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <string>
 
@@ -38,6 +39,7 @@ static Widget g_widget;
 static Borrowed<Widget> widget() { return Borrowed<Widget>{&g_widget}; }
 
 static std::int64_t g_destroyed = 0;
+static std::int64_t g_shared_destroyed = 0;
 
 // VM 拥有的对象：`OwnedType` + `Owned<T>` + `close`。基类 `lua::Object` 提供
 // 虚析构；数据用成员函数访问（有虚基类 ⇒ 不是 standard-layout，不能算字段偏移）。
@@ -59,6 +61,25 @@ static std::int64_t destroyed() { return g_destroyed; }
 static ffi::Owned<OwnedWidget> owned_widget_new(std::int64_t n) {
   return ffi::Owned<OwnedWidget>(new OwnedWidget(n));
 }
+
+// C++/Lua 共主：C++ 侧留一份 shared_ptr，Lua 的 close 只释放 Lua 那份。
+struct SharedWidget : SharedObject<SharedWidget> {
+  std::int64_t n = 0;
+  explicit SharedWidget(std::int64_t v) : n(v) {}
+  ~SharedWidget() { ++g_shared_destroyed; }
+  void inc() { ++n; }
+  std::int64_t get() const { return n; }
+};
+static std::shared_ptr<SharedWidget> g_shared_keep;
+
+static ffi::Shared<SharedWidget> shared_widget_new(std::int64_t n) {
+  return ffi::Shared<SharedWidget>::make(n);
+}
+static void keep_shared(ffi::SharedRef<SharedWidget> w) {
+  g_shared_keep = w.owner;
+}
+static void release_keep() { g_shared_keep.reset(); }
+static std::int64_t shared_destroyed() { return g_shared_destroyed; }
 
 // vec4 / mat4 的宿主函数直接写在这里：本 spike 测的是 FFI 的值/借用/boxed
 // 三档，不是 vecmath 库本身。真实库里这些住在 lua.vecmath。
@@ -135,6 +156,15 @@ int main(int argc, char** argv) {
   st.Method<&OwnedWidget::get>("OwnedWidget", "get");
   st.Method<&OwnedWidget::add>("OwnedWidget", "add");
   st.Close<OwnedWidget>("OwnedWidget");
+
+  st.SharedType<SharedWidget>("SharedWidget");
+  st.Extern("shared_widget", &shared_widget_new);
+  st.Extern("keep_shared", &keep_shared);
+  st.Extern("release_keep", &release_keep);
+  st.Extern("shared_destroyed", &shared_destroyed);
+  st.Method<&SharedWidget::inc>("SharedWidget", "inc");
+  st.Method<&SharedWidget::get>("SharedWidget", "get");
+  st.Close<SharedWidget>("SharedWidget");
 
   const embed::Outcome r = st.run(src, "@object_host");
   if (!r.ok) {

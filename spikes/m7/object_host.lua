@@ -100,4 +100,34 @@ do local q = owned_widget(9); assert(q:get() == 9) end
 collectgarbage("collect")
 assert(destroyed() == before + 3)
 
+-- C++/Lua 共主：close 只释放 Lua 那份；C++ 还持有则对象继续活。
+local sbefore = shared_destroyed()
+local sw = shared_widget(5)
+assert(type(sw) == "SharedWidget", type(sw))
+assert(tostring(sw) == "SharedWidget(shared)", tostring(sw))
+assert(sw:get() == 5)
+keep_shared(sw)
+sw:close()
+assert(shared_destroyed() == sbefore)     -- C++ 那一份还在
+local sok = pcall(function() return sw:get() end)
+assert(not sok)
+release_keep()
+collectgarbage("collect")
+assert(shared_destroyed() == sbefore + 1)
+
+-- 活着的 shared 句柄必须被 GC 标根（不是只有 close 路径）。
+local live = shared_widget(11)
+collectgarbage("collect")
+collectgarbage("collect")
+assert(live:get() == 11)
+
+-- 不 close 的 shared 句柄：GC 释放 Lua 那一份。
+do local q = shared_widget(7); assert(q:get() == 7) end
+collectgarbage("collect")
+assert(shared_destroyed() == sbefore + 2)
+
+-- <close> 走 __close：释放 Lua 那一份。
+do local r <close> = shared_widget(9); assert(r:get() == 9) end
+assert(shared_destroyed() == sbefore + 3)
+
 print("object_host: OK")

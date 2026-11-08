@@ -22,6 +22,8 @@ module;
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <span>
 #include <string>
 #include <string_view>
@@ -49,6 +51,14 @@ import lua.state;
 export namespace lua {
 struct Object {
   virtual ~Object() = default;
+};
+
+/// 可选的 shared 装饰基类：`enable_shared_from_this` + 一个编译期标记。
+/// `SharedType<T>` 不强制要求它（最小版对任何 class 都能用），但推荐继承：
+/// 它让 C++ 侧能拿到 `shared_from_this()`，避免从裸指针再造第二个控制块。
+template <class T>
+struct SharedObject : std::enable_shared_from_this<T> {
+  static constexpr bool lua_shared_object = true;
 };
 }  // namespace lua
 
@@ -182,6 +192,39 @@ class Owned {
   T* p_;
 };
 
+/// 共主对象：宿主用 `std::shared_ptr<T>` 构造，`Ret<Shared<T>>` 把它复制进
+/// UData 控制块；Lua 的 close/`__gc` 释放 Lua 那一份，C++ 还持有则对象继续活。
+/// 推荐 `T : lua::SharedObject<T>`，但不是硬性要求。
+template <class T>
+class Shared {
+ public:
+  Shared() = default;
+  explicit Shared(std::shared_ptr<T> p) : p_(std::move(p)) {}
+  template <class... A>
+  static Shared make(A&&... a) {
+    return Shared(std::make_shared<T>(std::forward<A>(a)...));
+  }
+  T* get() const { return p_.get(); }
+  const std::shared_ptr<T>& ptr() const { return p_; }
+
+ private:
+  std::shared_ptr<T> p_;
+};
+
+namespace detail {
+struct SharedCtrl;
+}
+
+/// 共主对象的参数：`p` 给方法用，`owner` 让宿主可以**留住一份** shared_ptr，
+/// `ctrl` 给 close 标记。Lua 的 `a = b` 共享同一个控制块（Lua 赋值不可拦截）；
+/// 一个 box = 一个 Lua 引用，close 释放它。
+template <class T>
+struct SharedRef {
+  T* p = nullptr;
+  std::shared_ptr<T> owner;
+  detail::SharedCtrl* ctrl = nullptr;
+};
+
 namespace detail {
 
 // VM 拥有对象的控制块：放在 UData payload 里。`destroy` 存具体类型的删除器，
@@ -206,6 +249,25 @@ inline OwnedCtrl* owned_ctrl(const Value& v) {
       obj::getudatamem(obj::gco2u(v.payload.gc)));
 }
 
+// 共主对象的控制块。UData 的 payload 里**placement-new** 一个 SharedCtrl；
+// `__close` 只 reset shared_ptr + 标 closed，`__gc` 才 destroy_at 这个对象
+// （UData 的裸内存不会自动跑析构）。
+struct SharedCtrl {
+  std::shared_ptr<void> owner;
+  void* p = nullptr;
+  bool closed = false;
+};
+inline SharedCtrl* shared_ctrl(const Value& v) {
+  return reinterpret_cast<SharedCtrl*>(
+      obj::getudatamem(obj::gco2u(v.payload.gc)));
+}
+inline void close_shared(SharedCtrl* c) {
+  if (c == nullptr || c->closed) return;
+  c->closed = true;
+  c->owner.reset();  // 释放 Lua 这一份；C++ 还持有则对象继续活
+  c->p = nullptr;
+}
+
 /// 脚本侧看到的"拥有的对象"参数：对象指针 + 控制块（close 要后者）。
 template <class T>
 struct OwnedRef {
@@ -226,6 +288,20 @@ template <class T>
 struct IsOwnedRef<OwnedRef<T>> : std::true_type {};
 template <class T>
 inline constexpr bool is_owned_ref_v = IsOwnedRef<std::decay_t<T>>::value;
+
+template <class T>
+struct IsShared : std::false_type {};
+template <class T>
+struct IsShared<Shared<T>> : std::true_type {};
+template <class T>
+inline constexpr bool is_shared_v = IsShared<std::decay_t<T>>::value;
+
+template <class T>
+struct IsSharedRef : std::false_type {};
+template <class T>
+struct IsSharedRef<SharedRef<T>> : std::true_type {};
+template <class T>
+inline constexpr bool is_shared_ref_v = IsSharedRef<std::decay_t<T>>::value;
 
 
 using VM = state::VM;
@@ -349,6 +425,14 @@ struct Arg<Borrowed<T>> {
                    std::string(vm.extern_type_name(want)) + "' object",
                /*skip=*/1);
     }
+    if (v.tt == tt::VEXTERN_SHARED && v.type_id == want) {
+      detail::SharedCtrl* c = detail::shared_ctrl(v);
+      if (!c->closed && c->p != nullptr)
+        return Borrowed<T>{static_cast<T*>(c->p)};
+      vm.error("attempt to use a closed '" +
+                   std::string(vm.extern_type_name(want)) + "' object",
+               /*skip=*/1);
+    }
     bad_type(vm, bad_arg_message(vm, vm.extern_type_name(want), v, idx, name));
   }
 };
@@ -367,6 +451,27 @@ struct Arg<detail::OwnedRef<T>> {
       detail::OwnedCtrl* c = detail::owned_ctrl(v);
       return detail::OwnedRef<T>{
           c->closed ? nullptr : static_cast<T*>(c->p), c};
+    }
+    bad_type(vm, bad_arg_message(vm, vm.extern_type_name(want), v, idx, name));
+  }
+};
+
+/// 共主对象的参数：除了 `p` 还给宿主一份 aliasing shared_ptr（宿主可以存下来
+/// 与 Lua 共主）和控制块（close 用）。closed 时允许进入（close 幂等），
+/// 但 p/owner 为空；普通方法走 `Arg<Borrowed<T>>`，那边会对 closed 报错。
+template <class T>
+struct Arg<SharedRef<T>> {
+  static SharedRef<T> get(VM& vm, int slot, int idx, std::string_view name,
+                          std::uint32_t want) {
+    const Value& v = vm.s(slot);
+    if (v.tt == tt::VEXTERN_SHARED && v.type_id == want) {
+      detail::SharedCtrl* c = detail::shared_ctrl(v);
+      if (c->closed || c->p == nullptr)
+        return SharedRef<T>{nullptr, {}, c};
+      return SharedRef<T>{static_cast<T*>(c->p),
+                          std::shared_ptr<T>(c->owner,
+                                             static_cast<T*>(c->p)),
+                          c};
     }
     bad_type(vm, bad_arg_message(vm, vm.extern_type_name(want), v, idx, name));
   }
@@ -481,6 +586,22 @@ struct Ret<Owned<T>> {
   }
 };
 
+/// 共主对象：把 shared_ptr 复制进 UData 控制块。**copy 不是 move**：宿主可能
+/// 还持有自己的 shared_ptr，Lua 这份只是多一个引用。
+template <class T>
+struct Ret<Shared<T>> {
+  static int put(VM& vm, int slot, Shared<T> x, std::uint32_t want) {
+    obj::Udata* u = vm.gc_.new_udata(sizeof(detail::SharedCtrl), 0);
+    auto* c = new (obj::getudatamem(u)) detail::SharedCtrl{};
+    c->owner = std::shared_ptr<void>(x.ptr());
+    c->p = x.get();
+    c->closed = (x.get() == nullptr);
+    vm.gc_.set_metatable(u, vm.extern_meta(want));
+    set_extern_shared(&vm.s(slot), want, obj::obj2gco(u));
+    return 1;
+  }
+};
+
 template <>
 struct Ret<std::int64_t> {
   static int put(VM& vm, int slot, std::int64_t x, std::uint32_t = 0) {
@@ -528,8 +649,9 @@ consteval bool supported_impl() {
   if constexpr (std::is_void_v<D>) {
     return false;
   } else {
-    if constexpr (detail::is_owned_v<T> || detail::is_owned_ref_v<T>) {
-      return true;  // VM 拥有对象的 owning 包装 / 带控制块的参数
+    if constexpr (detail::is_owned_v<T> || detail::is_owned_ref_v<T> ||
+                  detail::is_shared_v<T> || detail::is_shared_ref_v<T>) {
+      return true;  // owned/shared 的 owning 包装 / 带控制块的参数
     } else if constexpr (is_primitive_v<T> || std::is_enum_v<D> ||
                          is_borrowed_v<T>) {
       return true;
@@ -747,6 +869,15 @@ inline const unsigned char* field_base(VM& vm, const Value& o,
                /*skip=*/1);
     return static_cast<const unsigned char*>(c->p) + off;
   }
+  if (o.tt == tt::VEXTERN_SHARED) {
+    detail::SharedCtrl* c = detail::shared_ctrl(o);
+    if (c->closed || c->p == nullptr)
+      vm.error("attempt to " + std::string(action) + " field '" +
+                   std::string(fname) + "' of a closed '" +
+                   std::string(vm.extern_type_name(o.type_id)) + "' object",
+               /*skip=*/1);
+    return static_cast<const unsigned char*>(c->p) + off;
+  }
   if (o.tt == tt::VEXTERN_BORROW) {
     if (o.payload.raw[1] != vm.borrow_epoch)
       vm.error(std::string("attempt to ") + action + " a stale '" +
@@ -886,7 +1017,8 @@ inline int c_extern_newindex(VM& vm, int base, int narg) {
                  std::string(vm.typename_of(o)) +
                  "' value (boxed values are immutable; return a new value)",
              /*skip=*/1);
-  if (o.tt != tt::VEXTERN_BORROW && o.tt != tt::VEXTERN_OWNED)
+  if (o.tt != tt::VEXTERN_BORROW && o.tt != tt::VEXTERN_OWNED &&
+      o.tt != tt::VEXTERN_SHARED)
     vm.error("cannot assign to a '" + std::string(vm.typename_of(o)) +
                  "' value (it has no fields)",
              /*skip=*/1);
@@ -895,7 +1027,13 @@ inline int c_extern_newindex(VM& vm, int base, int narg) {
       vm.error("attempt to write a stale '" +
                    std::string(vm.extern_type_name(o.type_id)) + "' borrow",
                /*skip=*/1);
-  } else if (detail::owned_ctrl(o)->closed) {
+  } else if (o.tt == tt::VEXTERN_OWNED) {
+    if (detail::owned_ctrl(o)->closed)
+      vm.error("attempt to write a field of a closed '" +
+                   std::string(vm.extern_type_name(o.type_id)) + "' object",
+               /*skip=*/1);
+  } else if (detail::shared_ctrl(o)->closed ||
+             detail::shared_ctrl(o)->p == nullptr) {
     vm.error("attempt to write a field of a closed '" +
                  std::string(vm.extern_type_name(o.type_id)) + "' object",
              /*skip=*/1);
@@ -985,6 +1123,21 @@ inline int owned_finalize(VM& vm, int base, int) {
   return 0;
 }
 
+/// 共主对象的 `__gc` / `__close`。`__close` 只释放 Lua 这一份；
+/// `__gc`（UData）在 close 之后还要 `destroy_at` 控制块——UData 的裸内存
+/// 不会自动跑 shared_ptr 的析构器。
+inline int shared_finalize(VM& vm, int base, int) {
+  const Value& v = vm.s(base);
+  if (!v.is_collectable()) return 0;
+  GCObject* g = gc_value(&v);
+  if (g == nullptr || g->tt != tt::VUSERDATA) return 0;
+  auto* c = reinterpret_cast<detail::SharedCtrl*>(
+      obj::getudatamem(obj::gco2u(g)));
+  detail::close_shared(c);
+  if (tt::novariant(v.tt) == tt::TUSERDATA) std::destroy_at(c);
+  return 0;
+}
+
 /// 建该类型的共享元表并**立刻存进注册表**（存进去的那一刻起它才是根，
 /// 之后才允许再分配——`set_str` 要 intern 两个名字）。
 inline void ensure_meta(VM& vm, std::uint32_t id) {
@@ -1004,6 +1157,13 @@ inline void ensure_meta(VM& vm, std::uint32_t id) {
     vm.gc_.t_set(t, k, v);
     vm.set_str(&k, "__close");
     state::set_cfunction(&v, &owned_finalize);
+    vm.gc_.t_set(t, k, v);
+  } else if (vm.extern_type_shared(id)) {
+    vm.set_str(&k, "__gc");
+    state::set_cfunction(&v, &shared_finalize);
+    vm.gc_.t_set(t, k, v);
+    vm.set_str(&k, "__close");
+    state::set_cfunction(&v, &shared_finalize);
     vm.gc_.t_set(t, k, v);
   }
 }
@@ -1210,6 +1370,25 @@ TypeBuilder<T> OwnedType(state::VM& vm, std::string_view name) {
   vm.bind_extern_type(std::type_index(typeid(Borrowed<T>)), id);
   vm.bind_extern_type(std::type_index(typeid(Owned<T>)), id);
   vm.bind_extern_type(std::type_index(typeid(detail::OwnedRef<T>)), id);
+  ensure_meta(vm, id);
+  return TypeBuilder<T>(vm, id);
+}
+
+/// 注册一个 **C++/Lua 共主**的对象类型（`shared` 档）：宿主用
+/// `std::shared_ptr<T>` 构造并交给 `ffi::Shared<T>`；Lua 的句柄持有同一控制块
+/// 的一份共享引用。`close`/`__gc` 只释放 Lua 这份，C++ 还持有则对象继续活。
+///
+/// 推荐 `T : lua::SharedObject<T>`（`shared_from_this` + 编译期标记），但不是
+/// 硬性要求；**不要**从裸 `T*` 再造第二个 shared_ptr。
+template <class T>
+TypeBuilder<T> SharedType(state::VM& vm, std::string_view name) {
+  static_assert(std::is_class_v<T>, "SharedType 只接受 class/struct");
+  const std::uint32_t id = vm.register_extern_type(
+      name, /*scalar=*/false, static_cast<std::uint32_t>(sizeof(T)),
+      /*boxed=*/false, /*owned=*/false, /*shared=*/true);
+  vm.bind_extern_type(std::type_index(typeid(Borrowed<T>)), id);
+  vm.bind_extern_type(std::type_index(typeid(Shared<T>)), id);
+  vm.bind_extern_type(std::type_index(typeid(SharedRef<T>)), id);
   ensure_meta(vm, id);
   return TypeBuilder<T>(vm, id);
 }
@@ -1578,8 +1757,13 @@ void Close(state::VM& vm, std::string_view type_name,
   }
   static std::uint64_t seq = 0;
   std::string tmp = "__close_" + std::to_string(seq++);
-  Extern(vm, tmp,
-         +[](detail::OwnedRef<T> o) { detail::close_owned(o.ctrl); });
+  if (vm.extern_type_shared(id)) {
+    Extern(vm, tmp,
+           +[](SharedRef<T> o) { detail::close_shared(o.ctrl); });
+  } else {
+    Extern(vm, tmp,
+           +[](detail::OwnedRef<T> o) { detail::close_owned(o.ctrl); });
+  }
   vm.pop_contract();  // 临时全局名不进口契约清单
   Value k;
   vm.set_str(&k, tmp);
