@@ -980,6 +980,9 @@ struct VM {
     /// `size > 16` 且按值注册的类型走进 UData（`VEXTERN_BOX`）。与 `scalar`
     /// 分开是因为「大小」决定 payload 形态，「能否做键」是另一条规则。
     bool boxed = false;
+    /// VM 拥有的对象（`ffi::OwnedType<T>`）：句柄指 UData 控制块，`__gc`/
+    /// `__close` 由 FFI 装进共享元表。与 boxed 分开：boxed 是不可变值。
+    bool owned = false;
     std::vector<FieldInfo> fields;
     /// 该类型的共享元表（只装 `__index` / `__newindex` 两个轻 C 函数）。
     /// **必须进 `mark_roots_vm`**：C++ 侧这个裸指针 GC 看不见，不标根就是
@@ -1104,6 +1107,12 @@ struct VM {
       if (e.name == f.name) { e = std::move(f); return; }
     contract_fns.push_back(std::move(f));
   }
+  /// 方法/close 这类"先借全局注册、再搬进方法表"的临时函数不该出现在
+  /// 契约清单里（清单是脚本可调名字的真相源，`__method_0` 不是）。注册完
+  /// 临时项后立刻弹掉它；方法进契约是另一件事，见 PLAN 的缺口。
+  void pop_contract() {
+    if (!contract_fns.empty()) contract_fns.pop_back();
+  }
   /// 契约清单的 JSON（`ffi_host --dump-contract` 的唯一输出）。
   /// 只用标准库手写：字段顺序固定、无哈希迭代 ⇒ 两次 dump 逐字节相同。
   std::string contract_json() const;
@@ -1151,7 +1160,8 @@ struct VM {
   /// 而"后注册覆盖先注册"会让行为取决于插件加载顺序。
   std::uint32_t register_extern_type(std::string_view name, bool scalar,
                                      std::uint32_t size = 0,
-                                     bool boxed = false) {
+                                     bool boxed = false,
+                                     bool owned = false) {
     for (const auto& t : extern_types) {
       if (t.name == name) {
         std::fprintf(stderr,
@@ -1165,6 +1175,7 @@ struct VM {
     t.scalar = scalar;
     t.size = size;
     t.boxed = boxed;
+    t.owned = owned;
     extern_types.push_back(std::move(t));
     return static_cast<std::uint32_t>(extern_types.size());  // id 从 1 起
   }
@@ -1227,6 +1238,10 @@ struct VM {
   bool extern_type_boxed(std::uint32_t id) const {
     if (id == 0 || id > extern_types.size()) return false;
     return extern_types[id - 1].boxed;
+  }
+  bool extern_type_owned(std::uint32_t id) const {
+    if (id == 0 || id > extern_types.size()) return false;
+    return extern_types[id - 1].owned;
   }
   std::string_view extern_type_name(std::uint32_t id) const {
     if (id == 0 || id > extern_types.size()) return "extern";

@@ -524,6 +524,9 @@ inline Value tostring_value(VM& vm, const Value& v) {
         // 借用值目前没有可读字段（字段访问那一刀之后才有），所以只能说
         // "这是一个借来的 Transform"。
         s = n + "(borrowed)";
+      } else if (v.tt == tt::VEXTERN_OWNED) {
+        // 不打地址；VM 拥有的对象与借用在脚本侧的区别只有生命周期。
+        s = n + "(owned)";
       } else if (v.tt == tt::VEXTERN_AGG || v.tt == tt::VEXTERN_BOX) {
         static constexpr char kHex[] = "0123456789abcdef";
         const auto* p =

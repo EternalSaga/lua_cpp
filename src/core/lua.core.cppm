@@ -121,6 +121,13 @@ inline constexpr std::uint8_t VEXTERN_BORROW = variant(TEXTERN, 2);
 /// **不可变**：Lua 的 `=` 不能挂深拷贝，共享同一个 box 是安全的唯一前提。
 /// 字段写入因此必须拒绝；要改就返回一个新值。
 inline constexpr std::uint8_t VEXTERN_BOX = ctb(variant(TEXTERN, 3));
+/// VM **拥有的对象句柄**（`ffi::Owned<T>` / `close` 档）：payload 指向一个
+/// UData 控制块（指针 + destroy + closed）。生命周期归 GC；`close()` 确定性
+/// 销毁，`__gc` 兜底；控制块 idempotent。
+///
+/// 与 `VEXTERN_BOX` 的区别：BOX 是不可变值（`a = b` 共享是值语义的全部）；
+/// OWNED 是可变的宿主对象，字段可写，`close` 之后所有别名一起失效。
+inline constexpr std::uint8_t VEXTERN_OWNED = ctb(variant(TEXTERN, 4));
 inline constexpr std::uint8_t VFALSE = variant(TBOOLEAN, 0);
 inline constexpr std::uint8_t VTRUE = variant(TBOOLEAN, 1);
 inline constexpr std::uint8_t VNUMINT = variant(TNUMBER, 0);
@@ -236,6 +243,14 @@ inline void set_extern_box(Value* o, std::uint32_t type_id, GCObject* box) {
   o->type_id = type_id;
 }
 
+/// 拥有的对象句柄：payload 指向 UData 控制块（见 `VEXTERN_OWNED`）。
+inline void set_extern_owned(Value* o, std::uint32_t type_id,
+                             GCObject* ctrl) {
+  o->payload.gc = ctrl;
+  o->tt = tt::VEXTERN_OWNED;
+  o->type_id = type_id;
+}
+
 /// 外部值的相等与哈希：**只有这一份实现**（gc 的表键与 vm 的 `==` 共用）。
 /// 两处各写一遍迟早漂移，而漂移的后果是"能当键但 `==` 说不相等"。
 inline bool extern_equal(const Value& a, const Value& b) {
@@ -247,7 +262,7 @@ inline bool extern_equal(const Value& a, const Value& b) {
            a.payload.raw[1] == b.payload.raw[1];
   // boxed 值是不可变对象：`a = b` 共享同一个 box，所以按身份比就等价于
   // "同一个值"。两个分别算出来的相同矩阵是**两个值**（`equals` 比内容）。
-  if (a.tt == tt::VEXTERN_BOX)
+  if (a.tt == tt::VEXTERN_BOX || a.tt == tt::VEXTERN_OWNED)
     return a.payload.raw[0] == b.payload.raw[0];
   return a.payload.i == b.payload.i;
 }
@@ -257,7 +272,7 @@ inline std::uint64_t extern_hash(const Value& k) {
   if (k.tt == tt::VEXTERN_AGG)
     return (k.payload.raw[0] * 0x9E3779B97F4A7C15ull) ^
            ((k.payload.raw[1] + 0x9E3779B97F4A7C15ull) << 1);
-  if (k.tt == tt::VEXTERN_BOX)
+  if (k.tt == tt::VEXTERN_BOX || k.tt == tt::VEXTERN_OWNED)
     return k.payload.raw[0] >> 4;  // 身份 = UData 地址
   return static_cast<std::uint64_t>(k.payload.i) * 0x9E3779B97F4A7C15ull;
 }

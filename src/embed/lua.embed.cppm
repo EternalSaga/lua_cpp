@@ -134,11 +134,23 @@ class State {
   ffi::TypeBuilder<T> Boxed(std::string_view name) {
     return ffi::Boxed<T>(vm_, name);
   }
-  /// 宿主对象的成员函数：`w:inc()`。`T` 必须已经 `Borrowable<T>`。
+  /// 宿主对象的成员函数：`w:inc()`。`T` 必须已经 `Borrowable<T>` /
+  /// `OwnedType<T>`。
   template <auto M>
   void Method(std::string_view type_name, std::string_view method_name,
               ffi::Attrs attrs = {}) {
     ffi::Method<M>(vm_, type_name, method_name, attrs);
+  }
+  /// VM 拥有的对象（`close` 档）：构造函数写成返回 `ffi::Owned<T>` 的 extern。
+  template <class T>
+  ffi::TypeBuilder<T> OwnedType(std::string_view name) {
+    return ffi::OwnedType<T>(vm_, name);
+  }
+  /// 给 OwnedType 的对象登记 `o:close()`（幂等；`<close>`/`__gc` 同一控制块）。
+  template <class T>
+  void Close(std::string_view type_name,
+             std::string_view method_name = "close") {
+    ffi::Close<T>(vm_, type_name, method_name);
   }
   /// 把一个 C++ 函数接进全局表。签名支持的类型见 `lua.ffi`；**不支持的在
   /// 编译期就编不过**（判据：`tools/ffisigcheck.py`）。

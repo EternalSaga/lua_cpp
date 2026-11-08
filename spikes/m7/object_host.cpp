@@ -37,6 +37,29 @@ static Widget g_widget;
 
 static Borrowed<Widget> widget() { return Borrowed<Widget>{&g_widget}; }
 
+static std::int64_t g_destroyed = 0;
+
+// VM 拥有的对象：`OwnedType` + `Owned<T>` + `close`。基类 `lua::Object` 提供
+// 虚析构；数据用成员函数访问（有虚基类 ⇒ 不是 standard-layout，不能算字段偏移）。
+struct OwnedWidget : Object {
+  std::int64_t n = 0;
+  explicit OwnedWidget(std::int64_t v) : n(v) {}
+  ~OwnedWidget() override { ++g_destroyed; }
+
+  void inc() { ++n; }
+  std::int64_t get() const { return n; }
+  std::int64_t add(std::int64_t k) {
+    n += k;
+    return n;
+  }
+};
+
+static std::int64_t destroyed() { return g_destroyed; }
+
+static ffi::Owned<OwnedWidget> owned_widget_new(std::int64_t n) {
+  return ffi::Owned<OwnedWidget>(new OwnedWidget(n));
+}
+
 // vec4 / mat4 的宿主函数直接写在这里：本 spike 测的是 FFI 的值/借用/boxed
 // 三档，不是 vecmath 库本身。真实库里这些住在 lua.vecmath。
 static glm::vec4 vec4_new(double x, double y, double z, double w) {
@@ -103,6 +126,15 @@ int main(int argc, char** argv) {
   st.Extern("mat4_mul_vec", &mat4_mul_vec);
   st.Extern("mat4_equals", &mat4_equals);
   st.Extern("mat4_at", &mat4_at);
+
+  // VM 拥有的对象：构造返回 Owned<T>，方法用 Borrowed<T>，close 幂等。
+  st.OwnedType<OwnedWidget>("OwnedWidget");
+  st.Extern("owned_widget", &owned_widget_new);
+  st.Extern("destroyed", &destroyed);
+  st.Method<&OwnedWidget::inc>("OwnedWidget", "inc");
+  st.Method<&OwnedWidget::get>("OwnedWidget", "get");
+  st.Method<&OwnedWidget::add>("OwnedWidget", "add");
+  st.Close<OwnedWidget>("OwnedWidget");
 
   const embed::Outcome r = st.run(src, "@object_host");
   if (!r.ok) {

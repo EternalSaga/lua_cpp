@@ -78,4 +78,26 @@ assert(mat4_equals(chain, mat4_mul(mat4_mul(mm, mm), mm)))
 local ok = pcall(function() m[0] = v end)
 assert(not ok)
 
+-- VM 拥有的对象：close / <close> / __gc 三条生命周期路径。
+local before = destroyed()
+local o = owned_widget(5)
+assert(type(o) == "OwnedWidget", type(o))
+assert(tostring(o) == "OwnedWidget(owned)", tostring(o))
+assert(o:get() == 5)
+o:inc()
+assert(o:get() == 6)
+o:close()
+assert(destroyed() == before + 1)
+local closed_ok = pcall(function() return o:get() end)
+assert(not closed_ok)              -- close 之后方法必须报错，不能 UAF
+o:close()                          -- 幂等
+assert(destroyed() == before + 1)
+
+do local r <close> = owned_widget(7); assert(r:get() == 7) end
+assert(destroyed() == before + 2)
+
+do local q = owned_widget(9); assert(q:get() == 9) end
+collectgarbage("collect")
+assert(destroyed() == before + 3)
+
 print("object_host: OK")

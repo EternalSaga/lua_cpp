@@ -3768,6 +3768,31 @@ MUTATIONS = [
               "下一次参数读或 equals 就是 UAF。",
         probes=["object-host"],
     ),
+    # VM 拥有的对象靠 `__gc` 兜底析构。摘掉 `__gc` 之后普通 close 仍能跑，
+    # 但"不 close 直接丢给 GC"这条路径泄漏——object_host 的 destroy 计数
+    # 正好钉这一格。
+    dict(
+        name="extern-owned-gc-not-finalized",
+        file="src/ffi/lua.ffi.cppm",
+        old="    vm.set_str(&k, \"__gc\");\n"
+            "    state::set_cfunction(&v, &owned_finalize);\n"
+            "    vm.gc_.t_set(t, k, v);",
+        new="    // NEGCTL: 不装 __gc",
+        claim="VM 拥有的对象必须靠 __gc 兜底 delete。摘掉之后不 close 的对象"
+              "泄漏，而 close/<close> 两条路径仍然绿——这正是\"只测了确定性"
+              "释放\"的假覆盖。",
+        probes=["object-host"],
+    ),
+    # close 之后控制块还在（GC 还没回收），必须靠 closed 标志拒绝解引用。
+    dict(
+        name="extern-owned-closed-check-ignored",
+        file="src/ffi/lua.ffi.cppm",
+        old="      if (!c->closed) return Borrowed<T>{static_cast<T*>(c->p)};",
+        new="      if (true) return Borrowed<T>{static_cast<T*>(c->p)};  // NEGCTL",
+        claim="close 只置 closed + delete；句柄本身还在，直到 GC 回收控制块。"
+              "摘掉 closed 检查之后 `o:close(); o:get()` 解引用已释放对象。",
+        probes=["object-host"],
+    ),
     # 方法表是 C++ 侧裸指针，必须进 mark_roots_vm；否则 `w:inc()` 的函数
     # 对象被回收，字段读还正常（元表另有一条根），行为看起来只是"方法没了"。
     dict(
@@ -3927,7 +3952,8 @@ MUTATIONS = [
     dict(
         name="extern-agg-table-key-allowed",
         file="src/gc/lua.gc.cppm",
-        old="    if (key.tt == tt::VEXTERN_AGG || key.tt == tt::VEXTERN_BOX) {",
+        old="    if (key.tt == tt::VEXTERN_AGG || key.tt == tt::VEXTERN_BOX ||\n"
+            "        key.tt == tt::VEXTERN_OWNED) {",
         new="    if (false) {",
         claim="聚合体做表键必须报错：按值哈希要求它与 `==` 完全一致，按身份又会"
               "出现 a == b 却占两个键。摘掉之后写入静默成功，判据是宿主脚本里"

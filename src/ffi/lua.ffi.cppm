@@ -39,6 +39,19 @@ import lua.err;
 import lua.obj;
 import lua.state;
 
+/// **可选的公共基类**：VM 拥有的对象建议继承它。虚析构让"通过基类释放"
+/// 也是安全的；FFI 自己仍按精确的 `T` 调 `delete`（控制块里存 destroy<T>），
+/// 所以基类不是正确性的前提，只是宿主侧的生命周期友好约定。
+///
+/// 注意：有虚析构 ⇒ 不再是 standard-layout ⇒ `TypeBuilder::Field` 的偏移
+/// 算法不可用。这类对象用成员函数访问数据（`w:count()`/`w:inc()`），
+/// 这正是"对象"与"平坦组件"的分界。
+export namespace lua {
+struct Object {
+  virtual ~Object() = default;
+};
+}  // namespace lua
+
 export namespace lua::ffi {
 
 template <class T, class E>
@@ -139,7 +152,81 @@ struct Borrowed {
   T* p = nullptr;
 };
 
+/// `ffi::Owned<T>`：**构造/返回**时用的 owning 包装（move-only）。
+/// 宿主 `new T(...)` 后交给它；`Ret<Owned<T>>` 把指针交给 UData 控制块，
+/// 失败路径（`new_udata` 抛）由 `~Owned` 负责 delete。
+template <class T>
+class Owned {
+ public:
+  explicit Owned(T* p = nullptr) : p_(p) {}
+  Owned(const Owned&) = delete;
+  Owned& operator=(const Owned&) = delete;
+  Owned(Owned&& o) noexcept : p_(o.p_) { o.p_ = nullptr; }
+  Owned& operator=(Owned&& o) noexcept {
+    if (this != &o) {
+      delete p_;
+      p_ = o.p_;
+      o.p_ = nullptr;
+    }
+    return *this;
+  }
+  ~Owned() { delete p_; }
+  T* release() {
+    T* p = p_;
+    p_ = nullptr;
+    return p;
+  }
+  T* get() const { return p_; }
+
+ private:
+  T* p_;
+};
+
 namespace detail {
+
+// VM 拥有对象的控制块：放在 UData payload 里。`destroy` 存具体类型的删除器，
+// 不依赖虚析构；`closed` 保证 `<close>` 与 `__gc` 都幂等。
+struct OwnedCtrl {
+  void* p = nullptr;
+  void (*destroy)(void*) = nullptr;
+  bool closed = false;
+};
+template <class T>
+void destroy_owned(void* p) {
+  delete static_cast<T*>(p);
+}
+inline void close_owned(OwnedCtrl* c) {
+  if (c == nullptr || c->closed) return;
+  c->closed = true;
+  if (c->destroy != nullptr) c->destroy(c->p);
+  c->p = nullptr;
+}
+inline OwnedCtrl* owned_ctrl(const Value& v) {
+  return reinterpret_cast<OwnedCtrl*>(
+      obj::getudatamem(obj::gco2u(v.payload.gc)));
+}
+
+/// 脚本侧看到的"拥有的对象"参数：对象指针 + 控制块（close 要后者）。
+template <class T>
+struct OwnedRef {
+  T* p = nullptr;
+  OwnedCtrl* ctrl = nullptr;
+};
+
+template <class T>
+struct IsOwned : std::false_type {};
+template <class T>
+struct IsOwned<Owned<T>> : std::true_type {};
+template <class T>
+inline constexpr bool is_owned_v = IsOwned<std::decay_t<T>>::value;
+
+template <class T>
+struct IsOwnedRef : std::false_type {};
+template <class T>
+struct IsOwnedRef<OwnedRef<T>> : std::true_type {};
+template <class T>
+inline constexpr bool is_owned_ref_v = IsOwnedRef<std::decay_t<T>>::value;
+
 
 using VM = state::VM;
 
@@ -253,6 +340,34 @@ struct Arg<Borrowed<T>> {
         return Borrowed<T>{reinterpret_cast<T*>(v.payload.raw[0])};
       detail::bad_stale(vm, vm.extern_type_name(want), idx, name);
     }
+    if (v.tt == tt::VEXTERN_OWNED && v.type_id == want) {
+      // VM 拥有的对象：控制块活到 GC 回收；`close` 之后控制块还在，
+      // 但 `closed` 标了 ⇒ 方法必须报错，而不是解引用已 delete 的指针。
+      detail::OwnedCtrl* c = detail::owned_ctrl(v);
+      if (!c->closed) return Borrowed<T>{static_cast<T*>(c->p)};
+      vm.error("attempt to use a closed '" +
+                   std::string(vm.extern_type_name(want)) + "' object",
+               /*skip=*/1);
+    }
+    bad_type(vm, bad_arg_message(vm, vm.extern_type_name(want), v, idx, name));
+  }
+};
+
+/// VM 拥有的对象参数：`close(w)` 这类要控制块的操作。
+template <class T>
+struct Arg<detail::OwnedRef<T>> {
+  static detail::OwnedRef<T> get(VM& vm, int slot, int idx,
+                                 std::string_view name,
+                                 std::uint32_t want) {
+    const Value& v = vm.s(slot);
+    if (v.tt == tt::VEXTERN_OWNED && v.type_id == want) {
+      // 允许已关闭：`close` 本身必须幂等。`p` 在 closed 后是 nullptr；
+      // 这个参数类型只给 Close 这类"要控制块"的函数用，普通方法走
+      // `Arg<Borrowed<T>>`，那边会对 closed 报错。
+      detail::OwnedCtrl* c = detail::owned_ctrl(v);
+      return detail::OwnedRef<T>{
+          c->closed ? nullptr : static_cast<T*>(c->p), c};
+    }
     bad_type(vm, bad_arg_message(vm, vm.extern_type_name(want), v, idx, name));
   }
 };
@@ -350,6 +465,22 @@ struct Ret<Borrowed<T>> {
   }
 };
 
+/// VM 拥有的对象：把宿主 `new` 出来的指针交给 UData 控制块。控制块带
+/// destroy<T> 与 `closed`；UData 的元表有 `__gc`/`__close`（`ensure_meta`）。
+template <class T>
+struct Ret<Owned<T>> {
+  static int put(VM& vm, int slot, Owned<T> x, std::uint32_t want) {
+    obj::Udata* u = vm.gc_.new_udata(sizeof(detail::OwnedCtrl), 0);
+    auto* c = reinterpret_cast<detail::OwnedCtrl*>(obj::getudatamem(u));
+    c->p = x.release();  // 分配成功之后才交出所有权
+    c->destroy = &detail::destroy_owned<T>;
+    c->closed = false;
+    vm.gc_.set_metatable(u, vm.extern_meta(want));
+    set_extern_owned(&vm.s(slot), want, obj::obj2gco(u));
+    return 1;
+  }
+};
+
 template <>
 struct Ret<std::int64_t> {
   static int put(VM& vm, int slot, std::int64_t x, std::uint32_t = 0) {
@@ -397,7 +528,10 @@ consteval bool supported_impl() {
   if constexpr (std::is_void_v<D>) {
     return false;
   } else {
-    if constexpr (is_primitive_v<T> || std::is_enum_v<D> || is_borrowed_v<T>) {
+    if constexpr (detail::is_owned_v<T> || detail::is_owned_ref_v<T>) {
+      return true;  // VM 拥有对象的 owning 包装 / 带控制块的参数
+    } else if constexpr (is_primitive_v<T> || std::is_enum_v<D> ||
+                         is_borrowed_v<T>) {
       return true;
     } else if constexpr (is_result_v<D>) {
       // `Result<T,E>` 合法 ⟺ E 是枚举（Result 里已经 static_assert）且 T 本身
@@ -604,6 +738,15 @@ inline const unsigned char* field_base(VM& vm, const Value& o,
                obj::getudatamem(obj::gco2u(o.payload.gc))) +
            off;
   }
+  if (o.tt == tt::VEXTERN_OWNED) {
+    detail::OwnedCtrl* c = detail::owned_ctrl(o);
+    if (c->closed)
+      vm.error("attempt to " + std::string(action) + " field '" +
+                   std::string(fname) + "' of a closed '" +
+                   std::string(vm.extern_type_name(o.type_id)) + "' object",
+               /*skip=*/1);
+    return static_cast<const unsigned char*>(c->p) + off;
+  }
   if (o.tt == tt::VEXTERN_BORROW) {
     if (o.payload.raw[1] != vm.borrow_epoch)
       vm.error(std::string("attempt to ") + action + " a stale '" +
@@ -743,14 +886,20 @@ inline int c_extern_newindex(VM& vm, int base, int narg) {
                  std::string(vm.typename_of(o)) +
                  "' value (boxed values are immutable; return a new value)",
              /*skip=*/1);
-  if (o.tt != tt::VEXTERN_BORROW)
+  if (o.tt != tt::VEXTERN_BORROW && o.tt != tt::VEXTERN_OWNED)
     vm.error("cannot assign to a '" + std::string(vm.typename_of(o)) +
                  "' value (it has no fields)",
              /*skip=*/1);
-  if (o.payload.raw[1] != vm.borrow_epoch)
-    vm.error("attempt to write a stale '" +
-                 std::string(vm.extern_type_name(o.type_id)) + "' borrow",
+  if (o.tt == tt::VEXTERN_BORROW) {
+    if (o.payload.raw[1] != vm.borrow_epoch)
+      vm.error("attempt to write a stale '" +
+                   std::string(vm.extern_type_name(o.type_id)) + "' borrow",
+               /*skip=*/1);
+  } else if (detail::owned_ctrl(o)->closed) {
+    vm.error("attempt to write a field of a closed '" +
+                 std::string(vm.extern_type_name(o.type_id)) + "' object",
              /*skip=*/1);
+  }
 
   const Value& v = vm.s(base + 2);
   const std::uint32_t nbytes = field_bytes(vm, *f);
@@ -821,6 +970,21 @@ inline int c_extern_newindex(VM& vm, int base, int narg) {
   return 0;
 }
 
+/// `__gc` / `__close`：VM 拥有对象的终结器。同一个函数干两件事——
+/// 确定性 close（`<close>`/`o:close()`）与 GC 兜底；`OwnedCtrl::closed`
+/// 保证幂等。GC 传进来的是 UData（VUSERDATA），`<close>` 传进来的是
+/// `VEXTERN_OWNED` 句柄；两者都能从 `gc_value` 拿到同一个控制块。
+inline int owned_finalize(VM& vm, int base, int) {
+  const Value& v = vm.s(base);
+  if (v.is_collectable()) {
+    GCObject* g = gc_value(&v);
+    if (g != nullptr && g->tt == tt::VUSERDATA)
+      detail::close_owned(reinterpret_cast<detail::OwnedCtrl*>(
+          obj::getudatamem(obj::gco2u(g))));
+  }
+  return 0;
+}
+
 /// 建该类型的共享元表并**立刻存进注册表**（存进去的那一刻起它才是根，
 /// 之后才允许再分配——`set_str` 要 intern 两个名字）。
 inline void ensure_meta(VM& vm, std::uint32_t id) {
@@ -834,6 +998,14 @@ inline void ensure_meta(VM& vm, std::uint32_t id) {
   vm.set_str(&k, "__newindex");
   state::set_cfunction(&v, &c_extern_newindex);
   vm.gc_.t_set(t, k, v);
+  if (vm.extern_type_owned(id)) {
+    vm.set_str(&k, "__gc");
+    state::set_cfunction(&v, &owned_finalize);
+    vm.gc_.t_set(t, k, v);
+    vm.set_str(&k, "__close");
+    state::set_cfunction(&v, &owned_finalize);
+    vm.gc_.t_set(t, k, v);
+  }
 }
 
 /// 从**成员指针**取成员名（编译期，零外部工具）。
@@ -1010,6 +1182,34 @@ TypeBuilder<T> Boxed(state::VM& vm, std::string_view name) {
       name, /*scalar=*/false, static_cast<std::uint32_t>(sizeof(T)),
       /*boxed=*/true);
   vm.bind_extern_type(std::type_index(typeid(T)), id);
+  ensure_meta(vm, id);
+  return TypeBuilder<T>(vm, id);
+}
+
+/// 注册一个 **VM 拥有的对象类型**（`close` 档）：`T` 通常是宿主的普通类，
+/// 建议继承 `lua::Object`（虚析构）；构造函数由宿主写成返回 `Owned<T>`
+/// 的普通函数（`Widget.new` 之类）。
+///
+/// 生命周期：
+/// - 返回 `Owned<T>` → FFI 分配 UData 控制块，`__gc` 兜底 `delete`；
+/// - `o:close()` / `local o <close>` → 控制块 `closed=true` + delete；
+/// - `close` 幂等；close 之后任何方法/字段访问报 "closed" 而不是 UAF。
+///
+/// **字段**：`T` 有虚基类时不是 standard-layout，`.Field` 会 static_assert；
+/// 这类对象用成员函数访问数据（`w:count()`），这正是"对象"与平坦组件的分界。
+template <class T>
+TypeBuilder<T> OwnedType(state::VM& vm, std::string_view name) {
+  static_assert(std::is_class_v<T>, "OwnedType 只接受 class/struct");
+  static_assert(std::is_destructible_v<T>,
+                "OwnedType 的对象必须可 delete（析构器可访问）");
+  const std::uint32_t id = vm.register_extern_type(
+      name, /*scalar=*/false, static_cast<std::uint32_t>(sizeof(T)),
+      /*boxed=*/false, /*owned=*/true);
+  // 方法用 Borrowed<T> 取 self；close 用 OwnedRef<T> 拿控制块；返回值用
+  // Owned<T>。三者的 typeid 都绑到同一个 id。
+  vm.bind_extern_type(std::type_index(typeid(Borrowed<T>)), id);
+  vm.bind_extern_type(std::type_index(typeid(Owned<T>)), id);
+  vm.bind_extern_type(std::type_index(typeid(detail::OwnedRef<T>)), id);
   ensure_meta(vm, id);
   return TypeBuilder<T>(vm, id);
 }
@@ -1273,6 +1473,7 @@ void method_register(VM& vm, std::string_view tmp, std::string_view method_name,
   Extern(vm, tmp,
          +[](Borrowed<T> self, A... a) -> R { return (self.p->*M)(a...); },
          attrs);
+  vm.pop_contract();  // 临时全局名不进契约清单
   Value k;
   vm.set_str(&k, tmp);
   const Value* f = vm.gc_.t_get(vm.globals, k);
@@ -1293,6 +1494,7 @@ void method_register(VM& vm, std::string_view tmp, std::string_view method_name,
   Extern(vm, tmp,
          +[](Borrowed<T> self, A... a) -> R { return (self.p->*M)(a...); },
          attrs);
+  vm.pop_contract();  // 临时全局名不进契约清单
   Value k;
   vm.set_str(&k, tmp);
   const Value* f = vm.gc_.t_get(vm.globals, k);
@@ -1340,6 +1542,38 @@ void Method(state::VM& vm, std::string_view type_name,
   static std::uint64_t seq = 0;
   std::string tmp = "__method_" + std::to_string(seq++);
   detail::method_register<T, M>(vm, tmp, method_name, attrs, M);
+}
+
+/// 给 VM 拥有的对象登记 `o:close()`：确定性释放 + 幂等。
+/// `<close>` / `__gc` 走同一个控制块，重复调用 no-op。
+template <class T>
+void Close(state::VM& vm, std::string_view type_name,
+           std::string_view method_name = "close") {
+  const std::uint32_t id =
+      vm.extern_type_id(std::type_index(typeid(Borrowed<T>)));
+  if (id == 0) {
+    std::fprintf(stderr,
+                 "lua.ffi: Close 的宿主类型 '%.*s' 未注册（先 OwnedType<T>）\n",
+                 static_cast<int>(type_name.size()), type_name.data());
+    std::abort();
+  }
+  static std::uint64_t seq = 0;
+  std::string tmp = "__close_" + std::to_string(seq++);
+  Extern(vm, tmp,
+         +[](detail::OwnedRef<T> o) { detail::close_owned(o.ctrl); });
+  vm.pop_contract();  // 临时全局名不进口契约清单
+  Value k;
+  vm.set_str(&k, tmp);
+  const Value* f = vm.gc_.t_get(vm.globals, k);
+  if (f == nullptr) {
+    std::fprintf(stderr, "lua.ffi: close 方法注册失败（临时全局丢失）\n");
+    std::abort();
+  }
+  Value fn = *f;
+  vm.add_extern_method(id, method_name, fn);
+  Value nilv;
+  set_nil(&nilv);
+  vm.gc_.t_set(vm.globals, k, nilv);
 }
 
 }  // namespace lua::ffi
