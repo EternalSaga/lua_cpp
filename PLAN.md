@@ -103,6 +103,39 @@ ADR-0008 挂着的**收益侧**一直是定性承诺（"Vec3 往返零分配"）
   的八网/差分网里**。目前唯一的判据是 `tools/perf/bg/vecmath_selftest.lua`
   （33 条断言，已验证"把 add 改成减 ⇒ 当场红"）。**进闸是欠账**，见 §7。
 
+## 0.2b M7 波 25：选定类型 + 成员函数 + 三档所有权（2026-11-08）
+
+用户定调："不以支持任意 C++ 类为目的；选定类型 + 成员函数能行就可以，允许
+在 C++ 引入公共 Lua Base 基类来管理生命周期。"
+
+落地三件事：
+
+1. **boxed 值**（`VEXTERN_BOX` + `ffi::Boxed<T>`）：>16B 平凡值（`glm::mat4`）
+   由 VM 持有一个 UData 拷贝。`m1*m2` 的结果是宿主临时值，返回 `Borrowed<T>`
+   是当场悬垂；宿主 arena 只是换了个主人。box 不可变（Lua 的 `=` 不能深拷贝），
+   `equals` 比内容、`==` 比身份、表键拒绝。负对照：摘掉 collectable 位 ⇒
+   `collectgarbage` 后 asan heap-use-after-free。
+2. **成员函数**（`ffi::Method<&T::f>` + 每类型方法表）：成员函数就是显式 self
+   的自由函数；`__index` 字段查不到时返回未绑定 C 函数，`w:inc()` = `w.inc(w)`。
+   方法表必须进 `mark_roots_vm`。负对照：摘掉 `c.mark(et.methods)` ⇒ 方法被回收。
+3. **VM 拥有的对象**（`VEXTERN_OWNED` + `ffi::OwnedType<T>` / `Owned<T>` /
+   `Close<T>` + 可选 `lua::Object` 基类）：控制块 `{p, destroy<T>, closed}` 放在
+   UData；`close` 幂等、`__gc` 兜底；`Arg<Borrowed<T>>` 同时接受 borrow/owned。
+   负对照：摘掉 `__gc` ⇒ 不 close 的对象泄漏；摘掉 closed 检查 ⇒ close 后
+   `o:get()` UAF。
+
+验收：`spikes/m7/object_host.{cpp,lua}` 已进 `./test.sh quick/full`，`negctl`
+有 `object-host` 探针和 4 条对应变异。`./test.sh quick/full/negctl` 全绿。
+
+**已知缺口**：方法/`close` 还没进 `contract_json`（临时全局名已弹掉，不污染）；
+`shared`（共主/引用计数）没做；Owned 对象有虚基类时不是 standard-layout，
+`.Field` 不可用，用成员函数访问。
+
+> `shape-reconcile` 的 `glm::vec3` 那一格：libclang 22 对模板实例化的
+> `clang_Type_getSizeOf` 返回 -2（四种入口实测全一样），来源 A 不可用。
+> 这一格退成**编译器单源**（B ↔ 期望表），不再静默跳过；负对照手工验过
+> （改期望的 size/offset 当场红）。
+
 ## 0.3 收尾：`trees` 追到底了，没有可修的地方（2026-11-04）
 
 我原以为 `trees`（分配 + GC 密集）是三道外部锚里**唯一有独立机会**的一格。

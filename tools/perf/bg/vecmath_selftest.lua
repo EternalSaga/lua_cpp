@@ -55,4 +55,24 @@ eq("min.x", lo.x, 1) eq("max.x", hi.x, 4)
 local ok = pcall(function() return a + 1 end)
 eq("Vec3 不能和数字相加（本侧故意不重载运算符）", ok, false)
 
+-- 6. Vec4：16B inline 值，`=` 是拷贝。
+local v4 = vec4.new(1, 2, 3, 4)
+local t4 = v4
+eq("Vec4 equals", vec4.equals(t4, v4), true)
+local v4b = vec4.add(v4, vec4.new(1, 1, 1, 1))
+eq("Vec4 add.x", v4b.x, 2) eq("Vec4 add.w", v4b.w, 5)
+eq("Vec4 原值没被改", vec4.equals(v4, vec4.new(1, 2, 3, 4)), true)
+
+-- 7. Mat4：64B boxed 值，GC 拥有；`m1*m2` 的结果不是借用。
+local m1 = mat4.identity()
+local m2 = mat4.mul(m1, m1)
+collectgarbage("collect")          -- 强制回收一轮，结果必须还活着
+eq("Mat4 identity*identity", mat4.equals(m2, m1), true)
+local mm4 = mat4.from_cols(
+  vec4.new(1, 2, 3, 4), vec4.new(5, 6, 7, 8),
+  vec4.new(9, 10, 11, 12), vec4.new(13, 14, 15, 16))
+eq("Mat4 列主序 at(0,0)", mat4.at(mm4, 0, 0), 1)
+eq("Mat4 列主序 at(3,3)", mat4.at(mm4, 3, 3), 16)
+eq("Mat4 * Vec4", vec4.equals(mat4.mul_vec(m1, v4), v4), true)
+
 print("vecmath_selftest: 全过")

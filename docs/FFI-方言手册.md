@@ -139,6 +139,9 @@ int main() {
 - **聚合体与借用都不能做表键。** 聚合体按字节相等，而 C++ 的 padding 字节不参与
   逻辑相等 —— 让"能不能做键"取决于结构体有没有洞，是拿语义换便利。要按身份存
   就用强类型标量（`entity`）做键。
+- **第五类：VM 拥有的对象**（`OwnedType<T>` / `Owned<T>` / `close`）见 §6.2。
+  `type()` 是短名，`tostring` 是 `T(owned)`，不可做表键；与借用的区别只有
+  生命周期（GC + close），方法与字段访问的脚本写法相同。
 
 ---
 
@@ -235,6 +238,54 @@ probe:9: attempt to write field 'x' of a null 'Transform' borrow (the host retur
 
 推荐写法仍然是：用 `Result<Borrowed<T>, E>` 表达失败（失败给 `nil, code`），
 让"没有"在类型上就与"有一个空对象"区分开。
+
+### 6.2 VM 拥有的对象：`OwnedType` / `Owned` / `close`
+
+借用的对象由 C++ 拥有；如果对象是脚本 `new` 出来的，C++ 没有主人。第三档：
+
+```cpp
+class Widget : public lua::Object {          // 可选基类：虚析构
+ public:
+  explicit Widget(std::int64_t n) : n_(n) {}
+  void inc() { ++n_; }
+  std::int64_t get() const { return n_; }
+  ~Widget() override = default;
+ private:
+  std::int64_t n_;
+};
+
+ffi::Owned<Widget> widget_new(std::int64_t n) {   // move-only owning 包装
+  return ffi::Owned<Widget>(new Widget(n));
+}
+
+st.OwnedType<Widget>("Widget");                   // 注册 VM 拥有的类型
+st.Extern("widget", &widget_new);                 // 构造
+st.Method<&Widget::inc>("Widget", "inc");
+st.Method<&Widget::get>("Widget", "get");
+st.Close<Widget>("Widget");                       // 登记 w:close()
+```
+
+```lua
+local w = widget(5)
+w:inc()
+w:close()                        -- 确定性释放；幂等
+local ok = pcall(function() return w:get() end)
+assert(not ok)                   -- close 之后方法报 "closed"，不是 UAF
+
+do local r <close> = widget(7); assert(r:get() == 7) end  -- 作用域结束 close
+local q = widget(9)              -- 不 close 也可以；GC 兜底 __gc
+```
+
+- `Owned<T>` 是**构造/返回**用的 move-only 包装；`Ret<Owned<T>>` 把指针交给
+  UData 控制块（`{p, destroy<T>, closed}`），失败路径由 `~Owned` delete。
+- `close` 与 `__gc` 共用同一个控制块，`closed` 保证 close + GC 不会 double-free。
+  close 之后**句柄还在**（直到 GC 回收控制块），所以方法必须先查 `closed`。
+- `Arg<Borrowed<T>>` 同时接受 borrow 与 owned：同一个 `w:inc()` 对两种所有权
+  都成立。`OwnedRef<T>` 是给 `close` 这种要控制块的函数用的参数类型。
+- `lua::Object` 是**可选**公共基类（虚析构）。有虚基类 ⇒ 非 standard-layout；
+  这类对象用成员函数访问数据，`.Field<&T::x>()` 会 static_assert。
+- 已知缺口：方法和 `close` 还没有进 `contract_json`；`shared`（C++/Lua 共主、
+  引用计数）没做，有真实消费者再定。
 
 ---
 
@@ -336,6 +387,9 @@ error in host function 'compact'
 | 10 | 宿主注册表没有机器可读清单 / 没有离线校验器 | 无 | "契约破了编不过"是 C++ 才有的性质，VM 动态派发下少传一个参数**只有跑到才知道** | **M7 计划内**（PLAN §4 的 ①②）。这条不能省，否则 FFI 的类型身份在脚本层就是装饰 |
 | 11 | **Lua 侧没有判空借用的原语** | 只能碰字段接错误，或宿主另开谓词 | 任何返回 `Borrowed<T>` 的函数 + 脚本想写 `if 有对象 then` | **建议填，但先定形状**：要么每个类型注册一个显式宿主谓词，要么把"用 `Result<Borrowed<T>,E>` 表达没有"升格成**规范**（推荐这条：零新机制，`if b then` 自然正确）。定了就把 §6.1 的"推荐"改成"必须" |
 | 12 | 事件通道（C++ 持有 Lua 回调） | **不做**（无调用方） | — | 决策记在 ADR-0015 §11c：走"引擎发事件名 + Lua 自己的表派发"，于是持久根/句柄/重绑**全都不需要** |
+| 13 | 方法 / `close` 不在 `contract_json` | 临时全局名已经 `pop_contract()` 弹掉，但方法本身没有契约项 | 离线校验器看不到 `w:inc()` | **要填**：方法表 dump 出 `Type.method`，校验器按接收者类型检查。现在只保证不污染清单 |
+| 14 | `shared`（C++/Lua 共主、引用计数）没做 | 只有 borrow / 值 / owned 三档 | C++ 和 Lua 同时持有一个对象 | 有真实消费者再定；`OwnedType` 是"唯一主人"语义，`close` 后所有别名失效 |
+| 15 | Owned 对象的字段偏移 | `.Field` 要求 standard-layout；`lua::Object` 有虚析构 ⇒ 不满足 | 想用 `w.x` 直接读写 Owned 对象的数据 | 用成员函数访问（`w:get()`/`w:set()`）；要做字段就得加 accessor thunk 档 |
 
 ---
 
@@ -446,9 +500,14 @@ libclang **没有 API 读**（clang 21/22 连符号都没有）；AST JSON 里�
 embed::State st;
 st.Scalar<MyEnum>("name");            // 强类型标量：可做键、参与 ==
 st.Aggregate<T>("name").Field<&T::f>();      // 按值、不可改字段、不可做键
+st.Boxed<T>("name");                         // >16B 平凡值：VM 拥有、不可变
 st.Borrowable<T>("name").Field<&T::f>();     // 可改字段、跨宿主调用即过期
+st.OwnedType<T>("name");                     // VM 拥有 + close/__gc
+st.Method<&T::f>("name", "f");               // 成员函数：w:f()
+st.Close<T>("name");                         // 给 OwnedType 登记 w:close()
 // 改名：.FieldAs<&T::f>("health")   —— 故意的改名，与"抄错"不同
 st.Extern("fn", &fn, {.invalidates_borrows = true});   // 会毁对象就标
+st.Extern("new_T", &make_T);                 // 返回 ffi::Owned<T>
 
 // 失败：返回码，不抛异常
 ffi::Result<T, E>          // 成功 1 值 / 失败 (nil, code)
@@ -469,4 +528,9 @@ b.field = 1                -- ✅ 借用；❌ 聚合体（it is a copy）
 --    要能判"没有"，让宿主返回 Result<Borrowed<T>,E>
 t.x                        -- 未知字段读 = nil；写 = 报错
 -- 别存借用跨帧用：会 stale 报错，这是设计而不是 bug
+
+local w = widget(5)        -- OwnedType：VM 拥有
+w:close()                  -- 幂等；close 之后方法报错而不是 UAF
+do local r <close> = widget(7) end   -- 作用域结束 close
+-- 不 close 的对象由 __gc 兜底
 ```

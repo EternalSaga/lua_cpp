@@ -3768,6 +3768,16 @@ MUTATIONS = [
               "下一次参数读或 equals 就是 UAF。",
         probes=["object-host"],
     ),
+    # vecmath 自测的"把 add 改成减 ⇒ 当场红"现在登记成闸门判据，不再只是
+    # 注释里的手工承诺。
+    dict(
+        name="vecmath-add-becomes-sub",
+        file="src/math/lua.vecmath.cppm",
+        old="inline glm::vec3 add(glm::vec3 a, glm::vec3 b) { return a + b; }",
+        new="inline glm::vec3 add(glm::vec3 a, glm::vec3 b) { return a - b; }",
+        claim="vec3.add 的语义是加法；自测的 add.x/add.y/add.z 三条断言必须响。",
+        probes=["vecmath-selftest"],
+    ),
     # VM 拥有的对象靠 `__gc` 兜底析构。摘掉 `__gc` 之后普通 close 仍能跑，
     # 但"不 close 直接丢给 GC"这条路径泄漏——object_host 的 destroy 计数
     # 正好钉这一格。
@@ -5315,7 +5325,7 @@ PROBE_TARGETS = {
     "vmdriver", "vm_tests", "gc_tests", "lex_tests", "str_tests", "num_tests",
     "parse_tests", "dump_tests", "code_tests", "vmrun", "luacpp", "ourdriver",
     "ourtok", "ourparse", "ourdump", "ourstr", "ourfloat", "m5_spike",
-    "ffi_host", "object_host", "astdump",
+    "ffi_host", "object_host", "vecmath_bench", "astdump",
 }
 
 

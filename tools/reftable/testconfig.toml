@@ -231,6 +231,13 @@ kind = "exe"
 target = "object_host"
 args = ["spikes/m7/object_host.lua"]
 
+# vecmath 是 opt-in 扩展；它的自测现在也进闸（此前只有手工跑）。
+[[negctl.probes]]
+name = "vecmath-selftest"
+kind = "exe"
+target = "vecmath_bench"
+args = ["tools/perf/bg/vecmath_selftest.lua"]
+
 [[negctl.probes]]
 name = "bar3-inv"
 kind = "driver"
