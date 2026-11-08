@@ -102,6 +102,10 @@ target_link_libraries(object_host PRIVATE lua_core)
 add_executable(table_host spikes/m7/table_host.cpp)
 target_link_libraries(table_host PRIVATE lua_core)
 
+# multivm_host：同一线程两台 State 互不干扰（Collector::ctx，不是 current_vm）。
+add_executable(multivm_host spikes/m7/multivm_host.cpp)
+target_link_libraries(multivm_host PRIVATE lua_core)
+
 # 编辑器集成（LSP / DAP）。**默认关**：主构建与 ./test.sh 仍然零外部依赖；
 # 这一档需要 vcpkg 的 nlohmann-json（JSON 只在这一档里用，不污染解释器核心）。
 #   cmake -S . -B build-editor -G Ninja -DCMAKE_CXX_COMPILER=clang++ \

@@ -1276,17 +1276,12 @@ int main(int argc, char** argv) {
   // 开"的空 VM 也全绿；只验"允许的在"，一个"全开"的 VM 也全绿。
   check_libs_all(st);
   //
-  // **外部档那格不能在同一个进程里验。** 我第一版就是这么写的（在同一进程再
-  // 装一台 `State(Lib::External)`），实测**当场坏掉**：`ffi_host:74: bad argument
-  // #1 to 'find' (string expected, got function)`。根因是
-  // `state::current_vm` 是 `inline thread_local VM*`（lua.state.cppm：error_fn 的
-  // 签名只有 Collector&，靠它找回 VM），**一个线程只认一台活跃 VM**——构造第二台
-  // 就会把第一台的指针顶掉，之后第一台的错误路径全走错。
-  //
-  // 所以外部档由**独立进程**验：`ffi_host --libs=external`，挂在 negctl 的
-  // `ffi-host-external` 探针上（`args`）。这也是本仓"一条判据必须真的有人跑它"
-  // 的直接应用——第一版把判据挂在命令行开关上，而探针跑的是无参 `ffi_host`，
-  // 于是那格**没有任何网会跑**。
+  // **外部档仍然用独立进程验**。历史上这里是因为 `state::current_vm` 线程局
+  // 单例（同进程第二台 State 会把第一台顶掉）；2026-11-08 已改为 Collector 显式
+  // ctx，同线程多台 State 由 `spikes/m7/multivm_host.cpp` + negctl `vm-ctx-not-set`
+  // 守住。但外部档的验收本身是"另一套装配 + 另一批库 + 环境/CLI 参数"，独立进程
+  // 的隔离更接近真实外部用户，也顺带保住"判据必须真的有人跑它"——第一版把判据挂
+  // 在命令行开关上，而探针跑的是无参 `ffi_host`，于是那格**没有任何网会跑**。
 
   if (run_chunk(st, kScript, "@ffi_host") != 0) return 1;
   // 第二个 chunk = "下一帧"。宿主返回过一次之后，上一帧存下来的借用句柄

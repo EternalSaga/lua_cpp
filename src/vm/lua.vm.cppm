@@ -3027,7 +3027,7 @@ namespace fin {
 /// 参考用 `gfasttm(g, mt, TM_GC)`——那是个带失效协议的缓存，语义上等价于
 /// 直接查字段，本侧没有缓存（少一处"改了元表忘了失效"的可观测偏差）。
 inline void check_finalizer(gc::Collector& c, GCObject* o, obj::Table* mt) {
-  VM* vm = state::current_vm;
+  VM* vm = static_cast<VM*>(c.ctx());
   if (vm == nullptr || vm->tmname[ltm::TmGc] == nullptr) return;
   Value k;
   set_gc(&k, reinterpret_cast<GCObject*>(vm->tmname[ltm::TmGc]));
@@ -3045,7 +3045,7 @@ inline void check_finalizer(gc::Collector& c, GCObject* o, obj::Table* mt) {
 ///   * **期间不推 GC 步**（参考 `gcstp |= GCSTPGC`）：否则 `__gc` 里一次分配
 ///     就能在回收中途再插一轮回收。
 inline void call_gc(gc::Collector& c, GCObject* o) {
-  VM* vm = state::current_vm;
+  VM* vm = static_cast<VM*>(c.ctx());
   if (vm == nullptr) return;  // VM 已销毁（关闭期不跑 __gc，见 PLAN 的已知偏差）
   Value v;
   set_gc(&v, o);
@@ -3164,24 +3164,23 @@ inline void setup(VM& vm) {
   vm.gc_.set_checkfinalizer_fn(&fin::check_finalizer);
   // GC 扩展点（M5b-2a）：闭包/上值/协程/proto 的字段访问器 + VM 侧根枚举。
   // 必须在任何分配之前装好——没装钩子的对象进了 allgc，收集器既标不了也放不掉。
-  state::current_vm = &vm;  // 钩子回调要靠它找回 VM（见 error_fn 同款注释）
   state::install_gc_hooks(vm.gc_);
   vm.gc_.set_extern_name_fn(
       [&vm](std::uint32_t id) { return std::string(vm.extern_type_name(id)); });
   vm.gc_.set_error_fn([](gc::Collector& c, const char* msg) {
-    // error_fn 只从 VM 路径触发（Collector 由 VM 驱动）；找回 VM 靠
-    // 线程局指针 state::current_vm（setup 置位；多 VM 并发随 M5e 改）
-    if (state::current_vm != nullptr) {
+    // error_fn 只从 VM 路径触发（Collector 由 VM 驱动）；VM 从 Collector 的
+    // 显式 ctx 找回——同一线程可以有多台 VM。
+    if (VM* vm = static_cast<VM*>(c.ctx()); vm != nullptr) {
       if (std::strcmp(msg, "not enough memory") == 0) {
         // OOM 路径**绝不能再分配**。error_plain 会 intern 消息串，而 intern
         // 又要 reallocate——此刻内存已经不够，于是 raise_oom → error_plain →
         // new_string → reallocate → raise_oom，无限递归直到栈溢出
         // （asan 实测 stack-overflow，是 --max-mem 压出来的，见缺口 ④）。
         // 参考的解法是 luaS_init 预 intern G->memerrmsg；本侧照做。
-        if (c.has_memerrmsg()) state::current_vm->raise_value(c.memerrmsg());
-        state::current_vm->error_plain(msg);  // 兜底：Collector 独立使用时
+        if (c.has_memerrmsg()) vm->raise_value(c.memerrmsg());
+        vm->error_plain(msg);  // 兜底：Collector 独立使用时
       }
-      state::current_vm->error(msg);
+      vm->error(msg);
     }
     throw Raise{SlotIndex{0}, DeoptReason::Error};
   });

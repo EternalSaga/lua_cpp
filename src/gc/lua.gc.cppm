@@ -250,6 +250,12 @@ class Collector {
   /// 线程栈与元表在 lua.state，只能注入）。
   void set_roots_fn(void (*fn)(Collector&)) { roots_fn_ = fn; }
 
+  /// 本收集器所属 VM 的**显式上下文**（`void*` 是为了不引入 gc←state 依赖）。
+  /// 所有"从 Collector 回调找回 VM"的钩子都读它，而不是线程局单例——
+  /// 同一个 OS 线程里可以同时存在多台 VM。
+  void set_ctx(void* c) { ctx_ = c; }
+  void* ctx() const { return ctx_; }
+
   /// 紧急回收的抬根钩子（见 Emergency_roots）。装配期由 lua.state 注入：
   /// `enter` 返回要还原的 top（负数 = 没抬，leave 什么都不做）。
   void set_emergency_guard(int (*enter)(Collector&),
@@ -2694,6 +2700,7 @@ class Collector {
   RootTable& roots_;
   friend class Emergency_roots;  // 抬根钩子的存取（见类外定义）
   Ext ext_;                    // 外部可回收类型的字段访问器（装配期注入）
+  void* ctx_ = nullptr;  // 所属 VM；钩子里 static_cast 回去
   void (*roots_fn_)(Collector&) = nullptr;  // 线程栈/元表等 VM 侧根
   void (*callgc_fn_)(Collector&, GCObject*) = nullptr;  // __gc 调用（GCTM）
   void (*checkfinalizer_fn_)(Collector&, GCObject*, obj::Table*) = nullptr;

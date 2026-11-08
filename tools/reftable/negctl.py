@@ -3744,6 +3744,17 @@ MUTATIONS = [
               "拷出来看不见），同一个表达式两种结果。必须拒绝。",
         probes=["ffi-host"],
     ),
+    # VM 上下文必须显式挂在 Collector 上：去掉之后同一线程两台 State 会
+    # 互相顶掉（roots/error/终结器全走错 VM）。
+    dict(
+        name="vm-ctx-not-set",
+        file="src/state/lua.state.cppm",
+        old="    gc_.set_ctx(this);",
+        new="    // NEGCTL: 不挂 ctx",
+        claim="Collector 的 error/roots/终结器/紧急抬根都从 ctx 找回 VM。不挂 "
+              "ctx ⇒ 同一线程两台 State 中，A 的报错/GC 会落到 B（或空指针）。",
+        probes=["multivm-host"],
+    ),
     # 宿主 `embed::LuaValue` / `LuaTable` 的根槽必须进 mark_roots_vm：
     # C++ 侧只存 Value 副本，不在 VM 栈上。
     dict(
@@ -5369,7 +5380,7 @@ PROBE_TARGETS = {
     "vmdriver", "vm_tests", "gc_tests", "lex_tests", "str_tests", "num_tests",
     "parse_tests", "dump_tests", "code_tests", "vmrun", "luacpp", "ourdriver",
     "ourtok", "ourparse", "ourdump", "ourstr", "ourfloat", "m5_spike",
-    "ffi_host", "object_host", "table_host", "vecmath_bench", "astdump",
+    "ffi_host", "object_host", "table_host", "multivm_host", "vecmath_bench", "astdump",
 }
 
 

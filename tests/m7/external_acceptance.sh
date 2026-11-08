@@ -10,10 +10,10 @@
 # 只查后者，一个"全开"的 VM 也能过（那正是这一档要防的）；只查前者，一个
 # "什么都跑不了"的空 VM 也能过。两半合起来才是"白名单既够用又不漏"。
 #
-# **为什么是独立进程**：`state::current_vm` 是 `inline thread_local VM*`，
-# 一个线程只认一台活跃 VM。在同一个进程里再装一台 `State(Lib::External)` 会把
-# 前一台的指针顶掉（实测：之后第一台的错误路径全走错，报
-# `bad argument #1 to 'find' (string expected, got function)`）。
+# **为什么仍然用独立进程**：不是"同线程不能有两台 State"了（2026-11-08 已修：
+# Collector 显式 ctx；同线程多台由 multivm_host 钉着），而是外部档本身就是
+# "另一套装配 + 另一批库"的验收：独立进程把白名单/环境/CLI 参数一起隔离，
+# 比同进程再装一台更接近真实外部用户。
 set -e
 d="${1:-build}"
 out=$("$d/ffi_host" --libs=external --run tests/m7/contract_sample.lua)

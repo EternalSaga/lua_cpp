@@ -555,17 +555,15 @@ src/core obj gc state vm ltm load lex parse ast proto code num str err lib
 
 ## 七、已知偏差（不修，但要知道）
 
-- **一个线程只认一台活跃 VM**（`state::current_vm` 是 `inline thread_local VM*`）。
-  构造第二个 `embed::State` 会把第一个的指针顶掉，之后第一台的错误路径全走错
-  ——实测症状是 `bad argument #1 to 'find' (string expected, got function)`，离
-  真正的原因很远。理由：`Collector::error_fn` 的签名只有 `Collector&`，靠这个
-  全局找回 VM。
-  **后果**：引擎不能在同一线程里同时开"UI 一台 + 玩法一台"。要那件事得先把
-  `current_vm` 换成显式传参（`error_fn` 那条回调是唯一的入口），那是 M8 之后的
-  活。**判据形态**：所有"另一档装配"的验证都必须是**独立进程**
-  （`ffi_host --libs=external`），不能在同一进程里再装一台。
-  这条是 2026-11-02 切片 16 当场撞出来的——我第一版就写了"两台 State 并存是
-  支持的"，实测立刻坏。
+- ~~**一个线程只认一台活跃 VM**~~ **已修（2026-11-08）**：`Collector` 现在带
+  `ctx()`，`error/roots/终结器/紧急抬根` 都从它拿 VM，不再用
+  `state::current_vm` 线程局单例。同一线程可以同时构造多台 `embed::State`
+  （判据：`spikes/m7/multivm_host.cpp` + negctl `vm-ctx-not-set`）。
+  **仍然不支持的**：同一台 VM 被两个 OS 线程并发访问（原版 Lua 同规；协程是
+  协作式，不是 OS 线程）。跨线程要各持一台 VM，且对象不跨过去。
+  历史：2026-11-02 切片 16 第一版写"两台 State 并存是支持的"时实测坏在
+  `current_vm` 被顶掉；`Collector::error_fn` 签名只有 `Collector&` 是根因，
+  显式 ctx 是修法。
 
 - **`math.random` 用本侧自己的发生器，不与参考逐位同形**（M6 第六批的决策）。
   参考那台是 4×64 位状态、输出函数 `rotl(s1*5,7)*9`；本侧换确定性引擎（状态

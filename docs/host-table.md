@@ -72,7 +72,8 @@ t->set("nested", t->value());     // LuaValue
   `get`。
 - `State` 析构后，仍活着的句柄自动变成 nil/no-op（析构不会碰已销毁的 VM）。
 - 句柄是**值类型**，可以复制；同一对象的两个 `LuaTable` 共享同一个根槽。
-- 一个线程只认一台活跃 VM（AGENTS §7）；不要把句柄跨线程/跨 State 用。
+- 同一线程可以有多台 `State`（Collector 带显式 ctx）；同一台 VM 仍不可被两个
+  OS 线程并发访问。句柄不要跨 State 使用。
 
 ## 不做什么
 

@@ -244,6 +244,12 @@ name = "table-host"
 kind = "exe"
 target = "table_host"
 
+# 同一线程两台 State：Collector::ctx 取代 current_vm 的判据。
+[[negctl.probes]]
+name = "multivm-host"
+kind = "exe"
+target = "multivm_host"
+
 [[negctl.probes]]
 name = "bar3-inv"
 kind = "driver"

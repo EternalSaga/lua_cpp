@@ -532,13 +532,14 @@ inline std::string proto_short_src(const proto::Proto& p) {
   return chunk_id(proto_source(p));
 }
 
-/// 当前活跃 VM（Collector::error_fn 回调找回 VM 用——error_fn 签名
-/// 只有 Collector&；M5a 单线程单活跃 VM，lua.vm::setup 置位）
-inline thread_local VM* current_vm = nullptr;
-
 /// 一个 VM = global_State + 主线程（M5e 协程线程共享 GlobalState 部分）。
+///
+/// **不再有线程局 "current_vm"**：Collector 自带 `ctx()`，所有回调
+/// （error/roots/终结器/紧急抬根）都从它拿 VM。于是同一 OS 线程可以同时存在
+/// 多台 `embed::State`；同一台 VM 仍然不可跨线程并发访问（与参考 Lua 同规）。
 struct VM {
   explicit VM(gc::Collector& g) : gc_(g) {
+    gc_.set_ctx(this);
     // 主线程也是 allgc 上的普通对象（参考的 mainthread 同样在链上，每轮被
     // 清扫翻白）。它**不能**是 VM 的值成员：成员没有"翻白"那一步，
     // mark_object 见它恒黑就直接跳过，整条主栈永远不会被标记。
@@ -546,15 +547,15 @@ struct VM {
     cur = main_co;
   }
   /// lua_close 的对应物：**先跑完待跑的终结器**（参考 close_state →
-  /// luaC_freeallobjects → callallpendingfinalizers），再摘掉线程局的
-  /// `current_vm`。顺序不能反：终结器回调 `fin::call_gc` 靠 current_vm 找回
+  /// luaC_freeallobjects → callallpendingfinalizers），再清掉 Collector 的
+  /// `ctx`。顺序不能反：终结器回调 `fin::call_gc` 靠 `Collector::ctx()` 找回
   /// VM，而宿主侧的声明顺序是 Collector 在前、VM 在后（VM 持 Collector
   /// 引用）⇒ VM 先析构，等 `~Collector` 的 free_all 再跑就只剩已析构的 VM
   /// （以前的"关闭期 __gc 不跑"就是这么来的；gc.lua 末尾一句
   /// `>>> closing state <<<` 专测它）。
   ~VM() {
     gc_.close_state();
-    if (current_vm == this) current_vm = nullptr;
+    gc_.set_ctx(nullptr);
   }
 
   gc::Collector& gc_;
@@ -1811,7 +1812,7 @@ inline void ext_destroy(gc::Collector& c, GCObject* o) {
 /// **不标 cur**：正在跑的协程一定挂在 resumer 栈上那个 resume 的参数槽里，
 /// 从主线程沿栈链可达——参考也只标 mainthread，不对当前线程做特殊处理。
 inline void mark_roots_vm(gc::Collector& c) {
-  VM* vm = current_vm;
+  VM* vm = static_cast<VM*>(c.ctx());
   if (vm == nullptr || vm->cur == nullptr) return;  // VM 构造中，无物可标
   c.mark(vm->main_co);
   c.mark(vm->globals);   // _ENV：参考放在 l_registry 里，本侧另挂一份
@@ -1841,18 +1842,18 @@ inline void mark_roots_vm(gc::Collector& c) {
 /// 帧顶**，否则"刚 new 出来还躺在 top 之上槽里"的对象会被当成垃圾收掉。
 /// 只在当前帧是 **Lua 帧**时抬：C 帧的 `CallInfo::top` 没人赋值，抬它等于把
 /// top 归零，反而制造悬垂（C 函数那一格归锚点管）。
-inline int enter_emergency(gc::Collector&) {
-  VM* vm = current_vm;
+inline int enter_emergency(gc::Collector& col) {
+  VM* vm = static_cast<VM*>(col.ctx());
   if (vm == nullptr || vm->cur == nullptr) return -1;
-  const auto& c = vm->cur->thread.cis;
-  if (c.empty() || c.back().is_c || c.back().top <= 0) return -1;
+  const auto& cis = vm->cur->thread.cis;
+  if (cis.empty() || cis.back().is_c || cis.back().top <= 0) return -1;
   const int saved = vm->top();
-  if (saved >= c.back().top) return -1;  // 已经盖住了，不用抬
-  vm->top() = c.back().top;
+  if (saved >= cis.back().top) return -1;  // 已经盖住了，不用抬
+  vm->top() = cis.back().top;
   return saved;
 }
-inline void leave_emergency(gc::Collector&, int saved) {
-  if (current_vm != nullptr) current_vm->top() = saved;
+inline void leave_emergency(gc::Collector& c, int saved) {
+  if (VM* vm = static_cast<VM*>(c.ctx()); vm != nullptr) vm->top() = saved;
 }
 
 /// 装配（lua.vm::setup 调）：把上面这组接进 Collector。
