@@ -127,9 +127,10 @@ ADR-0008 挂着的**收益侧**一直是定性承诺（"Vec3 往返零分配"）
 验收：`spikes/m7/object_host.{cpp,lua}` 已进 `./test.sh quick/full`，`negctl`
 有 `object-host` 探针和 4 条对应变异。`./test.sh quick/full/negctl` 全绿。
 
-**已知缺口**：方法/`close` 还没进 `contract_json`（临时全局名已弹掉，不污染）；
-`shared`（共主/引用计数）没做；Owned 对象有虚基类时不是 standard-layout，
-`.Field` 不可用，用成员函数访问。
+**已知缺口**：`shared`（共主/引用计数）没做；Owned 对象有虚基类时不是
+standard-layout，`.Field` 不可用，用成员函数访问。方法/`close` **已进**
+`contract_json`（`"methods"`）并由 `fficontract` 按接收者类型校验；类型推不出来
+时（接收者经表/局部间接传递）保守跳过——与全局函数同一类盲区。
 
 > `shape-reconcile` 的 `glm::vec3` 那一格：libclang 22 对模板实例化的
 > `clang_Type_getSizeOf` 返回 -2（四种入口实测全一样），来源 A 不可用。

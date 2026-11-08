@@ -387,7 +387,7 @@ error in host function 'compact'
 | 10 | 宿主注册表没有机器可读清单 / 没有离线校验器 | 无 | "契约破了编不过"是 C++ 才有的性质，VM 动态派发下少传一个参数**只有跑到才知道** | **M7 计划内**（PLAN §4 的 ①②）。这条不能省，否则 FFI 的类型身份在脚本层就是装饰 |
 | 11 | **Lua 侧没有判空借用的原语** | 只能碰字段接错误，或宿主另开谓词 | 任何返回 `Borrowed<T>` 的函数 + 脚本想写 `if 有对象 then` | **建议填，但先定形状**：要么每个类型注册一个显式宿主谓词，要么把"用 `Result<Borrowed<T>,E>` 表达没有"升格成**规范**（推荐这条：零新机制，`if b then` 自然正确）。定了就把 §6.1 的"推荐"改成"必须" |
 | 12 | 事件通道（C++ 持有 Lua 回调） | **不做**（无调用方） | — | 决策记在 ADR-0015 §11c：走"引擎发事件名 + Lua 自己的表派发"，于是持久根/句柄/重绑**全都不需要** |
-| 13 | 方法 / `close` 不在 `contract_json` | 临时全局名已经 `pop_contract()` 弹掉，但方法本身没有契约项 | 离线校验器看不到 `w:inc()` | **要填**：方法表 dump 出 `Type.method`，校验器按接收者类型检查。现在只保证不污染清单 |
+| 13 | ~~方法 / `close` 不在 `contract_json`~~ | **已填**：清单新增 `"methods"`（owner/name/arity/params/returns/error/…）；`fficontract` 按接收者类型查 `o:m()`，类型推不出来时只在同名方法签名唯一的情况下查 arity | 临时全局名已经 `pop_contract()` 弹掉 | 剩余：接收者经表/局部间接传递时仍推不出类型（与全局函数同一类盲区，保守跳过） |
 | 14 | `shared`（C++/Lua 共主、引用计数）没做 | 只有 borrow / 值 / owned 三档 | C++ 和 Lua 同时持有一个对象 | 有真实消费者再定；`OwnedType` 是"唯一主人"语义，`close` 后所有别名失效 |
 | 15 | Owned 对象的字段偏移 | `.Field` 要求 standard-layout；`lua::Object` 有虚析构 ⇒ 不满足 | 想用 `w.x` 直接读写 Owned 对象的数据 | 用成员函数访问（`w:get()`/`w:set()`）；要做字段就得加 accessor thunk 档 |
 

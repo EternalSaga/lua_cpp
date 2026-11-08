@@ -78,7 +78,7 @@ def check_manifest(m):
     fns = m.get("functions")
     if not isinstance(types, list) or not isinstance(fns, list):
         bad.append("types/functions 不是数组")
-        return bad, set(), {}
+        return bad, set(), {}, {}
     tnames = set()
     for t in types:
         n = t.get("name", "")
@@ -126,32 +126,77 @@ def check_manifest(m):
                 bad.append(f"{n}: 错误码类型 {f['error']!r} 不在表里")
         elif f.get("error"):
             bad.append(f"{n}: 不 may_fail 却有错误码类型 {f['error']!r}")
-    return bad, tnames, {f["name"]: f for f in fns if f.get("name")}
+
+    # ---- 成员函数：owner 必须是已注册类型，params 不含 self ----
+    methods = m.get("methods", [])
+    if not isinstance(methods, list):
+        bad.append("methods 不是数组")
+        methods = []
+    mmap = {}
+    for f in methods:
+        owner = f.get("owner", "")
+        n = f.get("name", "")
+        if not owner:
+            bad.append("有一个方法没有 owner")
+        elif owner not in tnames:
+            bad.append(f"方法 {owner}:{n} 的 owner 不在类型表里")
+        if not n:
+            bad.append(f"{owner}: 有一个方法没有名字")
+        key = (owner, n)
+        if key in mmap:
+            bad.append(f"方法重复：{owner}:{n}")
+        mmap[key] = f
+        p = f.get("params", [])
+        if f.get("arity") != len(p):
+            bad.append(f"{owner}:{n}: arity={f.get('arity')} 与 params={p} 不一致")
+        for i, t in enumerate(p):
+            if t not in PRIMS and t.rstrip("&") not in tnames:
+                bad.append(f"{owner}:{n} 第 {i} 个参数的类型标签认不出：{t!r}")
+            if t == "extern":
+                bad.append(f"{owner}:{n} 第 {i} 个参数是兜底标签 'extern'")
+        for t in f.get("returns", []):
+            if t not in PRIMS and t.rstrip("&") not in tnames:
+                bad.append(f"{owner}:{n} 的返回类型标签认不出：{t!r}")
+        if f.get("may_fail"):
+            if not f.get("error"):
+                bad.append(f"{owner}:{n}: may_fail 但没有错误码类型")
+            elif f["error"] not in tnames:
+                bad.append(f"{owner}:{n}: 错误码类型 {f['error']!r} 不在表里")
+        elif f.get("error"):
+            bad.append(f"{owner}:{n}: 不 may_fail 却有错误码类型 {f['error']!r}")
+    return bad, tnames, {f["name"]: f for f in fns if f.get("name")}, mmap
 
 
 # ------------------------------------------------------------------ 调用点
 class Scope:
-    """局部名栈。**只用来判断"这个名字是不是被遮蔽了"**。
+    """局部名栈：名字 → 已知外部类型（None = 不知道/被遮蔽）。
 
-    遮蔽判据保守：宁可少报（把 extern 当被遮蔽）也不要误报？不——反了：
-    判不出遮蔽会把用户的 local 当 extern 报错，那是误报。所以这里的规则是
-    "只要任何一层出现过这个名字，就认为可能被遮蔽，跳过"。
+    遮蔽判据保守：只要任何一层出现过这个名字，就认为可能被遮蔽，跳过
+    extern 调用点。类型推断只做**最保守的一步**——`local x = f()` 且 `f`
+    恰好一个返回类型标签时，记下那个类型；其余一律 None。方法调用靠它
+    判断接收者类型；判不出就退回"同名方法签名唯一才查"。
     """
 
     def __init__(self):
-        self.stack = [set()]
+        self.stack = [{}]
 
     def push(self):
-        self.stack.append(set())
+        self.stack.append({})
 
     def pop(self):
         self.stack.pop()
 
-    def add(self, n):
-        self.stack[-1].add(n)
+    def add(self, n, t=None):
+        self.stack[-1][n] = t
 
     def shadowed(self, n):
         return any(n in s for s in self.stack)
+
+    def type_of(self, n):
+        for s in reversed(self.stack):
+            if n in s:
+                return s[n]
+        return None
 
 
 def lit_kind(node):
@@ -195,8 +240,9 @@ def line_of(src, off):
     return src.count("\n", 0, max(off, 0)) + 1
 
 
-def check_script(path, funcs, tnames):
+def check_script(path, funcs, tnames, methods=None):
     """B 组：一个脚本的调用点。返回 (问题列表, 扫到的 extern 调用数)。"""
+    methods = methods or {}
     src = open(path, encoding="utf-8").read()
     r = subprocess.run([ASTDUMP, path], capture_output=True, text=True)
     if r.returncode != 0:
@@ -205,11 +251,30 @@ def check_script(path, funcs, tnames):
     bad, seen_unknown, calls = [], set(), 0
     sc = Scope()
 
-    def emit(name, args, node):
+    def infer_type(expr):
+        """最保守的类型推断：只认 `f()` / `o:m()` 恰好一个返回标签。"""
+        if not isinstance(expr, dict) or expr.get("k") != "call":
+            return None
+        if expr.get("m") is None:
+            fn = expr.get("fn") or {}
+            if fn.get("k") != "name" or sc.shadowed(fn.get("v", "")):
+                return None
+            f = funcs.get(fn.get("v", ""))
+            if f is not None and len(f.get("returns", [])) == 1:
+                return f["returns"][0].rstrip("&")
+            return None
+        fn = expr.get("fn") or {}
+        if fn.get("k") != "name":
+            return None
+        owner = sc.type_of(fn.get("v", ""))
+        m = methods.get((owner, expr.get("m"))) if owner else None
+        if m is not None and len(m.get("returns", [])) == 1:
+            return m["returns"][0].rstrip("&")
+        return None
+
+    def check_call(label, f, args, node):
+        """arity + 字面量形状。`label` 只用于报错文案。"""
         nonlocal calls
-        f = funcs.get(name)
-        if f is None or sc.shadowed(name):
-            return
         calls += 1
         ln = line_of(src, node.get("s", 0))
         n = len(args)
@@ -217,18 +282,42 @@ def check_script(path, funcs, tnames):
         expand = bool(args) and args[-1].get("k") in ("call", "vararg")
         if expand:
             if n - 1 > f["arity"]:
-                bad.append(f"{path}:{ln}: {name} 声明 {f['arity']} 个参数，"
+                bad.append(f"{path}:{ln}: {label} 声明 {f['arity']} 个参数，"
                            f"就算最后一个实参展开成 0 个也超（写了 {n} 项）")
             n = min(n, f["arity"]) if n > f["arity"] else n - 1
         elif n != f["arity"]:
-            bad.append(f"{path}:{ln}: {name} 声明 {f['arity']} 个参数，"
+            bad.append(f"{path}:{ln}: {label} 声明 {f['arity']} 个参数，"
                        f"调用给了 {n} 个")
             n = min(n, f["arity"])
         for i in range(n):
             v = shape_violation(f["params"][i], args[i])
             if v:
-                bad.append(f"{path}:{ln}: {name} 第 {i} 个参数要 "
+                bad.append(f"{path}:{ln}: {label} 第 {i} 个参数要 "
                            f"{f['params'][i]}：{v}")
+
+    def emit(name, args, node):
+        f = funcs.get(name)
+        if f is None or sc.shadowed(name):
+            return
+        check_call(name, f, args, node)
+
+    def emit_method(receiver, method, args, node):
+        # 接收者类型能推出来就按 (owner, name) 精确查；推不出来时只在
+        # **同名方法签名唯一**的情况下查 arity，否则保守跳过。
+        owner = sc.type_of(receiver) if receiver else None
+        if owner is not None:
+            f = methods.get((owner, method))
+            if f is None:
+                bad.append(
+                    f"{path}:{line_of(src, node.get('s', 0))}: "
+                    f"类型 {owner} 没有方法 {method}")
+                return
+            check_call(f"{owner}:{method}", f, args, node)
+            return
+        cands = [f for (_o, n), f in methods.items() if n == method]
+        sigs = {tuple(f.get("params", [])) for f in cands}
+        if len(sigs) == 1:
+            check_call(f"?:{method}", cands[0], args, node)
 
     def walk(n):
         # 有些子节点字段是**数组**（`bin.c` = [左,右]、`if.cl` = [[条件,块]…]、
@@ -251,15 +340,17 @@ def check_script(path, funcs, tnames):
             sc.pop()
         elif k == "local":
             # 初值在**外层**作用域求值（`local x = x` 取的是外面的 x）
-            for e in n.get("i", []):
+            inits = n.get("i", [])
+            for e in inits:
                 walk(e)
-            for d in n.get("d", []):
-                sc.add(d[0])
+            for idx, d in enumerate(n.get("d", [])):
+                t = infer_type(inits[idx]) if idx < len(inits) else None
+                sc.add(d[0], t)
         elif k == "global":
             pass                      # 声明"预声明全局"，不遮蔽任何东西
         elif k == "localfunc":
             sc.push()
-            sc.add(n["v"])            # 自己的名字在体内可见（递归）
+            sc.add(n["v"], None)      # 自己的名字在体内可见（递归）
             walk(n["f"])
             sc.pop()
         elif k == "funcstat":
@@ -293,10 +384,17 @@ def check_script(path, funcs, tnames):
             sc.pop()
         elif k == "call":
             fn = n.get("fn") or {}
-            if n.get("m") is None and fn.get("k") == "name":
-                emit(fn["v"], n.get("a", []), n)
+            if n.get("m") is None:
+                if fn.get("k") == "name":
+                    emit(fn["v"], n.get("a", []), n)
+                else:
+                    walk(fn)          # 间接调用：fn 是表达式
             else:
-                walk(fn)              # 方法调用/间接调用：fn 是表达式
+                # `o:m(...)`：接收者能推出类型时精确查，否则只在签名唯一时查
+                if fn.get("k") == "name":
+                    emit_method(fn.get("v", ""), n["m"], n.get("a", []), n)
+                else:
+                    walk(fn)          # 接收者是表达式，类型说不清
             for a in n.get("a", []):
                 walk(a)
         elif k == "assign":
@@ -353,7 +451,7 @@ def check_script(path, funcs, tnames):
 def negctl():
     """五格。缺任何一格，上面那些"✓"都只是"今天没响"。"""
     m = load_manifest(None)
-    bad, tnames, funcs = check_manifest(m)
+    bad, tnames, funcs, methods = check_manifest(m)
     if bad:
         print("负对照的前置不成立：真实清单本身不自洽")
         for x in bad:
@@ -364,7 +462,7 @@ def negctl():
     def run(src, tag):
         p = os.path.join(tempfile.mkdtemp(prefix="ffic."), tag + ".lua")
         open(p, "w", encoding="utf-8").write(src)
-        return check_script(p, funcs, tnames)
+        return check_script(p, funcs, tnames, methods)
 
     fails = []
 
@@ -393,13 +491,13 @@ def negctl():
     broken = json.loads(json.dumps(m))
     broken["functions"][0]["params"] = ["extern"]
     broken["functions"][0]["arity"] = 1
-    got, _, _ = check_manifest(broken)
+    got, _, _, _ = check_manifest(broken)
     expect("N5 清单里退化的 extern 标签", True, got)
     # N6 arity 与 params 不一致 ⇒ A 组必须响（真实清单上它恒成立，
     #    所以不构造就没人知道这条判据在不在）
     broken2 = json.loads(json.dumps(m))
     broken2["functions"][0]["arity"] = 99
-    got2, _, _ = check_manifest(broken2)
+    got2, _, _, _ = check_manifest(broken2)
     expect("N6 arity 与 params 不一致", True, got2)
     # N7 "解析器加了节点类型而这里没跟上"必须**响**，不能静默少看调用点。
     #    做法：临时把 paren 从 KNOWN 里摘掉，跑一份含括号的脚本。
@@ -419,7 +517,7 @@ def negctl():
     sample = DEFAULT_SCRIPTS[0]
     if os.path.exists(sample):
         src = open(sample, encoding="utf-8").read()
-        n_ok = check_script(sample, funcs, tnames)[1]
+        n_ok = check_script(sample, funcs, tnames, methods)[1]
         broken_src = src.replace("entity_value(e)", "entity_value(7)", 1)
         got4 = run(broken_src, "n8")[0]
         ok4 = n_ok > 20 and any("entity_value" in x for x in got4)
@@ -441,6 +539,25 @@ def negctl():
               f"（借用 {len(borrows)} 个 / 按值 {len(byvals)} 个）")
         if not ok9:
             fails.append("N9")
+    # N11 正确方法调用 ⇒ 不报。缺这一格，方法检查可能把所有 `o:m()` 都报红。
+    expect("N11 正确方法调用", False,
+           run("local b = body_of(make_entity(0))\nb:hp_plus(0.5)\n", "n11")[0])
+    # N12 方法 arity ⇒ 必须报（接收者类型能从 `body_of` 的返回标签推出来）。
+    expect("N12 方法 arity", True,
+           run("local b = body_of(make_entity(0))\nb:hp_plus()\n", "n12")[0])
+    # N13 已知接收者类型上不存在的方法 ⇒ 必须报。这是"方法真的进清单了"
+    #     的判据；清单里没有 methods 时这一格会因为 type_of 后查不到而报红。
+    expect("N13 已知类型未知方法", True,
+           run("local b = body_of(make_entity(0))\nb:nope()\n", "n13")[0])
+    # N14 Owned 的 close 也在方法表里；正确 close 不许报。
+    expect("N14 Owned close", False,
+           run("local w = widget(1)\nw:close()\n", "n14")[0])
+    # N15 方法契约自洽：arity 与 params 不一致必须响。
+    if methods:
+        broken3 = json.loads(json.dumps(m))
+        broken3["methods"][0]["arity"] = 99
+        got3m, _, _, _ = check_manifest(broken3)
+        expect("N15 方法 arity 与 params 不一致", True, got3m)
     # N10 空清单必须**让工具判红**。`record_contract` 被摘掉之后的清单就是空的，
     #     而"清单 0 个函数"在旧写法下会一路走到"✓ 没有静态可判的错"。
     #     这一格跑**真的子进程**：判红这件事发生在 main 里，不走 subprocess
@@ -461,7 +578,8 @@ def negctl():
     if fails:
         print("fficontract 负对照失败：" + ", ".join(fails))
         return 1
-    print(f"fficontract 负对照：10/10 判定正确（清单 {len(funcs)} 个函数）")
+    print(f"fficontract 负对照：15/15 判定正确（清单 {len(funcs)} 个函数 / "
+          f"{len(methods)} 个方法）")
     return 0
 
 
@@ -476,16 +594,17 @@ def main():
     if a.negctl:
         return negctl()
     m = load_manifest(a.manifest)
-    bad, tnames, funcs = check_manifest(m)
+    bad, tnames, funcs, methods = check_manifest(m)
     scripts = a.script or DEFAULT_SCRIPTS
     calls = 0
     for s in scripts:
-        b, n = check_script(s, funcs, tnames)
+        b, n = check_script(s, funcs, tnames, methods)
         bad += b
         calls += n
     if not a.quiet:
-        print(f"fficontract: 清单 {len(funcs)} 个 extern / {len(tnames)} 个外部类型；"
-              f"扫 {len(scripts)} 份脚本，命中 {calls} 个调用点")
+        print(f"fficontract: 清单 {len(funcs)} 个 extern / {len(methods)} 个方法 / "
+              f"{len(tnames)} 个外部类型；扫 {len(scripts)} 份脚本，"
+              f"命中 {calls} 个调用点")
     # **两个"零"都是红，不是绿**。一条什么都没匹配的校验器和一条没写的校验器
     # 在输出上是一样的，而它还会给出"✓ 没有静态可判的错"这种更危险的话。
     # 清单为 0 = 注册表没被记（`record_contract` 被摘掉就是这个形状）；

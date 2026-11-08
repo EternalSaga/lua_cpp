@@ -45,6 +45,7 @@ b.hp = 3.5
 assert(b.hp == 3.5, "Body.hp")
 assert(b.pos.x == 0.0, "Body.pos.x（宿主刚分配，应为零值）")
 assert(b.alive == false, "Body.alive")
+assert(b:hp_plus(0.5) == 4.0, "Body:hp_plus")
 
 -- ---- 声明可失败：失败是 (nil, code)，不是错误 ----
 local got, code = maybe(0)
@@ -67,5 +68,16 @@ assert(greet("world") == "world")
 assert(flip(true) == false)
 assert(is_positive(1) == true)
 assert(poke(1) == nil)
+
+-- ---- 成员函数 + VM 拥有对象：契约清单里有 Widget.inc/get/close ----
+local before_destroyed = widget_destroyed()
+local w = widget(5)
+assert(w:get() == 5, "Widget:get")
+w:inc()
+assert(w:get() == 6, "Widget:inc")
+w:close()
+assert(widget_destroyed() == before_destroyed + 1, "Widget:close 要真的析构")
+local closed_ok = pcall(function () return w:get() end)
+assert(not closed_ok, "close 之后方法必须报错")
 
 print("contract_sample ok")

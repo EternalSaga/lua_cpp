@@ -1467,6 +1467,21 @@ struct MemberClass<R (T::*)(A...) noexcept> { using type = T; };
 template <class T, class R, class... A>
 struct MemberClass<R (T::*)(A...) const noexcept> { using type = T; };
 
+template <class R, class... A>
+void record_method_contract(VM& vm, std::uint32_t id,
+                            std::string_view method_name, Attrs attrs) {
+  VM::ContractMethod m;
+  m.owner = std::string(vm.extern_type_name(id));
+  m.name = std::string(method_name);
+  m.params = {Label<std::decay_t<A>>::of(vm)...};
+  auto [ret, err] = ret_label<R>(vm);
+  m.returns = std::move(ret);
+  m.error = std::move(err);
+  m.may_fail = is_result_v<std::decay_t<R>>;
+  m.invalidates_borrows = attrs.invalidates_borrows;
+  vm.record_contract_method(std::move(m));
+}
+
 template <class T, auto M, class R, class... A>
 void method_register(VM& vm, std::string_view tmp, std::string_view method_name,
                      Attrs attrs, R (T::*)(A...)) {
@@ -1482,8 +1497,10 @@ void method_register(VM& vm, std::string_view tmp, std::string_view method_name,
     std::abort();
   }
   Value fn = *f;  // 拷贝：下面的 t_set 可能触发扩容/GC
-  vm.add_extern_method(
-      vm.extern_type_id(std::type_index(typeid(Borrowed<T>))), method_name, fn);
+  const std::uint32_t id =
+      vm.extern_type_id(std::type_index(typeid(Borrowed<T>)));
+  vm.add_extern_method(id, method_name, fn);
+  record_method_contract<R, A...>(vm, id, method_name, attrs);
   Value nilv;
   set_nil(&nilv);
   vm.gc_.t_set(vm.globals, k, nilv);
@@ -1503,8 +1520,10 @@ void method_register(VM& vm, std::string_view tmp, std::string_view method_name,
     std::abort();
   }
   Value fn = *f;
-  vm.add_extern_method(
-      vm.extern_type_id(std::type_index(typeid(Borrowed<T>))), method_name, fn);
+  const std::uint32_t id =
+      vm.extern_type_id(std::type_index(typeid(Borrowed<T>)));
+  vm.add_extern_method(id, method_name, fn);
+  record_method_contract<R, A...>(vm, id, method_name, attrs);
   Value nilv;
   set_nil(&nilv);
   vm.gc_.t_set(vm.globals, k, nilv);
@@ -1571,6 +1590,10 @@ void Close(state::VM& vm, std::string_view type_name,
   }
   Value fn = *f;
   vm.add_extern_method(id, method_name, fn);
+  state::VM::ContractMethod cm;
+  cm.owner = std::string(vm.extern_type_name(id));
+  cm.name = std::string(method_name);
+  vm.record_contract_method(std::move(cm));
   Value nilv;
   set_nil(&nilv);
   vm.gc_.t_set(vm.globals, k, nilv);

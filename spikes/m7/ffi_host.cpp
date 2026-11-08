@@ -102,7 +102,29 @@ static Borrowed<Transform> rebind(Entity e) {
 static void noop_touch() {}
 
 // ---- 字段访问：偏移来自成员指针，只有名字是手抄的 ----
-struct Body { Vec3 pos; double hp; std::int64_t shots; bool alive; };
+struct Body {
+  Vec3 pos;
+  double hp;
+  std::int64_t shots;
+  bool alive;
+  // 成员函数的契约样本：`b:hp_plus(0.5)` 由 fficontract 按接收者类型查。
+  double hp_plus(double k) const { return hp + k; }
+};
+
+// VM 拥有的对象样本：ctor + 方法 + close。契约清单里要有
+// `Widget.inc/get/close`，脚本侧 `w:inc()` 才有静态可查的签名。
+static std::int64_t g_widget_destroyed = 0;
+struct Widget : Object {
+  std::int64_t n = 0;
+  explicit Widget(std::int64_t v) : n(v) {}
+  ~Widget() override { ++g_widget_destroyed; }
+  void inc() { ++n; }
+  std::int64_t get() const { return n; }
+};
+static ffi::Owned<Widget> widget_new(std::int64_t n) {
+  return ffi::Owned<Widget>(new Widget(n));
+}
+static std::int64_t widget_destroyed() { return g_widget_destroyed; }
 static std::vector<Body> g_bodies(8);
 static Borrowed<Body> body_of(Entity e) {
   const auto i = static_cast<std::size_t>(static_cast<std::uint32_t>(e));
@@ -1180,6 +1202,7 @@ int main(int argc, char** argv) {
       .Field<&Body::hp>()
       .Field<&Body::shots>()
       .Field<&Body::alive>();
+  st.Method<&Body::hp_plus>("Body", "hp_plus");
   st.Extern("body_of", &body_of);
   st.Extern("make_vec3", &make_vec3);
   st.Extern("vec3_len2", &vec3_len2);
@@ -1187,6 +1210,12 @@ int main(int argc, char** argv) {
   st.Scalar<Tag>("tag");
   st.Extern("make_tag", &make_tag);
   st.Extern("tag_value", &tag_value);
+  st.OwnedType<Widget>("Widget");
+  st.Extern("widget", &widget_new);
+  st.Extern("widget_destroyed", &widget_destroyed);
+  st.Method<&Widget::inc>("Widget", "inc");
+  st.Method<&Widget::get>("Widget", "get");
+  st.Close<Widget>("Widget");
   st.Extern("add", &add);
   st.Extern("scale", &scale);
   st.Extern("is_positive", &is_positive);

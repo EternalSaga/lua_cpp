@@ -1013,8 +1013,26 @@ struct VM {
     bool may_fail = false;             ///< 返回 `Result<T,E>`
     bool invalidates_borrows = false;  ///< 契约 B：会让已发出的借用失效
   };
+  /// 成员函数契约：`(owner, name)` 唯一。`params` **不含 self**——脚本侧
+  /// `w:inc(x)` 的 self 由接收者提供；校验器按接收者类型去查这张表。
+  struct ContractMethod {
+    std::string owner;                 ///< 类型短名（`Widget`）
+    std::string name;                  ///< 方法名（`inc`）
+    std::vector<std::string> params;   ///< 显式实参（不含 self）
+    std::vector<std::string> returns;  ///< 0 个或 1 个
+    std::string error;
+    bool may_fail = false;
+    bool invalidates_borrows = false;
+  };
   /// **注册顺序**（不是哈希序）⇒ dump 可 diff。
   std::vector<ContractFn> contract_fns;
+  std::vector<ContractMethod> contract_methods;
+
+  void record_contract_method(ContractMethod m) {
+    for (auto& e : contract_methods)
+      if (e.owner == m.owner && e.name == m.name) { e = std::move(m); return; }
+    contract_methods.push_back(std::move(m));
+  }
 
   // ---- 每帧指令预算（ADR-0008 档位节第三件硬隔离，M7 追加项 ③）----
   //
@@ -1549,6 +1567,20 @@ inline std::string VM::contract_json() const {
     j += f.may_fail ? ",\"may_fail\":true" : ",\"may_fail\":false";
     j += ",\"error\":\"" + esc(f.error) + '"';
     j += f.invalidates_borrows ? ",\"invalidates_borrows\":true"
+                               : ",\"invalidates_borrows\":false";
+    j += '}';
+  }
+  j += "],\"methods\":[";
+  for (std::size_t i = 0; i < contract_methods.size(); i++) {
+    const ContractMethod& m = contract_methods[i];
+    if (i) j += ',';
+    j += "{\"owner\":\"" + esc(m.owner) + "\",\"name\":\"" + esc(m.name) +
+         "\",\"arity\":" + num(m.params.size());
+    j += ",\"params\":" + strs(m.params);
+    j += ",\"returns\":" + strs(m.returns);
+    j += m.may_fail ? ",\"may_fail\":true" : ",\"may_fail\":false";
+    j += ",\"error\":\"" + esc(m.error) + '"';
+    j += m.invalidates_borrows ? ",\"invalidates_borrows\":true"
                                : ",\"invalidates_borrows\":false";
     j += '}';
   }
