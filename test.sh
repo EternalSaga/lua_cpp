@@ -127,7 +127,7 @@ gate() {   # 资产/清单不齐就别跑：在那种树上跑网只会给出假
 # `git worktree` + 自己的 `build-asan`（AGENTS：「要并行就给它一份独立的树」）。
 # 墙钟 = 单份耗时（不是 N 份相加），代价是 N 棵树各一次 asan 构建（实测
 # 一棵 43s / -j8，并行准备 ~90s）。
-NEGCTL_WORKERS=${NEGCTL_WORKERS:-8}
+NEGCTL_WORKERS=${NEGCTL_WORKERS:-5}
 NEGCTL_TREES=${NEGCTL_TREES:-/tmp/opencode/negctl-trees}
 
 # ---------------------------------------------------------------- 分片看守
@@ -289,7 +289,7 @@ mem_jobs_per_tree() {
 # 阈值**现量**：拿本仓 `build-asan` 的实际大小当一棵树的估计（实测 457MB），
 # 乘 2 留余量。写死的常数会随着库变大而失效（AGENTS 记过三次）。
 negctl_require_space() {
-  local workers="${NEGCTL_WORKERS:-8}" per need base avail_mb
+  local workers="${NEGCTL_WORKERS:-5}" per need base avail_mb
   per=$(du -sm build-asan 2>/dev/null | cut -f1)
   [ -z "$per" ] && per=600
   need=$(( workers * per * 2 ))
@@ -315,7 +315,7 @@ negctl_prepare_trees() {
     git worktree add --detach --force "$d" HEAD >/dev/null 2>&1 || return 1
     cmake -S "$d" -B "$d/build-asan" -G Ninja \
       -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-      -DLUACPP_SANITIZERS=ON >/dev/null 2>&1 || return 1
+      -DLUACPP_SANITIZERS=ON -DLUACPP_LTO=OFF >/dev/null 2>&1 || return 1
   done
   local j; j=$(mem_jobs_per_tree "$n")
   echo "  分片树并发：每树 -j$j（$n 棵，按可用内存夹）" >&2
@@ -338,7 +338,7 @@ negctl_wait_prep() {
 
 negctl_cleanup_trees() {
   local i d
-  for i in $(seq 1 "${NEGCTL_WORKERS:-8}"); do
+  for i in $(seq 1 "${NEGCTL_WORKERS:-5}"); do
     d="$NEGCTL_TREES/w$i"
     [ -d "$d" ] && git worktree remove --force "$d" >/dev/null 2>&1
   done
@@ -485,7 +485,7 @@ case "$MODE" in
     # `negctl_watch` 的静默时长；这个值只是"某片慢得离谱"的兜底。
     STEP_TIMEOUT=${NEGCTL_STEP_TIMEOUT:-3600}
     say "负对照：插桩档 + 源码变异档（缺一档就不是全量）"
-    if [ "${NEGCTL_WORKERS:-8}" -gt 1 ]; then
+    if [ "${NEGCTL_WORKERS:-5}" -gt 1 ]; then
       step "工作树预检（并行分片要求工作区 == HEAD）" negctl_require_clean
       if [ ${#FAILS[@]} -gt 0 ]; then summary; exit 1; fi
       step "磁盘空间预检（\${NEGCTL_WORKERS} 棵 asan 树）" negctl_require_space
@@ -494,14 +494,18 @@ case "$MODE" in
     # **先 configure，再让生成器用整树构建做裁决**：生成器默认会逐文件
     # 语法检查（~180s）；给了 `--build-dir` 就只整树构建一次，通过即跳过逐文件。
     # 这一步和下面 "插桩构建 ninja" 共享同一棵树，ninja 随后基本是 no-op。
+    # **negctl 构建关 ThinLTO**：它只验行为，不验性能；CMake 自己的账说
+    # 源码变异档 345s→~550s 就是每条变异一次 LTO 链接。正式 build / build-asan
+    # 仍然开 LTO（test.sh full 两档）。
     step "插桩构建配置" env CC=clang++ cmake -S . -B /tmp/opencode/bneg -G Ninja \
           -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-          -DLUACPP_SANITIZERS=ON -DCMAKE_CXX_FLAGS=-DLUACPP_NEGCTL
+          -DLUACPP_SANITIZERS=ON -DLUACPP_LTO=OFF \
+          -DCMAKE_CXX_FLAGS=-DLUACPP_NEGCTL
     step "插桩生成器（整树构建裁决）" $PY \
           tools/reftable/negctl_instrument.py --all \
           --build-dir=/tmp/opencode/bneg --jobs="$JOBS"
     step "插桩构建 ninja" cmake --build /tmp/opencode/bneg -j"$JOBS"
-    if [ "${NEGCTL_WORKERS:-8}" -le 1 ]; then
+    if [ "${NEGCTL_WORKERS:-5}" -le 1 ]; then
       step "negctl [插桩档]" $PY tools/reftable/negctl.py \
             --instrumented=/tmp/opencode/bneg ${EXTRA[@]+"${EXTRA[@]}"}
     else
@@ -515,7 +519,7 @@ case "$MODE" in
     fi
     # 插桩态的源码里锚点已被生成器替换 ⇒ 源码变异档必须回到干净树才跑得了。
     step "还原 src/" git checkout -- src/
-    if [ "${NEGCTL_WORKERS:-8}" -le 1 ]; then
+    if [ "${NEGCTL_WORKERS:-5}" -le 1 ]; then
       step "negctl [源码档]" $PY tools/reftable/negctl.py ${EXTRA[@]+"${EXTRA[@]}"}
     else
       step "源码档工作树（${NEGCTL_WORKERS} 棵 + asan 构建，与上一步重叠）" \
