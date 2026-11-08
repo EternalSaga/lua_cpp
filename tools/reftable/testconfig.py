@@ -114,9 +114,9 @@ DEFAULTS: dict = {
         "run_timeout_s": 1800,
         # 单次探针的超时（见 testconfig.toml 的注释）：正常探针 <5s，
         # 没有它一条让语料进长循环的变异能把并行分片拖到 400s+。
-        # 2026-11-08：m8-errors 在插桩构建单跑 ~12s，5 路预检并发撞 30s；
-        # 给 90s（正常探针仍 <5s）。
-        "probe_timeout_s": 90,
+        # 2026-11-08：预检只跑一次（--preflight-only），m8-errors 单跑 ~12s；
+        # 不再有 5 路并发争抢。
+        "probe_timeout_s": 30,
         # caps_ladder 的算法边界，不是梯子本身
         "baseline_min": 1024,
         "baseline_max": 8_000_000,

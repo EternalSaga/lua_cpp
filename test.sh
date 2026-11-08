@@ -491,10 +491,15 @@ case "$MODE" in
       step "磁盘空间预检（\${NEGCTL_WORKERS} 棵 asan 树）" negctl_require_space
       if [ ${#FAILS[@]} -gt 0 ]; then summary; exit 1; fi
     fi
-    step "插桩生成器" $PY tools/reftable/negctl_instrument.py --all
-    step "插桩构建" env CC=clang++ cmake -S . -B /tmp/opencode/bneg -G Ninja \
+    # **先 configure，再让生成器用整树构建做裁决**：生成器默认会逐文件
+    # 语法检查（~180s）；给了 `--build-dir` 就只整树构建一次，通过即跳过逐文件。
+    # 这一步和下面 "插桩构建 ninja" 共享同一棵树，ninja 随后基本是 no-op。
+    step "插桩构建配置" env CC=clang++ cmake -S . -B /tmp/opencode/bneg -G Ninja \
           -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=RelWithDebInfo \
           -DLUACPP_SANITIZERS=ON -DCMAKE_CXX_FLAGS=-DLUACPP_NEGCTL
+    step "插桩生成器（整树构建裁决）" $PY \
+          tools/reftable/negctl_instrument.py --all \
+          --build-dir=/tmp/opencode/bneg --jobs="$JOBS"
     step "插桩构建 ninja" cmake --build /tmp/opencode/bneg -j"$JOBS"
     if [ "${NEGCTL_WORKERS:-5}" -le 1 ]; then
       step "negctl [插桩档]" $PY tools/reftable/negctl.py \
@@ -504,9 +509,13 @@ case "$MODE" in
       # 只读 /tmp/opencode/bneg）。串行时这一步白等 ~90s。
       negctl_prepare_trees "${NEGCTL_WORKERS}" >/tmp/opencode/prep.log 2>&1 &
       NEGCTL_PREP_PID=$!
+      # **预检只跑一次**：5 片共享同一份 bneg/同一批探针，重复跑纯属浪费；
+      # 而且 m8-errors（官方 errors.lua 全门）5 片并发会互相拖到超时。
+      step "negctl [插桩档 预检]" $PY tools/reftable/negctl.py \
+            --instrumented=/tmp/opencode/bneg --preflight-only
       step "negctl [插桩档 ${NEGCTL_WORKERS} 路]" negctl_fan "${NEGCTL_WORKERS}" instr \
             $PY tools/reftable/negctl.py --instrumented=/tmp/opencode/bneg \
-            ${EXTRA[@]+"${EXTRA[@]}"}
+            --skip-preflight ${EXTRA[@]+"${EXTRA[@]}"}
     fi
     # 插桩态的源码里锚点已被生成器替换 ⇒ 源码变异档必须回到干净树才跑得了。
     step "还原 src/" git checkout -- src/
@@ -515,9 +524,13 @@ case "$MODE" in
     else
       step "源码档工作树（${NEGCTL_WORKERS} 棵 + asan 构建，与上一步重叠）" \
             negctl_wait_prep
+      # 源码档每片是独立树，但构建内容相同；预检用 w1 跑一次即可。各片共享
+      # 的是"探针在干净构建上安静"这个结论，不是各自树的副本。
+      step "negctl [源码档 预检]" env NEGCTL_ROOT="$NEGCTL_TREES/w1" $PY \
+            tools/reftable/negctl.py --preflight-only
       step "negctl [源码档 ${NEGCTL_WORKERS} 路]" negctl_fan_trees \
             "${NEGCTL_WORKERS}" src $PY tools/reftable/negctl.py \
-            ${EXTRA[@]+"${EXTRA[@]}"}
+            --skip-preflight ${EXTRA[@]+"${EXTRA[@]}"}
       step "清理工作树" negctl_cleanup_trees
     fi
     # **两档都要重建**：源码变异档是拿 `build-asan/` 做增量重建的，`还原 src/`
