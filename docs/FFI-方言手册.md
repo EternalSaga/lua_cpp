@@ -326,6 +326,19 @@ w:close()        -- 只释放 Lua 这一份；C++ 还持有则对象继续活
 - `type()` 仍是短名；`tostring` 是 `T(shared)`；契约清单的 type 项有
   `"ownership":"shared"`。
 
+**已知缺口（暂不做，2026-11-08 明确）**：
+
+1. **C++ 对象内部持有 Lua 引用**：shared/owned 的控制块只 trace 自己的
+   `shared_ptr`/对象指针，**看不见任意 C++ 成员里的 `lua::Value`/函数**。规范
+   建议把 Lua 值放 UData 的 uservalue 或 registry；要真正支持任意成员，需要
+   宿主提供 trace 钩子（或约定只经 FFI 暴露，不把 Lua 值塞进 C++ 对象）。
+2. **`lua::SharedObject<T>` 不强制**：它是可选的 CRTP 基类，`SharedType<T>` 不会
+   static_assert 你继承了它。忘了继承时“从裸指针再造第二个 shared_ptr”的
+   double free 只能靠 C++ 审查/工具发现。
+3. **别名共享一个 box**：`local a = w` 共用控制块，`a:close()` 会关掉 `w`。
+   `close` 的语义是“关掉这个 Lua 句柄”，不是“只关一个变量”；Lua 赋值不可
+   拦截，这是必然结果。
+
 
 ---
 
@@ -430,6 +443,8 @@ error in host function 'compact'
 | 13 | ~~方法 / `close` 不在 `contract_json`~~ | **已填**：清单新增 `"methods"`（owner/name/arity/params/returns/error/…）；`fficontract` 按接收者类型查 `o:m()`，类型推不出来时只在同名方法签名唯一的情况下查 arity | 临时全局名已经 `pop_contract()` 弹掉 | 剩余：接收者经表/局部间接传递时仍推不出类型（与全局函数同一类盲区，保守跳过） |
 | 14 | ~~`shared`（C++/Lua 共主、引用计数）没做~~ | **已填**：`SharedType<T>` / `Shared<T>` / `SharedRef<T>`；控制块里放 `shared_ptr`，close/`__gc` 只释放 Lua 那份 | C++ 和 Lua 同时持有一个对象 | 一个 box = 一个 Lua 引用；别名共享控制块，`a:close()` 会关掉 `w`（Lua 赋值不可拦截） |
 | 15 | Owned 对象的字段偏移 | `.Field` 要求 standard-layout；`lua::Object` 有虚析构 ⇒ 不满足 | 想用 `w.x` 直接读写 Owned 对象的数据 | 用成员函数访问（`w:get()`/`w:set()`）；要做字段就得加 accessor thunk 档 |
+| 16 | C++ 对象内部持有 Lua 引用 | shared/owned 的控制块只 trace 自己的 `shared_ptr`/对象指针；任意成员里的 `lua::Value`/函数 GC 看不见 | C++ 对象里塞 Lua 回调/值 | **暂不做**。规范：Lua 值放 UData uservalue 或 registry；要支持任意成员需宿主 trace 钩子 |
+| 17 | `lua::SharedObject<T>` 不强制 | `SharedType<T>` 不会 static_assert 继承 | C++ 从裸指针再造一个 `shared_ptr` | 可选基类；忘继承的 double free 靠 C++ 审查/工具。**暂不做静态强制** |
 
 ---
 

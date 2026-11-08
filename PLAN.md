@@ -129,10 +129,20 @@ ADR-0008 挂着的**收益侧**一直是定性承诺（"Vec3 往返零分配"）
 
 **shared 档已补**：`SharedType<T>` / `Shared<T>` / `SharedRef<T>`；控制块里放
 `shared_ptr`，close/`__gc` 只释放 Lua 那份，C++ 还持有则对象继续活；推荐
-`lua::SharedObject<T>` 防控制块重复。**已知缺口**：Owned 对象有虚基类时不是
-standard-layout，`.Field` 不可用，用成员函数访问。方法/`close` **已进**
-`contract_json`（`"methods"`）并由 `fficontract` 按接收者类型校验；类型推不出来
-时（接收者经表/局部间接传递）保守跳过——与全局函数同一类盲区。
+`lua::SharedObject<T>` 防控制块重复。**已知缺口（暂不做，2026-11-08 定）**：
+
+1. **C++ 对象内部持有 Lua 引用**：shared/owned 只 trace 控制块，任意 C++ 成员里
+   的 `lua::Value`/函数 GC 看不见；规范是把 Lua 值放 UData uservalue 或
+   registry，真要支持任意成员得加宿主 trace 钩子。
+2. **`lua::SharedObject<T>` 不强制**：`SharedType<T>` 不 static_assert 继承；
+   忘继承导致的"裸指针再造 shared_ptr"double free 靠 C++ 审查/工具。
+3. **别名共享一个 box**：`a = w` 后 `a:close()` 会关掉 `w`；`close` 是"关这个
+   Lua 句柄"，不是"只关一个变量"（Lua 赋值不可拦截）。
+
+另：Owned 对象有虚基类时不是 standard-layout，`.Field` 不可用，用成员函数。
+方法/`close` **已进** `contract_json`（`"methods"`）并由 `fficontract` 按接收者
+类型校验；类型推不出来时（接收者经表/局部间接传递）保守跳过——与全局函数同一
+类盲区。
 
 > `shape-reconcile` 的 `glm::vec3` 那一格：libclang 22 对模板实例化的
 > `clang_Type_getSizeOf` 返回 -2（四种入口实测全一样），来源 A 不可用。
