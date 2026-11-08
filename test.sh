@@ -361,6 +361,9 @@ case "$MODE" in
     for t in $UNIT_NETS; do step "$t" "./build/$t"; done
     # FFI 宿主验收（ADR-0015）：脚本自带断言，退出码即判据。
     step "ffi_host" ./build/ffi_host
+    # 选定类型 + 成员函数 + boxed Mat4（M7）：脚本里的 collectgarbage 是判据，
+    # 不能只跑一次就放过——box 的 GC 标根和方法表标根都在那一轮之后才可见。
+    step "object_host" ./build/object_host spikes/m7/object_host.lua
     # extern 签名的**编译期**闭合判据（含 4 格"必须编过"的负对照）。
     # **必须排在构建之后**：它读的是已构建的 .pcm，源码改了不重建 ⇒ 判据是旧的
     # （实测：把算术类型的排除整段摘掉，工具照样"全过"）。
@@ -404,6 +407,7 @@ case "$MODE" in
     for d in build build-asan; do
       for t in $UNIT_NETS; do step "$d/$t" "./$d/$t"; done
       step "$d/ffi_host" "./$d/ffi_host"
+      step "$d/object_host" "./$d/object_host" spikes/m7/object_host.lua
       # **外部样例脚本要真的跑起来**。ffi_host 其余的块都是内联字符串，
       # 内联样例证明不了"仓库外的文件在窄接口（只有 embed::State）下够用"。
       # **必须 grep 那行输出**：`--run` 若退化成"打开文件但不执行"，rc 照样是 0，

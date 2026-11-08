@@ -3754,6 +3754,31 @@ MUTATIONS = [
               "不标根 ⇒ 一轮全量回收之后字段访问拿到的是已释放对象。",
         probes=["ffi-host"],
     ),
+    # boxed 值（>16B，如 glm::mat4）的 UData 生命周期归 GC：Value 必须是
+    # collectable，否则 mark_value 不会沿它标 UData。摘掉 ctb 之后一轮
+    # collectgarbage 就把结果收掉，下一次 `mat4_equals` 读已释放内存。
+    # 这条的判据是 **asan**（值比对对 UAF 天生失明，见 AGENTS §4.2）。
+    dict(
+        name="extern-box-not-collectable",
+        file="src/core/lua.core.cppm",
+        old="inline constexpr std::uint8_t VEXTERN_BOX = ctb(variant(TEXTERN, 3));",
+        new="inline constexpr std::uint8_t VEXTERN_BOX = variant(TEXTERN, 3);",
+        claim="boxed 值的 UData 只能从 Value 到达。Value 不带 collectable 位"
+              "⇒ GC 看不见 UData ⇒ 一轮全量回收后 m1*m2 的结果被释放，"
+              "下一次参数读或 equals 就是 UAF。",
+        probes=["object-host"],
+    ),
+    # 方法表是 C++ 侧裸指针，必须进 mark_roots_vm；否则 `w:inc()` 的函数
+    # 对象被回收，字段读还正常（元表另有一条根），行为看起来只是"方法没了"。
+    dict(
+        name="extern-method-table-not-rooted",
+        file="src/state/lua.state.cppm",
+        old="    c.mark(et.methods);",
+        new="    // NEGCTL: 方法表不标根",
+        claim="方法表是 C++ 侧的裸指针，GC 只能靠根钩子看见它。不标根 ⇒ "
+              "一轮全量回收之后 `w:get()` 返回已释放的 C 闭包。",
+        probes=["object-host"],
+    ),
     # ---- 宿主异常 → Lua 错误（ADR-0015 决策 9）----
     # 实测过没有这道 catch 的现场：宿主抛异常穿过 VM 的 C++ 帧，而调用帧存在
     # std::vector 里、手工 push/pop（不是 RAII）⇒ 帧数 0→3、top 不回零、
@@ -5264,7 +5289,7 @@ PROBE_TARGETS = {
     "vmdriver", "vm_tests", "gc_tests", "lex_tests", "str_tests", "num_tests",
     "parse_tests", "dump_tests", "code_tests", "vmrun", "luacpp", "ourdriver",
     "ourtok", "ourparse", "ourdump", "ourstr", "ourfloat", "m5_spike",
-    "ffi_host", "astdump",
+    "ffi_host", "object_host", "astdump",
 }
 
 

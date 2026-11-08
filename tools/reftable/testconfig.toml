@@ -223,6 +223,14 @@ target = "ffi_host"
 args = ["--libs=external"]
 note = "外部用户脚本档：白名单库在且能用、io/os/debug/package/require 都不在。**必须是另一个进程**——current_vm 是 thread_local 单值，一个线程只认一台活跃 VM"
 
+# 选定类型 + 成员函数 + boxed 值。脚本里的 `collectgarbage("collect")` 是判据：
+# box 标根与方法表标根都要活过那一轮，普通地"跑一次没崩"证明不了。
+[[negctl.probes]]
+name = "object-host"
+kind = "exe"
+target = "object_host"
+args = ["spikes/m7/object_host.lua"]
+
 [[negctl.probes]]
 name = "bar3-inv"
 kind = "driver"

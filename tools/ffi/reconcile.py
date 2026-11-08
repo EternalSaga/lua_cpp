@@ -557,6 +557,79 @@ def _negctl():
 
 
 # ------------------------------------------------------------------ main
+def gen_compiler_only_probe(corpus, expected):
+    """只从**编译器**取布局的探针（给 libclang 拿不到模板实例化的类型用）。
+
+    为什么需要这条路：clang 22 的 libclang 对 `glm::vec<3,float>` 的
+    `clang_Type_getSizeOf` 返回 **-2 (Incomplete)**——模板实例化的布局在
+    libclang 的 Type API 里根本拿不到（实测：typedef、canonical、函数返回类型、
+    变量类型四种入口全是 -2；显式 `template struct` 也一样）。这不是我们的
+    AST 用法错，而是 libclang 的能力边界。
+    ⇒ 对这类类型，来源 A 不可用；判据退成 **编译器 B ↔ 期望表**。它仍然能抓
+    "glm 升级改了布局/别名"，但抓不到"libclang 看错了"——后者对模板实例化
+    本来就没有可用的观察面。**不能因为 A 不可用就整格跳过**：静默跳过等于
+    没有这张网。
+    """
+    lines = [
+        '#include <cstddef>',
+        '#include <cstdio>',
+        f'#include "{os.path.abspath(corpus)}"',
+        '#define FACTS(T) std::printf(#T " size=%zu align=%zu\\n", '
+        'sizeof(T), alignof(T));',
+        '#define OFF(T, F) std::printf(#T " field " #F " off_bits=%zu\\n", '
+        '((size_t)offsetof(T, F)) * 8);',
+        'int main() {',
+    ]
+    for e in expected:
+        if e.get("verdict") != "accept":
+            continue
+        name = e["name"]
+        lines.append(f"  FACTS({name});")
+        names = set(e.get("fields", []))
+        for group in e.get("aliases", {}).values():
+            names.update(group)
+        for f in sorted(names):
+            lines.append(f"  OFF({name}, {f});")
+    lines.append("  return 0;\n}\n")
+    return "\n".join(lines)
+
+
+def reconcile_compiler_only(corpus, expected):
+    """编译器单源对账：B 的大小/对齐/偏移 ↔ 期望表。返回问题清单。"""
+    src = gen_compiler_only_probe(corpus, expected)
+    with tempfile.TemporaryDirectory(prefix="shaperecon.") as td:
+        b, err = run_probe(src, os.path.dirname(corpus), td)
+    if not b.get("facts"):
+        return [f"B（编译器侧）没产出：{err[:400] or '空输出'}"]
+    problems = []
+    for e in expected:
+        if e.get("verdict") != "accept":
+            continue
+        name = e["name"]
+        bf = b["facts"].get(name)
+        if bf is None:
+            problems.append(f"{name}: 编译器没有报出布局")
+            continue
+        if "size_bytes" in e and bf.get("size") != e["size_bytes"]:
+            problems.append(f"{name}: sizeof B={bf.get('size')}，期望 {e['size_bytes']}")
+        if "align_bytes" in e and bf.get("align") != e["align_bytes"]:
+            problems.append(f"{name}: alignof B={bf.get('align')}，期望 {e['align_bytes']}")
+        offs = b["offsets"].get(name, {})
+        for f in e.get("fields", []):
+            want = e.get("offset_bits", {}).get(f)
+            if want is not None and offs.get(f) != want:
+                problems.append(f"{name}.{f}: 偏移 B={offs.get(f)}bit，期望 {want}bit")
+        # 别名组：每个成员都必须存在、且落在组偏移上。编译器不能枚举"还有
+        # 哪些别名"，但期望表列出的这一组必须真的同址——这是 glm 升级最容易
+        # 破的一条（x/r/s 被拆开或换序）。
+        for off, members in (e.get("aliases") or {}).items():
+            for m in members:
+                if offs.get(m) != int(off):
+                    problems.append(
+                        f"{name}.{m}: 别名偏移 B={offs.get(m)}bit，期望 {off}bit")
+    return problems
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--corpus", default=DEFAULT_CORPUS)
@@ -569,11 +642,13 @@ def main():
 
     jobs = [(a.corpus, None, a.expected)]
     # **真实宿主类型**：`glm::vec3`（vecmath 的 Vec3 注册的就是它）。
-    # 单独一个 job，因为它要走 `--type=NAME`（游标遍历看不见 typedef/实例化）。
+    # 它走**编译器单源**：libclang 22 对模板实例化的 `clang_Type_getSizeOf`
+    # 返回 -2，来源 A 不可用（见 `gen_compiler_only_probe` 的注释）。
     glm_hpp = os.path.join(ROOT, "tests", "ffi_shapes", "glm_vec3.hpp")
     glm_exp = os.path.join(ROOT, "tests", "ffi_shapes", "glm.expected.toml")
+    compiler_jobs = []
     if os.path.exists(glm_hpp) and os.path.exists(glm_exp):
-        jobs.append((glm_hpp, ["glm::vec3"], glm_exp))
+        compiler_jobs.append((glm_hpp, glm_exp))
 
     total, bad = 0, 0
     detail = []
@@ -598,6 +673,19 @@ def main():
         problems = reconcile(a_types, b, expected)
         detail.append(f"  [{os.path.basename(corpus)}] A={len(a_types)} 类型 / "
                       f"B={len(b['facts'])} 布局 / 期望 {len(expected)} 格")
+        bad += len(problems)
+        for p in problems:
+            print("  ✗ " + p)
+
+    for corpus, exp_path in compiler_jobs:
+        with open(exp_path, "rb") as h:
+            expected = tomllib.load(h)["shape"]
+        if a.dump_a:
+            continue
+        total += len(expected)
+        problems = reconcile_compiler_only(corpus, expected)
+        detail.append(f"  [{os.path.basename(corpus)}] 编译器单源 "
+                      f"（libclang 22 不实例化模板）/ 期望 {len(expected)} 格")
         bad += len(problems)
         for p in problems:
             print("  ✗ " + p)
