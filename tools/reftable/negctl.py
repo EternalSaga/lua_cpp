@@ -3744,6 +3744,17 @@ MUTATIONS = [
               "拷出来看不见），同一个表达式两种结果。必须拒绝。",
         probes=["ffi-host"],
     ),
+    # 宿主 `embed::LuaValue` / `LuaTable` 的根槽必须进 mark_roots_vm：
+    # C++ 侧只存 Value 副本，不在 VM 栈上。
+    dict(
+        name="host-roots-not-marked",
+        file="src/state/lua.state.cppm",
+        old="  for (const Value& v : vm->host_roots) c.mark(&v);",
+        new="  // NEGCTL: 宿主句柄不标根",
+        claim="run_values 返回的 table 句柄只由 host_roots 提着；不标根 ⇒ "
+              "collectgarbage 之后表被回收，下一次 get 是 UAF。",
+        probes=["table-host"],
+    ),
     # 外部类型的共享元表必须进 mark_roots_vm：C++ 侧只存裸指针。
     dict(
         name="extern-meta-not-rooted",
@@ -5358,7 +5369,7 @@ PROBE_TARGETS = {
     "vmdriver", "vm_tests", "gc_tests", "lex_tests", "str_tests", "num_tests",
     "parse_tests", "dump_tests", "code_tests", "vmrun", "luacpp", "ourdriver",
     "ourtok", "ourparse", "ourdump", "ourstr", "ourfloat", "m5_spike",
-    "ffi_host", "object_host", "vecmath_bench", "astdump",
+    "ffi_host", "object_host", "table_host", "vecmath_bench", "astdump",
 }
 
 

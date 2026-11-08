@@ -98,6 +98,10 @@ target_link_libraries(vecmath_bench PRIVATE lua_core)
 add_executable(object_host spikes/m7/object_host.cpp)
 target_link_libraries(object_host PRIVATE lua_core)
 
+# table_host：宿主读取 Lua 返回 table 的验收（no table→struct 反射）。
+add_executable(table_host spikes/m7/table_host.cpp)
+target_link_libraries(table_host PRIVATE lua_core)
+
 # 编辑器集成（LSP / DAP）。**默认关**：主构建与 ./test.sh 仍然零外部依赖；
 # 这一档需要 vcpkg 的 nlohmann-json（JSON 只在这一档里用，不污染解释器核心）。
 #   cmake -S . -B build-editor -G Ninja -DCMAKE_CXX_COMPILER=clang++ \

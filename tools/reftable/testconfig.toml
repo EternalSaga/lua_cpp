@@ -238,6 +238,12 @@ kind = "exe"
 target = "vecmath_bench"
 args = ["tools/perf/bg/vecmath_selftest.lua"]
 
+# 宿主读取 Lua table：句柄在 collectgarbage 之后仍必须有效（host_roots 标根）。
+[[negctl.probes]]
+name = "table-host"
+kind = "exe"
+target = "table_host"
+
 [[negctl.probes]]
 name = "bar3-inv"
 kind = "driver"

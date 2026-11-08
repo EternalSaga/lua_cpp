@@ -1002,6 +1002,12 @@ struct VM {
   std::vector<ExternType> extern_types;
   std::unordered_map<std::type_index, std::uint32_t> extern_type_ids;
 
+  /// 宿主侧 `embed::LuaValue` / `LuaTable` 的 GC 根槽。**由宿主 API 管理**：
+  /// 句柄存活期间 Value 必须被标根，否则 `run` 返回的表下一轮 GC 就没了。
+  /// 空槽是 VNIL；`host_root_free` 复用释放的槽，避免每次读表都长一格。
+  std::vector<Value> host_roots;
+  std::vector<int> host_root_free;
+
   /// 契约清单项：一个 extern 的**机器可读**描述（ADR-0015 §10「诊断三件同源」：
   /// 注册表 dump、离线调用点校验器、报错消息里的类型名，读同一张表）。
   ///
@@ -1822,6 +1828,9 @@ inline void mark_roots_vm(gc::Collector& c) {
     c.mark(et.meta);
     c.mark(et.methods);
   }
+  // 宿主侧的 `embed::LuaValue` / `LuaTable` 句柄：C++ 侧只存 Value 副本，
+  // 不进 Lua 栈；不标根的话 run 的返回值下一轮 GC 就失效。
+  for (const Value& v : vm->host_roots) c.mark(&v);
   // 参考用 luaC_fix 让这 25 个元方法名永不被回收（ltm.c:51）；本侧的等价
   // 做法是当根——效果同为"永不回收"，代价是每轮多标一次。
   for (obj::TString* s : vm->tmname) c.mark(s);

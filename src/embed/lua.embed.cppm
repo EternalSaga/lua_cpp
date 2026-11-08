@@ -19,9 +19,12 @@
 module;
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <new>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 export module lua.embed;
@@ -86,6 +89,112 @@ struct Idle {
   std::size_t frames = 0;
   int top = 0;
   bool operator==(const Idle&) const = default;
+};
+
+namespace detail {
+/// State 的存活令牌：句柄持 weak_ptr，State 析构后句柄自动变 nil/no-op。
+struct Liveness {};
+/// 宿主句柄的根槽。句柄只持 `shared_ptr<Root>`，**不持 VM 栈指针**：
+/// 栈会 resize，表会 rehash，裸指针一个月后就是 UAF。
+struct Root;
+}  // namespace detail
+
+class State;
+class LuaTable;
+/// 句柄 → 根槽里的内部 Value；State 析构/根无效时返回 nullptr。
+const Value* lua_value_of(const std::shared_ptr<detail::Root>&);
+
+/// 一次求值返回的 Lua 值。**句柄保持值被 GC 标根**，所以可以安全地活过
+/// `collectgarbage`；它的生命周期不依赖 VM 栈/表内部的指针。
+///
+/// 这是**显式**的慢路径（ADR-0008 §5：表永不隐式跨界）；不提供 table↔struct
+/// 反射。类型错误一律返回 nullopt，不抛异常、不在宿主栈上跑 Lua 代码。
+class LuaValue {
+ public:
+  enum class Kind { Nil, Boolean, Integer, Number, String, Table, Function, Other };
+
+  LuaValue() = default;  // nil，无根
+  Kind kind() const;
+  bool is_nil() const { return kind() == Kind::Nil; }
+  bool is_boolean() const { return kind() == Kind::Boolean; }
+  bool is_number() const {
+    const Kind k = kind();
+    return k == Kind::Integer || k == Kind::Number;
+  }
+  bool is_string() const { return kind() == Kind::String; }
+  bool is_table() const { return kind() == Kind::Table; }
+
+  std::optional<bool> as_bool() const;
+  std::optional<std::int64_t> as_int() const;
+  std::optional<double> as_number() const;
+  /// 复制成 `std::string`：返回的句柄哪怕随后消失，字节也不会悬垂。
+  std::optional<std::string> as_string() const;
+  std::optional<LuaTable> as_table() const;
+
+ private:
+  explicit LuaValue(std::shared_ptr<detail::Root> root)
+      : root_(std::move(root)) {}
+  std::shared_ptr<detail::Root> root_;
+  friend class State;
+  friend class LuaTable;
+};
+
+/// Lua table 的宿主句柄。**原始访问**（不做 `__index`/`__newindex`）：宿主在
+/// 一次求值返回后读数据，让元方法在宿主栈上跑会把错误/重入重新引进来。
+/// 需要元方法语义时先在脚本里 `local t = ...` 求值完再返回。
+class LuaTable {
+ public:
+  /// 缺失键返回 nil（`LuaValue{}`）。索引是 **0-based**。
+  LuaValue get(std::string_view key) const;
+  /// 字符串字面量的精确入口：没有它，`t.get("name")` 会选中 `get(bool)`
+  /// （指针→bool 是标准转换，比 →string_view 更优）。
+  LuaValue get(const char* key) const {
+    return get(std::string_view(key));
+  }
+  LuaValue get(std::int64_t index) const;
+  /// 覆盖 `t.get(0)` 的 int 字面量（否则 int→int64/double 两义）。
+  LuaValue get(int index) const { return get(static_cast<std::int64_t>(index)); }
+  LuaValue get(double key) const;
+
+  /// 原始写；失败（类型/跨 State/OOM）返回 false。
+  bool set(std::string_view key, const LuaValue& v);
+  bool set(std::int64_t index, const LuaValue& v);
+  bool set(int index, const LuaValue& v) {
+    return set(static_cast<std::int64_t>(index), v);
+  }
+  bool set(std::string_view key, std::int64_t v);
+  bool set(std::string_view key, int v) {
+    return set(key, static_cast<std::int64_t>(v));
+  }
+  bool set(std::string_view key, double v);
+  bool set(std::string_view key, bool v);
+  bool set(std::string_view key, std::string_view v);
+  /// 字符串字面量精确入口（否则 `set("k", "v")` 会选中 `set(..., bool)`）。
+  bool set(std::string_view key, const char* v) {
+    return set(key, std::string_view(v));
+  }
+
+  /// `#t`（0-based 方言的边界）。
+  std::size_t length() const;
+  /// 数组部分 `0..length()-1`；洞返回 nil 句柄。
+  std::vector<LuaValue> array() const;
+  /// (key, value) 对，`pairs` 顺序（原始遍历）。键/值都各自生根。
+  std::vector<std::pair<LuaValue, LuaValue>> entries() const;
+  /// 把整张表当值（用于 set 到别的表）。
+  LuaValue value() const;
+
+ private:
+  explicit LuaTable(LuaValue v) : table_(std::move(v)) {}
+  const Value* table_value() const;
+  bool same_state(const LuaValue& v) const;
+  LuaValue table_;
+  friend class LuaValue;
+};
+
+/// `run_values` 的结果：错误通道与 `run` 相同，额外带回脚本的返回值。
+struct RunResult {
+  Outcome outcome;
+  std::vector<LuaValue> values;
 };
 
 /// 一个解释器实例。拥有收集器、VM、语法树暂存区。
@@ -178,6 +287,9 @@ class State {
   /// 跑一段脚本（解析 → 加载 → 执行）。**不抛异常**：解析失败与运行期错误
   /// 都进 `Outcome`。
   Outcome run(std::string_view src, std::string_view chunkname);
+  /// 同 `run`，但把脚本返回值带回。值已经被**宿主根槽**钉住，可以活过
+  /// `collectgarbage`；句柄在 `State` 析构后自动变成 nil/no-op（不会悬垂）。
+  RunResult run_values(std::string_view src, std::string_view chunkname);
 
   Idle idle();
   /// 装配时选了哪些库（见构造参数）。宿主用它断言"我拿到的是这一档"。
@@ -225,9 +337,24 @@ class State {
   std::size_t gc_retry_count() const { return collector_.retry_count(); }
 
  private:
+  /// `run`/`run_values` 的共用实现；`values == nullptr` 时不创建根槽。
+  Outcome run_impl(std::string_view src, std::string_view chunkname,
+                   std::vector<LuaValue>* values);
+  /// 把一个 Lua 值放进 VM 的宿主根槽，返回句柄。
+  LuaValue make_value(const Value& v);
+  void release_root(int index);
+
+  /// 句柄存活令牌；**声明在 vm_ 之前**没有语义依赖，析构函数里会先 reset。
+  std::shared_ptr<detail::Liveness> alive_ =
+      std::make_shared<detail::Liveness>();
+
   gc::RootTable roots_;
   gc::Collector collector_{roots_};
   state::VM vm_;
+  friend class LuaValue;
+  friend class LuaTable;
+  friend struct detail::Root;
+  friend const Value* lua_value_of(const std::shared_ptr<detail::Root>&);
   /// 装配时选了哪些库。**暴露出来**是为了让宿主能断言自己拿到的是哪一档
   /// （判据要能问"这真的是 External 吗"，而不是"我记得我传了 External"）。
   libs::Lib which_ = libs::Lib::All;
@@ -241,9 +368,14 @@ inline State::State(libs::Lib which) : vm_(collector_), which_(which) {
   libs::open(vm_, which);
 }
 
-inline State::~State() = default;  // 声明顺序保证 vm_ 先于 collector_ 析构
+inline State::~State() {
+  // 先让存活令牌失效：**之后**任何仍活着的 `LuaValue`/`LuaTable` 句柄都不会
+  // 回头碰已经析构的 VM。句柄的 Root 析构时 weak_ptr 已过期，直接跳过。
+  alive_.reset();
+}  // 声明顺序保证 vm_ 先于 collector_ 析构
 
-inline Outcome State::run(std::string_view src, std::string_view chunkname) {
+inline Outcome State::run_impl(std::string_view src, std::string_view chunkname,
+                               std::vector<LuaValue>* values) {
   Outcome out;
   // **入口栈顶：所有失败路径都要收回到这里**（见下面 restore() 的注释）。
   const int entry_top = vm_.top();
@@ -305,11 +437,23 @@ inline Outcome State::run(std::string_view src, std::string_view chunkname) {
   try {
     auto r = vm_.try_call(func, 0, state::kMultRet);
     if (r) {
+      // 成功路径：返回值从 `func` 起（第一个结果覆盖函数槽）。**先做成
+      // `LuaValue` 根槽再 restore**：restore 之后栈槽会被复用，值就不能再
+      // 从栈上取了。
+      if (values != nullptr) {
+        try {
+          for (int i = func; i < vm_.top(); i++)
+            values->push_back(make_value(vm_.s(i)));
+        } catch (const std::bad_alloc&) {
+          out.ok = false;
+          out.over_memory = true;
+          out.message = "not enough memory";
+          restore();
+          return out;
+        }
+      }
       // **成功路径也要收栈**：`try_call` 用 `kMultRet` ⇒ 脚本的返回值留在
-      // 函数槽之上，而宿主这里只拿得到 `Outcome`（没有值的通道），
-      // 那些值谁也读不到却**一直是 GC 的根**。实测：每次成功的 run 漏一格，
-      // 三格之后 `idle().top` 就从 0 变成 2（写内存判据时当场撞到）。
-      // 与错误路径那条同源——都是"宿主读不到的东西留在栈上"。
+      // 函数槽之上，而 `run` 不读值；那些值一直占着栈且是 GC 的根。
       restore();
       return out;
     }
@@ -350,6 +494,326 @@ inline Outcome State::run(std::string_view src, std::string_view chunkname) {
     return out;
   }
 }
+
+namespace detail {
+struct Root {
+  State* state = nullptr;
+  std::weak_ptr<Liveness> alive;
+  int index = -1;
+  Root() = default;
+  Root(State* s, std::weak_ptr<Liveness> a, int i)
+      : state(s), alive(std::move(a)), index(i) {}
+  ~Root() {
+    if (auto a = alive.lock(); a && state != nullptr) state->release_root(index);
+  }
+};
+}  // namespace detail
+
+inline Outcome State::run(std::string_view src, std::string_view chunkname) {
+  return run_impl(src, chunkname, nullptr);
+}
+
+inline RunResult State::run_values(std::string_view src,
+                                   std::string_view chunkname) {
+  RunResult rr;
+  try {
+    rr.outcome = run_impl(src, chunkname, &rr.values);
+  } catch (const std::bad_alloc&) {
+    rr.outcome = Outcome{};
+    rr.outcome.ok = false;
+    rr.outcome.over_memory = true;
+    rr.outcome.message = "not enough memory";
+  }
+  if (!rr.outcome.ok) rr.values.clear();
+  return rr;
+}
+
+inline LuaValue State::make_value(const Value& v) {
+  int idx = -1;
+  if (vm_.host_root_free.empty()) {
+    idx = static_cast<int>(vm_.host_roots.size());
+    vm_.host_roots.push_back(v);
+  } else {
+    idx = vm_.host_root_free.back();
+    vm_.host_root_free.pop_back();
+    vm_.host_roots[static_cast<std::size_t>(idx)] = v;
+  }
+  try {
+    return LuaValue(
+        std::make_shared<detail::Root>(this, alive_, idx));
+  } catch (...) {
+    release_root(idx);  // 根槽不能泄漏；异常留给 run_values/宿主
+    throw;
+  }
+}
+
+inline void State::release_root(int index) {
+  if (index < 0 || static_cast<std::size_t>(index) >= vm_.host_roots.size())
+    return;
+  set_nil(&vm_.host_roots[static_cast<std::size_t>(index)]);
+  vm_.host_root_free.push_back(index);
+}
+
+// ---------------------------------------------------------------------------
+// LuaValue / LuaTable：宿主侧的安全句柄
+// ---------------------------------------------------------------------------
+
+inline const Value* lua_value_of(const std::shared_ptr<detail::Root>& r) {
+  if (!r || r->index < 0 || r->alive.expired()) return nullptr;
+  const auto& roots = r->state->vm_.host_roots;
+  if (static_cast<std::size_t>(r->index) >= roots.size()) return nullptr;
+  return &roots[static_cast<std::size_t>(r->index)];
+}
+
+inline LuaValue::Kind LuaValue::kind() const {
+  const Value* v = lua_value_of(root_);
+  if (v == nullptr) return Kind::Nil;
+  switch (tt::novariant(v->tt)) {
+    case tt::TNIL: return Kind::Nil;
+    case tt::TBOOLEAN: return Kind::Boolean;
+    case tt::TNUMBER:
+      return v->tt == tt::VNUMINT ? Kind::Integer : Kind::Number;
+    case tt::TSTRING: return Kind::String;
+    case tt::TTABLE: return Kind::Table;
+    case tt::TFUNCTION: return Kind::Function;
+    default: return Kind::Other;
+  }
+}
+
+inline std::optional<bool> LuaValue::as_bool() const {
+  const Value* v = lua_value_of(root_);
+  if (v == nullptr) return std::nullopt;
+  if (v->tt == tt::VTRUE) return true;
+  if (v->tt == tt::VFALSE) return false;
+  return std::nullopt;
+}
+
+inline std::optional<std::int64_t> LuaValue::as_int() const {
+  const Value* v = lua_value_of(root_);
+  if (v != nullptr && v->tt == tt::VNUMINT) return v->payload.i;
+  return std::nullopt;
+}
+
+inline std::optional<double> LuaValue::as_number() const {
+  const Value* v = lua_value_of(root_);
+  if (v == nullptr) return std::nullopt;
+  if (v->tt == tt::VNUMFLT) return v->payload.n;
+  if (v->tt == tt::VNUMINT) return static_cast<double>(v->payload.i);
+  return std::nullopt;
+}
+
+inline std::optional<std::string> LuaValue::as_string() const {
+  const Value* v = lua_value_of(root_);
+  if (v == nullptr || tt::novariant(v->tt) != tt::TSTRING)
+    return std::nullopt;
+  return std::string(state::VM::string_view_of(*v));
+}
+
+inline std::optional<LuaTable> LuaValue::as_table() const {
+  if (kind() != Kind::Table) return std::nullopt;
+  return LuaTable(*this);  // 共用同一个根
+}
+
+inline const Value* LuaTable::table_value() const {
+  const Value* v = lua_value_of(table_.root_);
+  if (v == nullptr || tt::novariant(v->tt) != tt::VTABLE) return nullptr;
+  return v;
+}
+
+inline bool LuaTable::same_state(const LuaValue& v) const {
+  if (!table_.root_ || table_.root_->alive.expired()) return false;
+  if (!v.root_) return true;  // 默认 nil，无 State
+  return v.root_->state == table_.root_->state && !v.root_->alive.expired();
+}
+
+inline LuaValue LuaTable::get(std::string_view key) const {
+  const Value* tv = table_value();
+  if (tv == nullptr) return {};
+  State* s = table_.root_->state;
+  Value k;
+  try {
+    s->vm_.set_str(&k, key);
+  } catch (...) {
+    return {};
+  }
+  const Value* v =
+      s->vm_.gc_.t_get(obj::gco2t(gc_value(tv)), k);
+  if (v == nullptr) return {};
+  try {
+    return s->make_value(*v);
+  } catch (...) {
+    return {};
+  }
+}
+
+inline LuaValue LuaTable::get(std::int64_t index) const {
+  const Value* tv = table_value();
+  if (tv == nullptr) return {};
+  State* s = table_.root_->state;
+  Value k;
+  set_int(&k, index);
+  const Value* v = s->vm_.gc_.t_get(obj::gco2t(gc_value(tv)), k);
+  if (v == nullptr) return {};
+  try {
+    return s->make_value(*v);
+  } catch (...) {
+    return {};
+  }
+}
+
+inline LuaValue LuaTable::get(double key) const {
+  const Value* tv = table_value();
+  if (tv == nullptr) return {};
+  State* s = table_.root_->state;
+  Value k;
+  set_flt(&k, key);
+  const Value* v = s->vm_.gc_.t_get(obj::gco2t(gc_value(tv)), k);
+  if (v == nullptr) return {};
+  try {
+    return s->make_value(*v);
+  } catch (...) {
+    return {};
+  }
+}
+
+
+inline bool LuaTable::set(std::string_view key, const LuaValue& v) {
+  const Value* tv = table_value();
+  if (tv == nullptr || !same_state(v)) return false;
+  State* s = table_.root_->state;
+  try {
+    Value k;
+    s->vm_.set_str(&k, key);
+    // 键和值都必须先有根：`t_set` 可能扩容并触发 GC，而 C++ 局部 Value
+    // 不在 VM 栈上，GC 看不见。
+    LuaValue kr = s->make_value(k);
+    Value val;
+    if (!v.root_) set_nil(&val);
+    else
+      val = s->vm_.host_roots[static_cast<std::size_t>(v.root_->index)];
+    LuaValue vr = s->make_value(val);
+    // `make_value` 可能让 host_roots 扩容，之前的 tv 指针已失效。
+    tv = table_value();
+    if (tv == nullptr) return false;
+    s->vm_.gc_.t_set(obj::gco2t(gc_value(tv)), k, val);
+  } catch (...) {
+    return false;
+  }
+  return true;
+}
+
+inline bool LuaTable::set(std::int64_t index, const LuaValue& v) {
+  const Value* tv = table_value();
+  if (tv == nullptr || !same_state(v)) return false;
+  State* s = table_.root_->state;
+  try {
+    Value k;
+    set_int(&k, index);
+    Value val;
+    if (!v.root_) set_nil(&val);
+    else
+      val = s->vm_.host_roots[static_cast<std::size_t>(v.root_->index)];
+    // 数值键不会被回收；值仍要先有根（t_set 可能触发 GC）。
+    LuaValue vr = s->make_value(val);
+    tv = table_value();
+    if (tv == nullptr) return false;
+    s->vm_.gc_.t_set(obj::gco2t(gc_value(tv)), k, val);
+  } catch (...) {
+    return false;
+  }
+  return true;
+}
+
+inline bool LuaTable::set(std::string_view key, std::int64_t v) {
+  return set(key, [&] {
+    const Value* tv = table_value();
+    if (tv == nullptr) return LuaValue{};
+    State* s = table_.root_->state;
+    Value val;
+    set_int(&val, v);
+    return s->make_value(val);
+  }());
+}
+
+inline bool LuaTable::set(std::string_view key, double v) {
+  const Value* tv = table_value();
+  if (tv == nullptr) return false;
+  State* s = table_.root_->state;
+  try {
+    Value val;
+    set_flt(&val, v);
+    return set(key, s->make_value(val));
+  } catch (...) {
+    return false;
+  }
+}
+
+inline bool LuaTable::set(std::string_view key, bool v) {
+  const Value* tv = table_value();
+  if (tv == nullptr) return false;
+  State* s = table_.root_->state;
+  try {
+    Value val;
+    set_bool(&val, v);
+    return set(key, s->make_value(val));
+  } catch (...) {
+    return false;
+  }
+}
+
+inline bool LuaTable::set(std::string_view key, std::string_view v) {
+  const Value* tv = table_value();
+  if (tv == nullptr) return false;
+  State* s = table_.root_->state;
+  try {
+    Value val;
+    s->vm_.set_str(&val, v);
+    return set(key, s->make_value(val));
+  } catch (...) {
+    return false;
+  }
+}
+
+inline std::size_t LuaTable::length() const {
+  const Value* tv = table_value();
+  if (tv == nullptr) return 0;
+  return static_cast<std::size_t>(
+      table_.root_->state->vm_.gc_.t_len(obj::gco2t(gc_value(tv))));
+}
+
+inline std::vector<LuaValue> LuaTable::array() const {
+  std::vector<LuaValue> out;
+  const std::size_t n = length();
+  out.reserve(n);
+  for (std::size_t i = 0; i < n; i++)
+    out.push_back(get(static_cast<std::int64_t>(i)));
+  return out;
+}
+
+inline std::vector<std::pair<LuaValue, LuaValue>> LuaTable::entries() const {
+  std::vector<std::pair<LuaValue, LuaValue>> out;
+  const Value* tv = table_value();
+  if (tv == nullptr) return out;
+  State* s = table_.root_->state;
+  Value k;
+  set_nil(&k);
+  Value nk, nv;
+  try {
+    for (;;) {
+      tv = table_value();  // make_value 可能让 host_roots 扩容
+      if (tv == nullptr) break;
+      if (!s->vm_.gc_.t_next(obj::gco2t(gc_value(tv)), k, nk, nv)) break;
+      out.emplace_back(s->make_value(nk), s->make_value(nv));
+      k = nk;
+    }
+  } catch (...) {
+    // OOM/异常时不返回半张表（半张表会被误读成"只有这些键"）。
+    out.clear();
+  }
+  return out;
+}
+
+inline LuaValue LuaTable::value() const { return table_; }
 
 inline Idle State::idle() {
   return Idle{vm_.cis().size(), vm_.cur->thread.top};

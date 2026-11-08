@@ -149,6 +149,27 @@ ADR-0008 挂着的**收益侧**一直是定性承诺（"Vec3 往返零分配"）
 > 这一格退成**编译器单源**（B ↔ 期望表），不再静默跳过；负对照手工验过
 > （改期望的 size/offset 当场红）。
 
+## 0.2c 宿主读取 Lua 返回 table（2026-11-08）
+
+`State::run` 一直只回 `Outcome`，返回值被丢掉；宿主没有安全的 table 通道。
+新增：
+
+- `State::run_values` → `RunResult{outcome, values}`；
+- `embed::LuaValue` / `LuaTable`：句柄持有 `shared_ptr<Root>`，根槽在
+  `VM::host_roots`（`mark_roots_vm` 标根），所以活过 `collectgarbage`；
+- `get`/`set`/`length`/`array`/`entries`：**原始访问**，不做
+  `__index`/`__newindex`，不提供 table↔struct 反射（ADR-0008 §5）；
+- `as_int/as_number/as_bool/as_string/as_table` 全部返回 `optional`；类型错误
+  是 `nullopt`，不抛异常；
+- `State` 析构后仍活着的句柄自动 nil/no-op（`weak_ptr<Liveness>`）。
+
+判据：`spikes/m7/table_host.cpp` + `./test.sh quick/full`；negctl 变异
+`host-roots-not-marked`（摘掉根标记 ⇒ GC 后读表 UAF）。文档见
+`docs/host-table.md`。
+
+**边界**：0-based 索引；字符串用 `as_string()` 复制（不暴露 `string_view`）；
+不做元方法；一个线程一台 VM。
+
 ## 0.3 收尾：`trees` 追到底了，没有可修的地方（2026-11-04）
 
 我原以为 `trees`（分配 + GC 密集）是三道外部锚里**唯一有独立机会**的一格。

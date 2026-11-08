@@ -364,6 +364,8 @@ case "$MODE" in
     # 选定类型 + 成员函数 + boxed Mat4（M7）：脚本里的 collectgarbage 是判据，
     # 不能只跑一次就放过——box 的 GC 标根和方法表标根都在那一轮之后才可见。
     step "object_host" ./build/object_host spikes/m7/object_host.lua
+    # 宿主读取 Lua 返回 table：句柄在 collectgarbage 之后必须仍然有效。
+    step "table_host" ./build/table_host
     # vecmath 是 opt-in 扩展，CLI 默认不装；但它自己的库语义要有网。
     step "vecmath_selftest" ./build/vecmath_bench tools/perf/bg/vecmath_selftest.lua
     # extern 签名的**编译期**闭合判据（含 4 格"必须编过"的负对照）。
@@ -410,6 +412,7 @@ case "$MODE" in
       for t in $UNIT_NETS; do step "$d/$t" "./$d/$t"; done
       step "$d/ffi_host" "./$d/ffi_host"
       step "$d/object_host" "./$d/object_host" spikes/m7/object_host.lua
+      step "$d/table_host" "./$d/table_host"
       step "$d/vecmath_selftest" "./$d/vecmath_bench" \
         tools/perf/bg/vecmath_selftest.lua
       # **外部样例脚本要真的跑起来**。ffi_host 其余的块都是内联字符串，
