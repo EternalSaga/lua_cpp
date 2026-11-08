@@ -201,7 +201,13 @@ negctl_fan() {
   local n="$1" label="$2"; shift 2
   local i pids=() fails=() rc=0
   for i in $(seq 1 "$n"); do
-    negctl_shard "$label" "$i" "$n" timeout -k 5 "$STEP_TIMEOUT" "$@"
+    # 预检只让 1 号分片做（它和其余分片同时起跑，不串行）；其余分片跳过。
+    # 5 片各跑一遍预检不是墙钟问题（它们并行），而是 m8-errors 5 份同时跑
+    # 会互相拖到超时。1 片预检 + 4 片直接跑变异，是"不重复也不串行"的折中。
+    local extra=()
+    [ "$i" -gt 1 ] && extra=(--skip-preflight)
+    negctl_shard "$label" "$i" "$n" timeout -k 5 "$STEP_TIMEOUT" "$@" \
+      ${extra[@]+"${extra[@]}"}
     pids+=("$NEGCTL_LAST_PID")
   done
   for i in "${!pids[@]}"; do
@@ -221,8 +227,11 @@ negctl_fan_trees() {
   local n="$1" label="$2"; shift 2
   local i pids=() fails=() rc=0
   for i in $(seq 1 "$n"); do
+    local extra=()
+    [ "$i" -gt 1 ] && extra=(--skip-preflight)
     negctl_shard "$label" "$i" "$n" env NEGCTL_ROOT="$NEGCTL_TREES/w$i" \
-      timeout -k 5 "$STEP_TIMEOUT" "$@" --jobs=3
+      timeout -k 5 "$STEP_TIMEOUT" "$@" --jobs=3 \
+      ${extra[@]+"${extra[@]}"}
     pids+=("$NEGCTL_LAST_PID")
   done
   for i in "${!pids[@]}"; do
