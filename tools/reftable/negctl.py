@@ -4518,8 +4518,8 @@ MUTATIONS = [
     dict(
         name="stress-topraise",
         file="src/vm/lua.vm.cppm",
-        old="      if (saved < frame_top) vm.top() = frame_top;",
-        new="      // NEGCTL: 不抬 top",
+        old="          if (saved < frame_top) vm.top() = frame_top;",
+        new="          // NEGCTL: 不抬 top",
         claim="推进 GC 前把 top 抬到 ci->top（ldo.c:455）：不抬则 traverse_thread "
               "把活局部清成 nil",
         probes=["corpus-stress"],

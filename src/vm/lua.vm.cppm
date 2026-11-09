@@ -2073,39 +2073,6 @@ inline void finish_op(VM& vm, CallInfo& ci, std::size_t k) {
 
 [[nodiscard]] inline Expected<void> execute(VM& vm, std::size_t entry) {
   while (vm.cis().size() > entry) {
-    // GC 压力模式（M5b-2a）：每个循环头强制推进一步。循环头是"上一条指令已
-    // 做完、结果已入栈"的点，与参考 checkGC 的落点同构；非压力模式空转。
-    //
-    // 但**必须先把 top 抬到本帧顶**再推进：参考只在 checkGC 落点扫栈，那几个
-    // 点上 L->top 天然覆盖全部活局部变量（编译器把局部排在槽位低端、临时值排
-    // 在高端）。任意指令边界不成立——`local x = 0 for i=1,5 do x = x+1 end`
-    // 全程没有一次调用，top 一直停在参数区，x 就在 top 之上，traversethread
-    // 清死切片会把它清成 nil（实测）。参考遇到同样的问题（hook 能在任意指令
-    // 中间进来）的解法就是 ldo.c:455 的
-    //   L->top.p = ci->top.p;  /* protect entire activation register */
-    // 本处照抄，扫完还原。
-    // 三个标志折成 Collector 里的**一个派生位**（债-P4 第二刀）：原来这里是
-    // 两次短路求值 + 三次字段读，而它**每条字节码**都要过一遍 —— 消融实测
-    // 值 7 条机器指令。现在是一次 load + 一次分支。
-    // **派生位由所有写者维护**（`Collector::refresh_urgent_`）；漏掉一个写者
-    // 就是那档调试机制静默变成空转（`--gc-stress` 不推进 / `--inv-check` 不
-    // 自检），所以每个写者都配了一条负对照。
-    if (vm.gc_.urgent()) {
-      const int saved = vm.top();
-      const int frame_top = vm.cis().back().top;
-      struct Restore {
-        VM& v;
-        int saved;
-        ~Restore() { v.top() = saved; }
-      } restore{vm, saved};
-      if (saved < frame_top) vm.top() = frame_top;
-      // 自检放在 step 之前：不变式管的是"mutator 刚写完"那一刻，在这里观测最
-      // 贴近语义。**但实测这条顺序不承重**（摘掉元表屏障后，自检在 step 前/后
-      // 分别是"响/响"和"不响/不响"，随形状不随顺序）——别把它当成网能响的
-      // 理由，真正的理由是白对象是否还躺在被扫的槽里，见 negctl.py 的注释。
-      vm.gc_.inv_check();
-      if (vm.gc_.stress()) vm.gc_.step();
-    }
     if (vm.pending().has_value()) {
       // 参考 findpcall + precover（ldo.c:886/957）：在本循环范围内找
       // "被 yield 穿过的保护帧"。这类帧的 C++ try/catch 已随 yield 解退，
@@ -2252,8 +2219,44 @@ inline void finish_op(VM& vm, CallInfo& ci, std::size_t k) {
     const Value* kt = ci.k;
     std::uint32_t pc = ci.pc;
     std::size_t k = 0;  // 当前指令下标（catch 里算 yield_pc）
+    // GC 压力/不变式自检（M5b-2a 的 `--gc-stress` / `--inv-check`）：每个
+    // 指令边界推进一步/自检一次，与参考 checkGC 的落点同构。
+    //
+    // **为什么可以缓存在局部**：正常构建里 `stress` 恒 false，每指令只付一次
+    // test+branch；urgent 只由 set_stress/set_inv_check（驱动开跑前设）和
+    // collectgarbage("stop"/"restart" 改变，后者是 C 函数调用 ⇒ 本帧的 CALL
+    // 边界会回外层重新进入本循环并重读。唯一偏差是"元方法里调 collectgarbage
+    // 改 stop 状态"——那是调试模式内部的时序，不是语言语义；旧行为立刻停/启，
+    // 新行为到下一个帧边界才生效。
+    //
+    // 但**必须先把 top 抬到本帧顶**再推进：参考只在 checkGC 落点扫栈，那几个
+    // 点上 L->top 天然覆盖全部活局部变量（编译器把局部排在槽位低端、临时值排
+    // 在高端）。任意指令边界不成立——`local x = 0 for i=1,5 do x = x+1 end`
+    // 全程没有一次调用，top 一直停在参数区，x 就在 top 之上，traversethread
+    // 清死切片会把它清成 nil（实测）。参考遇到同样的问题（hook 能在任意指令
+    // 中间进来）的解法就是 ldo.c:455 的
+    //   L->top.p = ci->top.p;  /* protect entire activation register */
+    // 本处照抄，扫完还原。
+    //
+    // 自检放在 step 之前：不变式管的是"mutator 刚写完"那一刻，在这里观测最
+    // 贴近语义。**但实测这条顺序不承重**（摘掉元表屏障后，自检在 step 前/后
+    // 分别是"响/响"和"不响/不响"，随形状不随顺序）——别把它当成网能响的
+    // 理由，真正的理由是白对象是否还躺在被扫的槽里，见 negctl.py 的注释。
+    bool stress = vm.gc_.urgent();
     try {
       for (;;) {
+        if (stress) [[unlikely]] {
+          const int saved = vm.top();
+          const int frame_top = ci.top;
+          struct Restore {
+            VM& v;
+            int saved;
+            ~Restore() { v.top() = saved; }
+          } restore{vm, saved};
+          if (saved < frame_top) vm.top() = frame_top;
+          vm.gc_.inv_check();
+          if (vm.gc_.stress()) vm.gc_.step();
+        }
         k = pc;
         if (ci.trap) [[unlikely]] {
           ci.pc = pc;  // trace_exec 以 ci.pc 为"即将执行的那条"
