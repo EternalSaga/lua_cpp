@@ -323,6 +323,26 @@ struct PendingErr {
 /// 不许拷贝也不许移动：`top_` 指向 `d_` 里的元素，复制一份就会指向别人的节点。
 /// （编译不过 = 证明过去没人这么用；真需要移动时再写 fixup，别静默留坑。）
 class CallStack {
+  /// 每块 32 帧。**为什么不是 std::deque**：libstdc++ 的 deque 节点按
+  /// `512 / sizeof(CallInfo)` 算，CallInfo 是 136B ⇒ **3 帧一个节点**，
+  /// 于是每 3 次 push/pop 就有一次 `operator new/delete`（408B）。`call`
+  /// 基准 20M 次调用实测 `pop_back` 占 31%、`_M_push_back_aux` 占 5.7%。
+  /// 这里用固定块：32 帧一次分配，push/pop 只移动下标；块地址永不移动，
+  /// 所以 `CallInfo&` 的稳定性与 deque 相同（`precall`/`poscall`/宿主库
+  /// 都靠这个）。
+  static constexpr std::size_t kBlock = 32;
+  struct Block {
+    alignas(CallInfo) unsigned char data[kBlock * sizeof(CallInfo)];
+    CallInfo* slot(std::size_t i) {
+      return std::launder(
+          reinterpret_cast<CallInfo*>(data + i * sizeof(CallInfo)));
+    }
+    const CallInfo* slot(std::size_t i) const {
+      return std::launder(
+          reinterpret_cast<const CallInfo*>(data + i * sizeof(CallInfo)));
+    }
+  };
+
  public:
   CallStack() = default;
   CallStack(const CallStack&) = delete;
@@ -334,51 +354,97 @@ class CallStack {
   bool empty() const { return n_ == 0; }
   CallInfo& back() { return *top_; }
   const CallInfo& back() const { return *top_; }
-  CallInfo& operator[](std::size_t i) { return d_[i]; }
-  const CallInfo& operator[](std::size_t i) const { return d_[i]; }
+  CallInfo& operator[](std::size_t i) { return *at(i); }
+  const CallInfo& operator[](std::size_t i) const { return *at(i); }
   /// 就地构造并交回新帧（`std::deque::emplace_back` 返回 void，C++23 也是，
   /// 所以推帧要拿引用的地方只能走这里）。
   CallInfo& emplace_back() {
-    d_.emplace_back();
-    top_ = &d_.back();
+    CallInfo* p = at(n_);
+    std::construct_at(p);
+    top_ = p;
     ++n_;
-    return *top_;
+    return *p;
   }
   void push_back(const CallInfo& ci) {
-    d_.push_back(ci);
-    top_ = &d_.back();
+    CallInfo* p = at(n_);
+    std::construct_at(p, ci);
+    top_ = p;
     ++n_;
   }
   void pop_back() {
-    d_.pop_back();
     --n_;
-    top_ = n_ == 0 ? nullptr : &d_.back();
+    std::destroy_at(at(n_));
+    top_ = n_ == 0 ? nullptr : at(n_ - 1);
+    if (n_ % kBlock == 0) release_empty_tail();
   }
   void clear() {
-    d_.clear();
+    for (std::size_t i = 0; i < n_; ++i) std::destroy_at(at(i));
+    blocks_.clear();
+    spare_.reset();
     top_ = nullptr;
     n_ = 0;
   }
 
   // ---- 只读遍历（钩子置 trap、GC 标帧、缩栈算用量都走这里）----
   // 迭代器**改不了容器结构**（包装类没暴露 insert/erase），所以它动不到缓存。
-  using iterator = std::deque<CallInfo>::iterator;
-  using const_iterator = std::deque<CallInfo>::const_iterator;
-  iterator begin() { return d_.begin(); }
-  iterator end() { return d_.end(); }
-  const_iterator begin() const { return d_.begin(); }
-  const_iterator end() const { return d_.end(); }
+  class iterator {
+   public:
+    iterator(CallStack* s, std::size_t i) : s_(s), i_(i) {}
+    CallInfo& operator*() const { return *s_->at(i_); }
+    CallInfo* operator->() const { return s_->at(i_); }
+    iterator& operator++() { ++i_; return *this; }
+    bool operator!=(const iterator& o) const { return i_ != o.i_; }
+   private:
+    CallStack* s_;
+    std::size_t i_;
+  };
+  class const_iterator {
+   public:
+    const_iterator(const CallStack* s, std::size_t i) : s_(s), i_(i) {}
+    const CallInfo& operator*() const { return *s_->at(i_); }
+    const CallInfo* operator->() const { return s_->at(i_); }
+    const_iterator& operator++() { ++i_; return *this; }
+    bool operator!=(const const_iterator& o) const { return i_ != o.i_; }
+   private:
+    const CallStack* s_;
+    std::size_t i_;
+  };
+  iterator begin() { return iterator(this, 0); }
+  iterator end() { return iterator(this, n_); }
+  const_iterator begin() const { return const_iterator(this, 0); }
+  const_iterator end() const { return const_iterator(this, n_); }
   /// 整链替换（"错死的协程 close 时把快照装回去"那一格）。**唯一一处**允许
   /// 从别处灌一整串帧进来，所以缓存由它自己重算，别的地方一律走 push/pop。
   template <class It>
   void assign(It first, It last) {
-    d_.assign(first, last);
-    top_ = d_.empty() ? nullptr : &d_.back();
-    n_ = d_.size();
+    clear();
+    for (; first != last; ++first) push_back(*first);
   }
 
  private:
-  std::deque<CallInfo> d_;
+  CallInfo* at(std::size_t i) {
+    const std::size_t b = i / kBlock;
+    if (b >= blocks_.size()) grow(b + 1);
+    return blocks_[b]->slot(i % kBlock);
+  }
+  const CallInfo* at(std::size_t i) const {
+    return blocks_[i / kBlock]->slot(i % kBlock);
+  }
+  void grow(std::size_t nblocks) {
+    while (blocks_.size() < nblocks) {
+      std::unique_ptr<Block> b = std::move(spare_);
+      if (!b) b = std::make_unique_for_overwrite<Block>();
+      blocks_.push_back(std::move(b));
+    }
+  }
+  void release_empty_tail() {
+    if (blocks_.size() <= 1) return;  // 留一块给下次（call/return 循环复用）
+    if (!spare_) spare_ = std::move(blocks_.back());
+    blocks_.pop_back();
+  }
+
+  std::vector<std::unique_ptr<Block>> blocks_;
+  std::unique_ptr<Block> spare_;
   CallInfo* top_ = nullptr;
   std::size_t n_ = 0;
 };
