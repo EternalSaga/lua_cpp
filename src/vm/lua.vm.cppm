@@ -1157,7 +1157,17 @@ inline void check_interrupt(VM& vm) {
   }
 }
 
-inline void step(VM& vm, CallInfo& ci, Instruction i) {
+/// 帧切换哨兵：`step` 把 `pc` 设成它，`execute` 的内层循环据此回到外层
+/// 状态机（C 帧、待处理错误、yield/close 重入）。**不能用 0 或 -1 之外的
+/// 真下标**：`pc` 在帧内是 uint32 下标，0xFFFFFFFF 永远不可能是合法指令位。
+inline constexpr std::uint32_t kFrameChanged = 0xFFFFFFFFu;
+
+/// 执行一条指令。`pc` 是**寄存器里的下一条指令**（参考的 `pc` 局部变量），
+/// 只有"要报错/要被外部读到"的时刻才写回 `ci.pc`（参考的 savepc 同款）。
+/// 帧切换（CALL/TAILCALL/RETURN*）把 `pc` 设成 `kFrameChanged` 并立刻返回，
+/// 由 `execute` 外层重新取帧——**绝不能在这里 pop 之后碰 `ci`**。
+inline void step(VM& vm, CallInfo& ci, Instruction i, std::uint32_t& pc,
+                 const Instruction* code, const Value* k) {
   const int op = P::get_op(i);
   const int a = P::get_a(i);
   const int b = P::get_b(i);
@@ -1165,11 +1175,6 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
   const int bx = P::get_bx(i);
   const int sbx = P::get_sbx(i);
   const int ra = ci.base + a;
-  // 取指与常量表用 **CallInfo 里缓存的指针**。为什么不在这里现算：
-  // `ci.p->src->code` 是 p → src → vector.data **三次依赖加载**，而它在每一条
-  // 指令的路上（参考的 `savedpc` 直接指在 code 数组里，一次加载就够）。
-  const Instruction* const code = ci.code;
-  const Value* const k = ci.k;
   /// 闭包对象**只在用到的分支里取**：`cl_value(&vm.s(ci.func))` 是两次依赖加载
   /// （栈槽 → GCObject*），而整个分发只有 3 个 case 要它（GETUPVAL/SETUPVAL/
   /// CLOSURE）。以前写在函数头 = 每条指令都付一次，MOVE/LOADI 也付。
@@ -1186,9 +1191,10 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
   };
   auto docondjump = [&](bool cond) {
     if (cond != static_cast<bool>(P::get_k(i)))
-      ci.pc++;  // 跳过伴随 JMP
+      pc++;  // 跳过伴随 JMP（不写 ci.pc：这条路上没有能报错的调用）
     else {
-      ci.pc += P::get_sj(code[ci.pc]) + 1;
+      pc += P::get_sj(code[pc]) + 1;
+      ci.pc = pc;  // 回边可能被中断，错误位置要指向跳转后的指令
       check_interrupt(vm);  // 条件跳转的"跳了"那一支是回边的候选
     }
   };
@@ -1201,21 +1207,25 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
     const Value* v1 = &vm.s(ci.base + b);
     const Value* v2 = &vm.s(ci.base + c);
     if (is_integer(v1) && is_integer(v2)) {
-      ci.pc++;
+      pc++;
       std::int64_t r = 0;
       if (M::int_arith_fast(luaop, v1->payload.i, v2->payload.i, &r))
         set_int(&vm.s(ra), r);
-      else
+      else {
+        ci.pc = pc;  // 报错位置 = 跳过 MMBIN 之后（参考 savepc）
         set_int(&vm.s(ra), M::int_arith_rt(vm, luaop, v1->payload.i, v2->payload.i));
+      }
     } else {
       double n1 = 0, n2 = 0;
       if (to_number_ns(v1, &n1) && to_number_ns(v2, &n2)) {
-        ci.pc++;
+        pc++;
         double rf = 0;
         if (M::num_arith_fast(luaop, n1, n2, &rf))
           set_flt(&vm.s(ra), rf);
-        else
+        else {
+          ci.pc = pc;
           set_flt(&vm.s(ra), M::num_arith_rt(vm, luaop, n1, n2));
+        }
       }
     }
   };
@@ -1223,67 +1233,79 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
     const Value* v1 = &vm.s(ci.base + b);
     const Value* v2 = &k[c];  // KC(i) = k + GETARG_C
     if (is_integer(v1) && is_integer(v2)) {
-      ci.pc++;
+      pc++;
       std::int64_t r = 0;
       if (M::int_arith_fast(luaop, v1->payload.i, v2->payload.i, &r))
         set_int(&vm.s(ra), r);
-      else
+      else {
+        ci.pc = pc;  // 报错位置 = 跳过 MMBIN 之后（参考 savepc）
         set_int(&vm.s(ra), M::int_arith_rt(vm, luaop, v1->payload.i, v2->payload.i));
+      }
     } else {
       double n1 = 0, n2 = 0;
       if (to_number_ns(v1, &n1) && to_number_ns(v2, &n2)) {
-        ci.pc++;
+        pc++;
         double rf = 0;
         if (M::num_arith_fast(luaop, n1, n2, &rf))
           set_flt(&vm.s(ra), rf);
-        else
+        else {
+          ci.pc = pc;
           set_flt(&vm.s(ra), M::num_arith_rt(vm, luaop, n1, n2));
+        }
       }
     }
   };
   auto op_arithf = [&](int luaop) {  // 仅 float（DIV/POW）
     double n1 = 0, n2 = 0;
     if (to_number_ns(&vm.s(ci.base + b), &n1) && to_number_ns(&vm.s(ci.base + c), &n2)) {
-      ci.pc++;
+      pc++;
       double rf = 0;
       if (M::num_arith_fast(luaop, n1, n2, &rf))
         set_flt(&vm.s(ra), rf);
-      else
+      else {
+        ci.pc = pc;
         set_flt(&vm.s(ra), M::num_arith_rt(vm, luaop, n1, n2));
+      }
     }
   };
   auto op_arithfK = [&](int luaop) {
     double n1 = 0, n2 = 0;
     if (to_number_ns(&vm.s(ci.base + b), &n1) && to_number_ns(&k[c], &n2)) {
-      ci.pc++;
+      pc++;
       double rf = 0;
       if (M::num_arith_fast(luaop, n1, n2, &rf))
         set_flt(&vm.s(ra), rf);
-      else
+      else {
+        ci.pc = pc;
         set_flt(&vm.s(ra), M::num_arith_rt(vm, luaop, n1, n2));
+      }
     }
   };
   auto op_bitwise = [&](int luaop) {
     std::int64_t i1 = 0, i2 = 0;
     if (to_integer_ns(&vm.s(ci.base + b), &i1) &&
         to_integer_ns(&vm.s(ci.base + c), &i2)) {
-      ci.pc++;
+      pc++;
       std::int64_t r = 0;
       if (M::int_arith_fast(luaop, i1, i2, &r))
         set_int(&vm.s(ra), r);
-      else
+      else {
+        ci.pc = pc;  // 报错位置 = 跳过 MMBIN 之后（参考 savepc）
         set_int(&vm.s(ra), M::int_arith_rt(vm, luaop, i1, i2));
+      }
     }
   };
   auto op_bitwiseK = [&](int luaop) {
     std::int64_t i1 = 0;
     if (to_integer_ns(&vm.s(ci.base + b), &i1)) {
-      ci.pc++;
+      pc++;
       std::int64_t r = 0;
       if (M::int_arith_fast(luaop, i1, k[c].payload.i, &r))
         set_int(&vm.s(ra), r);
-      else
+      else {
+        ci.pc = pc;  // 报错位置 = 跳过 MMBIN 之后（参考 savepc）
         set_int(&vm.s(ra), M::int_arith_rt(vm, luaop, i1, k[c].payload.i));
+      }
     }
   };
   auto op_order = [&](bool (*raw)(VM&, const Value*, const Value*), int tm) {
@@ -1330,13 +1352,13 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
     case P::OP_LOADF: set_flt(&vm.s(ra), static_cast<double>(sbx)); return;
     case P::OP_LOADK: vm.s(ra) = k[bx]; return;
     case P::OP_LOADKX:
-      vm.s(ra) = k[P::get_ax(code[ci.pc])];
-      ci.pc++;
+      vm.s(ra) = k[P::get_ax(code[pc])];
+      pc++;
       return;
     case P::OP_LOADFALSE: set_bool(&vm.s(ra), false); return;
     case P::OP_LFALSESKIP:
       set_bool(&vm.s(ra), false);
-      ci.pc++;
+      pc++;
       return;
     case P::OP_LOADTRUE: set_bool(&vm.s(ra), true); return;
     case P::OP_LOADNIL:
@@ -1485,8 +1507,9 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       // newtable 格 +9.08%，是它抓出来的第一条语义偏差）。
       // 对照：**SETLIST 的 EXTRAARG 是条件发射**（lcode.c:1903 的 else 分支），
       // 所以那边按 k 跳是对的，两条不许一起改。
-      if (P::get_k(i)) asz += P::get_ax(code[ci.pc]) * (P::kMaxArgVC + 1);
-      ci.pc++;  // 跳过 EXTRAARG（无条件，与参考同形）
+      if (P::get_k(i)) asz += P::get_ax(code[pc]) * (P::kMaxArgVC + 1);
+      pc++;  // 跳过 EXTRAARG（无条件，与参考同形）
+      ci.pc = pc;  // new_table 可能 OOM 报错
       auto* t = vm.gc_.new_table(asz, hb);
       set_gc(&vm.s(ra), reinterpret_cast<GCObject*>(t));
       vm.top() = ra + 1;
@@ -1528,10 +1551,12 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       const std::int64_t imm = P::get_scc(i);
       const Value* v1 = &vm.s(ci.base + b);
       if (is_integer(v1)) {
-        ci.pc++;
+        pc++;
+        ci.pc = pc;
         set_int(&vm.s(ra), M::int_arith_rt(vm, M::OpAdd, v1->payload.i, imm));
       } else if (is_float(v1)) {
-        ci.pc++;
+        pc++;
+        ci.pc = pc;
         set_flt(&vm.s(ra), M::num_arith_rt(vm, M::OpAdd, v1->payload.n,
                                            static_cast<double>(imm)));
       }
@@ -1550,7 +1575,7 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
     case P::OP_SHLI: {  // 1 << rb
       std::int64_t ib = 0;
       if (to_integer_ns(&vm.s(ci.base + b), &ib)) {
-        ci.pc++;
+        pc++;
         set_int(&vm.s(ra), M::shiftl(P::get_scc(i), ib));
       }
       return;
@@ -1558,7 +1583,7 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
     case P::OP_SHRI: {  // rb >> 1
       std::int64_t ib = 0;
       if (to_integer_ns(&vm.s(ci.base + b), &ib)) {
-        ci.pc++;
+        pc++;
         set_int(&vm.s(ra), M::shiftl(ib, -static_cast<std::int64_t>(P::get_scc(i))));
       }
       return;
@@ -1602,7 +1627,11 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
     case P::OP_TBC:
       M::register_tbc(vm, ra);  // luaF_newtbcupval
       return;
-    case P::OP_JMP: ci.pc += P::get_sj(i); check_interrupt(vm); return;
+    case P::OP_JMP:
+      pc += P::get_sj(i);
+      ci.pc = pc;
+      check_interrupt(vm);
+      return;
     case P::OP_EQ: docondjump(equalobj(vm, &vm.s(ra), &vm.s(ci.base + b))); return;
     case P::OP_LT: op_order(lessthan, M::TmLt); return;
     case P::OP_LE: op_order(lessequal, M::TmLe); return;
@@ -1628,10 +1657,11 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
     case P::OP_TESTSET: {
       const Value* rb = &vm.s(ci.base + b);
       if (is_false(rb) == static_cast<bool>(P::get_k(i)))
-        ci.pc++;
+        pc++;
       else {
         vm.s(ra) = *rb;
-        ci.pc += P::get_sj(code[ci.pc]) + 1;
+        pc += P::get_sj(code[pc]) + 1;
+        ci.pc = pc;
         check_interrupt(vm);
       }
       return;
@@ -1640,6 +1670,7 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       if (b != 0) vm.top() = ra + b;  // else 前一条指令置 top（MULTRET）
       precall(vm, ra, c - 1);
       check_interrupt(vm);  // 递归里没有回边，只有 CALL —— 参考同规
+      pc = kFrameChanged;   // 回外层跑被调帧（C 帧也要走 run_c）
       return;
     }
     case P::OP_TAILCALL: {
@@ -1686,6 +1717,7 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
           // 参考：luaD_pretailcall 返回 -1 之后 `goto startfunc` ⇒ 尾调用的
           // 事件是 **tail call** 而不是 call（luaG_tracecall 读 CIST_TAIL 分流）。
           hook::trace_call(vm, ci);
+          pc = kFrameChanged;  // 同一 CallInfo、新的 proto：回外层重新取 code/k/pc
           return;
         }
         if (is_cclosure(&fv) || is_lcfunction(&fv)) {
@@ -1698,6 +1730,7 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
           const int n = vmcall(vm, ra, nb - 1, kMultRet, tries);
           ci.func -= delta;  // 恢复 'func'（vararg 的虚 func）
           poscall(vm, n);    // 收尾调用方：结果移到 caller 的 func
+          pc = kFrameChanged;  // 本帧已被 poscall 弹掉
           return;
         }
         if (tries >= 15) vm.error("'__call' chain too long");  // MAX_CCMT 4 位
@@ -1720,17 +1753,20 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
         ci.ret_np1 = nparams1;
         M::close_tbc(vm, ci.base, nullptr);
         finish_return(vm, ci);
+        pc = kFrameChanged;
         return;
       }
       if (nparams1) ci.func -= ci.nextraargs + nparams1;  // 虚 func
       vm.top() = ra + n;
       poscall(vm, n);
+      pc = kFrameChanged;
       return;
     }
     case P::OP_RETURN0: {
       if (vm.cur->thread.hookmask != 0) {  // 参考 lvm.c:1209：有钩子就走慢路
         vm.top() = ra;                     // 快路不推 poscall ⇒ RET 钩子发不出
         poscall(vm, 0);                    // "no hurry..."：结果由 moveresults 摆
+        pc = kFrameChanged;
         return;
       }
       int nres = ci.nresults;  // kMultRet(-1)：循环 nres>0 不补位 = 返 0 值
@@ -1741,12 +1777,14 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
         set_nil(&vm.s(vm.top()));
         vm.top()++;
       }
+      pc = kFrameChanged;
       return;
     }
     case P::OP_RETURN1: {
       if (vm.cur->thread.hookmask != 0) {  // 同上（参考 lvm.c:1224）
         vm.top() = ra + 1;
         poscall(vm, 1);
+        pc = kFrameChanged;
         return;
       }
       int nres = ci.nresults;  // kMultRet(-1)：返 1 值（补位循环 nres>1 不跑）
@@ -1755,6 +1793,7 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       vm.cis().pop_back();
       if (nres == 0) {
         vm.top() = func;
+        pc = kFrameChanged;
         return;
       }
       vm.s(func) = v;
@@ -1763,6 +1802,7 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
         set_nil(&vm.s(vm.top()));
         vm.top()++;
       }
+      pc = kFrameChanged;
       return;
     }
     case P::OP_FORLOOP: {
@@ -1775,16 +1815,18 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
           set_int(&vm.s(ra + 2), static_cast<std::int64_t>(
                                      static_cast<std::uint64_t>(idx) +
                                      static_cast<std::uint64_t>(step)));
-          ci.pc -= bx;
+          pc -= bx;
         }
       } else if (floatforloop(vm, ra)) {
-        ci.pc -= bx;
+        pc -= bx;
       }
+      ci.pc = pc;  // 回边：中断/报错的位置必须指向跳转后的指令
       check_interrupt(vm);  // 参考：FORLOOP 结尾 updatetrap「allows a signal to break the loop」
       return;
     }
     case P::OP_FORPREP:
-      if (forprep(vm, ra)) ci.pc += bx + 1;
+      // forprep 可能报错（'for' 初值不是数字），位置 = 本条指令
+      if (forprep(vm, ra)) pc += bx + 1;
       return;
     case P::OP_TFORPREP: {
       // ra: 迭代器 ra+1: 状态 ra+2: 控制 ra+3:  closing——交换控制/closing
@@ -1792,8 +1834,9 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       vm.s(ra + 3) = vm.s(ra + 2);
       vm.s(ra + 2) = temp;
       M::register_tbc(vm, ra + 2);  // closing 变量登记 tbc（非 nil 时）
-      ci.pc += bx;  // 到 TFORCALL
-      const Instruction ni = code[ci.pc++];
+      pc += bx;  // 到 TFORCALL
+      const Instruction ni = code[pc++];
+      ci.pc = pc;  // 迭代器调用可能报错/yield
       // fallthrough: l_tforcall
       {
         const int na = P::get_a(ni);
@@ -1808,9 +1851,10 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
         if (auto r = execute(vm, vm.cis().size() - 1); !r)
           rethrow_escape(r.error());
         // 到 TFORLOOP
-        const Instruction li = code[ci.pc++];
+        const Instruction li = code[pc++];
         if (!is_nil(&vm.s(nbase + 3))) {  // 参考只判 nil
-          ci.pc -= P::get_bx(li);
+          pc -= P::get_bx(li);
+          ci.pc = pc;
           check_interrupt(vm);  // 融合块里也有回边
         }
       }
@@ -1821,19 +1865,22 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       vm.s(ra + 4) = vm.s(ra + 1);
       vm.s(ra + 3) = vm.s(ra);
       vm.top() = ra + 3 + 3;
+      ci.pc = pc;  // 迭代器调用可能报错/yield
       precall(vm, ra + 3, c);
       if (auto r = execute(vm, vm.cis().size() - 1); !r)  // 同上：OP_TFORCALL
         rethrow_escape(r.error());
-      const Instruction li = code[ci.pc++];
+      const Instruction li = code[pc++];
       if (!is_nil(&vm.s(ra + 3))) {
-        ci.pc -= P::get_bx(li);
+        pc -= P::get_bx(li);
+        ci.pc = pc;
         check_interrupt(vm);  // 泛型 for 的后续迭代走这里（TFORPREP 是融合首轮）
       }
       return;
     }
     case P::OP_TFORLOOP:
       if (!is_nil(&vm.s(ra + 3))) {
-        ci.pc -= bx;
+        pc -= bx;
+        ci.pc = pc;
         check_interrupt(vm);
       }
       return;
@@ -1847,9 +1894,10 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
         vm.top() = ci.top;
       last += n;
       if (P::get_k(i)) {
-        last += P::get_ax(code[ci.pc]) * (P::kMaxArgVC + 1);
-        ci.pc++;
+        last += P::get_ax(code[pc]) * (P::kMaxArgVC + 1);
+        pc++;
       }
+      ci.pc = pc;  // table_resize 可能分配失败
       if (last > h->asize) vm.gc_.table_resize(h, last, h->nsize);
       for (; n > 0; n--) {
         const Value val = vm.s(ra + n);
@@ -1879,6 +1927,7 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       getvararg(vm, ci, ra, &vm.s(ci.base + c));
       return;
     case P::OP_VARARGPREP:
+      ci.pc = pc;  // adjustvarargs 可能报错
       adjustvarargs(vm, ci, *ci.p->src);
       // 参考 lvm.c:1962：变参函数的 CALL 钩子在**调整好变参之后**补发
       // （trace_call 对变参函数提前返回，就是为了让到这里），发完把 oldpc
@@ -1890,19 +1939,19 @@ inline void step(VM& vm, CallInfo& ci, Instruction i) {
       ci.base = ci.func + 1;  // updatebase
       return;
     case P::OP_MMBIN: {
-      const Instruction pi = code[ci.pc - 2];
+      const Instruction pi = code[pc - 2];
       const int result = ci.base + P::get_a(pi);
       M::trybin_tm(vm, &vm.s(ra), &vm.s(ci.base + b), result, c);
       return;
     }
     case P::OP_MMBINI: {
-      const Instruction pi = code[ci.pc - 2];
+      const Instruction pi = code[pc - 2];
       const int result = ci.base + P::get_a(pi);
       M::trybini_tm(vm, &vm.s(ra), P::get_sbc(i), P::get_k(i), result, c);
       return;
     }
     case P::OP_MMBINK: {
-      const Instruction pi = code[ci.pc - 2];
+      const Instruction pi = code[pc - 2];
       const int result = ci.base + P::get_a(pi);
       M::trybinassoc_tm(vm, &vm.s(ra), &k[b], P::get_k(i), result, c);  // KB=k[b]
       return;
@@ -2190,12 +2239,35 @@ inline void finish_op(VM& vm, CallInfo& ci, std::size_t k) {
       continue;
     }
     }  // 合并分支收尾
-    std::size_t k = ci.pc;
+    // ---- Lua 帧的内层分发循环 ----
+    // 参考 luaV_execute 的 `for(;;) { vmfetch(); vmdispatch... }`：一个 Lua 帧
+    // 连续跑，只有帧切换（CALL/TAILCALL/RETURN*）才回外层状态机。三个缓存都是
+    // **帧常量**（尾调用会换 proto，所以它也走帧切换）：
+    //   * `code`/`kt`：推帧时算好的派生指针，不再每指令走 ci → p → src → data；
+    //   * `pc`：下一条指令，**寄存器里**（参考的 `pc` 局部变量）。`ci.pc` 只在
+    //     step 里"会报错/会被外部读"的时刻写回（参考的 savepc），取指不再读内存
+    //     ——原来的 store→load 转发在循环携带链上，每指令 ~5 周期。
+    // 每指令仍付一次 `ci.trap` 检查（钩子能在任意指令边界进来，参考同款）。
+    const Instruction* code = ci.code;
+    const Value* kt = ci.k;
+    std::uint32_t pc = ci.pc;
+    std::size_t k = 0;  // 当前指令下标（catch 里算 yield_pc）
     try {
-      if (ci.trap) k = hook::trace_exec(vm, ci);
-      const Instruction i = ci.code[k];   // 一次加载（派生指针在推帧时算好）
-      ci.pc = static_cast<std::uint32_t>(k + 1);
-      step(vm, ci, i);
+      for (;;) {
+        k = pc;
+        if (ci.trap) [[unlikely]] {
+          ci.pc = pc;  // trace_exec 以 ci.pc 为"即将执行的那条"
+          pc = static_cast<std::uint32_t>(hook::trace_exec(vm, ci));
+          code = ci.code;
+          kt = ci.k;
+          k = pc;
+        }
+        const Instruction i = code[pc];   // 一次加载（派生指针在推帧时算好）
+        pc = pc + 1;
+        ci.pc = pc;  // savepc：错误位置/钩子/调试读的是"下一条"
+        step(vm, ci, i, pc, code, kt);
+        if (pc == kFrameChanged) break;   // 帧变了：回外层重新取帧
+      }
     } catch (const Raise& r) {
       // 记住被打断的指令（参考 savedpc-1）：元方法 yield 出去时，本帧的
       // C++ 栈解退，resume 后靠这个下标补做 finish_op。

@@ -226,6 +226,104 @@ clidiff/difftest/mathdiff、ffi_host/object_host/table_host/multivm_host 全过�
 3. **更多粗粒度动词**：按"一次动作"切，不按运算符切；每加一个都要先量
    （mat4*vec4 打平就是证据）。
 
+## 0.2e VM 指令分发：为什么慢、修了什么（2026-11-09）
+
+### 症状与量法
+
+同一台机器、同一份脚本、交替取 3 次最小值。标量基准（`/tmp/opencode/vmbench`）：
+
+| 脚本 | 参考 Lua | 本侧（修前） | 倍数 |
+|---|---|---|---|
+| `loop_int`（30M 次 `x=x+i`） | 0.071s | 0.216s | 3.07x |
+| `loop_flt` | 0.062s | 0.209s | 3.40x |
+| `call`（20M 次函数调用） | 0.194s | 0.670s | 3.45x |
+| `table_get` | 0.072s | 0.229s | 3.16x |
+| `table_field` | 0.083s | 0.314s | 3.80x |
+| `mixed` | 0.114s | 0.348s | 3.05x |
+
+`perf stat` 把问题钉死到**指令条数**，不是 IPC：`loop_int` 每条字节码本侧
+retire **91 条**机器指令，参考 **31 条**；IPC 两侧都约 5.5（本侧甚至略高）。
+所以"慢"是解释器**每条指令干了三倍的事**，不是流水线效率差。
+
+### 根因：每条字节码都重跑一遍外层状态机
+
+旧 `execute` 是"一条指令一次 `for(;;)` 迭代"，循环头依次做：
+
+1. `vm.cis().size() > entry`（取帧表、比较）；
+2. `vm.gc_.urgent()`（GC 压力/不变式自检的派生位）；
+3. `vm.pending().has_value()`（错误展开状态）；
+4. `vm.cis().back()`、`ci.is_c`（C 帧分支）；
+5. `ci.close_level >= 0 || ci.yield_pc >= 0`（yield/close 重入）；
+6. `ci.pc` 读 → `ci.trap` 检查 → 取指 → `ci.pc = k+1` 写。
+
+这些检查**每一条指令**都付一遍，实测循环头约 **60 条机器指令**（参考的
+`vmfetch` 只有 `if (trap) ...; i = *(pc++)` 两条）。更糟的是 `ci.pc` 的
+store→load 转发在**循环携带链**上：`pc` 写内存 → 下一条指令从同一地址读
+→ 取指 → 间接跳转，每指令约 5 周期，正好对上实测的 ~16.7 周期/指令。
+
+### 修法：帧内分发循环（参考 `luaV_execute` 的形状）
+
+一个 Lua 帧连续跑，只有**帧切换**（`CALL`/`TAILCALL`/`RETURN*`）才回外层
+状态机。帧内缓存三个**帧常量**：`code`、`k`、`pc`（`pc` 是局部变量，取指
+不再读 `ci.pc`）；`ci.pc` 只在"会报错/会被外部读"的时刻写回（参考 savepc）。
+帧切换用哨兵 `kFrameChanged` 返回外层重新取帧——**不能在 pop 之后碰 `ci`**。
+
+关键点：`ci.pc` 的写回点不是每指令，而是每类慢路径：
+算术 `*_rt` 之前（k+2，跳过 MMBIN）、`new_table`/`table_resize`/`adjustvarargs`
+之前、回边（JMP/FORLOOP/TFORLOOP）的 `check_interrupt` 之前、`precall`/
+`poscall`/`close_tbc` 之前。这些点都有对应的错误位置语义，逐条在代码里注释。
+
+### 实测（同机交替取最小值）
+
+| 脚本 | 参考 | 修前 | 修后 | 修后倍数 |
+|---|---|---|---|---|
+| `loop_int` | 0.071s | 0.216s | **0.139s** | **1.94x** |
+| `loop_flt` | 0.060s | 0.209s | **0.136s** | **2.27x** |
+| `call` | 0.206s | 0.670s | **0.507s** | **2.47x** |
+| `table_get` | 0.067s | 0.229s | **0.137s** | **2.05x** |
+| `table_field` | 0.076s | 0.314s | **0.217s** | **2.85x** |
+| `mixed` | 0.119s | 0.348s | **0.219s** | **1.85x** |
+
+游戏/向量基准（`tools/perf/bg` 与 `/tmp/opencode/vecbench`）：
+
+- nbody：参考/本侧 **3.7x → 2.3x**（5.0s → 3.0s）；
+- trees：**2.6x → 2.3x**；spectral：**2.9x → 2.1x**；
+- vec4 积分器 0.411s → 0.356s；重度 vec4 0.819s → 0.702s；
+- mat4*vec4 **0.152s vs 参考标量 0.165s（反超）**。
+
+语义：`vmdiff` 1200/1200、`m8diff` 25/34（降门与全门）、order/tablediff/
+strdiff/clidiff/difftest/mathdiff/floatdiff/lexdiff/parsediff/dumpdiff/
+codediff/matchdiff/namediff/basediff/weakdiff/iodiff/osdiff/packdiff/utf8diff/
+dbgdiff 全过；八网、`ffi_host`/`object_host`/`table_host`/`multivm_host`、
+`vecmath_selftest` 全过。
+
+### 还没修的部分（下一刀在哪）
+
+修后仍是 2–2.8x，剩下的差距是**长尾的解释器工程**，不是单个 bug：
+
+1. **`pc` 仍会落栈**：`step` 太大、活跃值太多，clang 把 `pc` 溢出到
+   `0x18(%rsp)`，循环携带链又变成一次 store→load 转发。试过"传值返回"
+   （代码膨胀到 116 指令/字节码，更差）和"去掉 `interrupted`"（1% 量级）。
+   真要解决得走参考的**计算 goto + 冷路径 outline**：把慢路径拆成不内联的
+   函数，让热循环的活跃值降下来，`pc` 才能留在 callee-saved 寄存器。
+2. **字段提取**：`op/a/b/c/bx/sbx` 六件套在跳转表之前无条件算，约 10 条指令。
+   改成每个 case 现算能省一点（实测只降 4% 指令、时间不变——因为瓶颈在
+   循环携带链，不在吞吐）。
+3. **`vm.s(i)` 两次依赖加载**：`cur->thread.stack[i]` 是"load cur → load
+   stack.data → 索引"。参考的 `base` 是寄存器指针。要改就得引入"栈数据指针
+   缓存 + 代际检查"，并在所有可能扩栈的调用后刷新（参考的 updatebase）；
+   风险比这次高，收益约 10–15%。
+4. **32B Value 的拷贝**：MOVE/LOADK/moveresults 比参考多搬一倍字节。这是
+   16B 实验测过的固有代价（§0.2d），不再重复。
+
+### 顺带修掉的判据 bug
+
+`tools/hostsurface.py` 的 `scan()` 里 `for dirpath, _dirs, files in os.walk(...)`
+**把累加器 `files` 覆盖了**，于是只返回最后一个目录的文件清单。主树一直绿
+是因为目录项顺序恰好以 `spikes/m7` 结尾；worktree 的新 inode 顺序以
+`spikes/m5` 结尾，负对照③当场判红（"只扫到 2 个宿主侧文件"）。这正是
+"一个什么都没扫的检查器是满分选手"的现场。改成 `fnames` 后稳定扫到 7 个。
+
 ## 0.3 收尾：`trees` 追到底了，没有可修的地方（2026-11-04）
 
 我原以为 `trees`（分配 + GC 密集）是三道外部锚里**唯一有独立机会**的一格。
