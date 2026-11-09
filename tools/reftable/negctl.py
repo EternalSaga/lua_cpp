@@ -3790,6 +3790,17 @@ MUTATIONS = [
               "下一次参数读或 equals 就是 UAF。",
         probes=["object-host"],
     ),
+    # 热分发（computed goto）的负对照：把热 ADD 的实现从加法改成减法。
+    # 如果热路径是死的（kHotOp 没指到、或 run_hot 没被调用），这条变异
+    # 不会被任何网抓到——它同时钉"热路径真的在跑"和"语义与 step 一致"。
+    dict(
+        name="hot-add-becomes-sub",
+        file="src/vm/lua.vm.cppm",
+        old="HOT_ARITH(add, M::OpAdd)",
+        new="HOT_ARITH(add, M::OpSub)",
+        claim="热路径的 ADD 必须是加法；vm_tests 的算术断言必须抓到。",
+        probes=["vm_tests", "corpus-plain"],
+    ),
     # vecmath 自测的"把 add 改成减 ⇒ 当场红"现在登记成闸门判据，不再只是
     # 注释里的手工承诺。
     dict(
@@ -4518,8 +4529,8 @@ MUTATIONS = [
     dict(
         name="stress-topraise",
         file="src/vm/lua.vm.cppm",
-        old="          if (saved < frame_top) vm.top() = frame_top;",
-        new="          // NEGCTL: 不抬 top",
+        old="  if (saved < frame_top) vm.top() = frame_top;",
+        new="  // NEGCTL: 不抬 top",
         claim="推进 GC 前把 top 抬到 ci->top（ldo.c:455）：不抬则 traverse_thread "
               "把活局部清成 nil",
         probes=["corpus-stress"],

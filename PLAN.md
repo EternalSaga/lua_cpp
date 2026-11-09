@@ -327,6 +327,67 @@ dbgdiff 全过；八网、`ffi_host`/`object_host`/`table_host`/`multivm_host`�
 `spikes/m5` 结尾，负对照③当场判红（"只扫到 2 个宿主侧文件"）。这正是
 "一个什么都没扫的检查器是满分选手"的现场。改成 `fnames` 后稳定扫到 7 个。
 
+## 0.2f 计算 goto 原型：热分发把标量循环拉到 1.0–1.3x（2026-11-09）
+
+§0.2e 的帧内循环把标量循环从 2.0–2.8x 拉到 2.0–2.8x（修前 3.0–3.8x），
+但反汇编显示 `pc` 仍被寄存器分配器溢出到栈上：`step` 太大、活跃值太多。
+这一刀按参考 `luaV_execute` 的形状做 **computed goto**（GCC/Clang 的
+labels-as-values），把热 opcode 放进一个小函数 `run_hot`：
+
+- 热 opcode（MOVE/LOADI/LOADF/LOADK/LOADFALSE/LOADTRUE/LOADNIL/GETTABLE/
+  GETI/GETFIELD/ADD/SUB/MUL/ADDI/ADDK/SUBK/MULK/JMP/FORLOOP/CALL/RETURN0/
+  RETURN1）在 `run_hot` 里用 `goto *tab[op]` 分发；
+- 冷 opcode 返回 `Cold`，由 `execute` 的 `do_step` 交给 `step`；
+- **`step` 只有一个调用点**（`do_step`）。这是关键：多一个调用点，clang
+  就把 `step` 里的 lambda（op_arith/docondjump/op_order…）全部 outline，
+  nbody/trees 实测慢 15–50%。单调用点 + 内联后，`run_hot` 的 pc/st/base
+  才留在寄存器里。
+- `goto *` 是 GCC/Clang 扩展；MSVC 走 `#if LUA_HAS_COMPUTED_GOTO` 的回退
+  （只有 `do_step`，语义不变，少热分发这截）。
+
+### 实测（`perf stat cycles:u`，交替取 5 次最小值）
+
+| 脚本 | 修前/参考 | 计算 goto/参考 | 变化 |
+|---|---|---|---|
+| `loop_int` | 2.06x | **1.08x** | ‑47% |
+| `loop_flt` | 2.37x | **1.34x** | ‑44% |
+| `table_get` | 2.09x | **1.23x** | ‑41% |
+| `mixed` | 2.08x | **1.22x** | ‑41% |
+| `add20` | 1.68x | **1.00x** | ‑41% |
+| `move2` | 1.86x | **1.29x** | ‑31% |
+| `call` | 2.48x | **2.30x** | ‑7% |
+| `table_field` | 2.95x | **2.12x** | ‑28% |
+| nbody | 2.21x | **2.11x** | ‑4.7% |
+| spectral | 2.36x | **2.11x** | ‑10.9% |
+| trees | 2.39x | 2.48x | **+3.8%** |
+
+`add20` 已经与参考打平；标量循环/表读/混合负载都在 1.0–1.35x。剩下三个
+outlier 各有明确原因：`call` 是 CallInfo 136B + deque + moveresults 的
+调用路径；`table_field` 是 t_get/mainposition/equalkey 的表查找；`trees`
+是分配/GC 密集，热分发帮不上，且冷 opcode 多（SETFIELD/SETI/EQK 还是
+step），有 ~4% 的回退。
+
+### 原型期踩的两个坑（都写进注释了）
+
+1. **`Cold` 必须返回"指令下标"而不是 `pc`**：execute 的 `do_step` 用这个
+   下标重新取指。第一版返回 `pc`（= 下标 + 1），于是慢路径指令被跳过、
+   下一条被执行——`itemCheck(tree.right)` 把函数当参数传，树递归无限深。
+2. **`step` 必须只有一个调用点**：见上，多一个调用点就 outline lambda。
+
+### 判据
+
+- `hot-add-becomes-sub`（negctl）：把热 ADD 改成 SUB。`vm_tests` 抓到；
+  `corpus-plain`（vmdiff 小样本）没抓到，登记为"部分漏"（不是盲区）。
+- vmdiff 1200/1200、m8diff 25/34、全部差分网、八网、FFI 宿主、压力档
+  （`--gc-stress --inv-check=8`）全过。
+
+### 还没做
+
+- 把 SETFIELD/SETI/SETTABUP/GETTABUP/EQ/LT/LE/FORPREP 也放进热表，
+  把 trees 的 ~4% 回退抹平；
+- 调用路径瘦身（CallInfo 尺寸/deque/结果搬运）；
+- 表查找（t_get/mainposition/equalkey）的内联/瘦身。
+
 ## 0.3 收尾：`trees` 追到底了，没有可修的地方（2026-11-04）
 
 我原以为 `trees`（分配 + GC 密集）是三道外部锚里**唯一有独立机会**的一格。

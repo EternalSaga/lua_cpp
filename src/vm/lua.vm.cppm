@@ -1976,6 +1976,424 @@ inline void step(VM& vm, CallInfo& ci, Instruction i, std::uint32_t& pc,
   }
 }
 
+
+/// `goto *label`（labels-as-values）是 GCC/Clang 扩展。MSVC 没有，走
+/// execute 的 do_step 回退（语义不变，只是少了热分发这截）。
+#if defined(__GNUC__) || defined(__clang__)
+#define LUA_HAS_COMPUTED_GOTO 1
+#else
+#define LUA_HAS_COMPUTED_GOTO 0
+#endif
+
+#if LUA_HAS_COMPUTED_GOTO
+/// 哪些 opcode 走 run_hot 的 computed-goto 热循环。表要和 run_hot 里的
+/// dispatch 表保持一致；不一致的后果是"热 opcode 走了 step"（慢）或
+/// "冷 opcode 进了热循环又立刻退出"（多一次函数调用），都不会错语义。
+inline constexpr bool kHotOp[P::kNumOpcodes] = {
+  true , true , true , true , false,  // MOVE, LOADI, LOADF, LOADK, LOADKX
+  true , false, true , true , false,  // LOADFALSE, LFALSESKIP, LOADTRUE, LOADNIL, GETUPVAL
+  false, false, true , true , true,  // SETUPVAL, GETTABUP, GETTABLE, GETI, GETFIELD
+  false, false, false, false, false,  // SETTABUP, SETTABLE, SETI, SETFIELD, NEWTABLE
+  false, true , true , true , true,  // SELF, ADDI, ADDK, SUBK, MULK
+  false, false, false, false, false,  // MODK, POWK, DIVK, IDIVK, BANDK
+  false, false, false, false, true,  // BORK, BXORK, SHLI, SHRI, ADD
+  true , true , false, false, false,  // SUB, MUL, MOD, POW, DIV
+  false, false, false, false, false,  // IDIV, BAND, BOR, BXOR, SHL
+  false, false, false, false, false,  // SHR, MMBIN, MMBINI, MMBINK, UNM
+  false, false, false, false, false,  // BNOT, NOT, LEN, CONCAT, CLOSE
+  false, true , false, false, false,  // TBC, JMP, EQ, LT, LE
+  false, false, false, false, false,  // EQK, EQI, LTI, LEI, GTI
+  false, false, false, true , false,  // GEI, TEST, TESTSET, CALL, TAILCALL
+  false, true , true , true , false,  // RETURN, RETURN0, RETURN1, FORLOOP, FORPREP
+  false, false, false, false, false,  // TFORPREP, TFORCALL, TFORLOOP, SETLIST, CLOSURE
+  false, false, false, false, false,  // VARARG, GETVARG, ERRNNIL, VARARGPREP, EXTRAARG
+};
+
+/// 热路径分发的出口。`Cold` 时 `pc` 是**指令下标**（不是下一条），
+/// execute 的 do_step 用它重新取指、交给 step；`FrameChanged` 时帧已经
+/// 切走（CALL/RETURN），execute 回外层重新取帧。
+struct HotExit {
+  std::uint32_t pc;
+  /// `Cold` = 这条指令没执行（慢路径/元方法），`pc` 是**指令下标**，
+  /// 交回 execute 的 do_step 用 step 跑；
+  /// `FrameChanged` = 帧已切换（CALL/RETURN），回外层重新取帧。
+  enum Kind : std::uint8_t { Cold, FrameChanged } kind;
+};
+
+// 热 opcode 的算术快路径。`pc++` 跳过伴随的 MMBIN，位置照抄 step 的
+// op_arith（参考 arith_opi 先 pc++ 再算）；快路径失败就交回 step，
+// 由它走 *_rt/元方法/报错。
+#define HOT_ARITH(label, luaop)                                               \
+  L_##label : {                                                               \
+    const int ra = base + P::get_a(i);                                        \
+    const Value* v1 = &st[base + P::get_b(i)];                                \
+    const Value* v2 = &st[base + P::get_c(i)];                                \
+    if (is_integer(v1) && is_integer(v2)) {                                   \
+      std::int64_t r = 0;                                                     \
+      if (M::int_arith_fast(luaop, v1->payload.i, v2->payload.i, &r)) {       \
+        pc++;                                                                 \
+        ci.pc = pc;                                                           \
+        set_int(&st[ra], r);                                                  \
+        goto dispatch;                                                        \
+      }                                                                       \
+      return {pc - 1, HotExit::Cold};                                      \
+    }                                                                         \
+    double n1 = 0, n2 = 0;                                                    \
+    if (to_number_ns(v1, &n1) && to_number_ns(v2, &n2)) {                     \
+      double rf = 0;                                                          \
+      if (M::num_arith_fast(luaop, n1, n2, &rf)) {                            \
+        pc++;                                                                 \
+        ci.pc = pc;                                                           \
+        set_flt(&st[ra], rf);                                                 \
+        goto dispatch;                                                        \
+      }                                                                       \
+    }                                                                         \
+    return {pc - 1, HotExit::Cold};                                        \
+  }
+
+#define HOT_ARITH_K(label, luaop)                                             \
+  L_##label : {                                                               \
+    const int ra = base + P::get_a(i);                                        \
+    const Value* v1 = &st[base + P::get_b(i)];                                \
+    const Value* v2 = &k[P::get_c(i)];                                        \
+    if (is_integer(v1) && is_integer(v2)) {                                   \
+      std::int64_t r = 0;                                                     \
+      if (M::int_arith_fast(luaop, v1->payload.i, v2->payload.i, &r)) {       \
+        pc++;                                                                 \
+        ci.pc = pc;                                                           \
+        set_int(&st[ra], r);                                                  \
+        goto dispatch;                                                        \
+      }                                                                       \
+      return {pc - 1, HotExit::Cold};                                      \
+    }                                                                         \
+    double n1 = 0, n2 = 0;                                                    \
+    if (to_number_ns(v1, &n1) && to_number_ns(v2, &n2)) {                     \
+      double rf = 0;                                                          \
+      if (M::num_arith_fast(luaop, n1, n2, &rf)) {                            \
+        pc++;                                                                 \
+        ci.pc = pc;                                                           \
+        set_flt(&st[ra], rf);                                                 \
+        goto dispatch;                                                        \
+      }                                                                       \
+    }                                                                         \
+    return {pc - 1, HotExit::Cold};                                        \
+  }
+
+/// GC 压力/不变式自检的一步（`--gc-stress` / `--inv-check`）。**推进前必须
+/// 把 top 抬到本帧顶**：参考只在 checkGC 落点扫栈，那些点上 L->top 天然覆盖
+/// 全部活局部变量；任意指令边界不成立（见 execute 里的长注释）。
+inline void stress_step(VM& vm, CallInfo& ci) {
+  const int saved = vm.top();
+  const int frame_top = ci.top;
+  struct Restore {
+    VM& v;
+    int saved;
+    ~Restore() { v.top() = saved; }
+  } restore{vm, saved};
+  if (saved < frame_top) vm.top() = frame_top;
+  vm.gc_.inv_check();
+  if (vm.gc_.stress()) vm.gc_.step();
+}
+
+/// 热 opcode 的 computed-goto 分发（GCC/Clang 的 labels-as-values 扩展）。
+///
+/// **只放热路径**：冷 opcode 返回 `Cold`，由 execute 的 do_step 交给 `step`
+/// 跑一条，然后重新进入这里。这样这个函数的活跃值少，`pc`/`st`/`base` 才能
+/// 留在寄存器里——上一轮实测 `step` 太大，clang 把 pc 溢出到栈上，循环携带链
+/// 变成一次 store→load 转发（每指令约 5 周期）。
+///
+/// `st` 是栈数据指针的缓存：热 opcode 不扩栈（t_get/算术都不分配），所以
+/// 在 `run_hot` 的生命周期内稳定；`stress` 块里的终结器可能扩栈，块后刷新。
+/// `base` 是帧基址：帧内只有 VARARGPREP/TAILCALL 会改它，两者都是冷路径
+/// （返回 `Cold`，execute 重进时重新读 ci.base）。
+///
+/// **热分支是 step 对应 case 的复制**：改一边必须改另一边。差分网（vmdiff/
+/// m8diff/clidiff/dbgdiff）和 negctl 的 `hot-add-becomes-sub` 钉住"热路径真的
+/// 在跑、且语义与 step 一致"。
+inline HotExit run_hot(VM& vm, CallInfo& ci, std::uint32_t pc,
+                       const Instruction* code, const Value* k, bool stress) {
+  Instruction i;
+  int base = ci.base;  // 帧基址；VARARGPREP 是冷路径，重进时重读
+  Value* st = vm.cur->thread.stack.data();
+  // 按 OpCode 枚举顺序；没实现的一律 L_slow（交给 step）。
+  static const void* const tab[P::kNumOpcodes] = {
+    &&L_move,          // MOVE
+    &&L_loadi,         // LOADI
+    &&L_loadf,         // LOADF
+    &&L_loadk,         // LOADK
+    &&L_slow,          // LOADKX
+    &&L_loadfalse,     // LOADFALSE
+    &&L_slow,          // LFALSESKIP
+    &&L_loadtrue,      // LOADTRUE
+    &&L_loadnil,       // LOADNIL
+    &&L_slow,          // GETUPVAL
+    &&L_slow,          // SETUPVAL
+    &&L_slow,          // GETTABUP
+    &&L_gettable,      // GETTABLE
+    &&L_geti,          // GETI
+    &&L_getfield,      // GETFIELD
+    &&L_slow,          // SETTABUP
+    &&L_slow,          // SETTABLE
+    &&L_slow,          // SETI
+    &&L_slow,          // SETFIELD
+    &&L_slow,          // NEWTABLE
+    &&L_slow,          // SELF
+    &&L_addi,          // ADDI
+    &&L_addk,          // ADDK
+    &&L_subk,          // SUBK
+    &&L_mulk,          // MULK
+    &&L_slow,          // MODK
+    &&L_slow,          // POWK
+    &&L_slow,          // DIVK
+    &&L_slow,          // IDIVK
+    &&L_slow,          // BANDK
+    &&L_slow,          // BORK
+    &&L_slow,          // BXORK
+    &&L_slow,          // SHLI
+    &&L_slow,          // SHRI
+    &&L_add,           // ADD
+    &&L_sub,           // SUB
+    &&L_mul,           // MUL
+    &&L_slow,          // MOD
+    &&L_slow,          // POW
+    &&L_slow,          // DIV
+    &&L_slow,          // IDIV
+    &&L_slow,          // BAND
+    &&L_slow,          // BOR
+    &&L_slow,          // BXOR
+    &&L_slow,          // SHL
+    &&L_slow,          // SHR
+    &&L_slow,          // MMBIN
+    &&L_slow,          // MMBINI
+    &&L_slow,          // MMBINK
+    &&L_slow,          // UNM
+    &&L_slow,          // BNOT
+    &&L_slow,          // NOT
+    &&L_slow,          // LEN
+    &&L_slow,          // CONCAT
+    &&L_slow,          // CLOSE
+    &&L_slow,          // TBC
+    &&L_jmp,           // JMP
+    &&L_slow,          // EQ
+    &&L_slow,          // LT
+    &&L_slow,          // LE
+    &&L_slow,          // EQK
+    &&L_slow,          // EQI
+    &&L_slow,          // LTI
+    &&L_slow,          // LEI
+    &&L_slow,          // GTI
+    &&L_slow,          // GEI
+    &&L_slow,          // TEST
+    &&L_slow,          // TESTSET
+    &&L_call,          // CALL
+    &&L_slow,          // TAILCALL
+    &&L_slow,          // RETURN
+    &&L_return0,          // RETURN0
+    &&L_return1,          // RETURN1
+    &&L_forloop,       // FORLOOP
+    &&L_slow,          // FORPREP
+    &&L_slow,          // TFORPREP
+    &&L_slow,          // TFORCALL
+    &&L_slow,          // TFORLOOP
+    &&L_slow,          // SETLIST
+    &&L_slow,          // CLOSURE
+    &&L_slow,          // VARARG
+    &&L_slow,          // GETVARG
+    &&L_slow,          // ERRNNIL
+    &&L_slow,          // VARARGPREP
+    &&L_slow,          // EXTRAARG
+  };
+ dispatch:
+  if (stress) [[unlikely]] {
+    stress_step(vm, ci);
+    st = vm.cur->thread.stack.data();  // 终结器可能扩栈
+  }
+  i = code[pc];
+  pc = pc + 1;
+  ci.pc = pc;
+  goto *tab[P::get_op(i)];
+
+ L_move:
+  st[base + P::get_a(i)] = st[base + P::get_b(i)];
+  goto dispatch;
+ L_loadi:
+  set_int(&st[base + P::get_a(i)], P::get_sbx(i));
+  goto dispatch;
+ L_loadf:
+  set_flt(&st[base + P::get_a(i)], static_cast<double>(P::get_sbx(i)));
+  goto dispatch;
+ L_loadk:
+  st[base + P::get_a(i)] = k[P::get_bx(i)];
+  goto dispatch;
+ L_loadfalse:
+  set_bool(&st[base + P::get_a(i)], false);
+  goto dispatch;
+ L_loadtrue:
+  set_bool(&st[base + P::get_a(i)], true);
+  goto dispatch;
+ L_loadnil:
+  for (int j = 0; j <= P::get_b(i); j++)
+    set_nil(&st[base + P::get_a(i) + j]);
+  goto dispatch;
+ L_getfield: {
+  const int rb = base + P::get_b(i);
+  const Value key = k[P::get_c(i)];
+  if (is_table(&st[rb])) {
+    if (const Value* v =
+            vm.gc_.t_get(obj::gco2t(gc_value(&st[rb])), key);
+        v != nullptr) {
+      st[base + P::get_a(i)] = *v;
+      goto dispatch;
+    }
+  }
+  return {pc - 1, HotExit::Cold};  // finishget（元方法/报错）在 step
+ }
+ L_geti: {
+  const int rb = base + P::get_b(i);
+  Value key;
+  set_int(&key, P::get_c(i));
+  if (is_table(&st[rb])) {
+    if (const Value* v =
+            vm.gc_.t_get(obj::gco2t(gc_value(&st[rb])), key);
+        v != nullptr) {
+      st[base + P::get_a(i)] = *v;
+      goto dispatch;
+    }
+  }
+  return {pc - 1, HotExit::Cold};
+ }
+ L_gettable: {
+  const int rb = base + P::get_b(i);
+  const Value* key = &st[base + P::get_c(i)];
+  if (is_integer(key)) {  // fastgeti
+    if (is_table(&st[rb])) {
+      const std::int64_t kk = key->payload.i;
+      auto* h = obj::gco2t(gc_value(&st[rb]));
+      if (kk >= 0 && static_cast<std::uint64_t>(kk) < h->asize) {
+        const Value& s = h->array[kk];
+        if (!is_empty(&s)) {
+          st[base + P::get_a(i)] = s;
+          goto dispatch;
+        }
+      }
+    }
+  }
+  if (is_table(&st[rb])) {
+    if (const Value* v =
+            vm.gc_.t_get(obj::gco2t(gc_value(&st[rb])), *key);
+        v != nullptr) {
+      st[base + P::get_a(i)] = *v;
+      goto dispatch;
+    }
+  }
+  return {pc - 1, HotExit::Cold};
+ }
+ HOT_ARITH(add, M::OpAdd)
+ HOT_ARITH(sub, M::OpSub)
+ HOT_ARITH(mul, M::OpMul)
+ L_jmp:
+  pc += P::get_sj(i);
+  ci.pc = pc;
+  check_interrupt(vm);
+  goto dispatch;
+ L_forloop: {
+  const int ra = base + P::get_a(i);
+  if (is_integer(&st[ra + 1])) {
+    auto count = static_cast<std::uint64_t>(st[ra].payload.i);
+    if (count > 0) {
+      const std::int64_t step = st[ra + 1].payload.i;
+      const std::int64_t idx = st[ra + 2].payload.i;
+      set_int(&st[ra], static_cast<std::int64_t>(count - 1));
+      set_int(&st[ra + 2],
+              static_cast<std::int64_t>(static_cast<std::uint64_t>(idx) +
+                                        static_cast<std::uint64_t>(step)));
+      pc -= P::get_bx(i);
+    }
+  } else {
+    return {pc - 1, HotExit::Cold};  // floatforloop 在 step
+  }
+  ci.pc = pc;
+  check_interrupt(vm);
+  goto dispatch;
+ }
+ L_addi: {  // op_arithI
+  const int ra = base + P::get_a(i);
+  const Value* v1 = &st[base + P::get_b(i)];
+  const std::int64_t imm = P::get_scc(i);
+  if (is_integer(v1)) {
+    std::int64_t r = 0;
+    if (M::int_arith_fast(M::OpAdd, v1->payload.i, imm, &r)) {
+      pc++;
+      ci.pc = pc;
+      set_int(&st[ra], r);
+      goto dispatch;
+    }
+    return {pc - 1, HotExit::Cold};
+  }
+  if (is_float(v1)) {
+    double rf = 0;
+    if (M::num_arith_fast(M::OpAdd, v1->payload.n,
+                          static_cast<double>(imm), &rf)) {
+      pc++;
+      ci.pc = pc;
+      set_flt(&st[ra], rf);
+      goto dispatch;
+    }
+  }
+  return {pc - 1, HotExit::Cold};
+ }
+ HOT_ARITH_K(addk, M::OpAdd)
+ HOT_ARITH_K(subk, M::OpSub)
+ HOT_ARITH_K(mulk, M::OpMul)
+ L_call: {
+  const int ra = base + P::get_a(i);
+  if (P::get_b(i) != 0) vm.top() = ra + P::get_b(i);
+  precall(vm, ra, P::get_c(i) - 1);
+  check_interrupt(vm);  // 递归里没有回边，只有 CALL —— 参考同规
+  return {pc, HotExit::FrameChanged};
+ }
+ L_return0: {
+  if (vm.cur->thread.hookmask != 0)
+    return {pc - 1, HotExit::Cold};  // 有钩子：poscall 要发 RET 事件
+  int nres = ci.nresults;
+  const int func = ci.func;
+  vm.cis().pop_back();
+  vm.top() = func;
+  for (; nres > 0; nres--) {
+    set_nil(&vm.s(vm.top()));
+    vm.top()++;
+  }
+  return {pc, HotExit::FrameChanged};
+ }
+ L_return1: {
+  if (vm.cur->thread.hookmask != 0) return {pc - 1, HotExit::Cold};
+  int nres = ci.nresults;
+  const int func = ci.func;
+  const Value v = vm.s(base + P::get_a(i));
+  vm.cis().pop_back();
+  if (nres == 0) {
+    vm.top() = func;
+    return {pc, HotExit::FrameChanged};
+  }
+  vm.s(func) = v;
+  vm.top() = func + 1;
+  for (; nres > 1; nres--) {
+    set_nil(&vm.s(vm.top()));
+    vm.top()++;
+  }
+  return {pc, HotExit::FrameChanged};
+ }
+ L_slow:
+  // 冷 opcode：交回 execute 用 step 跑。**返回指令下标（pc-1）**，让 execute
+  // 的 do_step 用同一条路径取指；step 因此只有一个调用点，才能像原来一样
+  // 内联进 execute（多一个调用点 clang 就把 lambda 全部 outline，nbody/trees
+  // 实测慢 15–50%）。
+  return {pc - 1, HotExit::Cold};
+}
+#undef HOT_ARITH
+#undef HOT_ARITH_K
+#endif  // LUA_HAS_COMPUTED_GOTO
+
 /// 预算耗尽之后，"把错误交回脚本"这件事**本身就是逃逸**。
 ///
 /// 为什么必须拦：`pcall` 接住预算错误之后脚本会继续跑，而预算已经耗尽 ⇒
@@ -2245,31 +2663,41 @@ inline void finish_op(VM& vm, CallInfo& ci, std::size_t k) {
     bool stress = vm.gc_.urgent();
     try {
       for (;;) {
-        if (stress) [[unlikely]] {
-          const int saved = vm.top();
-          const int frame_top = ci.top;
-          struct Restore {
-            VM& v;
-            int saved;
-            ~Restore() { v.top() = saved; }
-          } restore{vm, saved};
-          if (saved < frame_top) vm.top() = frame_top;
-          vm.gc_.inv_check();
-          if (vm.gc_.stress()) vm.gc_.step();
-        }
         k = pc;
         if (ci.trap) [[unlikely]] {
+          if (stress) stress_step(vm, ci);  // 有钩子时 run_hot 不接管
           ci.pc = pc;  // trace_exec 以 ci.pc 为"即将执行的那条"
           pc = static_cast<std::uint32_t>(hook::trace_exec(vm, ci));
           code = ci.code;
           kt = ci.k;
           k = pc;
         }
-        const Instruction i = code[pc];   // 一次加载（派生指针在推帧时算好）
-        pc = pc + 1;
-        ci.pc = pc;  // savepc：错误位置/钩子/调试读的是"下一条"
-        step(vm, ci, i, pc, code, kt);
-        if (pc == kFrameChanged) break;   // 帧变了：回外层重新取帧
+        if (ci.trap) [[unlikely]] {
+          // 行/计数钩子还在：逐条走 step（run_hot 不查 trap，不能连跑）
+          goto do_step;
+        }
+#if LUA_HAS_COMPUTED_GOTO
+        if (kHotOp[P::get_op(code[pc])]) {
+          HotExit e = run_hot(vm, ci, pc, code, kt, stress);
+          pc = e.pc;
+          if (e.kind == HotExit::FrameChanged) break;
+          if (e.kind == HotExit::Cold) goto do_step;  // pc = 指令下标
+        } else
+#endif
+        {
+          goto do_step;
+        }
+      do_step:
+        // **step 的唯一调用点**（冷 opcode 与钩子路径共用）。多一个调用点
+        // clang 就会把 step 里的 lambda 全部 outline，实测 nbody +33%。
+        {
+          k = pc;
+          const Instruction i = code[pc];
+          pc = pc + 1;
+          ci.pc = pc;
+          step(vm, ci, i, pc, code, kt);
+          if (pc == kFrameChanged) break;
+        }
       }
     } catch (const Raise& r) {
       // 记住被打断的指令（参考 savedpc-1）：元方法 yield 出去时，本帧的
