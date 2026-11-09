@@ -1992,11 +1992,11 @@ inline void step(VM& vm, CallInfo& ci, Instruction i, std::uint32_t& pc,
 inline constexpr bool kHotOp[P::kNumOpcodes] = {
   true , true , true , true , false,  // MOVE, LOADI, LOADF, LOADK, LOADKX
   true , false, true , true , false,  // LOADFALSE, LFALSESKIP, LOADTRUE, LOADNIL, GETUPVAL
-  false, false, true , true , true,  // SETUPVAL, GETTABUP, GETTABLE, GETI, GETFIELD
+  false, true , true , true , true ,  // SETUPVAL, GETTABUP, GETTABLE, GETI, GETFIELD
   false, false, false, false, false,  // SETTABUP, SETTABLE, SETI, SETFIELD, NEWTABLE
-  false, true , true , true , true,  // SELF, ADDI, ADDK, SUBK, MULK
+  false, true , true , true , true ,  // SELF, ADDI, ADDK, SUBK, MULK
   false, false, false, false, false,  // MODK, POWK, DIVK, IDIVK, BANDK
-  false, false, false, false, true,  // BORK, BXORK, SHLI, SHRI, ADD
+  false, false, false, false, true ,  // BORK, BXORK, SHLI, SHRI, ADD
   true , true , false, false, false,  // SUB, MUL, MOD, POW, DIV
   false, false, false, false, false,  // IDIV, BAND, BOR, BXOR, SHL
   false, false, false, false, false,  // SHR, MMBIN, MMBINI, MMBINK, UNM
@@ -2095,6 +2095,16 @@ inline void stress_step(VM& vm, CallInfo& ci) {
   if (vm.gc_.stress()) vm.gc_.step();
 }
 
+/// 热 GETFIELD/GETTABUP 的键查找：短串走指针比较的 t_getstr，其余走
+/// 通用 t_get。**noinline**：让 run_hot 的代码保持小（spectral 这类
+/// 不用 GETFIELD 的负载对 run_hot 的布局/icache 很敏感）。
+[[gnu::noinline]] inline const Value* getfield_hot(VM& vm, obj::Table* t,
+                                                   const Value& key) {
+  if (tt::novariant(key.tt) == tt::VSHRSTR)
+    return vm.gc_.t_getstr(t, obj::gco2ts(gc_value(&key)));
+  return vm.gc_.t_get(t, key);
+}
+
 /// 热 opcode 的 computed-goto 分发（GCC/Clang 的 labels-as-values 扩展）。
 ///
 /// **只放热路径**：冷 opcode 返回 `Cold`，由 execute 的 do_step 交给 `step`
@@ -2128,7 +2138,7 @@ inline HotExit run_hot(VM& vm, CallInfo& ci, std::uint32_t pc,
     &&L_loadnil,       // LOADNIL
     &&L_slow,          // GETUPVAL
     &&L_slow,          // SETUPVAL
-    &&L_slow,          // GETTABUP
+    &&L_gettabup,      // GETTABUP
     &&L_gettable,      // GETTABLE
     &&L_geti,          // GETI
     &&L_getfield,      // GETFIELD
@@ -2235,19 +2245,6 @@ inline HotExit run_hot(VM& vm, CallInfo& ci, std::uint32_t pc,
   for (int j = 0; j <= P::get_b(i); j++)
     set_nil(&st[base + P::get_a(i) + j]);
   goto dispatch;
- L_getfield: {
-  const int rb = base + P::get_b(i);
-  const Value key = k[P::get_c(i)];
-  if (is_table(&st[rb])) {
-    if (const Value* v =
-            vm.gc_.t_get(obj::gco2t(gc_value(&st[rb])), key);
-        v != nullptr) {
-      st[base + P::get_a(i)] = *v;
-      goto dispatch;
-    }
-  }
-  return {pc - 1, HotExit::Cold};  // finishget（元方法/报错）在 step
- }
  L_geti: {
   const int rb = base + P::get_b(i);
   Value key;
@@ -2382,6 +2379,36 @@ inline HotExit run_hot(VM& vm, CallInfo& ci, std::uint32_t pc,
     vm.top()++;
   }
   return {pc, HotExit::FrameChanged};
+ }
+ L_gettabup: {
+  // 全局访问（`_ENV` 是普通表）走短串快路径：这是真实脚本里最高频的
+  // 表查找形状。缺席/元方法/非表交给 step 的 finishget。
+  const int ra = base + P::get_a(i);
+  const UpVal* uv = cl_value(&st[base - 1])->upvals[P::get_b(i)];
+  const Value& upv = state::uv_ref(uv);
+  const Value key = k[P::get_c(i)];
+  if (is_table(&upv)) {
+    const Value* v =
+        getfield_hot(vm, obj::gco2t(gc_value(&upv)), key);
+    if (v != nullptr) {
+      st[ra] = *v;
+      goto dispatch;
+    }
+  }
+  return {pc - 1, HotExit::Cold};  // finishget 在 step
+ }
+ L_getfield: {
+  const int rb = base + P::get_b(i);
+  const Value key = k[P::get_c(i)];
+  if (is_table(&st[rb])) {
+    const Value* v =
+        getfield_hot(vm, obj::gco2t(gc_value(&st[rb])), key);
+    if (v != nullptr) {
+      st[base + P::get_a(i)] = *v;
+      goto dispatch;
+    }
+  }
+  return {pc - 1, HotExit::Cold};  // finishget（元方法/报错）在 step
  }
  L_slow:
   // 冷 opcode：交回 execute 用 step 跑。**返回指令下标（pc-1）**，让 execute

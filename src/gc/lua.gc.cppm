@@ -620,6 +620,27 @@ class Collector {
     const Value* v = getgeneric(t, key, false);
     return (v == nullptr || is_empty(v)) ? nullptr : v;
   }
+  /// luaH_Hgetshortstr 的对应物：**短串键**的专用查找。短串是 intern 的，
+  /// 所以节点键与查询键可以按**指针**比（参考 eqshrstr 同规）。热 GETFIELD
+  /// 的键几乎都是短串常量，走这里能省掉 t_get → getgeneric → mainposition
+  /// → equalkey 的四层调用。
+  ///
+  /// 前提：`key` 必须是短串（调用方先查 `key.tt == tt::VSHRSTR`）。
+  /// 返回 nullptr = 缺席（含已删除/空值节点）。
+  [[gnu::always_inline]] const Value* t_getstr(obj::Table* t,
+                                               obj::TString* key) {
+    if (t->nsize == 0) return nullptr;
+    obj::Node* n = t->node + (key->hash & (t->nsize - 1u));
+    for (;;) {
+      if (tt::novariant(n->key.tt) == tt::VSHRSTR &&
+          obj::gco2ts(gc_value(&n->key)) == key)
+        return is_empty(&n->value) ? nullptr : &n->value;
+      const int nx = n->next;
+      if (nx == 0) return nullptr;
+      n += nx;
+    }
+  }
+
   /// luaH_next（ltable.c:361）：数组下序 → 哈希物理序；返回 false 终止
   bool t_next(obj::Table* t, const Value& key0, Value& nk, Value& nv) {
     std::uint32_t i = findindex(t, key0);
