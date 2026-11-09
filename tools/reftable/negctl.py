@@ -3801,6 +3801,19 @@ MUTATIONS = [
         claim="热路径的 ADD 必须是加法；vm_tests 的算术断言必须抓到。",
         probes=["vm_tests", "corpus-plain"],
     ),
+    # 短串表查找快路径的负对照：跳过键比较，把同桶的另一个字符串当命中。
+    # 如果 t_getstr 是死代码（快路径没进），这条变异不会被任何网抓到。
+    dict(
+        name="tgetstr-skips-key-compare",
+        file="src/gc/lua.gc.cppm",
+        old="      if (tt::novariant(n->key.tt) == tt::VSHRSTR &&\n"
+            "          obj::gco2ts(gc_value(&n->key)) == key)\n"
+            "        return is_empty(&n->value) ? nullptr : &n->value;",
+        new="      if (tt::novariant(n->key.tt) == tt::VSHRSTR)\n"
+            "        return is_empty(&n->value) ? nullptr : &n->value;  // NEGCTL: 不比较键",
+        claim="短串快路径必须比较键；跳过比较会把同桶的另一个字符串当成命中。",
+        probes=["table-plain", "corpus-plain"],
+    ),
     # vecmath 自测的"把 add 改成减 ⇒ 当场红"现在登记成闸门判据，不再只是
     # 注释里的手工承诺。
     dict(
