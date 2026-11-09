@@ -416,6 +416,40 @@ step），有 ~4% 的回退。
 （参考 `startfunc`/`returning`），省掉每帧一次 `run_hot` 调用 + 外层
 状态机检查；估计再拿 15–25%。
 
+## 0.2h 表查找：短串键的指针比较快路径（2026-11-09）
+
+`table_field`（`s = s + t.x`）在计算 goto 之后仍 2.1x。profile：
+`mainposition` 37% + `t_get` 12%——热 GETFIELD 的键几乎都是**短串常量**，
+却走了 `t_get → getgeneric → mainposition → equalkey` 四层调用。参考有
+`luaH_Hgetshortstr` 专用路径：短串是 intern 的，节点键与查询键可以按
+**指针**比。
+
+落地：
+
+- `Collector::t_getstr`：短串专用查找（`key->hash & (nsize-1)` + 指针
+  比较链走）；注意 Value 的 tt 带 collectable 位，判断要用
+  `tt::novariant(key.tt) == tt::VSHRSTR`（第一版直接比 `VSHRSTR`，快路径
+  从来没进过，table_field 一点没快——这是最容易静默失效的一格）。
+- `getfield_hot`：**noinline** 的小 helper（短串走 t_getstr，其余 t_get）。
+  为什么 noinline：把快路径 inline 进 `run_hot` 时 table_field 能到 427M
+  （‑45%），但 spectral **+7%**——它不用 GETFIELD，纯粹是 `run_hot` 的
+  布局/icache 被撑大了。noinline 之后 table_field 485M（‑39%）、
+  spectral 回到 +0.2%，是更好的交易。
+- `GETTABUP` 也进热表（全局访问是最高频的表查找形状）；`GETTABUP`/
+  `GETFIELD` 的标签挪到 `L_return1` 之后，改善热布局。
+
+实测（perf cycles，5 次交替取最小）：
+
+| 基准 | 修前 | 修后 | 变化 |
+|---|---|---|---|
+| `table_field` | 795M | **485M** | **‑39%** |
+| trees | 3.20B | **2.82B** | **‑11.9%** |
+| nbody | 14.16B | **13.55B** | **‑4.3%** |
+| spectral | 2.56B | 2.57B | +0.2% |
+
+判据：vmdiff 1200/1200、m8diff 25/34、全部差分网、八网、FFI 宿主、压力档
+全过。
+
 ## 0.3 收尾：`trees` 追到底了，没有可修的地方（2026-11-04）
 
 我原以为 `trees`（分配 + GC 密集）是三道外部锚里**唯一有独立机会**的一格。
