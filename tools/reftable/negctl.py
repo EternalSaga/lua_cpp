@@ -3801,6 +3801,15 @@ MUTATIONS = [
         claim="热路径的 ADD 必须是加法；vm_tests 的算术断言必须抓到。",
         probes=["vm_tests", "corpus-plain"],
     ),
+    # 热 GETUPVAL 的负对照：读错上值索引（A 域而不是 B 域）。
+    dict(
+        name="hot-getupval-wrong-index",
+        file="src/vm/lua.vm.cppm",
+        old="  const UpVal* uv = cl_value(&st[base - 1])->upvals[P::get_b(i)];\n  st[base + P::get_a(i)] = state::uv_ref(uv);",
+        new="  const UpVal* uv = cl_value(&st[base - 1])->upvals[P::get_a(i)];\n  st[base + P::get_a(i)] = state::uv_ref(uv);",
+        claim="热 GETUPVAL 必须读 B 域的上值；读 A 域会把结果写错。",
+        probes=["vm_tests", "corpus-plain"],
+    ),
     # 短串表查找快路径的负对照：跳过键比较，把同桶的另一个字符串当命中。
     # 如果 t_getstr 是死代码（快路径没进），这条变异不会被任何网抓到。
     dict(

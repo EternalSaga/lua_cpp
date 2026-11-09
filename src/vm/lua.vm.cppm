@@ -1991,7 +1991,7 @@ inline void step(VM& vm, CallInfo& ci, Instruction i, std::uint32_t& pc,
 /// "冷 opcode 进了热循环又立刻退出"（多一次函数调用），都不会错语义。
 inline constexpr bool kHotOp[P::kNumOpcodes] = {
   true , true , true , true , false,  // MOVE, LOADI, LOADF, LOADK, LOADKX
-  true , false, true , true , false,  // LOADFALSE, LFALSESKIP, LOADTRUE, LOADNIL, GETUPVAL
+  true , false, true , true , true ,  // LOADFALSE, LFALSESKIP, LOADTRUE, LOADNIL, GETUPVAL
   false, true , true , true , true ,  // SETUPVAL, GETTABUP, GETTABLE, GETI, GETFIELD
   false, false, false, false, false,  // SETTABUP, SETTABLE, SETI, SETFIELD, NEWTABLE
   false, true , true , true , true ,  // SELF, ADDI, ADDK, SUBK, MULK
@@ -2136,7 +2136,7 @@ inline HotExit run_hot(VM& vm, CallInfo& ci, std::uint32_t pc,
     &&L_slow,          // LFALSESKIP
     &&L_loadtrue,      // LOADTRUE
     &&L_loadnil,       // LOADNIL
-    &&L_slow,          // GETUPVAL
+    &&L_getupval,      // GETUPVAL
     &&L_slow,          // SETUPVAL
     &&L_gettabup,      // GETTABUP
     &&L_gettable,      // GETTABLE
@@ -2379,6 +2379,13 @@ inline HotExit run_hot(VM& vm, CallInfo& ci, std::uint32_t pc,
     vm.top()++;
   }
   return {pc, HotExit::FrameChanged};
+ }
+ L_getupval: {
+  // 读上值：`closure->upvals[b]`，开态解析到 owner 栈。nbody 的 `bodies`/
+  // `math` 都是上值，这条在真实代码里很热。
+  const UpVal* uv = cl_value(&st[base - 1])->upvals[P::get_b(i)];
+  st[base + P::get_a(i)] = state::uv_ref(uv);
+  goto dispatch;
  }
  L_gettabup: {
   // 全局访问（`_ENV` 是普通表）走短串快路径：这是真实脚本里最高频的

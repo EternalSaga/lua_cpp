@@ -450,6 +450,24 @@ step），有 ~4% 的回退。
 判据：vmdiff 1200/1200、m8diff 25/34、全部差分网、八网、FFI 宿主、压力档
 全过。
 
+## 0.2i 热 GETUPVAL：上值读取（2026-11-09）
+
+nbody 的 profile 里 `OP_GETUPVAL`（冷路径）占 6.47%，`uv_ref` 再占 3.85%。
+`bodies`/`math` 这类上值在真实代码里很热，而 GETUPVAL 只是
+`closure->upvals[b]` + 开态解析到 owner 栈，本身没有副作用。把它放进
+`run_hot` 之后：
+
+| 基准 | 修前 | 修后 | 变化 |
+|---|---|---|---|
+| nbody | 13.57B | **10.94B** | **‑19.4%** |
+| trees | 2.77B | **2.61B** | **‑5.7%** |
+| spectral | 2.57B | **2.40B** | **‑6.5%** |
+| `table_field` | 484M | 484M | 0% |
+
+判据：vmdiff 1200/1200、m8diff 25/34、全部差分网、八网、FFI 宿主、压力档
+全过；negctl 新增 `hot-getupval-wrong-index`（读 A 域而不是 B 域），
+`vm_tests` 和 `corpus-plain` 双双抓到。
+
 ## 0.3 收尾：`trees` 追到底了，没有可修的地方（2026-11-04）
 
 我原以为 `trees`（分配 + GC 密集）是三道外部锚里**唯一有独立机会**的一格。
