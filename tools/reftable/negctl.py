@@ -5397,8 +5397,8 @@ MUTATIONS = [
     dict(
         name="interrupt-forloop-no-check",
         file="src/vm/lua.vm.cppm",
-        old="      check_interrupt(vm);  // 参考：FORLOOP 结尾 updatetrap「allows a signal to break the loop」",
-        new="      // NEGCTL: FORLOOP 不再查中断（纯数字 for 会静默不可中断）",
+        old="  ci.pc = pc;\n  check_interrupt(vm);\n  goto dispatch;\n }\n L_addi: {",
+        new="  ci.pc = pc;\n  // NEGCTL: FORLOOP 不再查中断（纯数字 for 会静默不可中断）\n  goto dispatch;\n }\n L_addi: {",
         claim="Ctrl-C 挂在**控制流转移处**（与参考 updatetrap 同规），每一条回边是"
               "一个独立挂点。去掉 FORLOOP 这一个 ⇒ 纯数字 for 的死循环再不响应 "
               "Ctrl-C，而 while/repeat/泛型 for 照常 —— 所以判据必须**逐形状**过；"
