@@ -388,6 +388,34 @@ step），有 ~4% 的回退。
 - 调用路径瘦身（CallInfo 尺寸/deque/结果搬运）；
 - 表查找（t_get/mainposition/equalkey）的内联/瘦身。
 
+## 0.2g 调用路径：先修 CallStack 的块分配（2026-11-09）
+
+计算 goto 之后 `call` 是最慢的（2.3x）。perf 把大头钉在 `std::deque`：
+`pop_back` 占 31%、`_M_push_back_aux` 占 5.7%。libstdc++ 的 deque 节点
+= `512 / sizeof(CallInfo)` = **3 帧**，而 call 基准的调用深度只有 2 ⇒
+每次调用都在 new/delete 一个 408B 节点。
+
+改成 **32 帧一块的固定块**（块地址永不移动，`CallInfo&` 的稳定性与 deque
+相同），push/pop 只移动下标；空块回收时留一块 spare 给 call/return 循环
+复用。实测：
+
+| 基准 | 修前/参考 | 修后/参考 |
+|---|---|---|
+| `call` | 2.29x | **1.92x** |
+| `call_empty` | 3.29x | **2.79x** |
+| `call_ret1` | 2.53x | **2.16x** |
+| `call_c`（C 函数） | 2.55x | **2.14x** |
+| `call_void` | 2.95x | **2.52x** |
+
+其余基准（loop_int/table_get/mixed）不变（±2%）。
+
+**剩下的 call 开销**（`call_empty` 的 profile）：`precall` ~35%
+（ensure + CallInfo 构造 + 字段写 + trace_call）、`run_hot` 的帧切换
+~27%、`execute` 外层循环 ~10%。参考的 `call_empty` 是 29.6 周期/调用，
+本侧 ~83。下一刀是把 **Lua→Lua 的帧切换做成 `run_hot` 内部的帧循环**
+（参考 `startfunc`/`returning`），省掉每帧一次 `run_hot` 调用 + 外层
+状态机检查；估计再拿 15–25%。
+
 ## 0.3 收尾：`trees` 追到底了，没有可修的地方（2026-11-04）
 
 我原以为 `trees`（分配 + GC 密集）是三道外部锚里**唯一有独立机会**的一格。
