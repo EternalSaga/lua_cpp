@@ -3800,6 +3800,45 @@ MUTATIONS = [
         claim="vec3.add 的语义是加法；自测的 add.x/add.y/add.z 三条断言必须响。",
         probes=["vecmath-selftest"],
     ),
+    # 融合动词的负对照：每条都从**产品入口**打（vecmath-cli = luacpp），
+    # 不能只靠 bench 自己装的那一份。
+    dict(
+        name="vecmath-transform-point-drops-translation",
+        file="src/math/lua.vecmath.cppm",
+        old="  return glm::vec3(m * glm::vec4(v, 1.0f));",
+        new="  return glm::vec3(m * glm::vec4(v, 0.0f));",
+        claim="transform_point 必须带平移；自测的 translate.x/y/z 三格必须响。",
+        probes=["vecmath-selftest", "vecmath-cli"],
+    ),
+    dict(
+        name="vecmath-normalize-or-zero-always-zero",
+        file="src/math/lua.vecmath.cppm",
+        old="  return l2 > 0.0f ? v * glm::inversesqrt(l2) : glm::vec3(0.0f);",
+        new="  return glm::vec3(0.0f);",
+        claim="normalize_or_zero 只对零向量返回零；非零向量的长度必须是 1。",
+        probes=["vecmath-selftest", "vecmath-cli"],
+    ),
+    dict(
+        name="vecmath-reflect-sign",
+        file="src/math/lua.vecmath.cppm",
+        old="  return glm::reflect(v, n);",
+        new="  return -glm::reflect(v, n);",
+        claim="反射的符号：v=(1,-1,0), n=(0,1,0) 必须得到 (1,1,0)。",
+        probes=["vecmath-selftest", "vecmath-cli"],
+    ),
+    # 标准 CLI 里的 vec3/vec4/mat4 全靠 run_state 那一行装配。**vecmath_bench
+    # 自己装一份，所以它对这个变异天生失明**——这正是要单独一格 vecmath-cli 的
+    # 理由：摘掉之后 bench 仍然全绿，只有 luacpp 会报 `variable 'vec3' not
+    # declared`（严格档的免声明名单也是在这之后才收的）。
+    dict(
+        name="cli-skips-vecmath",
+        file="src/main.cpp",
+        old="  vecmath::open(vm);\n",
+        new="  // NEGCTL: 不装 vecmath\n",
+        claim="发布版 CLI 必须直接能用 vec3/vec4/mat4；摘掉装配后 luacpp 跑"
+              "vecmath 自测当场 not declared，而 vecmath_bench 仍然全绿。",
+        probes=["vecmath-cli"],
+    ),
     # VM 拥有的对象靠 `__gc` 兜底析构。摘掉 `__gc` 之后普通 close 仍能跑，
     # 但"不 close 直接丢给 GC"这条路径泄漏——object_host 的 destroy 计数
     # 正好钉这一格。

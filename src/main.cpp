@@ -52,6 +52,7 @@ import lua.parse;
 import lua.ast;
 import lua.proto;
 import lua.dump;
+import lua.vecmath;
 
 using namespace lua;
 
@@ -1064,6 +1065,12 @@ int run_state(int argc, char** argv, const Args& a) {
   // 在 pmain 里），所以这里与参考的差别只在"库在哪一层开"，不可观察。
   load::open(vm);
   libs::open(vm);
+  // 数学库（`vec3`/`vec4`/`mat4`）是**发布版标准库的一部分**，不是 opt-in 扩展。
+  // **顺序承重**：`real_run` 里的 `collect_global_names` 在这之后才收严格档的
+  // 免声明名单，所以脚本能直接写 `vec3.new(...)`；放到它后面就是 not declared。
+  // 宿主想自己装配时仍走同一个入口（`vecmath_bench` 就是那样），这里只是把
+  // 它接进产品 CLI。
+  vecmath::open(vm);
   vm.warn_fn = &cli_warn;
   // **Ctrl-C 从这一行开始有效**：指针的生命周期止于本函数返回（下面两处
   // 返回点都会先置空），中途析构则信号晚到会写已释放的 VM。

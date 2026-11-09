@@ -1,11 +1,12 @@
--- vecmath 的自测：**这是这条机制目前唯一的判据面**。
+-- vecmath 的自测：vec3/vec4/mat4 的库语义判据。
 --
--- 为什么单独一份而不是塞进 vm_tests：`lua.vecmath` 是 opt-in 的扩展模块，
--- `luacpp` CLI 默认不装配它（它不是方言核心）。所以它能跑的地方只有
--- `vecmath_bench` 这个测量装置。**这也正是它现在最大的缺口**：它不在
--- `./test.sh` 的八网/差分网里，见 PLAN 的登记。
+-- **两条装配路径都跑这一份**：`luacpp`（产品入口，`run_state` 里装）与
+-- `vecmath_bench`（宿主自己装）。只测 bench 会把"标准 CLI 里没有 vec3"
+-- 整个放过去——bench 自己装一份，对那条失效天生失明；negctl 的
+-- `cli-skips-vecmath` 钉的就是这一格。
 --
--- 用法: vecmath_bench tools/perf/bg/vecmath_selftest.lua
+-- 用法: ./build/luacpp tools/perf/bg/vecmath_selftest.lua
+--       ./build/vecmath_bench tools/perf/bg/vecmath_selftest.lua
 local v3 = vec3
 
 local function eq(label, a, b)
@@ -47,6 +48,15 @@ near("lerp.x", l.x, 2.5, 1e-5)
 local mm = v3.madd(a, b, 2)
 eq("madd.x", mm.x, 9) eq("madd.y", mm.y, 12) eq("madd.z", mm.z, 15)
 
+-- 3b. 融合动词：一次跨界做多个 glm 操作（不是惰性求值）
+eq("length_sq", v3.length_sq(v3.new(3, 4, 0)), 25)
+local nz = v3.normalize_or_zero(v3.new(0, 0, 0))
+eq("normalize_or_zero 零向量", nz.x + nz.y + nz.z, 0)
+near("normalize_or_zero 长度",
+     v3.length(v3.normalize_or_zero(v3.new(3, 4, 0))), 1.0, 1e-5)
+local rf = v3.reflect(v3.new(1, -1, 0), v3.new(0, 1, 0))
+eq("reflect.x", rf.x, 1) eq("reflect.y", rf.y, 1)
+
 -- 4. 极值
 local lo, hi = v3.min(a, b), v3.max(a, b)
 eq("min.x", lo.x, 1) eq("max.x", hi.x, 4)
@@ -62,6 +72,8 @@ eq("Vec4 equals", vec4.equals(t4, v4), true)
 local v4b = vec4.add(v4, vec4.new(1, 1, 1, 1))
 eq("Vec4 add.x", v4b.x, 2) eq("Vec4 add.w", v4b.w, 5)
 eq("Vec4 原值没被改", vec4.equals(v4, vec4.new(1, 2, 3, 4)), true)
+local l4 = vec4.lerp(vec4.new(0, 0, 0, 0), vec4.new(2, 4, 6, 8), 0.5)
+eq("Vec4 lerp 和", l4.x + l4.y + l4.z + l4.w, 10)
 
 -- 7. Mat4：64B boxed 值，GC 拥有；`m1*m2` 的结果不是借用。
 local m1 = mat4.identity()
@@ -74,5 +86,18 @@ local mm4 = mat4.from_cols(
 eq("Mat4 列主序 at(0,0)", mat4.at(mm4, 0, 0), 1)
 eq("Mat4 列主序 at(3,3)", mat4.at(mm4, 3, 3), 16)
 eq("Mat4 * Vec4", vec4.equals(mat4.mul_vec(m1, v4), v4), true)
+local tp = mat4.transform_point(m1, v3.new(1, 2, 3))
+eq("transform_point 单位阵", tp.x + tp.y + tp.z, 6)
+local mt = mat4.from_cols(
+  vec4.new(1, 0, 0, 0), vec4.new(0, 1, 0, 0),
+  vec4.new(0, 0, 1, 0), vec4.new(10, 20, 30, 1))
+local pt = mat4.transform_point(mt, v3.new(1, 2, 3))
+eq("transform_point 平移.x", pt.x, 11)
+eq("transform_point 平移.y", pt.y, 22)
+eq("transform_point 平移.z", pt.z, 33)
+local td = mat4.transform_dir(mt, v3.new(1, 2, 3))
+eq("transform_dir 不吃平移.x", td.x, 1)
+eq("transform_dir 不吃平移.y", td.y, 2)
+eq("transform_dir 不吃平移.z", td.z, 3)
 
 print("vecmath_selftest: 全过")

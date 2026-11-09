@@ -97,11 +97,17 @@ ADR-0008 挂着的**收益侧**一直是定性承诺（"Vec3 往返零分配"）
 
 ### 这一步**没有**证明的事
 
-- `mat4`（64B）进不了 16B payload，只能走 `Borrowed<T>`（引用语义）。
-  一个库里 `a = b` 有两种含义，这个规矩还没定，所以这一片**故意不提供矩阵**。
-- `lua.vecmath` 是 opt-in 的，`luacpp` CLI 默认不装它 ⇒ **它不在 `./test.sh`
-  的八网/差分网里**。目前唯一的判据是 `tools/perf/bg/vecmath_selftest.lua`
-  （33 条断言，已验证"把 add 改成减 ⇒ 当场红"）。**进闸是欠账**，见 §7。
+- `mat4`（64B）进不了 16B payload。它后来（M7 波 25，§0.2b）走的是 **boxed 值**
+  （`ffi::Boxed` + `VEXTERN_BOX`：VM 持有一个拷贝、GC 管生命周期、不可变、
+  `a = b` 共享同一个 box），不是这里当初设想的 `Borrowed<T>`。
+- `lua.vecmath` 曾经是 opt-in、`luacpp` CLI 默认不装；**2026-11-08 起它进了
+  标准 CLI**（`run_state` 里 `vecmath::open(vm)`，在严格档收免声明名单之前）。
+  判据是 `tools/perf/bg/vecmath_selftest.lua`，两条装配路径各跑一遍
+  （`luacpp` + `vecmath_bench`），`./test.sh quick/full` 都在闸里；negctl 的
+  `vecmath-add-becomes-sub` 钉语义、`cli-skips-vecmath` 钉装配。
+- **编辑器档还没对齐**：`luapp-lsp`/`luapp-dap` 走 `embed::State`，它不装
+  vecmath ⇒ 同一份脚本在编辑器里报 `not declared`、在 CLI 里能跑。要不要把
+  数学库并进 `embed::State`（以及 `Lib::External` 白名单档）还没定。
 
 ## 0.2b M7 波 25：选定类型 + 成员函数 + 三档所有权（2026-11-08）
 
@@ -169,6 +175,56 @@ ADR-0008 挂着的**收益侧**一直是定性承诺（"Vec3 往返零分配"）
 
 **边界**：0-based 索引；字符串用 `as_string()` 复制（不暴露 `string_view`）；
 不做元方法；一个线程一台 VM。
+
+## 0.2d 16B Value 实验与向量收工（2026-11-09）
+
+### 16B 实验（分支 `exp/16b-value`，未合入主线）
+
+用户提出的问题：32B 栈每个值都多一倍流量，能不能回到 16B？实验做了两版：
+
+1. **8B payload（标准 Lua 形状）**：vec3/vec4 都装不下，只能 boxed。结果
+   nbody vec3 **+36%**、粒子 **+39%**——否决。
+2. **12B packed payload**（`union __attribute__((packed))`，tt + 24 位 type_id，
+   Borrowed = ptr + 32 位 epoch）：vec3 继续内联，vec4 只能 boxed/删。结果：
+
+| 场景 | 16B/12B | 32B | 变化 |
+|---|---|---|---|
+| trees | 0.674s | 0.748s | **‑9.9%** |
+| nbody vec3 | 2.261s | 2.456s | **‑7.9%** |
+| 粒子 vec3 | 0.396s | 0.467s | **‑15.2%** |
+| vec4 积分器（boxed） | 0.778s | 0.432s | +80% |
+| 重度 vec4（boxed） | 1.123s | 0.798s | +41% |
+| mat4*vec4（boxed） | 0.265s | 0.174s | +52% |
+
+语义：`vmdiff` 1200/1200、`m8diff` 25/34（与主线同）、order/tablediff/strdiff/
+clidiff/difftest/mathdiff、ffi_host/object_host/table_host/multivm_host 全过。
+唯一 `str_tests` T6 失败是测试自己依赖分配器地址复用（断根后表和串确实回收了，
+但新 intern 复用了同一地址，`s2 != s` 不成立），不是语义回归。
+
+**结论**：16B/12B 对 vec3/通用代码是 8–15% 的赢，但 vec4 要付 41–80%；
+本项目保留 vec4，所以**主线继续 32B**。16B 分支只作为实验留着；如果哪天
+主力负载变成"vec3 + 通用脚本、vec4 只做少量"，再把它捡起来。
+
+### 向量主线收工（32B）
+
+- `vecmath` 已进 CLI（`run_state` 里 `vecmath::open`），vec3/vec4/mat4 可用；
+- 融合动词：`madd`、`normalize_add`、`length_sq`、`normalize_or_zero`、
+  `reflect`、`mat4.transform_point/transform_dir`、`vec4.lerp`。**不是惰性
+  求值**，是固定序列的普通函数；一次跨界做 2–3 次 glm 操作。
+- 实测：vec4 积分器 3→2 次跨界 **‑21%**；重度 vec4 5→2 次跨界 **‑57%**
+  （从慢 3.1x 到慢 1.33x）；mat4*vec4 与参考标量 Lua 打平（0.174 vs 0.165s）。
+- 判据：`vecmath_selftest.lua` 两条装配路径 + negctl 的 5 条 vecmath 变异
+  （add、transform_point、normalize_or_zero、reflect、cli 装配）。
+
+### 剩下的优化面（都不是 Value 宽度）
+
+1. **批量档**：宿主缓冲 + 内层循环进 C++，nbody kernel 实测 0.07s，比参考快
+   十几倍；这是唯一能改"细粒度数值循环"数量级的东西。
+2. **VM 指令/调用速度**：细粒度 vec4 仍慢 ~3x，主因是 VM 的标量差距（我们
+   自己的标量也慢 3.3x），不是 FFI。perf 显示 `moveresults` 单值返回搬运在
+   32B 下占 45%，16B 实验把它砍到 22%——但 vec4 的代价更大。
+3. **更多粗粒度动词**：按"一次动作"切，不按运算符切；每加一个都要先量
+   （mat4*vec4 打平就是证据）。
 
 ## 0.3 收尾：`trees` 追到底了，没有可修的地方（2026-11-04）
 

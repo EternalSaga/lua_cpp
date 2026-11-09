@@ -1,8 +1,10 @@
 // vecmath_bench —— 装 `lua.vecmath` 跑一份 Lua 脚本的**测量装置**。
 //
-// 为什么单独一个可执行文件：`luacpp` CLI 不该默认装 vecmath（它是 opt-in 的
-// 扩展，不是方言核心）。而基准要能装它，所以需要一个"带 vecmath 的解释器"。
-// 与 `ffi_bench` 同一档：**不进 ./test.sh**，只用来量。
+// 它不再承担"CLI 不装 vecmath"那个角色（2026-11-08 起 `luacpp` 自己在
+// `run_state` 里装）。留着它是为了**稳定的测量壳**：同一份脚本用 `luacpp`
+// 与它各跑一遍，差值就是 CLI 那一层的启动/REPL 开销。与 `ffi_bench` 同一档：
+// **计时结果不进 ./test.sh**（会漂的判据比没有判据更糟）；但它的自测在闸里，
+// 而且和 `luacpp` 各跑一遍——两条装配路径都要有网。
 //
 // 用法: vecmath_bench <脚本.lua>
 #include <chrono>

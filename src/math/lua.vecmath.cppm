@@ -14,12 +14,44 @@
 // （`{x=,y=,z=}`，引用语义）相反。这是这条路的第一个卖点，也是第一个脚枪：
 // 从表向量迁过来的代码里，`local v = a; v.x = 1` 不再改到 `a`。
 //
-// ## ★ mat4 这一片**故意不提供**
+// ## 三档所有权：vec3/vec4 按值，mat4 走 boxed
 //
-// `glm::mat4` 是 64 字节，塞不进 16B payload ⇒ 只能走 `Borrowed<T>`（引用语义）。
-// 同一个库里混着"向量按值、矩阵按引用"，`a = b` 有两种含义。这个规矩要先定，
-// 不是顺手能定的（ADR-0008 的订正里登记着）。`vec4`(16B)/`quat`(16B) 能进，
-// 但它们等这条规矩定了一起上。
+// `glm::vec3`(12B)/`glm::vec4`(16B) 塞得进 16B payload ⇒ `VEXTERN_AGG`，
+// **零分配、按值进出**（ADR-0008 决策 1）。`glm::mat4` 是 64B，装不进去；
+// 而 `a * b` 的结果是宿主临时值，借用在调用返回时就悬垂 ⇒ 走 `ffi::Boxed`
+// （M7 波 25 的 `VEXTERN_BOX`）：VM 持有一个拷贝、生命周期归 GC、box 不可变。
+// 所以同一个库里 `a = b` 有两种含义——向量是**拷贝**、矩阵是**共享不可变 box**；
+// 这条规矩定下来之后矩阵才进库（当初"矩阵故意不提供"就是这个原因）。
+//
+// ## 装配
+//
+// `open(vm)` 往全局装三张名字空间表：`vec3` / `vec4` / `mat4`。
+// **发布版 `luacpp` CLI 在 `run_state` 里调它**（它现在是标准库的一部分，
+// 不是 opt-in 扩展）；宿主嵌入时也走同一个入口。调用必须在严格档收
+// 免声明名单（`collect_global_names`）之前，否则脚本里 `vec3` 是 not declared。
+//
+// **仍未对齐的一处**：编辑器档（`luapp-lsp`/`luapp-dap`）走 `embed::State`，
+// 它不装 vecmath ⇒ 同一份脚本在编辑器里报 not declared、在 CLI 里能跑。
+// 要不要把数学库并进 `embed::State`（以及外部白名单档）还没定；见 PLAN §0.2。
+//
+// ## 融合动词：一次跨界做多个 glm 操作
+//
+// 一次 FFI 调用实测 ~25–30ns，而一次内联 glm 操作 ~1–3ns ⇒ 热路径上"少一次
+// 跨界"比"少几次浮点运算"值钱。所以除了单操作（add/sub/...），库里还有
+// 融合动词：`madd`、`normalize_add`、`length_sq`、`normalize_or_zero`、
+// `reflect`、`mat4.transform_point/transform_dir`、`vec4.lerp`。
+//
+// **不是惰性求值/表达式模板**：每个都是固定序列的普通 C++ 函数，加不加由
+// "这个序列是不是游戏里的一个动作"决定。边界是 16B payload：输出必须是一个
+// vec3/vec4 或标量；双输出（位置+速度、nbody 的一对速度）一次跨界做不到，
+// 那类形状拆两次调用，或走宿主缓冲（批量档）。
+//
+// ## 为什么主线保留 32B Value
+//
+// 16B Value + 12B packed payload 的实验（`exp/16b-value`，PLAN §0.2d）：
+// trees ‑10%、vec3 粒子 ‑15%，但 vec4 装不进 12B、只能 boxed，vec4 重负载
+// +41~80%。本项目保留 vec4，所以 32B（vec3/vec4 都内联）是主线的选择；
+// 剩下的优化面在批量档和 VM 指令速度，不在 Value 宽度。
 //
 // ## 依赖：glm（本项目**第一个第三方依赖**，header-only）
 //
@@ -69,6 +101,22 @@ inline double dist(glm::vec3 a, glm::vec3 b) { return glm::distance(a, b); }
 inline glm::vec3 madd(glm::vec3 a, glm::vec3 b, double k) {
   return a + b * static_cast<float>(k);
 }
+// ---------- 游戏常用的融合动词 ----------
+//
+// **不是惰性求值，也不是运算符重载**：每个函数就是一个固定的 C++ 函数体，
+// 内部做 2–3 次 glm 操作，对外仍然只跨一次界。边界是 16B payload：输出必须
+// 是一个 vec3/vec4 或标量；双输出（位置+速度、一对速度）一次跨界做不到，
+// 那类形状要么拆成两次调用，要么走宿主缓冲（批量档）。
+inline double length_sq(glm::vec3 v) { return glm::dot(v, v); }
+/// 零长度安全：`v == 0` 返回零向量（游戏里方向向量常见）。
+inline glm::vec3 normalize_or_zero(glm::vec3 v) {
+  const float l2 = glm::dot(v, v);
+  return l2 > 0.0f ? v * glm::inversesqrt(l2) : glm::vec3(0.0f);
+}
+/// `v` 关于法线 `n` 的反射。**`n` 必须已归一化**（与 GLSL reflect 同规）。
+inline glm::vec3 reflect(glm::vec3 v, glm::vec3 n) {
+  return glm::reflect(v, n);
+}
 
 // ---------- vec4：和 vec3 一样是值（16B inline，`=` 是拷贝） ----------
 inline glm::vec4 vec4_make(double x, double y, double z, double w) {
@@ -84,6 +132,17 @@ inline double vec4_dot(glm::vec4 a, glm::vec4 b) { return glm::dot(a, b); }
 inline double vec4_length(glm::vec4 v) { return glm::length(v); }
 inline glm::vec4 vec4_normalize(glm::vec4 v) { return glm::normalize(v); }
 inline bool vec4_equals(glm::vec4 a, glm::vec4 b) { return a == b; }
+// 融合原语：一次跨界做 2 个 glm 操作。**不是惰性求值**，就是一个固定的
+// C++ 函数体；输出仍是一个 vec4（≤16B payload），所以能保持值语义。
+inline glm::vec4 vec4_madd(glm::vec4 a, glm::vec4 b, double k) {
+  return a + b * static_cast<float>(k);
+}
+inline glm::vec4 vec4_normalize_add(glm::vec4 a, glm::vec4 b) {
+  return glm::normalize(a + b);
+}
+inline glm::vec4 vec4_lerp(glm::vec4 a, glm::vec4 b, double t) {
+  return glm::mix(a, b, static_cast<float>(t));
+}
 
 // ---------- mat4：>16B，走 boxed 值（VM/GC 拥有，`=` 共享不可变 box） ----------
 //
@@ -96,6 +155,16 @@ inline glm::mat4 mat4_from_cols(glm::vec4 c0, glm::vec4 c1, glm::vec4 c2,
 }
 inline glm::mat4 mat4_mul(glm::mat4 a, glm::mat4 b) { return a * b; }
 inline glm::vec4 mat4_mul_vec(glm::mat4 m, glm::vec4 v) { return m * v; }
+/// 变换一个**点**：`m * vec4(v, 1)`，平移会生效。游戏里最常用的一格。
+inline glm::vec3 mat4_transform_point(glm::mat4 m, glm::vec3 v) {
+  return glm::vec3(m * glm::vec4(v, 1.0f));
+}
+/// 变换一个**方向/法线**：`m * vec4(v, 0)`，平移不生效。
+/// 非均匀缩放下的法线要用逆转置矩阵，这条只做 `m * v`（与常见引擎的
+/// `transformDirection` 同义）。
+inline glm::vec3 mat4_transform_dir(glm::mat4 m, glm::vec3 v) {
+  return glm::vec3(m * glm::vec4(v, 0.0f));
+}
 inline glm::mat4 mat4_transpose(glm::mat4 m) { return glm::transpose(m); }
 inline glm::mat4 mat4_inverse(glm::mat4 m) { return glm::inverse(m); }
 inline bool mat4_equals(glm::mat4 a, glm::mat4 b) { return a == b; }
@@ -177,6 +246,9 @@ inline void open_vec4(state::VM& vm) {
   detail::reg_ns(vm, lib, "vec4", "length", &vec4_length);
   detail::reg_ns(vm, lib, "vec4", "normalize", &vec4_normalize);
   detail::reg_ns(vm, lib, "vec4", "equals", &vec4_equals);
+  detail::reg_ns(vm, lib, "vec4", "madd", &vec4_madd);
+  detail::reg_ns(vm, lib, "vec4", "normalize_add", &vec4_normalize_add);
+  detail::reg_ns(vm, lib, "vec4", "lerp", &vec4_lerp);
 }
 
 inline void open_mat4(state::VM& vm) {
@@ -188,6 +260,8 @@ inline void open_mat4(state::VM& vm) {
   detail::reg_ns(vm, lib, "mat4", "from_cols", &mat4_from_cols);
   detail::reg_ns(vm, lib, "mat4", "mul", &mat4_mul);
   detail::reg_ns(vm, lib, "mat4", "mul_vec", &mat4_mul_vec);
+  detail::reg_ns(vm, lib, "mat4", "transform_point", &mat4_transform_point);
+  detail::reg_ns(vm, lib, "mat4", "transform_dir", &mat4_transform_dir);
   detail::reg_ns(vm, lib, "mat4", "transpose", &mat4_transpose);
   detail::reg_ns(vm, lib, "mat4", "inverse", &mat4_inverse);
   detail::reg_ns(vm, lib, "mat4", "equals", &mat4_equals);
@@ -228,6 +302,9 @@ inline void open(state::VM& vm) {
   detail::reg(vm, lib, "max", &vmax);
   detail::reg(vm, lib, "dist", &dist);
   detail::reg(vm, lib, "madd", &madd);
+  detail::reg(vm, lib, "length_sq", &length_sq);
+  detail::reg(vm, lib, "normalize_or_zero", &normalize_or_zero);
+  detail::reg(vm, lib, "reflect", &reflect);
 
   // 3. 落进全局。**顺序**：先把 lib 存好（它才是根），再解锚。
   Value k, v;

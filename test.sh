@@ -377,7 +377,10 @@ case "$MODE" in
     step "table_host" ./build/table_host
     # 同一线程两台 State：Collector::ctx；A 的错误/GC 不能串到 B。
     step "multivm_host" ./build/multivm_host
-    # vecmath 是 opt-in 扩展，CLI 默认不装；但它自己的库语义要有网。
+    # vecmath（vec3/vec4/mat4）现在是标准 CLI 的一部分：产品入口直接跑同一份
+    # 自测。**两条装配路径都要有网**——CLI 装错（或干脆没装）时 vecmath_bench
+    # 自己装的那条仍然全绿，所以只测 bench 会把"标准库里没有 vec3"放过去。
+    step "vecmath_cli" ./build/luacpp tools/perf/bg/vecmath_selftest.lua
     step "vecmath_selftest" ./build/vecmath_bench tools/perf/bg/vecmath_selftest.lua
     # extern 签名的**编译期**闭合判据（含 4 格"必须编过"的负对照）。
     # **必须排在构建之后**：它读的是已构建的 .pcm，源码改了不重建 ⇒ 判据是旧的
@@ -425,6 +428,7 @@ case "$MODE" in
       step "$d/object_host" "./$d/object_host" spikes/m7/object_host.lua
       step "$d/table_host" "./$d/table_host"
       step "$d/multivm_host" "./$d/multivm_host"
+      step "$d/vecmath_cli" "./$d/luacpp" tools/perf/bg/vecmath_selftest.lua
       step "$d/vecmath_selftest" "./$d/vecmath_bench" \
         tools/perf/bg/vecmath_selftest.lua
       # **外部样例脚本要真的跑起来**。ffi_host 其余的块都是内联字符串，

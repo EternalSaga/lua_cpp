@@ -225,6 +225,12 @@ microbench 用 `clock_gettime` 圈测，asan 构建下分配计数为 0 即达�
   - `static_assert(sizeof(T) <= 16)` 是编译期闸门：`glm::vec3`(12B)/`vec4`(16B)/
     `quat`(16B) 走内联**值语义**，而 `dvec3`(24B)/`mat4`(64B) 只能走借用**引用语义**。
     一个数学库里 `a = b` 有两种含义——**现在命名，别等 M9 撞上**。
+    > **订正（2026-11-08，M7 波 25）**：`mat4` 最后没走 `Borrowed<T>`——`a * b`
+    > 的结果是宿主临时值，借用在调用返回时就悬垂。它改走 **boxed 值**
+    > （`VEXTERN_BOX` + `ffi::Boxed<T>`：VM 持有一个拷贝、GC 管生命周期、
+    > 不可变，`==` 比身份、`equals` 比内容）。"只能走借用"只对"需要原地可写"
+    > 的借用面成立，不是 >16B 值的唯一出路；`dvec3`(24B) 若要做，同走 boxed。
+    > 三档所有权见 `PLAN.md` §0.2b。
 - 与宪法 1（0-based）、ADR-0003（非移动 GC）、ADR-0006（typed extern）
   互为前提：任何一处改动都要重查本 ADR。
 
