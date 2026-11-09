@@ -81,8 +81,12 @@ def scan(root=ROOT):
         base = os.path.join(root, d)
         if not os.path.isdir(base):
             continue
-        for dirpath, _dirs, files in os.walk(base):
-            for fn in sorted(files):
+        # **循环变量不能叫 files**：那会把上面的累加器覆盖成 os.walk 的
+        # 最后一批文件名，scan() 于是只返回一个目录的内容。这个 bug 在
+        # 目录项顺序恰好以 m7 结尾的树上一直是绿的（worktree 的新 inode
+        # 顺序把它翻了出来）——正是负对照③要防的"扫了个寂寞"。
+        for dirpath, _dirs, fnames in os.walk(base):
+            for fn in sorted(fnames):
                 if not fn.endswith((".cpp", ".cc", ".cppm")):
                     continue
                 p = os.path.join(dirpath, fn)
