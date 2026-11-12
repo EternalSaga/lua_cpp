@@ -724,9 +724,14 @@ static void check_budget(embed::State& st) {
     const embed::Idle q2 = st.idle();
     const auto c = st.run("((((", "@bud_syntax");
     const embed::Idle q3 = st.idle();
-    (void) a; (void) b; (void) c;
+    (void) a; (void) b;
     expect(q1.top == q0.top && q2.top == q0.top && q3.top == q0.top,
            "⓪ 对照：成功/普通错误/语法错误都不漏栈槽");
+    // 语法错误的**消息**必须带 chunk 名（`SyntaxError::message` 的完整渲染），
+    // 不能只回 `body`：宿主拿不到位置就无法把错误归因到哪份配置/脚本。
+    // chunkid 渲染会去掉 `@`（`@bud_syntax` → `bud_syntax`），所以查名字本体。
+    expect(c.message.find("bud_syntax") != std::string::npos,
+           "⓪ 对照：语法错误消息带 chunk 名");
   }
   // ① 预算够 ⇒ 正常跑完。**缺这一格，"预算一设就报错"的实现也能让后面全绿**。
   //    同时**钉住消耗量的量级**：这是"计数到底有没有在跑"的唯一直接证据。

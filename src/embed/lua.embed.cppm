@@ -399,8 +399,14 @@ inline Outcome State::run_impl(std::string_view src, std::string_view chunkname,
   if (!chunk) {
     // **加载期错误走返回值，不走异常**：语法错误发生的时候还没有 Lua 栈，
     // 压根没有可以展开的东西（ADR-0015 决策 11 的 B 通道）。
+    //
+    // 🔴 用 `message` 而不是 `body`：`body` 刻意不含 `chunk:line:` 前缀（它是给
+    // 差分网/编辑器拆分用的半成品），而宿主入口的契约是「消息带 chunk 名」。
+    // 2026-11-12 RGL 侧实测：`parseLuaConfig("return {", "bad_chunk")` 拿到的
+    // 消息里没有 `bad_chunk`，排查时无法定位到是哪份配置。`cstack_overflow`
+    // 那条的 `message` 与 `body` 相同（无前缀），所以这个切换对它是 no-op。
     out.ok = false;
-    out.message = chunk.error().body;
+    out.message = chunk.error().message;
     out.error_was_string = true;
     restore();
     return out;
