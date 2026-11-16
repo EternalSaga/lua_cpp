@@ -7,6 +7,7 @@ GC 逐行照抄 `lgc.c`，FFI 重设计为类型化 extern，JIT 接缝第一天
 - 计划与宪法：[PLAN.md](PLAN.md)
 - 方言规范：[DIALECT.md](DIALECT.md)
 - C++ 读取 Lua table：[docs/host-table.md](docs/host-table.md)
+- 宿主回调句柄 / extern 上下文（需求，未实现）：[docs/需求-宿主回调与-extern-context.md](docs/需求-宿主回调与-extern-context.md)
 - 决策记录：[docs/adr/](docs/adr/)
 
 ## 构建

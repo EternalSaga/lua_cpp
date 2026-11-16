@@ -439,12 +439,13 @@ error in host function 'compact'
 | 9 | 插件（`.so` 自注册）未做 | 只有静态注册；`lua_core` 还是静态库 | RGL 真正接入时 | 有消费者再做。它要把 `lua_core` 改共享库，是动构建的不可逆动作 |
 | 10 | 宿主注册表没有机器可读清单 / 没有离线校验器 | 无 | "契约破了编不过"是 C++ 才有的性质，VM 动态派发下少传一个参数**只有跑到才知道** | **M7 计划内**（PLAN §4 的 ①②）。这条不能省，否则 FFI 的类型身份在脚本层就是装饰 |
 | 11 | **Lua 侧没有判空借用的原语** | 只能碰字段接错误，或宿主另开谓词 | 任何返回 `Borrowed<T>` 的函数 + 脚本想写 `if 有对象 then` | **建议填，但先定形状**：要么每个类型注册一个显式宿主谓词，要么把"用 `Result<Borrowed<T>,E>` 表达没有"升格成**规范**（推荐这条：零新机制，`if b then` 自然正确）。定了就把 §6.1 的"推荐"改成"必须" |
-| 12 | 事件通道（C++ 持有 Lua 回调） | **不做**（无调用方） | — | 决策记在 ADR-0015 §11c：走"引擎发事件名 + Lua 自己的表派发"，于是持久根/句柄/重绑**全都不需要** |
+| 12 | 事件通道（C++ 持有 Lua 回调） | **有真实消费者了**（RGL 物理脚本 system）；当前用 ADR-0015 §11c 的"每帧 `run("on_frame()")`"绕，需求与 API 设计 → [需求-宿主回调与-extern-context.md](需求-宿主回调与-extern-context.md) | 宿主想在帧与帧之间持有一个 Lua 函数、直接调用而不重解析 | 按需求文档补 `LuaFunction` / `State::call`；**这不是"再把 `run` 包一层"**，要求零重解析 + 类型化实参 + State 析构后不悬垂 |
 | 13 | ~~方法 / `close` 不在 `contract_json`~~ | **已填**：清单新增 `"methods"`（owner/name/arity/params/returns/error/…）；`fficontract` 按接收者类型查 `o:m()`，类型推不出来时只在同名方法签名唯一的情况下查 arity | 临时全局名已经 `pop_contract()` 弹掉 | 剩余：接收者经表/局部间接传递时仍推不出类型（与全局函数同一类盲区，保守跳过） |
 | 14 | ~~`shared`（C++/Lua 共主、引用计数）没做~~ | **已填**：`SharedType<T>` / `Shared<T>` / `SharedRef<T>`；控制块里放 `shared_ptr`，close/`__gc` 只释放 Lua 那份 | C++ 和 Lua 同时持有一个对象 | 一个 box = 一个 Lua 引用；别名共享控制块，`a:close()` 会关掉 `w`（Lua 赋值不可拦截） |
 | 15 | Owned 对象的字段偏移 | `.Field` 要求 standard-layout；`lua::Object` 有虚析构 ⇒ 不满足 | 想用 `w.x` 直接读写 Owned 对象的数据 | 用成员函数访问（`w:get()`/`w:set()`）；要做字段就得加 accessor thunk 档 |
 | 16 | C++ 对象内部持有 Lua 引用 | shared/owned 的控制块只 trace 自己的 `shared_ptr`/对象指针；任意成员里的 `lua::Value`/函数 GC 看不见 | C++ 对象里塞 Lua 回调/值 | **暂不做**。规范：Lua 值放 UData uservalue 或 registry；要支持任意成员需宿主 trace 钩子 |
 | 17 | `lua::SharedObject<T>` 不强制 | `SharedType<T>` 不会 static_assert 继承 | C++ 从裸指针再造一个 `shared_ptr` | 可选基类；忘继承的 double free 靠 C++ 审查/工具。**暂不做静态强制** |
+| 18 | extern 无宿主上下文 | extern 是裸函数指针，拿不到 `this`；RGL 物理脚本只能放文件静态 `g_context`（并被 ECS 全局护栏点名） | 任何「extern 要操作宿主对象」的脚本 system | 需求与 API 设计 → [需求-宿主回调与-extern-context.md](需求-宿主回调与-extern-context.md)；typed `C&` + 裸 `void*` 两个重载，脚本可见签名不含 context |
 
 ---
 
