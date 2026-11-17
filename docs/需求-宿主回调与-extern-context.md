@@ -1,10 +1,22 @@
 # 需求：宿主回调句柄（`LuaFunction` / `State::call`）与 extern 宿主上下文
 
-> **状态**：需求 / 草案（2026-11-16 立，**未实现**）。第一消费者 = RGL 的刚体物理脚本
+> **状态**：需求 / 草案（2026-11-16 立）。**已实现（2026-11-17）**：
+> `LuaFunction` / `CallArg` / `State::call`、extern 的两个 context 重载、契约清单的
+> `has_context`、以及八条负对照全部落地。第一消费者 = RGL 的刚体物理脚本
 > system（`physics_script`，已经在用本仓库的 FFI 跑通 `on_start` / `on_frame`）。
 > 本文只写**要什么、API 长什么样、验收怎么判**；实现落点与顺序见 §8。
 > 读完本文再看 [FFI-方言手册](FFI-方言手册.md) §1（两条通道的方向与量级）与
 > ADR-0015 §11c（事件通道的既定形态）。
+>
+> **实现时定下的两处**（与本文原稿的差异，已实测）：
+> - §3.1 的例子写的是**成员函数指针**，而 §3.2 的 API 是自由函数
+>   `R(*)(C&, A...)`。v1 按后者落地：成员指针在 Itanium ABI 上是 16B（虚函数里
+>   还是 vtable 偏移），塞进 lightuserdata 要么动 upvalue 布局、要么绕 ABI。
+>   需要成员函数时写一行适配器，或直接用无捕获 lambda：
+>   `Extern("f", ctx, +[](C& c, double x) {...})`。加成员指针那一档是后续语法糖。
+> - extern 签名判定现在**拒绝普通引用**：否则 `C&` 会被 `decay` 成按值聚合体，
+>   "上下文函数按无上下文注册"就能编过（运行期按值拷贝）。判据在
+>   `tools/ffisigcheck.py` 的"必须编不过"格。
 
 ---
 
@@ -234,7 +246,8 @@ RGL 实测（本机，headless，1500 帧物理 demo 总墙钟 0.9s）里这部�
 预期：同一个 `on_frame()` 的 `call` 路径比 `run("on_frame()")` 快一个数量级以上
 （解析成本 ≫ 调用成本）。这是**待测**目标，不是已测结论：
 
-- 在 `spikes/m7/ffi_call_bench.cpp` 加三臂：
+- 在 `spikes/m7/ffi_bench.cpp` 加三臂（**待做**：本轮只落语义与判据，
+  基准是报告项、不进 CI 硬阈值）：
   A. `run("on_frame()")` 每轮；
   B. `call(fn)` 每轮（0 实参）；
   C. `call(fn, frame, dt)` 每轮（2 实参）；
@@ -292,6 +305,13 @@ RGL 实测（本机，headless，1500 帧物理 demo 总墙钟 0.9s）里这部�
 - 摘掉 context 传递（传 `nullptr`）→ 共享 context 的两个 extern 读到不同对象 /
   计数器不递增；
 - 把 context 算进 contract arity → `fficontract` 对脚本调用点判错。
+
+**实际落地的 7 条**（比上面多出的两条是把“存活”拆成了“诊断”与“安全网”）：
+`lua-fn-liveness-message`、`handle-liveness-not-checked`（真正的 UAF 判据，
+asan 档）、`call-reentrant-allowed`、`extern-context-dropped`、
+`extern-contract-counts-context`、`extern-has-context-not-recorded`，外加把
+`host-roots-not-marked` 的探针扩到 `ffi-host`（`LuaFunction` 与 `LuaValue`
+共用根槽，不是新机制——这一点按实测登记，不假装它有独立的根路径）。
 
 ### 5.3 提交门槛
 

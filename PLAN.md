@@ -468,6 +468,47 @@ nbody 的 profile 里 `OP_GETUPVAL`（冷路径）占 6.47%，`uv_ref` 再占 3.
 全过；negctl 新增 `hot-getupval-wrong-index`（读 A 域而不是 B 域），
 `vm_tests` 和 `corpus-plain` 双双抓到。
 
+## 0.2j 宿主回调句柄 + extern 上下文（2026-11-17）
+
+RGL 的物理脚本 system（`physics_script`，真实消费者）撞到两个**宿主侧**缺口：
+每帧只能 `run("on_frame()")`（重新走 lexer/parser/AST/Proto、实参只能写全局表），
+以及 extern 是裸函数指针、拿不到宿主对象（只能放文件静态 `g_context`，被 RGL 的
+ECS 全局护栏点名）。补上之后 FFI 从"脚本调宿主"变成双向：
+
+```cpp
+st.Extern("spawn_box", world, &spawn_box);      // 脚本看到 spawn_box(x,y,z,...)
+auto onFrame = *st.run_values(src).values[0].as_function();
+st.call(onFrame, std::int64_t(frame), 1.0 / 60.0);
+```
+
+实现落点：`State::run_impl` 的"push → try_call → 收结果 → 生根 → 收栈"抽成
+`call_pushed`，`run` 与 `call` **共用同一条错误/恢复路径**（两份迟早会不一样）；
+上下文走闭包的一个额外 upvalue（只在有上下文时多一格，既有 extern 的 upvalue
+布局与 `debug.getupvalue` 可观测面一个字节都不变）；契约清单加 `has_context`，
+`arity`/`params` 仍只描述脚本可见面。
+
+**两条边界是实测定的，不是推的**：
+
+- **成员函数指针不在 v1**。Itanium ABI 上 pmf 是 16B（实测；普通函数指针 8B），
+  而函数指针存在 8B 的 lightuserdata 里；虚函数里 pmf 还是 vtable 偏移，
+  磨成 `void*` 就丢了 `this` 调整。自由函数 `R(*)(C&, A...)` 与无捕获 lambda
+  （`+[](C& c, ...)`，`+` 承重：模板推导不看用户定义转换）覆盖同一需求。
+- **签名判定拒绝普通引用**。否则"带上下文的函数按无上下文注册"会被 `decay`
+  成按值聚合体而编过，运行期按值拷贝——注册能过、语义全错。
+  `tools/ffisigcheck.py` 用"必须编不过"格钉着它。
+
+负对照 7 条（全部实测响应）：`host-roots-not-marked` 扩到 `ffi-host`
+（句柄与 `LuaValue` 同根，`collectgarbage` 后调用必须活）、
+`lua-fn-liveness-message`（只影响诊断：摘掉后消息退化成 "different State"）、
+**`handle-liveness-not-checked`**（安全性真网，摘掉是 heap-use-after-free，
+手工施加变异实测 asan 报在 `lua_value_of`）、`call-reentrant-allowed`、
+`extern-context-dropped`、`extern-contract-counts-context`（离线校验器抓签名面
+泄漏）、`extern-has-context-not-recorded`。
+
+**还没做的**：Lua stub 生成器（从契约清单 + libclang 的参数名生成
+`---@param` 注解与 `---@return`，闸里用"重新生成 + 字节比对"防漂移）——
+用户明确要，但排在 FFI 两件之后；libclang 类型表生成器仍是 M7 的剩余项。
+
 ## 0.3 收尾：`trees` 追到底了，没有可修的地方（2026-11-04）
 
 我原以为 `trees`（分配 + GC 密集）是三道外部锚里**唯一有独立机会**的一格。

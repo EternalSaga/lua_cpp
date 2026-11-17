@@ -19,12 +19,16 @@
 module;
 #include <cstddef>
 #include <cstdint>
+#include <concepts>
 #include <memory>
 #include <new>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 export module lua.embed;
@@ -101,6 +105,8 @@ struct Root;
 
 class State;
 class LuaTable;
+class LuaFunction;
+class CallArg;
 /// 句柄 → 根槽里的内部 Value；State 析构/根无效时返回 nullptr。
 const Value* lua_value_of(const std::shared_ptr<detail::Root>&);
 
@@ -130,6 +136,9 @@ class LuaValue {
   /// 复制成 `std::string`：返回的句柄哪怕随后消失，字节也不会悬垂。
   std::optional<std::string> as_string() const;
   std::optional<LuaTable> as_table() const;
+  /// 取出函数句柄（**同一个根**，不是拷贝一份闭包）。宿主用它把"装载期取一次、
+  /// 每帧直接调"变成可能；`call` 见 `State::call`。
+  std::optional<LuaFunction> as_function() const;
 
  private:
   explicit LuaValue(std::shared_ptr<detail::Root> root)
@@ -137,6 +146,8 @@ class LuaValue {
   std::shared_ptr<detail::Root> root_;
   friend class State;
   friend class LuaTable;
+  friend class LuaFunction;
+  friend class CallArg;
 };
 
 /// Lua table 的宿主句柄。**原始访问**（不做 `__index`/`__newindex`）：宿主在
@@ -191,7 +202,81 @@ class LuaTable {
   friend class LuaValue;
 };
 
-/// `run_values` 的结果：错误通道与 `run` 相同，额外带回脚本的返回值。
+/// 一个**被宿主根住的 Lua 函数值**。装载期取一次，之后每帧直接调。
+///
+/// 它证明的不是"又一个 LuaValue 包装"，而是：宿主可以在帧与帧之间持有一个
+/// Lua 函数，直接调用，**不重解析、不悬垂、不依赖全局表**（RGL 的物理脚本
+/// system 是第一个消费者：`run("on_frame()")` 每帧都要走一遍
+/// lexer/parser/AST/Proto，而 `call` 只走一次调用）。
+///
+/// 根与 `LuaValue` / `LuaTable` 同一套根槽（`host_roots`）：`collectgarbage`
+/// 不会回收它。State 析构后 `valid()` 变 false，句柄不会悬垂。
+class LuaFunction {
+ public:
+  LuaFunction() = default;
+  /// State 还活着（存活令牌未过期）且根槽里仍是一个函数。
+  bool valid() const;
+  explicit operator bool() const { return valid(); }
+
+ private:
+  explicit LuaFunction(LuaValue v) : fn_(std::move(v)) {}
+  LuaValue value() const { return fn_; }
+  LuaValue fn_;
+  friend class LuaValue;
+  friend class State;
+  friend class CallArg;
+};
+
+/// 一次宿主调用的实参。设计目标：**栈上、零堆分配、无类型擦除开销**。
+///
+/// 不提供 `int` / `float` / `std::string` 的隐式入口——`int` 会在
+/// `int64_t`/`double` 之间两义，`std::string` 会逼出一次分配。宿主侧写
+/// `std::int64_t(...)` 是刻意的摩擦。
+///
+/// `LuaValue` / `LuaTable` / `LuaFunction` 必须与目标 State 同源；跨 State 的
+/// 实参是**值通道**错误（`Outcome.message` 点名），不是 abort。
+class CallArg {
+ public:
+  CallArg(bool v) : value_(v) {}
+  CallArg(std::int64_t v) : value_(v) {}
+  CallArg(double v) : value_(v) {}
+  CallArg(std::string_view v) : value_(v) {}
+  /// 字符串字面量的精确入口：没有它 `CallArg("x")` 会选中 `CallArg(bool)`
+  /// （指针→bool 是标准转换，比 →string_view 更优）。
+  CallArg(const char* v) : value_(std::string_view(v)) {}
+  CallArg(const LuaValue& v) : value_(v) {}
+  CallArg(const LuaTable& v);
+  CallArg(const LuaFunction& v);
+
+ private:
+  std::variant<bool, std::int64_t, double, std::string_view, LuaValue> value_;
+  friend class State;
+};
+
+/// `State::call(fn, ...)` 的实参白名单。**写成概念而不是一堆重载**：它要让
+/// `int` / `float` / `std::size_t` / `std::string` 在**编译期**就失败。
+/// 理由不是洁癖——`int` 在 `int64_t`/`double` 之间两义，`std::string` 每次
+/// 调用都会多一次分配，而调用路径上的 `std::string` 是"性能悄悄没了"的典型。
+///
+/// 字符串字面量（`A` 推导成 `const char(&)[N]`）单独放行：它走的是
+/// `CallArg(const char*)`，与 `CallArg(bool)` 的指针→bool 竞争，必须精确。
+template <class T>
+concept CallArgCompatible =
+    std::same_as<std::remove_cvref_t<T>, bool> ||
+    std::same_as<std::remove_cvref_t<T>, std::int64_t> ||
+    std::same_as<std::remove_cvref_t<T>, double> ||
+    std::same_as<std::remove_cvref_t<T>, std::string_view> ||
+    std::same_as<std::remove_cvref_t<T>, LuaValue> ||
+    std::same_as<std::remove_cvref_t<T>, LuaTable> ||
+    std::same_as<std::remove_cvref_t<T>, LuaFunction> ||
+    std::same_as<std::remove_cvref_t<T>, const char*> ||
+    (std::is_array_v<std::remove_cvref_t<T>> &&
+     std::is_same_v<std::remove_extent_t<std::remove_cvref_t<T>>, char>);
+
+inline CallArg::CallArg(const LuaTable& v) : value_(v.value()) {}
+inline CallArg::CallArg(const LuaFunction& v) : value_(v.value()) {}
+
+/// `run_values` / `call` 的结果：错误通道与 `run` 相同，额外带回脚本的返回值。
 struct RunResult {
   Outcome outcome;
   std::vector<LuaValue> values;
@@ -274,6 +359,19 @@ class State {
   void Extern(std::string_view name, R (*fn)(A...), ffi::Attrs attrs = {}) {
     ffi::Extern(vm_, name, fn, attrs);
   }
+  /// 带**强类型宿主上下文**的 extern（推荐）。脚本面不变，`C&` 只在宿主侧
+  /// 存在；无捕获 lambda 也能传（`Extern("f", ctx, +[](C& c, double x) {...})`）。
+  template <class C, class R, class... A>
+  void Extern(std::string_view name, C& context, R (*fn)(C&, A...),
+              ffi::Attrs attrs = {}) {
+    ffi::Extern(vm_, name, context, fn, attrs);
+  }
+  /// 带 `void*` 上下文的 extern：C 互操作 / 类型擦除场景。
+  template <class R, class... A>
+  void Extern(std::string_view name, void* context, R (*fn)(void*, A...),
+              ffi::Attrs attrs = {}) {
+    ffi::Extern(vm_, name, context, fn, attrs);
+  }
 
   /// 契约清单（JSON，字段见 `state::VM::contract_json`）。
   ///
@@ -290,6 +388,38 @@ class State {
   /// 同 `run`，但把脚本返回值带回。值已经被**宿主根槽**钉住，可以活过
   /// `collectgarbage`；句柄在 `State` 析构后自动变成 nil/no-op（不会悬垂）。
   RunResult run_values(std::string_view src, std::string_view chunkname);
+
+  /// 调用一个由本 State 取出的 Lua 函数（**宿主顶层入口**）。
+  ///
+  /// 与 `run("f()")` 的分工：`run` 是"跑一段源码"（解析 → 加载 → 执行），
+  /// `call` 是"跑一个已加载的闭包"（零重解析）。每帧调用的热路径用后者。
+  ///
+  /// 语义（每条都有判据，见 `spikes/m7/ffi_host.cpp` 的 call 一节）：
+  ///   · 成功：`values` = 脚本全部返回值（0-based，已生根）；
+  ///   · 失败：`outcome.ok == false`，函数体 `error()` 的消息带源码位置；
+  ///     实参个数/类型错也是 Lua 错误（值通道），不抛 C++ 异常；
+  ///   · **不可重入**：从 extern 里再调 `call` 返回
+  ///     `"State::call is not reentrant"`，外层调用仍正常返回。v1 不做重入——
+  ///     "看起来支持、实际在 pcall 里丢帧"是最坏的半成品（见需求文档 §2.4）；
+  ///   · 函数必须来自**本 State**；State 析构后句柄 `valid() == false`，
+  ///     `call` 返回点名 State 的错误，不读悬垂内存；
+  ///   · 调用结束（成功或失败）后回到静止态：`frames=0`、栈顶回到入口值。
+  RunResult call(const LuaFunction& fn,
+                 std::span<const CallArg> args = {});
+
+  /// 便利重载：实参少时在栈上组一个数组，不分配。
+  /// 类型被 `CallArgCompatible` 钉死——`int` / `float` / `std::string` 会
+  /// **编不过**（而不是悄悄走一次隐式转换或分配）。
+  template <class... A>
+    requires (CallArgCompatible<A> && ...)
+  RunResult call(const LuaFunction& fn, A&&... args) {
+    if constexpr (sizeof...(A) == 0) {
+      return call(fn, std::span<const CallArg>{});
+    } else {
+      const CallArg arr[] = {CallArg(std::forward<A>(args))...};
+      return call(fn, std::span<const CallArg>(arr, sizeof...(A)));
+    }
+  }
 
   Idle idle();
   /// 装配时选了哪些库（见构造参数）。宿主用它断言"我拿到的是这一档"。
@@ -340,6 +470,11 @@ class State {
   /// `run`/`run_values` 的共用实现；`values == nullptr` 时不创建根槽。
   Outcome run_impl(std::string_view src, std::string_view chunkname,
                    std::vector<LuaValue>* values);
+  /// `run` / `call` 的**共用调用体**：函数在 `func` 槽、`narg` 个实参紧随其后，
+  /// 都已经在 VM 栈上。抽出来不是为了省行数——两份错误恢复路径迟早会不一样，
+  /// 而"第二份忘记收栈/忘记抬根"正是这一层最难查的 bug（见 run_impl 的注释）。
+  Outcome call_pushed(int func, int narg, std::vector<LuaValue>* values,
+                      std::size_t oom0, int entry_top);
   /// 把一个 Lua 值放进 VM 的宿主根槽，返回句柄。
   LuaValue make_value(const Value& v);
   void release_root(int index);
@@ -440,8 +575,16 @@ inline Outcome State::run_impl(std::string_view src, std::string_view chunkname,
     restore();
     return out;
   }
+  return call_pushed(func, 0, values, oom0, entry_top);
+}
+
+inline Outcome State::call_pushed(int func, int narg,
+                                  std::vector<LuaValue>* values,
+                                  std::size_t oom0, int entry_top) {
+  Outcome out;
+  auto restore = [&] { vm_.top() = entry_top; };
   try {
-    auto r = vm_.try_call(func, 0, state::kMultRet);
+    auto r = vm_.try_call(func, narg, state::kMultRet);
     if (r) {
       // 成功路径：返回值从 `func` 起（第一个结果覆盖函数槽）。**先做成
       // `LuaValue` 根槽再 restore**：restore 之后栈槽会被复用，值就不能再
@@ -618,6 +761,16 @@ inline std::optional<std::string> LuaValue::as_string() const {
 inline std::optional<LuaTable> LuaValue::as_table() const {
   if (kind() != Kind::Table) return std::nullopt;
   return LuaTable(*this);  // 共用同一个根
+}
+
+inline std::optional<LuaFunction> LuaValue::as_function() const {
+  if (kind() != Kind::Function) return std::nullopt;
+  return LuaFunction(*this);  // 同一个根：不是拷贝闭包，是钉住它
+}
+
+inline bool LuaFunction::valid() const {
+  const Value* v = lua_value_of(fn_.root_);
+  return v != nullptr && tt::novariant(v->tt) == tt::TFUNCTION;
 }
 
 inline const Value* LuaTable::table_value() const {
@@ -820,6 +973,115 @@ inline std::vector<std::pair<LuaValue, LuaValue>> LuaTable::entries() const {
 }
 
 inline LuaValue LuaTable::value() const { return table_; }
+
+inline RunResult State::call(const LuaFunction& fn,
+                             std::span<const CallArg> args) {
+  RunResult rr;
+  // 入口栈顶：**所有**失败路径都收回到这里（与 run_impl 同一条纪律）。
+  const int entry_top = vm_.top();
+  auto fail = [&](std::string_view msg) {
+    rr.outcome = Outcome{};
+    rr.outcome.ok = false;
+    rr.outcome.message = std::string(msg);
+    rr.values.clear();
+    vm_.top() = entry_top;
+    return rr;
+  };
+
+  // ---- 句柄有效性 ----
+  // **先判存活令牌、再碰根槽**。State 析构之后 `host_roots` 已经跟着 VM 走了，
+  // 任何"先解引用再判空"的写法都是 UAF（这条的判据是 asan 档，见 negctl 的
+  // `lua-fn-no-liveness`）。
+  if (!fn.fn_.root_ || fn.fn_.root_->alive.expired())
+    return fail("LuaFunction is no longer valid (State has been destroyed)");
+  if (fn.fn_.root_->state != this)
+    return fail("LuaFunction belongs to a different State");
+  const Value* fv = lua_value_of(fn.fn_.root_);
+  if (fv == nullptr || tt::novariant(fv->tt) != tt::TFUNCTION)
+    return fail("LuaFunction does not refer to a function");
+
+  // ---- 重入（v1 只允许宿主顶层调用）----
+  // 判据与 `bump_borrow_epoch_if_top` 是同一条：当前线程没有活的 CallInfo。
+  // 用一个近似（比如看栈顶）会漏掉"在 extern 里但栈恰好是空的"这种形状。
+  if (!vm_.cis().empty())
+    return fail("State::call is not reentrant");
+
+  // ---- 实参同源 ----
+  // 跨 State 的句柄是**值通道**错误，不是 abort：宿主很可能只是拿错了句柄，
+  // 而 abort 会让一次误用在产品里变成不可诊断的现场（需求文档 §7 开放问题 1）。
+  for (const CallArg& a : args) {
+    const auto* v = std::get_if<LuaValue>(&a.value_);
+    if (v == nullptr || !v->root_) continue;  // 标量 / nil
+    if (v->root_->alive.expired() || v->root_->state != this)
+      return fail("CallArg belongs to a different State");
+  }
+
+  const std::size_t oom0 = collector_.oom_count();
+  const int narg = static_cast<int>(args.size());
+
+  // ---- 函数先落槽、把 top 抬过去 ----
+  // 之后每个实参的 intern/拷贝都可能分配并触发 GC（AGENTS §4.3：新建对象在
+  // 挂上根之前不会遇到 GC）。所以函数必须**先**成为根，实参逐个 push。
+  vm_.ensure(entry_top + 1);
+  vm_.s(entry_top) = *fv;
+  vm_.top() = entry_top + 1;
+
+  try {
+    for (const CallArg& a : args) {
+      vm_.ensure(vm_.top() + 1);
+      Value& slot = vm_.s(vm_.top());
+      if (const auto* b = std::get_if<bool>(&a.value_)) {
+        set_bool(&slot, *b);
+      } else if (const auto* i = std::get_if<std::int64_t>(&a.value_)) {
+        set_int(&slot, *i);
+      } else if (const auto* d = std::get_if<double>(&a.value_)) {
+        set_flt(&slot, *d);
+      } else if (const auto* s = std::get_if<std::string_view>(&a.value_)) {
+        // VM 当场 intern；string_view 只需活过这一次调用（调用方保证）。
+        vm_.set_str(&slot, *s);
+      } else {
+        const LuaValue& lv = std::get<LuaValue>(a.value_);
+        // 同源已在上一条循环里验过；这里再把一次空指针压成 nil。
+        const Value* pv = lua_value_of(lv.root_);
+        if (pv != nullptr) slot = *pv;
+        else set_nil(&slot);
+      }
+      vm_.top() += 1;
+    }
+  } catch (const Raise& r) {
+    // intern 的 OOM 等：同样只走值通道。`raw_unwind` 到不了这里（没有协程），
+    // 真出现就原样上抛，别把 Yield 吞成一次"调用失败"。
+    if (raw_unwind(r.reason)) {
+      vm_.top() = entry_top;
+      throw;
+    }
+    const Value e = vm_.s(static_cast<int>(r.err_value.raw()));
+    rr.outcome = Outcome{};
+    rr.outcome.ok = false;
+    rr.outcome.over_memory = collector_.oom_count() != oom0;
+    if (is_string(&e)) {
+      rr.outcome.message = std::string(state::VM::string_view_of(e));
+      rr.outcome.error_was_string = true;
+    } else {
+      rr.outcome.message = std::string(kNonStringError);
+    }
+    rr.values.clear();
+    vm_.top() = entry_top;
+    return rr;
+  } catch (const std::bad_alloc&) {
+    rr.outcome = Outcome{};
+    rr.outcome.ok = false;
+    rr.outcome.over_memory = true;
+    rr.outcome.message = "not enough memory";
+    rr.values.clear();
+    vm_.top() = entry_top;
+    return rr;
+  }
+
+  rr.outcome = call_pushed(entry_top, narg, &rr.values, oom0, entry_top);
+  if (!rr.outcome.ok) rr.values.clear();
+  return rr;
+}
 
 inline Idle State::idle() {
   return Idle{vm_.cis().size(), vm_.cur->thread.top};

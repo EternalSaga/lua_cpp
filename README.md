@@ -6,59 +6,114 @@ GC 逐行照抄 `lgc.c`，FFI 重设计为类型化 extern，JIT 接缝第一天
 
 - 计划与宪法：[PLAN.md](PLAN.md)
 - 方言规范：[DIALECT.md](DIALECT.md)
+- FFI 方言手册：[docs/FFI-方言手册.md](docs/FFI-方言手册.md)
 - C++ 读取 Lua table：[docs/host-table.md](docs/host-table.md)
-- 宿主回调句柄 / extern 上下文（需求，未实现）：[docs/需求-宿主回调与-extern-context.md](docs/需求-宿主回调与-extern-context.md)
+- 宿主回调句柄 / extern 上下文：[docs/需求-宿主回调与-extern-context.md](docs/需求-宿主回调与-extern-context.md)
 - 决策记录：[docs/adr/](docs/adr/)
 
-## 构建
+## 构建与测试
 
 ```sh
-./build.sh        # clang 22 + CMake + Ninja，构建并跑 M0 冒烟
-./build.sh asan   # ASan + UBSan
+./build.sh            # clang 22 + CMake + Ninja，构建 + 冒烟
+./build.sh asan       # ASan + UBSan
 ```
 
 要求：clang ≥ 22、CMake ≥ 3.30、libstdc++ 15。**没有 `import std`**——
 标准库一律在 `.cppm` 的 global module fragment 里 `#include`（PLAN §9）。
 
+**测试只有一个入口 `./test.sh`**，网清单从磁盘派生，不手抄：
+
+```sh
+./test.sh check       # 完整性 + 资产预检（秒级，不建不跑）
+./test.sh quick       # + 常规构建 + 八张单测网 + 全部差分网 + m8diff   ≈ 40s
+./test.sh full        # + asan 双构建 + 单测网×2 + 差分网 asan 档        ≈ 60s
+./test.sh negctl      # 负对照两档（插桩档 + 源码变异档）               ≈ 11 分钟
+./test.sh selftest    # 测试入口自己的负对照
+```
+
+提交门槛是 `full` **和** `negctl` 全绿。负对照回答的是"这些网真的会响吗"：
+一个不可能失败的检查比没有检查更糟。
+
+参考实现是 `../lua-5.5.1`（只读）；官方测试套件由 `tools/fetch_tests.sh`
+取到 `/tmp/opencode`。参考侧**必须**用 `tools/reftable/refrun`（固定 hash 种子），
+不然 `pairs` 顺序与带洞表的 `#t` 每进程都不同。
+
 ## 状态
 
-M1（GC 照抄：三色增量 + 弱表/ephemeron + 分代 + 终结队列）✅ — `gc_tests` 50/50。
-M2（TString hash 照抄 + interning；UTable 0-based 混合哈希重推；数字 I/O
-算法移植；lstrlib 位置站点非匹配器面）✅ — 四张差分网全绿：difftest
-（pairs 顺序/成员，96 语料）、floatdiff（3307×3）、strdiff（7200）、
-ltests 校验器压测；`str_tests` 10/10、`num_tests` 20/20。
-M5 spike ✅ — 宪法 3/4/5 共存，12/12。
-M3a（词法器：llex.c 忠实移植 + 行号 0-based + 第五张网 lexdiff——参考端
-直接驱动 liblua 内部 luaX_next，16024 例含官方套件 34 文件零差异）✅ —
-`lex_tests` 27/27。
-M3b（解析器：lparser.c→AST——arena + 平凡析构节点 + 全部解析期语义
-检查；第六张网 parsediff 16882 例零白名单，官方套件全过）✅ —
-`parse_tests` 45/45。**M3 退出标准达成。** 前端架构定案见 ADR-0010。
-方言第三根基柱拍板：默认严格禁隐式全局（ADR-0011 已接受，DIALECT §6）。
-M4a（字节码格式层：指令集机械提取 + ldump/lundump/luac-printer 三移植 +
-版本 0xD5 双向互斥，ADR-0007 定稿）✅ — `dump_tests` 31/31、`dumpdiff`
-36/36。
-M4b（codegen：lcode.c 全移植为 `lua.code`，FuncState/expdesc/kcache/
-折叠/MMBIN/lineinfo/CLOSE 交换/ERRNNIL 织入 `lua.parse` 与参考锁步；
-luacpp CLI 默认严格 + `--lua55-compat`；第七张网 codediff 指令级对拍
-1174 例零差异——官方 34 文件全指令流逐字节一致，另含 dump 往返与严格
-变体自洽）✅ — `parse_tests` 45/45，parsediff 白名单 0 触发（codegen
-限额错误已真实对拍）。
-M5a（VM 底座：`lua.state`/`lua.ltm`/`lua.vm`/`lua.load` 四模块——execute
-单循环 + Lua→Lua 压 CI 续循环（尾递归 10 万层 O(1)）+ C 函数 run_c 再入 +
-可恢复展开状态机（pcall = C 函数 try/catch）+ ltm 元方法/字符串元表（"5"+1）
-+ varinfo 命名回溯 + 错误位置 0-based；GETVARG/命名 vararg 表 0-based 方言
-改造）✅ — `vm_tests` 93/93 端到端（Parser→Proto→load→run），常规 + asan
-双构建全绿，七网回归全过；**第八张网 vmdiff**（VM 运行时差分对拍，基无关
-+ 无 stdlib 程序喂参考 lua 与本 VM 逐字节比，含 9 类元方法）战役 6000+ 例
-regular + asan 零差异，又抓出 7 个真 bug。
-M5b-1（同步版 `<close>`/TBC：OP_TBC/OP_CLOSE/RETURN-k/TFORPREP + tbclist
-展开边界关变量）✅ — `vm_tests` 99/99，含 close 语料 8000+1800(asan) 零差异。
-M5c-1（协程壳：`Thread` 执行上下文 + `Coroutine`/`CoStatus`，resume/yield
-只切 `cur` 指针（main 栈在协程运行期不动）；create/resume/yield/status/wrap/
-running/isyieldable）✅ — `vm_tests` 115/115，协程语料 8 类模板入 vmdiff。
-两处机制修正：开态上值改存 **owner 线程**（索引世界的槽位必须按所属栈解析，
-否则协程闭包读写错栈）；`return yield(x)` 走 TAILCALL 不推 CI，挂起点槽位
-记在协程上。已知缺口：yield 跨 pcall 需 CPS 续延（M5c-2）。
-下一步：M5c-2（pcall 装续延）、M5b-2（GC 接线 closure/upval/thread tracer）。
-参考实现在 `../lua-5.5.1`；官方测试套件 `tools/fetch_tests.sh`。
+| 里程碑 | 内容 | 状态 |
+|---|---|---|
+| M0 | 骨架 / 工具链 / 宪法与 ADR 落地 | ✅ |
+| M1 | 对象模型 + 分配器 + **GC 照抄**（三色增量 / 分代 / 弱表与 ephemeron / 终结队列） | ✅ `gc_tests` |
+| M2 | TString（hash 逐位照抄）/ UTable（0-based 混合哈希重推）/ 数字 I/O / 位置站点 | ✅ 四张差分网 |
+| M3 | 词法器 + 解析器 → AST（arena、平凡析构、解析期语义检查） | ✅ `lexdiff` / `parsediff` |
+| M4 | 字节码格式（版本 0xD5）+ codegen + loader/dumper + CLI 严格档 | ✅ `codediff` / `dumpdiff` |
+| M5 | VM：协程 / pcall / 可恢复 `__close` / yield 穿 pcall / `__gc` / 写屏障 | ✅ `vm_tests` 370+ |
+| M6 | 标准库：base / string / utf8 / table / math / io / os / debug / package | ✅ 22 张差分网 |
+| M7 | 新 FFI + CLI（REPL / SIGINT）+ 四件硬隔离 + 契约清单与离线校验 | ✅ 见下 |
+| M8 | 官方测试套件转换（`tools/m8/m8diff.py`） | 25/34 同形、**0 个 DIFF**；余下是显式登记的 GATED |
+| M9 | baseline copy-and-patch JIT | 另立项 |
+
+八张单测网：`gc_tests` `str_tests` `num_tests` `lex_tests` `parse_tests`
+`dump_tests` `code_tests` `vm_tests`。差分网（逐层对参考）：
+`difftest` `floatdiff` `strdiff` `lexdiff` `parsediff` `dumpdiff` `codediff`
+`vmdiff` `orderdiff` `matchdiff` `mathdiff` `namediff` `tablediff` `basediff`
+`weakdiff` `dbgdiff` `clidiff` `iodiff` `osdiff` `packdiff` `utf8diff` `memcap`。
+
+M8 的账本不是"多少文件全过"：`PASS` / `MODULE`（单跑无输出但被某张 PASS 网
+加载）/ `GATED:<原因>`（ltests 门后、CLI 能力、C 模块能力差——**每次现量**）/
+`UNCLASSIFIED`（判红）。`--gate=full` 与默认降门档都跑，档位名打在汇总行上。
+
+## 嵌入形状（M7 的窄接口）
+
+宿主只许 `import lua.embed`（`tools/hostsurface.py` 机器检查）。最小闭环：
+
+```cpp
+import lua.embed;
+
+struct World { /* registry / physics world / ... */ };
+enum class BodyId : std::uint32_t {};
+enum class Err : std::int32_t { none, no_slot };
+using BodyResult = lua::ffi::Result<BodyId, Err>;
+
+// 宿主对象作为上下文，脚本看不到它（不是全局、也不是脚本参数）
+static BodyResult spawn_box(World& w, double x, double y, double z);
+
+lua::embed::State st{lua::embed::Lib::External};   // 外部脚本档：不给 io/os/debug/package
+st.Scalar<BodyId>("BodyId");
+st.Scalar<Err>("Err");
+st.Extern("spawn_box", world, &spawn_box);
+
+// 装载期：取出函数句柄（一次）
+auto setup = st.run_values(source, "@physics.lua");
+auto onFrame = *setup.values[0].as_function();
+
+// 每帧：类型化实参，零重解析、零全局表写
+st.set_budget(20'000);                 // 每帧 CPU 配额
+st.set_memory_limit(8u << 20);         // 堆上限
+auto out = st.call(onFrame, std::int64_t(frame), 1.0 / 60.0);
+if (!out.outcome.ok) log(out.outcome.message);   // 值通道：不抛 C++ 异常
+```
+
+- **错误永远是返回值**（`Outcome`）：`error()`、语法错误、指令预算、堆上限、
+  宿主异常都走同一条路；`Raise` 不许出现在宿主的栈上。
+- **`State::call` 不可重入**：从 extern 里再调它返回
+  `"State::call is not reentrant"`，外层调用正常结束（v1 刻意不做重入）。
+- **句柄不会悬垂**：`LuaFunction` / `LuaValue` / `LuaTable` 共用一套根槽，
+  State 析构后 `valid() == false`，调用返回点名原因的错误。
+- **契约清单是机器可读的**：`st.dump_contract()` 从注册表现场生成；
+  `tools/fficontract.py` 扫脚本调用点验名字 / 实参个数 / 字面量冒充外部类型。
+  extern 的宿主上下文**不进**脚本可见签名，清单里只多一个 `has_context` 标记。
+- **四件硬隔离**：白名单库、默认严格全局、每帧指令预算、堆上限。
+  验收脚本 `tests/m7/external_acceptance.sh` 四件同时在场跑一份外部样例。
+
+## 已知限制（最常撞的几条）
+
+- 标准库是**面向差分测试的薄壳**；生产路径走 FFI。`lstrlib` 保持字节语义。
+- `math.random` 用自己的确定性引擎，不与参考逐位同形（`randomseed()` 仍可复现）。
+- `table.sort` 在 n > 128 时可能启用随机主元，这一档不进差分网（n ≤ 128 逐位对拍）。
+- `table.create` 的巨大容量上限受本侧 `Value[]` 内存口径限制（两侧行为在可行量级内同形）。
+- 一台 VM 单线程；协程是协作式的。同一线程可以并存多台 VM，但对象不能跨过去。
+- extern 上下文 v1 只支持自由函数 `R(*)(C&, A...)`（无捕获 lambda 加 `+` 也行）；
+  **成员函数指针**留作后续语法糖（Itanium ABI 上 16B，且虚函数里是 vtable 偏移）。
+
+更细的偏差与"为什么"在 [AGENTS.md](AGENTS.md) §7 与 [PLAN.md](PLAN.md)。

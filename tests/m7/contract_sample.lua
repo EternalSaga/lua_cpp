@@ -80,4 +80,9 @@ assert(widget_destroyed() == before_destroyed + 1, "Widget:close 要真的析构
 local closed_ok = pcall(function () return w:get() end)
 assert(not closed_ok, "close 之后方法必须报错")
 
+-- ---- 宿主上下文：脚本看不到它 ----
+-- 这一行的价值在**离线**：契约清单里的 arity 若把宿主上下文算进去（=1），
+-- 这里 0 个实参会被 fficontract 当场抓到。脚本侧面永远不该出现"上下文"。
+assert(bump_a() >= 1, "bump_a: 上下文 extern 的脚本签名不含上下文")
+
 print("contract_sample ok")

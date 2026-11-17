@@ -693,6 +693,220 @@ static void expect(bool ok, const char* what) {
   std::fflush(stderr);
   std::exit(1);
 }
+
+// ============================================================
+// 宿主回调句柄（LuaFunction / State::call）与 extern 上下文
+//
+// 这一族的判据面是"宿主**在帧与帧之间**持有并调用一个 Lua 函数"：
+// 它不是 run() 的另一种写法，缺了它 RGL 只能每帧拼 `on_frame()` 的源码，
+// 于是每次调用都重新走 lexer/parser/AST/Proto，而且拿不到类型化实参。
+//
+// 每一格都标了"摘掉哪个机制这一格会怎么错"（负对照见 testconfig.toml）。
+// ============================================================
+static embed::State* g_reenter_state = nullptr;
+static embed::LuaFunction g_reenter_fn;
+static std::string g_reenter_msg;
+
+/// 从 extern 里回调宿主入口。**必须**拿到 not-reentrant，而且外层调用要正常
+/// 返回（允许它变成未定义行为不算判据）。
+static std::int64_t try_reenter() {
+  if (g_reenter_state == nullptr) return -1;
+  const auto r = g_reenter_state->call(g_reenter_fn);
+  g_reenter_msg = r.outcome.message;
+  return r.outcome.ok ? 1 : 0;
+}
+static std::string_view reenter_msg() { return g_reenter_msg; }
+
+/// extern 上下文：**同一个工函数、两个对象**。脚本永远看不到它。
+struct Counter {
+  std::int64_t n = 0;
+};
+static std::int64_t bump(Counter& c) { return ++c.n; }
+static std::int64_t bump_by(Counter& c, std::int64_t by) {
+  c.n += by;
+  return c.n;
+}
+static std::int64_t read_counter(Counter& c) { return c.n; }
+static Counter g_counter_a;
+static Counter g_counter_b;
+
+static const char* kCallHandles = R"LUA(
+-- 装载期定义一个闭包：`n` 是 upvalue，三次调用必须是同一个闭包（计数器递增）。
+local n = 0
+local function on_frame(frame, dt)
+  n = n + 1
+  return n, frame, dt
+end
+-- 四类实参：类型与值都回到宿主侧断言，免得把方言的 `type()` 文案钉死。
+local function check_types(b, i, d, s)
+  return type(b) == "boolean" and b == true
+     and type(i) == "number" and i == 9
+     and type(d) == "number" and d == 1.5
+     and type(s) == "string" and s == "hi"
+end
+local function ret0() end
+local function ret1() return 42 end
+local function ret3() return 1, "two", true end
+local function boom() error("call_boom") end
+local function id(x) return x end
+local function reenter_probe() return try_reenter(), reenter_msg() end
+return on_frame, check_types, ret0, ret1, ret3, boom, id, reenter_probe
+)LUA";
+
+static const char* kContextScript = R"LUA(
+-- 两个 extern 共享 a，b 必须是另一个对象（独立性不是"两边都没坏"就能证明的）。
+assert(bump_a() == 1, "bump_a 第一次")
+assert(bump_a_by(4) == 5, "共享 context：bump_a_by 看到 bump_a 的 5")
+assert(read_a() == 5, "read_a 也是同一个 context")
+assert(bump_b() == 1, "bump_b 是另一个 context")
+assert(read_b() == 1, "bump_b 的 context 不受 a 影响")
+assert(read_a() == 5, "b 的操作不许串到 a")
+)LUA";
+
+/// 在 JSON 清单里找某个 extern 的片段，用来断言 arity / has_context。
+static std::string contract_entry(const std::string& json,
+                                  std::string_view name) {
+  const std::string needle = "\"name\":\"" + std::string(name) + "\"";
+  const auto at = json.find(needle);
+  if (at == std::string::npos) return {};
+  const auto end = json.find('}', at);
+  return json.substr(at, end == std::string::npos ? std::string::npos
+                                                  : end - at);
+}
+
+static void check_call(embed::State& st) {
+  // ---- ① 装载期取句柄（一次），之后不再跑任何源码 ----
+  auto h = st.run_values(kCallHandles, "@call_handles");
+  expect(h.outcome.ok && h.values.size() == 8,
+         "call: 装载期取到 8 个函数句柄");
+  embed::LuaFunction onFrame = *h.values[0].as_function();
+  embed::LuaFunction checkTypes = *h.values[1].as_function();
+  expect(onFrame.valid(), "call: LuaFunction::valid() 对活着的句柄为真");
+
+  // ---- ② 三个返回值 + 类型化实参 ----
+  auto c1 = st.call(onFrame, std::int64_t(7), 0.5);
+  expect(c1.outcome.ok && c1.values.size() == 3,
+         "call: 两个类型化实参、三个返回值");
+  expect(c1.values[0].as_int().value_or(-1) == 1,
+         "call: upvalue 计数器第一次是 1（同一个闭包，不是重新 load）");
+  expect(c1.values[1].as_int().value_or(-1) == 7, "call: int64 实参原样到达脚本");
+  expect(c1.values[2].as_number().value_or(-1.0) == 0.5, "call: double 实参原样到达脚本");
+  auto c2 = st.call(onFrame, std::int64_t(8), 0.25);
+  expect(c2.values[0].as_int().value_or(-1) == 2, "call: 第二次调用 upvalue 递增（同一闭包）");
+
+  // ---- ③ 句柄的根：collectgarbage 之后仍然有效 ----
+  // **这一格是 `host-roots-not-marked` 变异的判据**：不标根 ⇒ 闭包被回收，
+  // 下一次调用读已释放内存（asan 档必响，常规档可能只是崩/乱）。
+  expect(st.run("collectgarbage('collect')", "@call_gc").ok,
+         "call: 显式全量回收");
+  auto c3 = st.call(onFrame, std::int64_t(9), 1.0);
+  expect(c3.outcome.ok && c3.values[0].as_int().value_or(-1) == 3,
+         "call: collectgarbage 之后句柄仍可调用（LuaFunction 被根住）");
+
+  // ---- ④ 四类实参 ----
+  auto t = st.call(checkTypes, true, std::int64_t(9), 1.5, "hi");
+  expect(t.outcome.ok && t.values.size() == 1 && t.values[0].as_bool().value_or(false),
+         "call: bool/int64/double/string 四类实参");
+
+  // ---- ⑤ 返回值个数 0 / 1 / 多 ----
+  auto r0 = st.call(*h.values[2].as_function());
+  expect(r0.outcome.ok && r0.values.empty(),
+         "call: 0 个返回值 ⇒ values 为空");
+  auto r1 = st.call(*h.values[3].as_function());
+  expect(r1.outcome.ok && r1.values.size() == 1 && r1.values[0].as_int().value_or(-1) == 42,
+         "call: 1 个返回值");
+  auto r3 = st.call(*h.values[4].as_function());
+  expect(r3.outcome.ok && r3.values.size() == 3 &&
+             r3.values[0].as_int().value_or(-1) == 1 &&
+             r3.values[1].as_string().value_or("") == "two" &&
+             r3.values[2].as_bool().value_or(false),
+         "call: 多返回值按位置进 values（0-based）");
+
+  // ---- ⑥ 错误：值通道 + 带位置；下一次照常 ----
+  auto e = st.call(*h.values[5].as_function());
+  expect(!e.outcome.ok && e.values.empty(),
+         "call: error() 进 Outcome（值通道，不抛 C++ 异常）");
+  // chunk 名带 `@` 时消息里会去掉那个前缀（`luaO_chunkid` 的 `@name` 形态），
+  // 所以这里只钉"有源文件名 + 行号"，不钉前缀。
+  expect(e.outcome.message.find("call_handles:") != std::string::npos,
+         "call: 错误消息带函数源码位置");
+  auto again = st.call(*h.values[3].as_function());
+  expect(again.outcome.ok && again.values[0].as_int().value_or(-1) == 42,
+         "call: 出错之后下一次调用照常");
+  const auto quiet = st.idle();
+  expect(quiet.frames == 0 && quiet.top == 0,
+         "call: 出错之后回到静止态（frames=0 / top=0）");
+
+  // ---- ⑦ 重入：从 extern 里调 call 必须被拒，外层仍正常返回 ----
+  g_reenter_state = &st;
+  g_reenter_fn = onFrame;
+  auto rp = st.call(*h.values[7].as_function());
+  expect(rp.outcome.ok && rp.values.size() == 2,
+         "call: 从 extern 里调 call，外层调用正常返回");
+  expect(rp.values[0].as_int().value_or(-1) == 0, "call: 重入被拒绝（不是悄悄成功）");
+  expect(rp.values[1].as_string().value_or("") ==
+             "State::call is not reentrant",
+         "call: 重入错误消息点名 State::call");
+  g_reenter_state = nullptr;
+
+  // ---- ⑧ 同源：跨 State 的句柄/实参都是值通道错误 ----
+  {
+    embed::State other;
+    auto ro = other.run_values("return function(x) return x end", "@other_state");
+    expect(ro.outcome.ok && !ro.values.empty(),
+           "call: 同一线程第二台 State 也能取句柄");
+    embed::LuaFunction otherFn = *ro.values[0].as_function();
+    auto bad = st.call(otherFn);
+    expect(!bad.outcome.ok &&
+               bad.outcome.message.find("different State") != std::string::npos,
+           "call: 跨 State 的句柄是值通道错误（不是 abort）");
+    auto id = *h.values[6].as_function();
+    auto badArg = st.call(id, otherFn);
+    expect(!badArg.outcome.ok &&
+               badArg.outcome.message.find("CallArg") != std::string::npos,
+           "call: 跨 State 的实参也是值通道错误");
+  }
+
+  // ---- ⑨ 生命周期：State 析构后句柄失效，调用不读悬垂 ----
+  // **这一格必须是 asan 档的判据**：句柄只持有根槽的索引，State 一走，
+  // 根槽跟着 VM 一起没了。判据是"消息点名 State 已销毁 + 不崩"。
+  //
+  // State 放在堆上再 delete（不是栈上的块作用域）：摘掉存活检查之后，
+  // 读的是**已释放的堆块**——asan 有页可报，而且报的是 heap-use-after-free
+  // 这个确定的种类。放在栈上时同一个 bug 可能只是读到还没被覆盖的旧字节，
+  // 那会让探针看起来"过了"（AGENTS §4.2：值比对对 UAF 天生失明）。
+  embed::LuaFunction stale;
+  {
+    auto* dying = new embed::State;
+    auto rd = dying->run_values("return function() return 1 end", "@dying");
+    stale = *rd.values[0].as_function();
+    expect(stale.valid(), "call: 句柄在所属 State 活着时有效");
+    delete dying;
+  }
+  expect(!stale.valid(), "call: State 析构后 LuaFunction::valid() == false");
+  auto dead = st.call(stale);
+  expect(!dead.outcome.ok &&
+             dead.outcome.message.find("destroyed") != std::string::npos,
+         "call: 对着已销毁 State 的句柄调用是值通道错误（asan 档不许有 UAF）");
+
+  // ---- ⑩ extern 上下文：共享 / 独立 ----
+  expect(run_chunk(st, kContextScript, "@context") == 0,
+         "extern context: 共享 context 的两个 extern 看到同一对象");
+  expect(g_counter_a.n == 5 && g_counter_b.n == 1,
+         "extern context: 脚本看到的计数与宿主侧对象一致");
+
+  // ---- ⑪ 契约清单：上下文不进脚本可见面 ----
+  const std::string contract = st.dump_contract();
+  const std::string entry = contract_entry(contract, "bump_a");
+  expect(!entry.empty(), "extern context: 契约清单里有 bump_a");
+  expect(entry.find("\"arity\":0") != std::string::npos,
+         "extern context: 清单的 arity 不含上下文");
+  expect(entry.find("\"has_context\":true") != std::string::npos,
+         "extern context: 清单标记 has_context（脚本面与宿主面可区分）");
+  const std::string plain = contract_entry(contract, "add");
+  expect(plain.find("\"has_context\":false") != std::string::npos,
+         "extern context: 无上下文的 extern 仍是 has_context=false");
+}
 /// ⑤ 的记账：`__close` 里调它，宿主数次数。**为什么不让脚本自己写全局**：
 /// 读 VM 内部槽要把 `embed` 的窄接口打穿，而这份测试的存在理由之一就是
 /// "宿主只用窄接口也能验到一切"。
@@ -1190,6 +1404,16 @@ int main(int argc, char** argv) {
   st.Extern("compact_pool", &compact_pool, {.invalidates_borrows = true});
   st.Extern("rebind", &rebind, {.invalidates_borrows = true});
   st.Extern("noop_touch", &noop_touch);
+  // 带上下文的重载（需求 B）：脚本看到 `bump_a()`，宿主拿到 `Counter&`。
+  // 两个 extern 共享 a、b 是另一个对象——判据在 check_call 的 ⑩。
+  st.Extern("bump_a", g_counter_a, &bump);
+  st.Extern("bump_a_by", g_counter_a, &bump_by);
+  st.Extern("read_a", g_counter_a, &read_counter);
+  st.Extern("bump_b", g_counter_b, &bump);
+  st.Extern("read_b", g_counter_b, &read_counter);
+  // 重入判据的探针：extern 里回调宿主入口（check_call 的 ⑦）。
+  st.Extern("try_reenter", &try_reenter);
+  st.Extern("reenter_msg", &reenter_msg);
   st.Extern("note_close", &note_close);  // 预算判据 ⑤ 的记账
   st.Extern("boom", &boom);
   st.Extern("boom_invalidating", &boom_invalidating,
@@ -1335,6 +1559,8 @@ int main(int argc, char** argv) {
 
   // ---- 每帧指令预算（ADR-0008 第三件硬隔离）----
   check_budget(st);
+  // ---- 宿主回调句柄 + extern 上下文（需求-宿主回调与-extern-context）----
+  check_call(st);
   // ---- 堆上限（ADR-0008 第四件硬隔离）----
   check_memory(st);
   // **超限之后必须回到静止态**。这是"退出后引擎状态谁收拾"的判据：宿主下一帧

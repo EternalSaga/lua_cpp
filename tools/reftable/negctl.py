@@ -3471,8 +3471,8 @@ MUTATIONS = [
     dict(
         name="budget-host-top-not-restored",
         file="src/embed/lua.embed.cppm",
-        old="    vm_.top() = entry_top;",
-        new="    // NEGCTL: 失败路径不收回栈顶",
+        old="  auto restore = [&] { vm_.top() = entry_top; };",
+        new="  auto restore = [&] { /* NEGCTL: 失败路径不收回栈顶 */ };",
         claim="try_call 把错误对象留在函数槽上（top = func+1）交给调用方，宿主读走"
               "message 之后没人管那格 ⇒ 错误串一直被当根，而 idle() 从此失真"
               "（错误之后与成功之后不同形）。**这条不是预算引入的**，是预算的"
@@ -3763,8 +3763,92 @@ MUTATIONS = [
         old="  for (const Value& v : vm->host_roots) c.mark(&v);",
         new="  // NEGCTL: 宿主句柄不标根",
         claim="run_values 返回的 table 句柄只由 host_roots 提着；不标根 ⇒ "
-              "collectgarbage 之后表被回收，下一次 get 是 UAF。",
-        probes=["table-host"],
+              "collectgarbage 之后表被回收，下一次 get 是 UAF。"
+              "**LuaFunction 用的是同一套根槽**（不是新机制）：摘掉标记之后 "
+              "`ffi-host` 里\"显式全量回收再调用句柄\"那一格也必须响——"
+              "否则只能说明那个探针没真的把 GC 跑起来。",
+        probes=["table-host", "ffi-host"],
+    ),
+    # ---- 宿主回调句柄（LuaFunction / State::call）----
+    # ① 句柄的存活令牌。**安全性由 lua_value_of 兜着**，这一行负责把原因说成
+    #   "State 已销毁"而不是含糊的"不是函数"——诊断也是可观测面。
+    dict(
+        name="lua-fn-liveness-message",
+        file="src/embed/lua.embed.cppm",
+        old="""  if (!fn.fn_.root_ || fn.fn_.root_->alive.expired())
+    return fail("LuaFunction is no longer valid (State has been destroyed)");""",
+        new="""  if (!fn.fn_.root_)  // NEGCTL: 不判存活令牌（只影响诊断，不影响安全）
+    return fail("LuaFunction is no longer valid (State has been destroyed)");""",
+        claim="State 析构后句柄必须报\"State 已销毁\"。摘掉存活判定之后，跨 State "
+              "检查会先撞上（消息变成 different State）⇒ 宿主拿不到根因，"
+              "而这正是需求文档 §2.3 点名要求的那条诊断。",
+        probes=["ffi-host"],
+    ),
+    # ② 真正的安全网：句柄 → 根槽的翻译点必须查存活令牌。这一条摘掉是 UAF，
+    #   判据只可能是 asan（值比对对 UAF 天生失明，AGENTS §4.2）。
+    dict(
+        name="handle-liveness-not-checked",
+        file="src/embed/lua.embed.cppm",
+        old="  if (!r || r->index < 0 || r->alive.expired()) return nullptr;",
+        new="  if (!r || r->index < 0) return nullptr;  // NEGCTL: 不查存活令牌",
+        claim="LuaValue/LuaTable/LuaFunction 的根槽索引在 State 析构后跟着 VM 一起"
+              "失效。不查存活令牌 ⇒ 拿 old 句柄读已释放的 host_roots（heap-use-"
+              "after-free）。ffi_host 的生命周期格把 State 放在堆上再 delete，"
+              "让 asan 有页可报。",
+        probes=["ffi-host"],
+    ),
+    # ③ 重入检查：v1 只允许宿主顶层调用。摘掉它之后，从 extern 里能"成功"
+    #   回调，而外层调用看起来一切正常——这正是文档说的最坏半成品。
+    dict(
+        name="call-reentrant-allowed",
+        file="src/embed/lua.embed.cppm",
+        old="""  if (!vm_.cis().empty())
+    return fail("State::call is not reentrant");""",
+        new="""  if (false)  // NEGCTL: 允许从 extern 里重入
+    return fail("State::call is not reentrant");""",
+        claim="从 extern 里调 State::call 必须拿到 not reentrant，且外层调用正常"
+              "返回。摘掉之后内层调用会\"成功\"（probe 脚本拿到 1 而不是 0），"
+              "于是脚本与宿主都以为重入是支持的。",
+        probes=["ffi-host"],
+    ),
+    # ---- extern 的宿主上下文（需求 B）----
+    # ④ 上下文传递。摘成 nullptr 之后，带上下文的 extern 拿到空 this。
+    dict(
+        name="extern-context-dropped",
+        file="src/ffi/lua.ffi.cppm",
+        old="""      vm, name, reinterpret_cast<void*>(fn), static_cast<void*>(&context),
+      attrs);""",
+        new="""      vm, name, reinterpret_cast<void*>(fn), nullptr,  // NEGCTL: 丢上下文
+      attrs);""",
+        claim="强类型上下文必须在调用点真的传进去。摘成 nullptr ⇒ extern 内部"
+              "解引用空 Context（bump 的计数器）。**脚本可见签名不变**这一半由"
+              "另一条变异（extern-contract-counts-context）钉着，两条合起来才"
+              "说明\"上下文只存在于宿主侧，且真的到了宿主侧\"。",
+        probes=["ffi-host"],
+    ),
+    # ⑤ 契约清单把上下文算进 arity。脚本面一变，离线校验器立刻能抓到。
+    dict(
+        name="extern-contract-counts-context",
+        file="src/ffi/lua.ffi.cppm",
+        old="    (add_param(std::type_identity<A>{}), ...);",
+        new="""    (add_param(std::type_identity<A>{}), ...);
+    if constexpr (HasCtx) c.params.push_back("number");  // NEGCTL: 把上下文算进 arity""",
+        claim="上下文的承诺是\"脚本可见签名里没有它\"。把它塞进 params ⇒ "
+              "contract_sample.lua 里 `bump_a()` 的 0 个实参与清单的 arity=1 "
+              "对不上，fficontract 当场报。这是唯一一条能在**跑之前**抓到"
+              "签名面泄漏的判据。",
+        probes=["fficontract"],
+    ),
+    # ⑥ 清单的 has_context 标记。它是"脚本面与宿主面可区分"的唯一机器可读出口。
+    dict(
+        name="extern-has-context-not-recorded",
+        file="src/ffi/lua.ffi.cppm",
+        old="    c.has_context = HasCtx;",
+        new="    c.has_context = false;  // NEGCTL: 不记录上下文",
+        claim="清单里的 has_context 是宿主侧唯一能问\"这个函数是不是带着对象\"的"
+              "地方（arity/params 刻意不含它）。不记录 ⇒ 文档/校验器/诊断都失去"
+              "这个区分，而脚本面完全正常——最容易被当成\"没有差别\"。",
+        probes=["ffi-host"],
     ),
     # 外部类型的共享元表必须进 mark_roots_vm：C++ 侧只存裸指针。
     dict(

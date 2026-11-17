@@ -649,8 +649,15 @@ consteval bool supported_impl() {
   if constexpr (std::is_void_v<D>) {
     return false;
   } else {
-    if constexpr (detail::is_owned_v<T> || detail::is_owned_ref_v<T> ||
-                  detail::is_shared_v<T> || detail::is_shared_ref_v<T>) {
+    // **普通引用不进 extern 签名。** 不加这条，`R(*)(C&, A...)` 按无上下文
+    // 注册时第一个参数会被 decay 成 `C`，于是"宿主上下文"被当成一个**按值
+    // 聚合体**放过去——编译过、注册过，运行期按值拷贝。宿主对象走
+    // `Extern(name, ctx, fn)` 那条专门的路；那里 `C&` 是重载的一部分，不进
+    // 这张类型表。
+    if constexpr (std::is_reference_v<T>) {
+      return false;
+    } else if constexpr (detail::is_owned_v<T> || detail::is_owned_ref_v<T> ||
+                         detail::is_shared_v<T> || detail::is_shared_ref_v<T>) {
       return true;  // owned/shared 的 owning 包装 / 带控制块的参数
     } else if constexpr (is_primitive_v<T> || std::is_enum_v<D> ||
                          is_borrowed_v<T>) {
@@ -1413,13 +1420,18 @@ TypeBuilder<T> SharedType(state::VM& vm, std::string_view name) {
   vm.raise_value(preinterned);
 }
 
-template <class R, class... A>
+template <bool HasCtx, class R, class... A>
 int extern_thunk(state::VM& vm, int base, int narg) {
   using detail::Arg;
   using detail::Ret;
   Value& self = vm.s(base - 1);
   auto* cl = state::cl_value(&self);
-  auto fn = reinterpret_cast<R (*)(A...)>(cl->upvalues[detail::kUpFn].payload.p);
+  // 带上下文的 extern：注册时把函数指针统一存成 `R(*)(void*, A...)`，
+  // 运行期再把 context 插到实参最前面（见下面的 invoke）。
+  // **这不是类型擦除**：模板参数仍来自真实签名，`C&` 在注册期就绑死了；
+  // 这里只借 `void*` 过一个函数指针的宽度。
+  using FnT = std::conditional_t<HasCtx, R (*)(void*, A...), R (*)(A...)>;
+  auto fn = reinterpret_cast<FnT>(cl->upvalues[detail::kUpFn].payload.p);
   const std::string_view name =
       state::VM::string_view_of(cl->upvalues[detail::kUpName]);
 
@@ -1447,9 +1459,14 @@ int extern_thunk(state::VM& vm, int base, int narg) {
   constexpr std::size_t kUpRetErr = kUpRetId + 1;
   constexpr std::size_t kUpAttrs = kUpRetErr + 1;
   constexpr std::size_t kUpHostErr = kUpAttrs + 1;
+  constexpr std::size_t kUpCtx = kUpHostErr + 1;
+  static_assert(!HasCtx || kUpCtx < 20,
+                "upvalue 数超出注册期缓冲（Value ups[kUp]）");
   const detail::RetIds ids{
       cl->upvalues[kUpRetId].payload.i, cl->upvalues[kUpRetErr].payload.i};
   const bool invalidates = cl->upvalues[kUpAttrs].payload.i != 0;
+  void* ctx = nullptr;
+  if constexpr (HasCtx) ctx = cl->upvalues[kUpCtx].payload.p;
 
   // **顺序是承重的**（ADR-0015 契约 B）：调用 → 推 epoch → 写返回值。
   //  · 先推再调用：函数内部取的指针是在旧 epoch 下拿的，盖上新 epoch 等于给它
@@ -1485,13 +1502,25 @@ int extern_thunk(state::VM& vm, int base, int narg) {
       ++vm.borrow_epoch;
     }
   };
+  // 调用点：带上下文的把 context 插在实参最前面。用 index_sequence 展开而不是
+  // `std::tuple_cat`——后者会多一次元组拷贝；虽然这张签名表里都是平凡类型、
+  // 优化得掉，但热路径没有理由多付一次。
+  auto invoke = [&]() -> R {
+    if constexpr (HasCtx) {
+      return [&]<std::size_t... I>(std::index_sequence<I...>) -> R {
+        return fn(ctx, std::get<I>(args)...);
+      }(std::index_sequence_for<A...>{});
+    } else {
+      return std::apply(fn, args);
+    }
+  };
   try {
     if constexpr (std::is_void_v<R>) {
-      std::apply(fn, args);
+      invoke();
       bump();
       return 0;
     } else {
-      auto r = std::apply(fn, args);
+      auto r = invoke();
       // **顺序是承重的**（ADR-0015 契约 B）：调用 → 推 epoch → 写返回值。
       //  · 先推再调用：函数内部取的指针是在旧 epoch 下拿的，盖上新 epoch 等于
       //    给它发了不该有的通行证；
@@ -1545,19 +1574,20 @@ struct Attrs {
 /// Borrowed<T>}，返回值另可 void。其余在编译期被 static_assert 拦下——**不是
 /// "跑起来再说"**，因为类型表生成器要从同一份签名出发，签名里出现不支持的类型
 /// 等于映射不闭合。
-template <class R, class... A>
-void Extern(state::VM& vm, std::string_view name, R (*fn)(A...),
-            Attrs attrs = {}) {
-  static_assert(((detail::is_supported_v<A>) && ...),
-                "unsupported argument type in extern signature (M7)");
-  static_assert(std::is_void_v<R> || detail::is_supported_v<R>,
-                "unsupported return type in extern signature (M7)");
+namespace detail {
 
+/// 三个 `Extern` 重载共用的装配体。`HasCtx` 只影响两件事：多一个 upvalue
+/// （宿主对象）与换一个 thunk；**脚本可见的签名、契约清单的 arity/params 一律
+/// 不含上下文**（需求文档 §3.3）。
+template <bool HasCtx, class R, class... A>
+void register_extern(state::VM& vm, std::string_view name, void* fnptr,
+                     void* context, Attrs attrs) {
   constexpr std::size_t kUpRetId = detail::kUpArgBase + sizeof...(A);
   constexpr std::size_t kUpRetErr = kUpRetId + 1;
   constexpr std::size_t kUpAttrs = kUpRetErr + 1;
   constexpr std::size_t kUpHostErr = kUpAttrs + 1;
-  constexpr std::size_t kUp = kUpHostErr + 1;
+  constexpr std::size_t kUpCtx = kUpHostErr + 1;
+  constexpr std::size_t kUp = kUpCtx + (HasCtx ? 1 : 0);
 
   // **顺序是有讲究的**（AGENTS §4 的"新建对象在挂上根之前不会遇到 GC"）：
   //   1. 名字先写进栈槽（分配在前，且立刻有根）；
@@ -1569,7 +1599,7 @@ void Extern(state::VM& vm, std::string_view name, R (*fn)(A...),
   vm.top() = kslot + 1;
 
   Value ups[kUp];
-  set_lightuserdata(&ups[detail::kUpFn], reinterpret_cast<void*>(fn));
+  set_lightuserdata(&ups[detail::kUpFn], fnptr);
   ups[detail::kUpName] = vm.s(kslot);
   // 每个参数/返回值的类型 id 在**注册时**解析并缓存进 upvalue：
   // 运行期再做 type_index 查表就是一次哈希查找，白白摊在热路径上。
@@ -1591,9 +1621,11 @@ void Extern(state::VM& vm, std::string_view name, R (*fn)(A...),
   msg += name;
   msg += "'";
   vm.set_str(&ups[kUpHostErr], msg);
+  if constexpr (HasCtx) set_lightuserdata(&ups[kUpCtx], context);
 
   state::Closure* cl =
-      vm.new_c_closure(&extern_thunk<R, A...>, std::span<const Value>(ups, kUp));
+      vm.new_c_closure(&extern_thunk<HasCtx, R, A...>,
+                       std::span<const Value>(ups, kUp));
   const int cslot = vm.top();
   state::set_closure(&vm.s(cslot), cl);
   vm.top() = cslot + 1;
@@ -1618,8 +1650,56 @@ void Extern(state::VM& vm, std::string_view name, R (*fn)(A...),
     c.error = std::move(e);
     c.may_fail = is_result_v<std::decay_t<R>>;
     c.invalidates_borrows = attrs.invalidates_borrows;
+    c.has_context = HasCtx;
     vm.record_contract(std::move(c));
   }
+}
+
+}  // namespace detail
+
+// 无上下文（既有行为，一个字节都不变）
+template <class R, class... A>
+void Extern(state::VM& vm, std::string_view name, R (*fn)(A...),
+            Attrs attrs = {}) {
+  static_assert(((detail::is_supported_v<A>) && ...),
+                "unsupported argument type in extern signature (M7)");
+  static_assert(std::is_void_v<R> || detail::is_supported_v<R>,
+                "unsupported return type in extern signature (M7)");
+  detail::register_extern<false, R, A...>(
+      vm, name, reinterpret_cast<void*>(fn), nullptr, attrs);
+}
+
+/// 带**强类型宿主上下文**的 extern（推荐形状）。
+///
+/// 脚本看到的是 `name(A...)`，宿主拿到的是 `fn(C&, A...)`；`C&` 在编译期
+/// 绑进 thunk，**没有运行期"注册时是 A、调用时当 B"的路**。
+/// `context` 必须活过 State（或至少活过所有调用）；v1 不提供 unregister。
+///
+/// 无捕获 lambda 也能直接传：`Extern("f", ctx, +[](C& c, double x) { ... })`。
+/// 那个 `+` 不是装饰——lambda 闭包类型不是函数指针，模板推导不看用户定义转换。
+template <class C, class R, class... A>
+void Extern(state::VM& vm, std::string_view name, C& context,
+            R (*fn)(C&, A...), Attrs attrs = {}) {
+  static_assert(((detail::is_supported_v<A>) && ...),
+                "unsupported argument type in extern signature (M7)");
+  static_assert(std::is_void_v<R> || detail::is_supported_v<R>,
+                "unsupported return type in extern signature (M7)");
+  detail::register_extern<true, R, A...>(
+      vm, name, reinterpret_cast<void*>(fn), static_cast<void*>(&context),
+      attrs);
+}
+
+/// 带 `void*` 上下文的 extern：给 C 互操作 / 类型擦除场景留的门。
+/// 强类型那一档能表达的东西**不要**走这里；`nullptr` 由宿主自己判。
+template <class R, class... A>
+void Extern(state::VM& vm, std::string_view name, void* context,
+            R (*fn)(void*, A...), Attrs attrs = {}) {
+  static_assert(((detail::is_supported_v<A>) && ...),
+                "unsupported argument type in extern signature (M7)");
+  static_assert(std::is_void_v<R> || detail::is_supported_v<R>,
+                "unsupported return type in extern signature (M7)");
+  detail::register_extern<true, R, A...>(
+      vm, name, reinterpret_cast<void*>(fn), context, attrs);
 }
 
 // ---------------------------------------------------------------------------

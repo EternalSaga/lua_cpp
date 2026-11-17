@@ -1090,6 +1090,10 @@ struct VM {
     std::string error;                 ///< may_fail 时是错误码枚举的短名
     bool may_fail = false;             ///< 返回 `Result<T,E>`
     bool invalidates_borrows = false;  ///< 契约 B：会让已发出的借用失效
+    /// **脚本不可见**的宿主上下文（extern 带着一个宿主对象进来，见需求文档
+    /// §3）。清单里要能区分它，但 `arity`/`params` **不含**它——校验器比的是
+    /// 脚本调用点，多算一个参数会让所有带上下文的 extern 误报。
+    bool has_context = false;
   };
   /// 成员函数契约：`(owner, name)` 唯一。`params` **不含 self**——脚本侧
   /// `w:inc(x)` 的 self 由接收者提供；校验器按接收者类型去查这张表。
@@ -1666,6 +1670,7 @@ inline std::string VM::contract_json() const {
     j += ",\"error\":\"" + esc(f.error) + '"';
     j += f.invalidates_borrows ? ",\"invalidates_borrows\":true"
                                : ",\"invalidates_borrows\":false";
+    j += f.has_context ? ",\"has_context\":true" : ",\"has_context\":false";
     j += '}';
   }
   j += "],\"methods\":[";

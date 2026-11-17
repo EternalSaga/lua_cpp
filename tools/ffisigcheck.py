@@ -123,6 +123,45 @@ CASES = [
      "std::int64_t f(std::int64_t a[4]) { return a[0]; }\n"
      "void use(state::VM& vm) { ffi::Extern(vm, \"f\", &f); }",
      False, "unsupported argument type"),
+    # ---- extern 的宿主上下文（需求 B）----
+    # 强类型那一档必须真的编得过；否则"上下文"这个功能只存在于文档里。
+    ("带强类型上下文的 extern（基线：必须编过）",
+     "struct Ctx { std::int64_t n = 0; };\n"
+     "std::int64_t f(Ctx& c, std::int64_t a) { return c.n + a; }\n"
+     "void use(state::VM& vm, Ctx& c) { ffi::Extern(vm, \"f\", c, &f); }",
+     True, ""),
+    ("void* 上下文的 extern（基线：必须编过）",
+     "std::int64_t f(void* p, std::int64_t a)\n"
+     "  { return static_cast<std::int64_t>(p != nullptr) + a; }\n"
+     "void use(state::VM& vm, void* p) { ffi::Extern(vm, \"f\", p, &f); }",
+     True, ""),
+    ("无捕获 lambda + 强类型上下文（基线：必须编过，`+` 是承重的）",
+     "struct Ctx { std::int64_t n = 0; };\n"
+     "void use(state::VM& vm, Ctx& c) {\n"
+     "  ffi::Extern(vm, \"f\", c, +[](Ctx& s, double x) -> std::int64_t\n"
+     "    { return s.n + static_cast<std::int64_t>(x); });\n}",
+     True, ""),
+    # 这一格是上一格的反面：**上下文不能靠隐式转换混进脚本签名**。
+    # 没有 supported_impl 里的引用拒绝，`Ctx&` 会被 decay 成 Ctx 而当成
+    # "按值聚合体"放过编译期，运行期按值拷贝（注册能过，语义全错）。
+    ("带上下文的函数按无上下文注册（该拦：Ctx& 会被 decay 成按值聚合体）",
+     "struct Ctx { std::int64_t n = 0; };\n"
+     "std::int64_t f(Ctx& c, std::int64_t a) { return c.n + a; }\n"
+     "void use(state::VM& vm) { ffi::Extern(vm, \"f\", &f); }",
+     False, "unsupported argument type"),
+    ("无上下文的函数按带上下文注册（该拦：首参不是 C&）",
+     "struct Ctx { std::int64_t n = 0; };\n"
+     "std::int64_t f(std::int64_t a) { return a; }\n"
+     "void use(state::VM& vm, Ctx& c) { ffi::Extern(vm, \"f\", c, &f); }",
+     False, ""),
+    # v1 的边界：成员函数指针不是函数指针（Itanium ABI 上 16B，带 vtable
+    # 偏移与 this 调整）。要支持它得另开一档（模板值参数或 16B upvalue），
+    # 在那一档出现之前，误用必须在编译期就被拦下，而不是"碰巧编得过"。
+    ("成员函数指针按上下文注册（v1 该拦）",
+     "struct Ctx { std::int64_t n = 0;\n"
+     "  std::int64_t f(std::int64_t a) { return n + a; } };\n"
+     "void use(state::VM& vm, Ctx& c) { ffi::Extern(vm, \"f\", c, &Ctx::f); }",
+     False, ""),
 ]
 
 
