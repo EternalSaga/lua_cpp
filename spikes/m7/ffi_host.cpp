@@ -144,6 +144,10 @@ static Vec3 vec3_scale(Vec3 v, double k) {
 }
 
 static const char* kScript = R"LUA(
+-- 严格全局（ADR-0011）：这个 chunk 要建一个**跨帧**的全局，必须显式声明。
+-- 这正是 strict 下"有意为之的全局"该有的形状——和前几行的 `local` 一眼可分。
+global saved
+
 assert(add(2, 3) == 5)
 assert(scale(4, 2.5) == 10.0)
 assert(is_positive(1) == true)
@@ -316,6 +320,8 @@ static Other other_at(std::int64_t i) { return static_cast<Other>(i); }
 // 路径 arity 和成功路径不一样（1 个 vs 2 个）。这类东西的坑全在"谁在什么时候
 // 还看得见它"，那是想不出来的——只能把玩法列全了跑。
 static const char* kResult = R"LUA(
+-- 三个**跨 chunk** 的全局（第七个 chunk 要读它们）：严格模式必须显式声明。
+global g_store, g_borrow, g_code
 local ERR_NOT_FOUND, ERR_POOL_FULL, ERR_BAD_ARG = err_at(1), err_at(2), err_at(3)
 local OTH_NOT_FOUND = other_at(1)
 
@@ -692,6 +698,88 @@ static void expect(bool ok, const char* what) {
   g_fail++;
   std::fflush(stderr);
   std::exit(1);
+}
+
+// ============================================================
+// 严格全局（ADR-0011）：**embedding 与 CLI 是同一档**
+//
+// 这条曾经是个洞：解析器早就有 strict（`Parser::Options`），CLI 打开了、
+// embed 没开，于是 `external_acceptance.sh` 那行"四件隔离——… + 严格全局"
+// 只是文案（实测 `foo = 1` 在 CLI 报错、在 embed 通过）。这里把 embed 补上，
+// 并把"免声明名单从当前 globals 现量推导"这条也钉住。
+// ============================================================
+static void check_strict(embed::State& st) {
+  // 用 run_values：成功格要读返回值；错误格读 outcome.message。
+  auto run = [&](std::string_view src, const char* name) {
+    return st.run_values(src, name);
+  };
+
+  // ⓪ 默认档：宿主不用做任何事就是严格
+  expect(st.strict(), "strict: embed 默认严格（与 CLI 同一档）");
+
+  // ① 未声明的**读**：游戏脚本里 99% 是笔误
+  const auto r1 = run("return nosuch_name", "@strict_read");
+  expect(!r1.outcome.ok && r1.outcome.message.find("not declared") != std::string::npos,
+         "strict: 未声明全局的读被拒");
+
+  // ② 未声明的**写**：静默建全局是游戏脚本最难查的一类错（拼错变量名，
+  //    之后每帧读到一个 nil）
+  const auto r2 = run("typo_global = 1", "@strict_write");
+  expect(!r2.outcome.ok && r2.outcome.message.find("not declared") != std::string::npos,
+         "strict: 未声明全局的写被拒");
+  const auto r3 = run("return typo_global", "@strict_after");
+  expect(!r3.outcome.ok, "strict: 被拒的写没有留下全局");
+
+  // ③ 宿主注册的 extern / 标准库 / `_G` **天然免声明**：名单是从当前 globals
+  //    推导的（不是另一份手写清单，所以不会过期）
+  const auto r4 = run("return add(1, 2), type(print), type(_G)", "@strict_host");
+  expect(r4.outcome.ok && r4.values.size() == 3 &&
+             r4.values[0].as_int().value_or(-1) == 3 &&
+             r4.values[1].as_string().value_or("") == "function" &&
+             r4.values[2].as_string().value_or("") == "table",
+         "strict: 宿主 extern / 标准库 / _G 免声明");
+
+  // ④ `global` 声明照常（有意为之的全局）
+  const auto r5 = run("global strict_g; strict_g = 7; return strict_g",
+                      "@strict_global");
+  expect(r5.outcome.ok && r5.values[0].as_int().value_or(-1) == 7,
+         "strict: global 声明之后可写可读");
+
+  // ⑤ 名单是**现量**的：上一个 chunk 用 `global` 建的全局，下一个 chunk 直接读
+  //    （这就是"从实际装上的全局推导"的含义，与 CLI 同一口径）
+  const auto r6 = run("return strict_g", "@strict_next");
+  expect(r6.outcome.ok && r6.values[0].as_int().value_or(-1) == 7,
+         "strict: 名单现量推导（上一 chunk 的 global 下一个可见）");
+
+  // ⑥ 首行 pragma：非严格宿主上 `--!strict` 收紧
+  st.set_strict(false);
+  const auto r7 = run("--!strict\nreturn nosuch_name", "@pragma_strict");
+  expect(!r7.outcome.ok && r7.outcome.message.find("not declared") != std::string::npos,
+         "strict: --!strict 在非严格宿主上收紧");
+  st.set_strict(true);
+
+  // ⑦ `--!compat` **不能**放宽宿主策略（只能收紧，否则策略由被检查方决定）
+  const auto r8 = run("--!compat\nreturn nosuch_name", "@pragma_compat");
+  expect(!r8.outcome.ok && r8.outcome.message.find("not declared") != std::string::npos,
+         "strict: --!compat 不能放宽宿主策略");
+  // ⑧ pragma 是注释，不许移动错误行号：第二行报错，0-based 是 1
+  expect(r8.outcome.message.find(":1:") != std::string::npos,
+         "strict: pragma 不改变错误行号（第二行仍是 1）");
+
+  // ⑨ 关掉严格 = 参考语义（兼容老脚本）。这一档**不是安全边界**，只是
+  //    给"先跑起来再逐文件收紧"留的迁移路径。
+  st.set_strict(false);
+  const auto r9 = run("compat_only = 3; return compat_only", "@compat");
+  expect(r9.outcome.ok && r9.values[0].as_int().value_or(-1) == 3,
+         "strict 关：参考宽松语义（兼容老脚本）");
+
+  // ⑩ 再打开：刚才建出来的全局已经在名单里（现量推导的另一个后果）。
+  //    **这一格是刻意的**：名单不是"本 chunk 声明过什么"，而是"globals 里现在
+  //    有什么"——与 `collect_global_names` 的注释一致。
+  st.set_strict(true);
+  const auto r10 = run("return compat_only", "@compat_after");
+  expect(r10.outcome.ok && r10.values[0].as_int().value_or(-1) == 3,
+         "strict 再开：名单从当前 globals 现量推导（切档后仍可见）");
 }
 
 // ============================================================
@@ -1123,14 +1211,19 @@ assert(math.floor(2.5) == 2.0)
 assert(utf8.char(65) == "A")
 assert(type(coroutine.create) == "function")
 -- 禁止的：四处逃逸口都不在（理由见 libs::Lib::External 的注释）
-assert(io == nil, "io 不该在外部档里")
-assert(os == nil, "os 不该在外部档里")
-assert(debug == nil, "debug 不该在外部档里")
-assert(package == nil, "package 不该在外部档里")
+--
+-- **必须用 `rawget(_G, ...)`，不能写 `io == nil`**：严格档下"不在名单里的名字"
+-- 是 parse error（ADR-0011），所以 `io == nil` 连编译都过不去——这正是 strict
+-- 想要的（名字不在名单里通常是笔误，而不是"我故意探测它不在"）。探测缺席的
+-- 唯一合法写法是把名字当**字符串**查。
+assert(rawget(_G, "io") == nil, "io 不该在外部档里")
+assert(rawget(_G, "os") == nil, "os 不该在外部档里")
+assert(rawget(_G, "debug") == nil, "debug 不该在外部档里")
+assert(rawget(_G, "package") == nil, "package 不该在外部档里")
 -- `require` 由 package 提供 ⇒ package 不在时它必须也不在。
 -- **这一条单独钉**：它是"删了 package 表但留下 require"这类半吊子实现的漏点，
 -- 而 require 能加载任意模块，等于把整个白名单绕过去。
-assert(require == nil, "require 不该在外部档里")
+assert(rawget(_G, "require") == nil, "require 不该在外部档里")
 print("libs external ok")
 )LUA", "@libs_external");
   if (!r.ok) std::fprintf(stderr, "libs external: %s\n", r.message.c_str());
@@ -1187,6 +1280,14 @@ static int run_file(embed::State& st, const char* path) {
 /// 写死的道理在这里尤其站不住：脚本会长、库会长、基线会涨，而**一个宽到测不出
 /// 东西的帽与一个没有帽，在输出上完全一样**（AGENTS §4 记过三次腐化）。
 static int run_external_acceptance(embed::State& st, const char* path) {
+  // **这行文案必须机器可验**：它写着"严格全局"，而 embed 曾经根本没开
+  // （2026-11-17 实测 `foo = 1` 在 CLI 报错、在 embed 通过）。现在默认档就是
+  // 严格，这里再断言一次，防止哪天有人"顺手"把默认改回宽松而文案照旧。
+  if (!st.strict()) {
+    std::fprintf(stderr,
+                 "ffi_host: 外部档必须是严格全局（ADR-0011），当前是宽松档\n");
+    return 1;
+  }
   std::string src;
   if (!read_file(path, src)) return 1;
   const std::string name = std::string("@") + path;
@@ -1557,6 +1658,8 @@ int main(int argc, char** argv) {
   if (escaped) return 1;  // 静止态没变却逃逸了：边界没接住，也是红
   if (rc != 0) return 1;
 
+  // ---- 严格全局（ADR-0011）：embedding 与 CLI 同一档 ----
+  check_strict(st);
   // ---- 每帧指令预算（ADR-0008 第三件硬隔离）----
   check_budget(st);
   // ---- 宿主回调句柄 + extern 上下文（需求-宿主回调与-extern-context）----

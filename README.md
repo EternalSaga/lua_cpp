@@ -105,6 +105,12 @@ if (!out.outcome.ok) log(out.outcome.message);   // 值通道：不抛 C++ 异�
   extern 的宿主上下文**不进**脚本可见签名，清单里只多一个 `has_context` 标记。
 - **四件硬隔离**：白名单库、默认严格全局、每帧指令预算、堆上限。
   验收脚本 `tests/m7/external_acceptance.sh` 四件同时在场跑一份外部样例。
+  严格全局（ADR-0011）**embedding 与 CLI 同一档**：未声明的全局读写都报错，
+  免声明名单从当前 `globals` 现量推导（宿主注册的 extern / 标准库 / `_G`
+  天然免声明）。`State::set_strict(false)` 退参考语义；首行 `--!strict` 只能
+  **收紧**（`--!compat` 不能放宽宿主策略），错误行号不受 pragma 影响。
+  探测某个全局不存在要写 `rawget(_G, name)`——直接写 `io == nil` 在严格档是
+  parse error（名字不在名单里通常是笔误，这正是 strict 要拦的）。
 
 ## 生成物：类型表与 Lua stub
 
@@ -141,5 +147,7 @@ python3 tools/ffi/apigen.py check    # 闸里跑：重新生成 + 逐字节比�
 - 一台 VM 单线程；协程是协作式的。同一线程可以并存多台 VM，但对象不能跨过去。
 - extern 上下文 v1 只支持自由函数 `R(*)(C&, A...)`（无捕获 lambda 加 `+` 也行）；
   **成员函数指针**留作后续语法糖（Itanium ABI 上 16B，且虚函数里是 vtable 偏移）。
+- 严格全局是**宿主入口的编译期策略**，不是沙箱边界：`load()` 出来的 chunk 仍按
+  参考语义解析（差分网需要这一档）。
 
 更细的偏差与"为什么"在 [AGENTS.md](AGENTS.md) §7 与 [PLAN.md](PLAN.md)。

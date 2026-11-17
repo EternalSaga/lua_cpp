@@ -562,6 +562,45 @@ st.call(onFrame, std::int64_t(frame), 1.0 / 60.0);
 检测**的 src 变异（N7 用真实清单，`contract-arity-off-by-one` 会让它红），否则
 它永远不会被 negctl 跑到。
 
+## 0.2l embedding 的严格全局：一个量出来的洞（2026-11-17）
+
+用户问"游戏脚本还该加什么语法"，我先量到一个洞：**strict 只在 CLI 里**。
+`Parser::Options::default_strict` 默认 false，`luacpp` 的 main 打开它并用
+`collect_global_names` 喂免声明名单；`embed::State::run` 两样都没做。实测
+`foo = 1` 在 CLI 报 not declared、在 `ffi_host --run` 静默通过，而
+`external_acceptance.sh` 打的那行"四件隔离——… + 严格全局"只是文案。
+
+**修法不是加语法，是把已经存在的策略接到宿主 API**：
+
+- `State` 的 `strict_` 默认 **true**（与 CLI 同一档）；`set_strict(false)` 退参考
+  语义，作为"先跑起来再逐文件收紧"的迁移路径；
+- 每个 strict chunk 解析前用 `collect_global_names` **现量推导**免声明名单
+  （宿主先注册 extern、后加载脚本 ⇒ 脚本里直接叫它；不落第二份手写名单）；
+- 首行 `--!strict` / `--!compat`：**只能收紧**（宿主严格时 compat 无效），
+  第一行之外不认（不做全文扫描——"注释在哪儿生效"一旦成规则就是第二套作用域），
+  且不移动错误行号。
+
+三条副作用都是"这次本来就该发生"的：
+
+- 测试里的跨 chunk 全局必须显式 `global`（`saved`、`g_store/g_borrow/g_code`）——
+  这正是 strict 想让人看见的东西；
+- **"探测全局不存在"的写法变了**：`io == nil` 现在是 parse error，必须写
+  `rawget(_G, "io")`。外部档的白名单检查就是这么改的，也是 ADR-0011 的直接推论
+  （名字不在名单里通常是笔误，而不是"故意探测它不在"）；
+- `load()` 出来的 chunk 仍按参考语义解析。strict 是宿主入口的**编译期策略**，
+  **不是沙箱边界**；这条写进 README 的已知限制。
+
+判据：`ffi_host` 新增 10 格（默认档 / 未声明读 / 未声明写 / 宿主面免声明 /
+`global` / 名单现量 / pragma 收紧 / 不能放宽 / 行号 / 兼容档）；negctl 4 条新变异
+（默认档、开关没喂给解析器、名单没喂给解析器、pragma 不生效）+ 既有
+`strict-predeclared-derivation-empty` 扩到 `ffi-host`，全部实测响应。
+`external_acceptance.sh` 里那句"严格全局"现在有机器断言（`st.strict()`）兜着，
+不再是文案。
+
+RGL 侧要跟着改：`function on_start()` 是未声明全局的写 ⇒ 要么
+`global on_start, on_frame`，要么按需求文档 §2 的目标形状
+`local function on_frame` + `return` 出来再用 `LuaFunction` 持住。后者本来就要做。
+
 ## 0.3 收尾：`trees` 追到底了，没有可修的地方（2026-11-04）
 
 我原以为 `trees`（分配 + GC 密集）是三道外部锚里**唯一有独立机会**的一格。

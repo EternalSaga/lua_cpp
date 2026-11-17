@@ -23,6 +23,7 @@ module;
 #include <memory>
 #include <new>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -425,6 +426,20 @@ class State {
   /// 装配时选了哪些库（见构造参数）。宿主用它断言"我拿到的是这一档"。
   libs::Lib libs_enabled() const { return which_; }
 
+  /// **严格全局**（ADR-0011）。默认开：未声明的全局**读和写都报错**。
+  ///
+  /// 免声明名单**从当前 `globals` 表推导**（`collect_global_names`），不是
+  /// 另一份手写清单——所以宿主在加载脚本之前注册的 extern、标准库函数、
+  /// `_G` 全部天然免声明。这话有两个后果，都是刻意的：
+  ///   · 注册 extern 的顺序有意义：先注册、后 `run`，脚本里就能直接叫它；
+  ///   · 某个 chunk 用 `global x` 建出来的全局，下一个 chunk 读它时已经在名单里
+  ///     （名单是"现量"的），与"`global` 逐 chunk 生效"不冲突。
+  ///
+  /// `false` = 参考 5.5 的宽松语义（差分网/兼容老脚本用）。**它不是一个
+  /// 安全边界**：`load()` 出来的 chunk 仍按参考语义解析（见下面的已知限制）。
+  void set_strict(bool on) { strict_ = on; }
+  bool strict() const { return strict_; }
+
   /// 错误对象不是字符串时的固定文案（导出给宿主，别各抄一遍）。
   static constexpr std::string_view kNonStringError =
       "error object is not a string";
@@ -493,6 +508,8 @@ class State {
   /// 装配时选了哪些库。**暴露出来**是为了让宿主能断言自己拿到的是哪一档
   /// （判据要能问"这真的是 External 吗"，而不是"我记得我传了 External"）。
   libs::Lib which_ = libs::Lib::All;
+  /// 严格全局（ADR-0011）。默认开——**embedding 与 CLI 是同一档**。
+  bool strict_ = true;
 };
 
 inline State::State(libs::Lib which) : vm_(collector_), which_(which) {
@@ -508,6 +525,29 @@ inline State::~State() {
   // 回头碰已经析构的 VM。句柄的 Root 析构时 weak_ptr 已过期，直接跳过。
   alive_.reset();
 }  // 声明顺序保证 vm_ 先于 collector_ 析构
+
+namespace detail {
+/// 首行 pragma：`--!strict` / `--!compat`。**只能收紧，不能放宽**——宿主给一批
+/// 脚本定了严格，单个脚本写 `--!compat` 无效（否则策略就由被检查方决定）。
+///
+/// 为什么是注释而不是关键字：零 grammar 成本、不产生保留字，且与 `global`
+/// 逐 chunk 生效同构（ADR-0011）。第一行之外的 pragma 不认（不做全文扫描：
+/// "注释在哪儿生效"一旦变成规则，就是第二套作用域）。
+inline bool pragma_strict(std::string_view src, bool host_strict) {
+  const auto nl = src.find('\n');
+  std::string_view first =
+      src.substr(0, nl == std::string_view::npos ? src.size() : nl);
+  while (!first.empty() &&
+         (first.front() == ' ' || first.front() == '\t' || first.front() == '\r'))
+    first.remove_prefix(1);
+  while (!first.empty() &&
+         (first.back() == ' ' || first.back() == '\t' || first.back() == '\r'))
+    first.remove_suffix(1);
+  if (first == "--!strict") return true;
+  if (first == "--!compat") return host_strict;  // 只能收紧
+  return host_strict;
+}
+}  // namespace detail
 
 inline Outcome State::run_impl(std::string_view src, std::string_view chunkname,
                                std::vector<LuaValue>* values) {
@@ -528,7 +568,16 @@ inline Outcome State::run_impl(std::string_view src, std::string_view chunkname,
     vm_.top() = entry_top;
   };
   ast::Arena arena;
+  // 严格全局（ADR-0011）与首行 pragma。**embedding 与 CLI 是同一档**：
+  // 默认严格，免声明名单从当前 globals 现量推导（不落第二份名单）。
+  const bool chunk_strict = detail::pragma_strict(src, strict_);
+  std::set<std::string> predeclared;
   parse::Parser::Options opts;
+  opts.default_strict = chunk_strict;
+  if (chunk_strict) {
+    vm_.collect_global_names(predeclared);
+    opts.predeclared_globals = &predeclared;
+  }
   parse::Parser p(src, chunkname, arena, opts);
   auto chunk = p.parse_chunk();
   if (!chunk) {

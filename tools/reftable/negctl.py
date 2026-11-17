@@ -5098,8 +5098,53 @@ MUTATIONS = [
         out.insert(std::string(obj::gco2ts(gc_value(&nk))->view()));""",
         new="      // NEGCTL: 什么都不收（模拟名单是另一份手写清单且已过期）",
         claim="名单必须从 `globals` 表**推导**。推导失效 ⇒ 名单为空，严格模式退回"
-              "什么都不让用。这一条证明判据锚的是推导，不是恰好存在的字面量。",
-        probes=["vm_tests"],
+              "什么都不让用。这一条证明判据锚的是推导，不是恰好存在的字面量。"
+              "embed 的 `State::run` 现在也走同一条推导（strict 默认开）⇒ "
+              "`ffi-host` 的第一段脚本就会因为在 `add` 上 not declared 而红。",
+        probes=["vm_tests", "ffi-host"],
+    ),
+
+    # ---- embedding 的严格全局（ADR-0011，2026-11-17 补的洞）----
+    # 这一族证明的是"strict 不是 CLI 的私有参数"：embed 默认也是严格档，
+    # 且免声明名单从当前 globals 现量推导。
+    dict(
+        name="embed-strict-not-default",
+        file="src/embed/lua.embed.cppm",
+        old="  bool strict_ = true;",
+        new="  bool strict_ = false;  // NEGCTL: 默认退回参考宽松语义",
+        claim="embed 的默认档必须与 CLI 同一档（ADR-0011）。默认 false ⇒ "
+              "`foo = 1` 静默建全局，`check_strict` 的第一格（strict()）先红。",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="embed-strict-not-applied",
+        file="src/embed/lua.embed.cppm",
+        old="  opts.default_strict = chunk_strict;",
+        new="  opts.default_strict = false;  // NEGCTL: 装配了 strict 却不喂给解析器",
+        claim="strict 开关必须真的进 `Parser::Options`。摘掉之后 `strict()` 仍报 "
+              "true（宿主以为自己是严格的），而未声明全局照过——这正是"
+              "「配置存在但没生效」的形状，只有行为判据抓得到。",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="embed-predeclared-not-seeded",
+        file="src/embed/lua.embed.cppm",
+        old="    opts.predeclared_globals = &predeclared;",
+        new="    opts.predeclared_globals = nullptr;  // NEGCTL: 不享受声明名单",
+        claim="严格模式必须把「实际装上的全局」喂给解析器，否则宿主注册的 extern "
+              "一个都叫不到（`add` not declared）。这条与 `strict-predeclared-"
+              "derivation-empty` 是一对：那条断推导，这条断喂给解析器。",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="embed-pragma-cannot-tighten",
+        file="src/embed/lua.embed.cppm",
+        old='  if (first == "--!strict") return true;',
+        new='  if (false) return true;  // NEGCTL: 首行 pragma 不生效',
+        claim="首行 `--!strict` 必须能在非严格宿主上**收紧**。摘掉之后那格"
+              "从「报 not declared」变成跑通——与 `--!compat` 的「只能收紧」"
+              "合起来，pragma 的策略方向才有判据。",
+        probes=["ffi-host"],
     ),
 
     # ================= M7：外部值字段访问的两条 =================
