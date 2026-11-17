@@ -3555,8 +3555,12 @@ MUTATIONS = [
     dict(
         name="repl-no-continuation",
         file="src/main.cpp",
-        old="  return msg.size() >= kEof.size() &&",
-        new="  return false &&  // NEGCTL: 永不判'没写完'",
+        # 锚点取**完整语句**（两行 return），不是第一行的前缀：插桩模板要把
+        # 原语句放进 else 支，半条 `return … &&` 会造出 `} else { return … && }`
+        # 这种编不过的形状（2026-11-17 实测，编译器裁决把它判死）。
+        old=("  return msg.size() >= kEof.size() &&\n"
+             "         msg.compare(msg.size() - kEof.size(), kEof.size(), kEof) == 0;"),
+        new="  return false;  // NEGCTL: 永不判'没写完'",
         claim="续行靠'语法错误以 <eof> 结尾'判。摘掉之后多行函数/多行表全变成"
               "一条语法错误——交互时输入一个跨行表是常态，不是边角",
         probes=["replcheck"],

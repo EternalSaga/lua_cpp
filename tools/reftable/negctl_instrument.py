@@ -534,32 +534,120 @@ def ensure_include(src: str, rel: str) -> tuple[str, bool]:
     """把 include 放进 GMF（`module;` 段）——宏不跨模块边界，只能在这儿 include。
 
     位置取"第一条 `module xxx;` 声明之前"，那正是 GMF 末尾。
+
+    **非模块 TU（`src/main.cpp` 这类普通 .cpp）没有 `module;` 可挂**（2026-11-17
+    实测）：旧实现在这里直接返回 False，于是 main.cpp 的插桩站点引用了 `MUT`
+    却没人定义 —— 编译器报的是 `use of undeclared identifier 'k_…'`，看起来像
+    "形状超出模板能力"，实际是 include 没加上。这类 TU 把 include 放进
+    `#include` 组的末尾（必须在第一条 `import` 之前：宏要在全局作用域可见）。
     """
     if "lua.negctl.h" in src:
         return src, False
     m = MODULE_DECL.search(src)
-    if not m:
+    if m:
+        at = m.start()
+        return src[:at] + include_line(rel) + "\n\n" + src[at:], True
+    incs = list(re.finditer(r"^#include[^\n]*\n", src, re.MULTILINE))
+    if not incs:
         return src, False
-    at = m.start()
-    return src[:at] + include_line(rel) + "\n\n" + src[at:], True
+    at = incs[-1].end()
+    return src[:at] + include_line(rel) + "\n" + src[at:], True
 
 
 BUILD_DIR = ROOT / "build"
 
+# 编译器崩溃的**输出标记**（ninja 自己的退出码是 1，不是信号码）。
+CLANG_CRASH = re.compile(
+    r"clang frontend command failed with exit code (?:134|139)"
+    r"|PLEASE ATTACH THE FOLLOWING FILES TO THE BUG REPORT")
+
 
 def obj_target(rel: str) -> str:
-    """`src/vm/lua.vm.cppm` → `CMakeFiles/lua_core.dir/src/vm/lua.vm.cppm.o`。"""
-    return f"CMakeFiles/lua_core.dir/{rel}.o"
+    """`src/vm/lua.vm.cppm` → 它在**所属目标**里的 ninja 对象目标。
+
+    **不能把 `lua_core` 写死**（2026-11-17 实测）：`src/main.cpp` 由 `luacpp`
+    可执行目标编译，查 `CMakeFiles/lua_core.dir/src/main.cpp.o` 得到
+    `ninja: error: unknown target` ⟹ 每个子集都"编不过" ⟹ 该文件的 5 条变异被
+    编译器裁决全判死，插桩档静默少覆盖 5 条（源码档兜住了，所以汇总仍是绿的
+    ——正是"看起来覆盖了、其实没有"的那种半吊子）。
+    ⇒ 谁是对象目标让构建系统自己说：从 `ninja -t targets all` 现量。
+    """
+    tgt = _object_targets().get(rel)
+    if tgt is None:
+        print(f"negctl_instrument：{rel} 没有对象目标（先 configure/构建？）",
+              file=sys.stderr)
+        raise SystemExit(2)
+    return tgt
+
+
+_OBJ_TARGETS: dict[str, str] | None = None
+
+
+def _object_targets() -> dict[str, str]:
+    """现量「源文件 → 对象目标」表（`CMakeFiles/<target>.dir/<src>.o`）。"""
+    global _OBJ_TARGETS
+    if _OBJ_TARGETS is None:
+        r = subprocess.run(["ninja", "-C", str(BUILD_DIR), "-t", "targets", "all"],
+                           capture_output=True, text=True, timeout=120)
+        table: dict[str, str] = {}
+        for line in (r.stdout or "").splitlines():
+            tgt = line.split(":", 1)[0].strip()
+            if not (tgt.startswith("CMakeFiles/") and tgt.endswith(".o")):
+                continue
+            if ".dir/" not in tgt:
+                continue
+            src = tgt.split(".dir/", 1)[1][:-len(".o")]
+            table[src] = tgt
+        _OBJ_TARGETS = table
+    return _OBJ_TARGETS
+
+
+def missing_object_targets() -> list[str]:
+    """每个有变异站点的源文件都必须能解析出对象目标。
+
+    缺这一格，`compile_ok()` 的失败会被读成"编译器拒绝了这个形状"，而真相是
+    "根本没问对目标"——两者在输出上都只显示"编不过"。
+    """
+    return [rel for rel in sorted({r for _, r, _, _ in sites()})
+            if rel not in _object_targets()]
 
 
 def compile_ok(rel: str, timeout: int = 600) -> bool:
-    import subprocess
-    try:
-        r = subprocess.run(["ninja", "-C", str(BUILD_DIR), obj_target(rel)],
-                           capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return False
-    return r.returncode == 0
+    """编译一个文件的插桩版本（**区分"编译器拒绝"与"编译器崩了"**）。
+
+    2026-11-17 实测：合验阶段 `src/main.cpp` 在 `loadModule` 里 SIGSEGV
+    （`clang frontend command failed with exit code 139`），而同一份树手工重跑
+    就过 —— 这是 AGENTS §测试纪律登记过的两类现场（clang 抖动 / 半写 BMI）。
+    旧实现把 `rc != 0` 一律读成"编译器拒绝"，于是 main.cpp 的 5 条变异又在
+    合验这一步被误杀，插桩档静默少 5 条。
+
+    ⇒ 崩溃（134/139）先原样重试；仍崩就重建一次 `lua_core` 的 BMI 再试；
+    只有拿到**真正的编译诊断**（其它非零码）才判"拒绝"。
+    """
+    obj = obj_target(rel)
+    crashed = False
+    for attempt in range(3):
+        try:
+            r = subprocess.run(["ninja", "-C", str(BUILD_DIR), obj],
+                               capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return False
+        if r.returncode == 0:
+            if crashed:
+                print(f"  · {rel}: 编译器崩溃后重试通过（第 {attempt + 1} 次）")
+            return True
+        # **判据是输出里的 clang 崩溃标记，不是 rc**：ninja 在编译命令被
+        # SIGSEGV 时自己返回 1（实测），拿 rc==139 永远匹配不到。
+        out = (r.stdout or "") + (r.stderr or "")
+        if not CLANG_CRASH.search(out):
+            return False
+        crashed = True
+        what = "原样重试" if attempt == 0 else "重建 lua_core BMI 后重试"
+        print(f"  · {rel}: 编译器崩溃（clang 139/134）⇒ {what}")
+        if attempt == 1:
+            subprocess.run(["ninja", "-C", str(BUILD_DIR), "lua_core"],
+                           capture_output=True, text=True, timeout=1800)
+    return False
 
 
 UNIT_TESTS = ("gc_tests", "str_tests", "num_tests", "lex_tests",
@@ -1326,6 +1414,19 @@ def main() -> int:
             return 2
 
     done, skipped = instrument(names, dry=a.dry_run)
+    do_verify = a.verify if a.verify is not None else bool(a.all)
+    # **先验"问的是不是对的目标"**（2026-11-17）：`obj_target` 曾把 lua_core
+    # 写死，`src/main.cpp`（属于 luacpp）的 5 条因此被 `compile_ok` 全判死，
+    # 插桩档静默少覆盖 5 条。缺这一格，"根本没问对目标"与"编译器拒绝了这个
+    # 形状"在输出上一模一样。
+    if not a.dry_run and do_verify:
+        missing = missing_object_targets()
+        if missing:
+            print("\n这些源文件找不到对象目标（obj_target 的归属映射坏了？）：")
+            for rel in missing:
+                print(f"  {rel}")
+            print("先 configure/构建，或修正映射；别读成'编译器拒绝了这个形状'。")
+            return 2
     # **原子性收敛**：有变异只插上一半 ⇒ 撤掉它、重做一遍（把已写进去的半个也
     # 撤干净），否则 id 表里会留着"半个变异"。循环到没有新的被撤为止。
     while not a.dry_run:
@@ -1348,7 +1449,6 @@ def main() -> int:
         # 表不在 ⇒ 每个文件都"编不过"，verify 会把 132 条全判死（实测就是这么
         # 翻车的：`fatal error: 'lua.negctl_gen.h' file not found` × 7 个文件）。
         emit_header([(n, id_name(n)) for n in sorted(current_ids())])
-    do_verify = a.verify if a.verify is not None else bool(a.all)
     if done and not a.dry_run and do_verify:
         rels = sorted({d[1] for d in done})
         built_ok = False
