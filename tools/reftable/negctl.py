@@ -3839,6 +3839,37 @@ MUTATIONS = [
               "签名面泄漏的判据。",
         probes=["fficontract"],
     ),
+    # ---- 生成物（tools/ffi/apigen.py）----
+    # ⑦ 清单的 arity 是 stub 与注册点之间唯一的漂移判据。多算一个之后，
+    #   `apigen check`（对着 C++ 头文件的参数个数）与 `fficontract`（清单自洽：
+    #   arity == len(params)）都必须响。
+    dict(
+        name="contract-arity-off-by-one",
+        file="src/state/lua.state.cppm",
+        old='    j += "{\\"name\\":\\"" + esc(f.name) + "\\",\\"arity\\":" + num(f.params.size());',
+        new='    j += "{\\"name\\":\\"" + esc(f.name) + "\\",\\"arity\\":" + num(f.params.size() + 1);  // NEGCTL: 多算一个',
+        claim="契约清单的 arity 是脚本可见签名。多算一个 ⇒ fficontract 的清单自洽"
+              "（arity == len(params)）当场红；apigen 的 stub 生成拿它与 C++ 头文件"
+              "的参数个数对账，也必须红——那两条是同一份事实的两个消费者。",
+        probes=["apigen", "fficontract", "apigen-negctl"],
+    ),
+    # ⑧ 字段名必须来自成员指针。全叫 "x" 之后类型表能注册（编译期不报），
+    #   但脚本读 `v.y` 拿到 nil——生成物的端到端探针才看得见。
+    dict(
+        name="field-name-always-x",
+        file="src/ffi/lua.ffi.cppm",
+        old="""  TypeBuilder& Field() {
+    return Field(member_name<M>(), M);
+  }""",
+        new="""  TypeBuilder& Field() {
+    return Field("x", M);  // NEGCTL: 字段名不来自成员指针
+  }""",
+        claim="`Field<&T::y>()` 的名字与偏移必须来自**同一个**成员指针。名字改成"
+              "常量后注册仍然成功（`Field(name, M)` 照样算偏移），只有脚本侧"
+              "`v.y` 变成 nil。这条也顺带钉住「生成器的字段名来自 AST」那一半："
+              "生成物调用的是 `Field<&T::y>()`，名字错了它一样读不到。",
+        probes=["generated-api"],
+    ),
     # ⑥ 清单的 has_context 标记。它是"脚本面与宿主面可区分"的唯一机器可读出口。
     dict(
         name="extern-has-context-not-recorded",
@@ -5537,6 +5568,7 @@ PROBE_TARGETS = {
     "parse_tests", "dump_tests", "code_tests", "vmrun", "luacpp", "ourdriver",
     "ourtok", "ourparse", "ourdump", "ourstr", "ourfloat", "m5_spike",
     "ffi_host", "object_host", "table_host", "multivm_host", "vecmath_bench", "astdump",
+    "generated_api", "sig_dump",
 }
 
 

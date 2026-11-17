@@ -494,6 +494,32 @@ args = ["--negctl"]
 targets = ["ffi_host", "astdump"]
 note = "上面那把尺子自己的十格，含「借用与按值在清单里可区分」这一格"
 
+# 生成出来的类型表：**编得过 + 语义对**。生成器不是"打印字符串"——
+# 它必须有产品入口（脚本读字段），否则"生成器输出看起来对"永远只是看起来。
+[[negctl.probes]]
+name = "generated-api"
+kind = "exe"
+target = "generated_api"
+note = "AST 生成的字段表：名字/偏移/类型 id 全来自生成物；脚本读 v.x/v.y/b.pos.x"
+
+# 生成物与 AST/清单逐字节一致。缺 sig_dump（没装 libclang）时**判红不跳过**：
+# 一张跑不了的网与一张不存在的网在输出上一模一样。
+[[negctl.probes]]
+name = "apigen"
+kind = "tool"
+path = "tools/ffi/apigen.py"
+args = ["check"]
+targets = ["generated_api", "sig_dump"]
+note = "类型表与 Lua stub 都由 AST/清单重新生成并逐字节比对"
+
+[[negctl.probes]]
+name = "apigen-negctl"
+kind = "tool"
+path = "tools/ffi/apigen.py"
+args = ["--negctl"]
+targets = ["generated_api", "sig_dump"]
+note = "生成器自己的六格：空语料、不支持字段、被 skip 的依赖、@lua 映射、arity 漂移"
+
 [[negctl.probes]]
 name = "replcheck"
 kind = "tool"

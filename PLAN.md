@@ -509,6 +509,54 @@ st.call(onFrame, std::int64_t(frame), 1.0 / 60.0);
 `---@param` 注解与 `---@return`，闸里用"重新生成 + 字节比对"防漂移）——
 用户明确要，但排在 FFI 两件之后；libclang 类型表生成器仍是 M7 的剩余项。
 
+## 0.2k 类型表与 Lua stub 的生成器（2026-11-17）
+
+用户："看见硬字符串就头痛。" 于是把两类手抄消掉：`Aggregate<T>("T").Field<&T::x>()`
+的字段表，和 Lua 侧的 `---@param`。两个生成物、一个入口
+`tools/ffi/apigen.py`（`fields` / `stub` / `check`），AST 倒出在
+`tools/ffi/sig_dump.cpp`（libclang 游标）。
+
+**两个来源的职责是本题最容易做错的地方**：语义（脚本名/arity/返回值/可失败/
+所有权/`has_context`）全部来自**运行时契约清单**（注册表是唯一真相源）；AST
+只提供**参数名**——C++ 的函数指针类型里没有参数名，`__PRETTY_FUNCTION__` 也只有
+类型。两边一对账，"清单 arity ≠ 头文件参数个数（`has_context` 时扣掉第一个）"
+就在跑脚本之前红。
+
+**所有权档由尺寸推**：≤16B → `Aggregate`（内联进 `Value`），>16B → `Boxed`
+（VM 持有 UData 拷贝）。这条能从类型性质推出来，所以不是策略；非平凡类型会在
+生成物的 `static_assert` 上编不过，那才是需要人写 `Borrowable/Owned/Shared` 的
+地方。策略只剩两个注解：`/// @lua <name>`、`/// @ffi skip`。
+
+**四条实测**（都写进了代码注释）：
+
+- **`clang_isPODType` 太严**：`Vec3 { float x = 0; }` 有默认成员初始化器 ⇒ 默认
+  构造非平凡 ⇒ POD=false，但它**trivially copyable**，`Aggregate` 完全合法。
+  第一版拿它当"能否按值进出"的判据，把语料里的 Vec3 直接拒了。改成只看
+  `sizeof`（所有权档），类型性质交给生成物上的 `static_assert`——**能由编译器
+  判的不要自己判**。
+- **注解必须按行解析**：语料里"钉住 `@lua` 映射"这句散文让子串匹配把名字读成
+  了反引号。现在只认行首的 `@lua <name>` / `@ffi skip`。
+- **两套标签词汇表**：契约清单的**参数**标签来自 `ffi::Label`（`int64/double/
+  bool/string`），**字段**标签来自 `FieldInfo::kind`（`integer/number/float/
+  boolean/extern`）。照 Lua 类型名去猜会把 `float` 当成未知类型（第一版就这么
+  错了），而 `---@field pos extern` 又漏了真名在 `type` 里。
+- **生成物不带 include/import**：它用 `lua::embed::State`，但把 import 写进去
+  会让每个使用它的 TU 重复装配。约定是调用点先 `import lua.embed;` 再 include
+  （clang 允许 import 之后 include 普通头）。
+
+**判据**：`generated_api`（新 spike）只用生成的类型表注册，脚本读
+`v.x/v.y/b.pos.x`，并走 `@lua` 改名与上下文 extern；`apigen check` 两份生成物
+逐字节比对；`apigen --negctl` 七格（空语料、不支持的字段、被 skip 的依赖、
+`@lua` 映射、arity 漂移、**真实 AST+清单**）。negctl 两条变异：
+`contract-arity-off-by-one`（清单多算一个；`apigen` / `fficontract` /
+`apigen-negctl` 三条探针同时响）与 `field-name-always-x`（名字不来自成员指针，
+`generated-api` 在脚本第 4 行断言失败——手工实测确认不是编译错）。
+
+**一条工具链事实**：`tool` 类探针永远跑**主仓库**那份 Python（分片树只放被编译
+的 src），所以工具自身不能被源码变异打中；`apigen-negctl` 因此必须挂一条它**能
+检测**的 src 变异（N7 用真实清单，`contract-arity-off-by-one` 会让它红），否则
+它永远不会被 negctl 跑到。
+
 ## 0.3 收尾：`trees` 追到底了，没有可修的地方（2026-11-04）
 
 我原以为 `trees`（分配 + GC 密集）是三道外部锚里**唯一有独立机会**的一格。
@@ -671,7 +719,7 @@ lua.cli    解释器主程序
 | **M4** | codegen + 字节码格式 + loader/dumper——**M4a 字节码格式层 ✅**（ADR-0007；dump_tests 31/31 + dumpdiff 36/36 互斥）+ **M4b codegen 织入解析器 ✅**（lua.code 移植 lcode.c + codediff 1174 例零差异 + luacpp CLI 默认严格） | `luacpp -l` 输出可读 ✅；自举编译 M6 所需脚本（M4c loader 端到端待做） | 2 周 |
 | **M5** | **VM：协程解释器 + 保护调用 + pcall + `__close` 可恢复展开**（全项目最高风险，先做 spike）——**M5a VM 底座 ✅**（lua.state/ltm/vm/load 四模块：execute 单循环 + Lua→Lua 压 CI 续循环 + C 函数 run_c 再入 + 可恢复展开状态机 + ltm 元方法/字符串元表 + varinfo 命名回溯 + 端到端 vm_tests 93/93）；**M5b-1 同步 `__close`/TBC ✅**（tbclist + 展开边界关变量，vm_tests 99/99）；**M5c-1 协程壳 ✅**（Thread/Coroutine，resume/yield 切 `cur` 指针；create/resume/yield/status/wrap/running/isyieldable，vm_tests 115/115）；**M5c-2 Stage 1-2 ✅**（yield 可穿 pcall：续延挂 CallInfo + 错误展开 findpcall；`coroutine.close` 全语义含"关自己不返回"/"关错死协程返原错误"，vm_tests 136/136）；**M5c-2 Stage 3 ✅**（可恢复 `__close`：关闭循环改为**数据驱动**——tbclist 本身即待关清单，`CallInfo` 记 `close_level` + 被推迟的 return，重入本帧续关后补做 poscall，等价参考的 CIST_CLSRET + u2.nres；vm_tests 145/145）**M5b-2a GC 接线 ✅**（Closure/UpVal/Coroutine/RProto 纳入 allgc + 根钩子 + 遍历钩子 + `collectgarbage` + vmdriver `--gc-stress`；4000 例语料压力下零差异；vm_tests 162/162）；**M5b-2b 写屏障与安全点收口 ✅**（① 屏障静态审计 + ② 加载期锚点与安全点 + ③ `collectgarbage("param")` 量化编码 + ④ `--max-mem`/memcap + ⑤ 三色自检扩到闭包/上值/线程/proto + ⑥ negctl 固化；当场修掉 8 个真 bug，含 `StepResult` 哨兵从 M1a 起就与工作量计数撞号）；**M5b-3 `__gc` 终结器 ✅**（GCTM 真调 Lua 闭包：0 结果 / 不许 yield / 报错只警告 / 可复活；顺手修掉分代模式从 M5b-2a 起"线程被涂黑 → 主栈不是根"的真 bug，并补 `--gc-gen` 差分档；vm_tests 173/173） | 递归/尾调用 O(1)/yield 跨多层 Lua 帧 ✅（尾调用 O(1) 10 万层；协程嵌套/`<close>` 跨 yield/yield 穿 pcall/coroutine.close/`__close` 中 yield ✅）；**M5 收官** | 4 周 ✅ |
 | **M6** | 标准库：base/string/utf8/table/math → io/os → debug/coroutine。**顺序由 triage.py 的缺口排名定**：print/assert/string/math → 加载与模块系统（load/require/package/loadfile/dofile，是一整块）→ table/pairs/next/coroutine → setmetatable/getmetatable/collectgarbage → io/os/debug。**定位（已定）**：标准库是**面向差分测试的薄壳**，生产路径走 FFI，所以"够用即可"是默认档，不追求性能与完备性——但**语义规格不许将就**（见下方两条红线）。**M6 追加（2026-10-30，RGL 用户层改判，见 ADR-0008 档位节）**：① `open()` 必须**逐库可裁剪**（外部脚本档不给 io/os/debug/package；别只留一个 `openall`——档位差异只能体现在"开了哪些库"，不能是两台 VM）；② debug 库的**计数钩子**要做，它是每帧指令预算的底座，但**超限策略不在 M6**（在 M7） | 各库单测 + triage 覆盖率上升 + **只开白名单库能跑通一份外部样例脚本** | 3 周 |
-| **M7** | 新 FFI + CLI（REPL、参数处理）+ **零拷贝验收基准进 CI**（ADR-0008：FFI 调用 ≤5ns+callee、Vec3 往返零分配、string_view 零拷贝）。**开工前先定 ADR-0008 的"开放提案"：可存储原生对象引用的三档生命周期（`borrowed`/`value`/`close`）**——含 `borrowed` 是否用世代句柄、`value` 门槛是否改 `trivially_copyable && trivially_destructible`、`close` 可否包引用计数（决定 `shared` 是否需第四档）。**M7 追加（2026-10-30 用户层改判，ADR-0008 档位节）**：① 宿主注册表 dump 出**机器可读清单**（注册表是契约唯一真相源，清单喂文档与校验器）；② **离线校验器最小版**——扫脚本调用点验名字存在 / 实参个数 / 参数形状。**为什么这条不能省**："契约破了编不过"是 C++ 脚本才有的性质，VM 动态派发下少传一个参数只有跑到才知道，没有这道离线检查那条优势在 Lua 层就是静默丢失；③ **每帧指令预算的策略层**（计数钩子的底座在 M6）：超限 Raise 落在哪、`<close>` 变量谁关、预算按帧如何 replenish | 嵌入示例：宿主注册 typed extern 并被脚本调用；microbench 达标；**外部样例脚本在四件隔离（白名单库 / 严格全局 / 内存上限 / 指令预算）下跑通且调用点被校验器验过** | 3 周（原 2 周，追加 ①②③）。**进度（2026-11-03）：追加项 ①②③ 全部完成**（①② = `VM::contract_json` + `tools/fficontract.py`；③ = 每帧指令预算，见切片 15）。**四件硬隔离全部到齐**：严格全局 ✅、指令预算 ✅（切片 15）、白名单库 ✅（切片 16：`Lib` 位掩码 + `Lib::External`）、堆上限 ✅（切片 17：`State::set_memory_limit`）。**M7 验收项"外部样例脚本在四件隔离下跑通"已达成**——`tests/m7/external_acceptance.sh`：白名单库 + 严格全局 + 帽 83872B（实测用量 41936B）+ 预算 458 条指令（实测 229 条），quick/full 两档 × 两个构建都跑。剩余：libclang 类型表生成器、契约 B 静态检查、零拷贝基准进 CI（CLI 的 REPL 与 SIGINT 都已完成，见 §4 切片 18/19）；另有已修限制——**同线程多台 State**（2026-11-08：Collector::ctx 取代 current_vm；同一台 VM 仍不可跨线程并发，见 AGENTS §7）。 |
+| **M7** | 新 FFI + CLI（REPL、参数处理）+ **零拷贝验收基准进 CI**（ADR-0008：FFI 调用 ≤5ns+callee、Vec3 往返零分配、string_view 零拷贝）。**开工前先定 ADR-0008 的"开放提案"：可存储原生对象引用的三档生命周期（`borrowed`/`value`/`close`）**——含 `borrowed` 是否用世代句柄、`value` 门槛是否改 `trivially_copyable && trivially_destructible`、`close` 可否包引用计数（决定 `shared` 是否需第四档）。**M7 追加（2026-10-30 用户层改判，ADR-0008 档位节）**：① 宿主注册表 dump 出**机器可读清单**（注册表是契约唯一真相源，清单喂文档与校验器）；② **离线校验器最小版**——扫脚本调用点验名字存在 / 实参个数 / 参数形状。**为什么这条不能省**："契约破了编不过"是 C++ 脚本才有的性质，VM 动态派发下少传一个参数只有跑到才知道，没有这道离线检查那条优势在 Lua 层就是静默丢失；③ **每帧指令预算的策略层**（计数钩子的底座在 M6）：超限 Raise 落在哪、`<close>` 变量谁关、预算按帧如何 replenish | 嵌入示例：宿主注册 typed extern 并被脚本调用；microbench 达标；**外部样例脚本在四件隔离（白名单库 / 严格全局 / 内存上限 / 指令预算）下跑通且调用点被校验器验过** | 3 周（原 2 周，追加 ①②③）。**进度（2026-11-03）：追加项 ①②③ 全部完成**（①② = `VM::contract_json` + `tools/fficontract.py`；③ = 每帧指令预算，见切片 15）。**四件硬隔离全部到齐**：严格全局 ✅、指令预算 ✅（切片 15）、白名单库 ✅（切片 16：`Lib` 位掩码 + `Lib::External`）、堆上限 ✅（切片 17：`State::set_memory_limit`）。**M7 验收项"外部样例脚本在四件隔离下跑通"已达成**——`tests/m7/external_acceptance.sh`：白名单库 + 严格全局 + 帽 83872B（实测用量 41936B）+ 预算 458 条指令（实测 229 条），quick/full 两档 × 两个构建都跑。剩余：契约 B 静态检查、零拷贝基准进 CI（CLI 的 REPL 与 SIGINT 都已完成，见 §4 切片 18/19）。**类型表生成器（2026-11-17）：字段表与 Lua stub 已由 `tools/ffi/apigen.py` 从 C++ AST 生成（见 §0.2k）；`Extern` 注册行的 Lua 名字仍是策略，手写。**；另有已修限制——**同线程多台 State**（2026-11-08：Collector::ctx 取代 current_vm；同一台 VM 仍不可跨线程并发，见 AGENTS §7）。 |
 | **M8** | 测试套件转换（`tools/dialect_trans.py`，用官方 lua 跑转换脚本）+ 全量绿。**风险已前置**：`triage.py` 实测参考侧 29/34 文件加 3 行前缀即可独立跑（可逐文件差分，不必先建 all.lua harness）；官方套件本身跑在 5.5 `global` 严格模式，与本方言 ADR-0011 同向 | 官方套件（转换后）100% 通过；`api/` 部分按新 FFI 重写 | 3 周 |
 | **M9** | （独立项目）baseline copy-and-patch JIT，x86-64 先行 | deopt 一致性 fuzz：随机在 safepoint 强降，结果不变 | 另立项 |
 

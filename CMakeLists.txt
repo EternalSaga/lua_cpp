@@ -106,6 +106,14 @@ target_link_libraries(table_host PRIVATE lua_core)
 add_executable(multivm_host spikes/m7/multivm_host.cpp)
 target_link_libraries(multivm_host PRIVATE lua_core)
 
+# generated_api：**生成出来的类型表**的端到端验收（tools/ffi/apigen.py）。
+# 注册代码不是手写的：`api_registration.gen.hpp` 由 libclang 的 AST 生成，
+# 这个程序只 import 窄接口 + 调 `register_generated_api`，再用脚本验字段
+# 真的可读写。`--dump-contract` 给 apigen.py 的 stub 生成器当语义来源。
+add_executable(generated_api spikes/m7/generated_api.cpp)
+target_include_directories(generated_api PRIVATE tests/ffi_shapes)
+target_link_libraries(generated_api PRIVATE lua_core)
+
 # 编辑器集成（LSP / DAP）。**默认关**：主构建与 ./test.sh 仍然零外部依赖；
 # 这一档需要 vcpkg 的 nlohmann-json（JSON 只在这一档里用，不污染解释器核心）。
 #   cmake -S . -B build-editor -G Ninja -DCMAKE_CXX_COMPILER=clang++ \
@@ -202,8 +210,16 @@ if(CLANG_LINK)
   target_include_directories(shape_dump PRIVATE ${CLANG_INC})
   target_link_directories(shape_dump PRIVATE ${CLANG_LIB})
   target_link_libraries(shape_dump PRIVATE ${CLANG_LINK})
-  # libclang 自己的 Index.h 里有已废弃的声明，不是我们的代码问题
   target_compile_options(shape_dump PRIVATE -Wno-deprecated-declarations)
+
+  # sig_dump：函数签名 + 聚合体字段的 AST 倒出（apigen.py 的输入）。
+  # 和 shape_dump 同一套 libclang 发现逻辑，但**用途不同**：那个喂形状对账，
+  # 这个喂类型表注册代码与 Lua stub 的参数名。
+  add_executable(sig_dump tools/ffi/sig_dump.cpp)
+  target_include_directories(sig_dump PRIVATE ${CLANG_INC})
+  target_link_directories(sig_dump PRIVATE ${CLANG_LIB})
+  target_link_libraries(sig_dump PRIVATE ${CLANG_LINK})
+  target_compile_options(sig_dump PRIVATE -Wno-deprecated-declarations)
 else()
   message(STATUS
     "没找到 libclang（llvm-config='${LLVM_CONFIG}'）：不建 shape_dump。"

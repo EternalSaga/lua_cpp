@@ -396,6 +396,12 @@ case "$MODE" in
     # 跑通的话，一个"全开"的 VM 也能过——那正是这一档要防的）。
     step "ffi_host[external]" tests/m7/external_acceptance.sh ./build
     step "fficontract" $PY tools/fficontract.py
+    # 生成出来的类型表：**编得过 + 语义对**（脚本读字段，字段名/偏移/类型 id
+    # 都来自生成物）。生成器不是"打印字符串"，它必须有产品入口。
+    step "generated-api" ./build/generated_api
+    # 生成物与 AST/清单**逐字节**一致：改头文件不改生成物、或改注册点不改
+    # stub，都在这里响。缺 sig_dump 时判红而不是跳过（跑不了的网 = 不存在的网）。
+    step "apigen" $PY tools/ffi/apigen.py check
     # 交互档 REPL（M7 的 CLI 收尾）：表达式糖 / 续行 / 打印 / 非 tty 不打提示符。
     # **从管道喂**是它能被精确断言的原因（非 tty ⇒ 输入输出是纯函数）。
     step "replcheck" $PY tools/replcheck.py
@@ -441,6 +447,7 @@ case "$MODE" in
       # 外部档（白名单库）：M7 验收项的另一半。**两个标记都要**——只 grep
       # `contract_sample ok` 的话，一个"全开"的 VM 也能过。
       step "$d/ffi_host[external]" tests/m7/external_acceptance.sh "./$d"
+      step "$d/generated-api" "./$d/generated_api"
     done
     step "ffisigcheck" $PY tools/ffisigcheck.py
     # 契约清单自洽 + 脚本调用点静态校验（M7 追加项 ①②）。**两个构建都跑**：
@@ -451,6 +458,7 @@ case "$MODE" in
     # AST 用我们自己的解析器（正则扫 .lua 会漏 `f{1}` / `f"..."` / 遮蔽）。
     for d in build build-asan; do
       step "fficontract[$d]" env LUACPP_BUILD=$d $PY tools/fficontract.py
+      step "apigen[$d]" env LUACPP_BUILD=$d $PY tools/ffi/apigen.py check
       step "replcheck[$d]" env LUACPP_BUILD=$d $PY tools/replcheck.py
       step "sigintcheck[$d]" env LUACPP_BUILD=$d $PY tools/sigintcheck.py
     done

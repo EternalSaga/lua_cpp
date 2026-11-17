@@ -106,6 +106,32 @@ if (!out.outcome.ok) log(out.outcome.message);   // 值通道：不抛 C++ 异�
 - **四件硬隔离**：白名单库、默认严格全局、每帧指令预算、堆上限。
   验收脚本 `tests/m7/external_acceptance.sh` 四件同时在场跑一份外部样例。
 
+## 生成物：类型表与 Lua stub
+
+手抄的字段表和 `---@param` 注解由 `tools/ffi/apigen.py` 从 C++ AST 生成：
+
+```sh
+python3 tools/ffi/apigen.py fields   # 类型表 → tests/ffi_shapes/api_registration.gen.hpp
+python3 tools/ffi/apigen.py stub     # Lua 注解 → tests/m7/api_stub.lua
+python3 tools/ffi/apigen.py check    # 闸里跑：重新生成 + 逐字节比对
+```
+
+两个来源，职责不重叠：
+
+- **语义**（脚本侧名字、arity、返回值、可失败、所有权、`has_context`）来自
+  运行时契约清单（`<producer> --dump-contract`）——注册表是唯一真相源；
+- **参数名**只能来自 AST（`tools/ffi/sig_dump.cpp`，libclang）。C++ 的函数指针
+  类型里没有参数名，手写名字表就是要消掉的那种硬字符串。
+
+所有权档按**尺寸**推导：≤16B 走 `Aggregate`，>16B 走 `Boxed`。非平凡类型会在
+生成物的 `static_assert` 上编不过——那需要手写 `Borrowable`/`Owned`/`Shared`，
+所有权是策略，工具不猜。两个策略注解：`/// @lua name` 改脚本侧名字，
+`/// @ffi skip` 让某个类型/函数不进生成物。
+
+生成物**不进手改**：闸里的 `apigen check` 重新生成后逐字节比对，改头文件不改
+生成物（或改注册点不改 stub）都会红；缺 `sig_dump`（没装 libclang）判红而不是
+跳过。
+
 ## 已知限制（最常撞的几条）
 
 - 标准库是**面向差分测试的薄壳**；生产路径走 FFI。`lstrlib` 保持字节语义。
