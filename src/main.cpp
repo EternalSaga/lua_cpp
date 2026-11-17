@@ -140,6 +140,12 @@ int compile_main(int argc, char** argv) {
       compat = true;
     } else if (a == "--strict") {
       compat = false;  // 方言默认，显式亦可
+    } else if (a == "--compile") {
+      // main 已经拿它分过流（compile_mode = force_compile || …），这里只是同一个
+      // 旗标在编译模式里的落点。**漏掉这支的现场**：`luacpp --compile -p f.lua`
+      // 报 `unknown option`（2026-11-17 实测）——入口在文档/脚本里写着，跑起来却
+      // 不存在。与 `--run` 不同，它不是错误组合，直接跳过。
+      continue;
     } else if (a == "--run") {
       return compile_usage("--run cannot be combined with -l/-ll/-o");
     } else if (!a.empty() && a[0] == '-' && a != "-") {

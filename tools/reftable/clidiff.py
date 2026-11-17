@@ -247,6 +247,43 @@ def one(tmp: str, name: str, src: str, script_args: list[str],
     return False, why + "\n".join(d[:14])
 
 
+def own_flags(tmp: str) -> int:
+    """本侧独有旗标（参考侧没有对应物，所以不比参考，只判本侧语义）。
+
+    **`--compile`**：main 用它做显式模式分流，编译模式必须**接受**它。
+    修复前的现场（2026-11-17）：`luacpp --compile -p f.lua` 报 `unknown option`
+    ——旗标在 main 里被消费，`compile_main` 的参数循环却不认识它，文档里写着的
+    入口跑起来不存在。`-ll` / `-o` 也各跑一次（它们走 has_compile_flag 分流，
+    是修复前唯一能进编译模式的形状）。
+
+    返回失败格数（0 = 全过）。这一档**自己就是负对照**：把 `compile_main` 里的
+    `--compile` 分支摘掉，前两格立刻红（实测）。
+    """
+    f = os.path.join(tmp, "own-flags.lua")
+    with open(f, "w", encoding="utf-8") as fh:
+        fh.write("local t = {1, 2}\nreturn #t\n")
+    bc = os.path.join(tmp, "own-flags.out")
+    cases = [
+        ("--compile -p", ["--compile", "-p", f], None),
+        ("--compile -ll", ["--compile", "-ll", f], None),
+        ("-ll（不写 --compile）", ["-ll", f], None),
+        ("--compile -o", ["--compile", "-o", bc, f], bc),
+    ]
+    bad = 0
+    for label, args, artifact in cases:
+        p = subprocess.run([OUR_CLI] + args, capture_output=True, text=True,
+                           timeout=TIMEOUT_S)
+        ok = p.returncode == 0 and "unknown option" not in p.stderr
+        if artifact:
+            ok = ok and os.path.getsize(artifact) > 0
+        print(f"  {'ok  ' if ok else 'FAIL'} {label}")
+        if not ok:
+            bad += 1
+            first = (p.stderr.strip().splitlines() or ["(no stderr)"])[0]
+            print("      " + first)
+    return bad
+
+
 def main() -> int:
     argv, _cfg_opts = split_config_args(sys.argv[1:])
     negctl = "--negctl" in argv
@@ -283,11 +320,13 @@ def main() -> int:
             r = subprocess.run([REF_CLI, f], capture_output=True, text=True,
                                timeout=TIMEOUT_S)
             tb_lines += (r.stdout + r.stderr).count("stack traceback:")
-        print(f"\nclidiff: {len(CORPUS)} 格 × 两档（compat/strict），{bad} 处差异")
+        own_bad = own_flags(tmp)
+        print(f"\nclidiff: {len(CORPUS)} 格 × 两档（compat/strict），{bad} 处差异；"
+              f"本侧独有旗标 {own_bad} 处失败")
         if tb_lines < 8:
             print(f"语料里只有 {tb_lines} 段栈回溯（要 >= 8）⇒ 这张网在比空东西")
             return 1
-        return 1 if bad else 0
+        return 1 if (bad or own_bad) else 0
     finally:
         if not keep:
             shutil.rmtree(tmp, ignore_errors=True)

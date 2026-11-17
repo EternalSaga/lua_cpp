@@ -466,14 +466,47 @@ def negctl():
                             load_manifest(DEFAULTS["producer"], None),
                             DEFAULTS["header"], DEFAULTS["producer"]))
 
+    # N8 写出目标的默认值：不给 --out 时落到**这一模式自己的目标文件**。
+    #   修复前的现场（2026-11-17）：`--out` 的默认写死成 DEFAULTS[cmd]，于是
+    #   `--stub /tmp/x.lua` 静默写回仓库默认路径（实测把 tests/m7/api_stub.lua
+    #   覆盖了）。两半都要：默认跟随 --stub/--fields，且 --out 仍然覆盖。
+    class _Args:
+        def __init__(self, cmd, out=None, fields="/tmp/f.gen", stub="/tmp/s.lua"):
+            self.cmd, self.out, self.fields, self.stub = cmd, out, fields, stub
+
+    ok8 = (resolve_out(_Args("stub")) == "/tmp/s.lua"
+           and resolve_out(_Args("fields")) == "/tmp/f.gen"
+           and resolve_out(_Args("stub", out="/tmp/o")) == "/tmp/o")
+    print(f"  {'✓' if ok8 else '✗'} N8 --out 默认跟 --stub/--fields"
+          + ("" if ok8 else "：写出目标没跟随模式自己的参数"))
+    if not ok8:
+        fails.append("N8 --out 默认")
+
     if fails:
         print(f"== apigen 负对照：{len(fails)} 格不符 ==")
         return 1
-    print("== apigen 负对照：7/7 判定正确 ==")
+    print("== apigen 负对照：8/8 判定正确 ==")
     return 0
 
 
 # ---------------------------------------------------------------- main
+def resolve_out(a):
+    """生成模式的写出路径。
+
+    `--out` 优先；否则落到**这一模式自己的目标文件**（`fields` → `--fields`，
+    `stub` → `--stub`）——两者的默认值都是仓库里那份生成物。
+
+    **为什么不给 `--out` 一个非空默认值**（2026-11-17 修的现场）：原来
+    `--out` 的默认写死成 `DEFAULTS[cmd]`，于是 `--stub /tmp/x.lua` 这种最直觉的
+    写法**静默写到仓库里的默认路径**（实测把 `tests/m7/api_stub.lua` 覆盖了），
+    而 `--stub` 明明已经在同一个子命令里出现。现在 `--stub` 既是 `check` 的
+    比对目标、也是 `stub` 模式的写出目标：同一个参数只有一个意思。
+    """
+    if a.out:
+        return a.out
+    return a.fields if a.cmd == "fields" else a.stub
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd")
@@ -486,8 +519,9 @@ def main():
         p.add_argument("--manifest", default=None,
                        help="契约清单 JSON；默认跑 <producer> --dump-contract")
         if name in ("fields", "stub"):
-            p.add_argument("--out", default=DEFAULTS[name],
-                           help="写到这个文件（默认是仓库里那份生成物；'-' = stdout）")
+            p.add_argument("--out", default=None,
+                           help="写到这个文件（默认 = --fields/--stub 给的那份；"
+                                "'-' = stdout）")
     ap.add_argument("--negctl", action="store_true", help="工具自己的负对照")
     a = ap.parse_args()
 
@@ -499,18 +533,17 @@ def main():
     try:
         if a.cmd == "fields":
             text = gen_fields(load_sig(a.header), a.header)
-            path = a.out if a.out else None
         elif a.cmd == "stub":
             text = gen_stub(load_sig(a.header),
                             load_manifest(a.producer, a.manifest),
                             a.header, a.producer)
-            path = a.out if a.out else None
         else:
             return check(a)
     except GenError as e:
         print(f"apigen: {e}", file=sys.stderr)
         return 1
 
+    path = resolve_out(a)
     if path == "-":
         sys.stdout.write(text)
     else:
