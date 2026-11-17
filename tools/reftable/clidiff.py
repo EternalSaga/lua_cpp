@@ -254,10 +254,12 @@ def own_flags(tmp: str) -> int:
     修复前的现场（2026-11-17）：`luacpp --compile -p f.lua` 报 `unknown option`
     ——旗标在 main 里被消费，`compile_main` 的参数循环却不认识它，文档里写着的
     入口跑起来不存在。`-ll` / `-o` 也各跑一次（它们走 has_compile_flag 分流，
-    是修复前唯一能进编译模式的形状）。
+    是修复前唯一能进编译模式的形状）；`-p` 单独一格钉"luac 旗标要能选中编译
+    模式"（`build.sh` 的冒烟就写 `-p`，修复前一直是红的）。
 
-    返回失败格数（0 = 全过）。这一档**自己就是负对照**：把 `compile_main` 里的
-    `--compile` 分支摘掉，前两格立刻红（实测）。
+    返回失败格数（0 = 全过）。这一档**自己就是负对照**：
+    · 摘掉 `compile_main` 的 `--compile` 分支 ⇒ 第 1/3/5 格红（实测）；
+    · 把 `-p` 从 main 的分流表里删掉 ⇒ 第 2 格红（实测）。
     """
     f = os.path.join(tmp, "own-flags.lua")
     with open(f, "w", encoding="utf-8") as fh:
@@ -265,6 +267,7 @@ def own_flags(tmp: str) -> int:
     bc = os.path.join(tmp, "own-flags.out")
     cases = [
         ("--compile -p", ["--compile", "-p", f], None),
+        ("-p（隐式编译模式）", ["-p", f], None),
         ("--compile -ll", ["--compile", "-ll", f], None),
         ("-ll（不写 --compile）", ["-ll", f], None),
         ("--compile -o", ["--compile", "-o", bc, f], bc),

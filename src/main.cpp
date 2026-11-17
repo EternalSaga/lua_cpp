@@ -1115,9 +1115,16 @@ int main(int argc, char** argv) {
     else if (a == "--compile") force_compile = true;
     // **-l 不再选编译模式**（参考的 `lua -l mod` 是 require 一个模块，官方
     // main.lua 有 5 格用它）。`-ll` 是我们自己的（参考 luac 写 `-l -l`），
-    // 没有冲突；`-o` 也是 luac 侧独有。所以靠这两个 + 显式 --compile 分流，
+    // 没有冲突；`-o` / `-p` 也是 luac 侧独有（`lua` 没有这两个旗标，遇到会直接
+    // 报非法选项）。所以靠这三个 + 显式 --compile 分流，
     // codediff/dumpdiff 的调用一字不改（实测它们每次都带 -ll 或 -o）。
-    else if (a == "-ll" || a == "-o") has_compile_flag = true;
+    //
+    // **`-p` 是 2026-11-17 补的**：`build.sh` 的冒烟本来就写
+    // `luacpp --lua55-compat -p smoke.lua`，而 `-p` 不在分流表里 ⇒ 落到运行模式
+    // ⇒ 报 `unrecognized option '-p'`，**`./build.sh` 从某次改动起一直是红的**
+    // （跑完编译后停在冒烟那一步）。`-p` 是"只做语法检查"的 luac 旗标，与运行
+    // 模式没有任何同名冲突。
+    else if (a == "-ll" || a == "-o" || a == "-p") has_compile_flag = true;
     else if (a == "--") break;
   }
   if (force_run && force_compile) return usage("cannot combine --run and --compile");
