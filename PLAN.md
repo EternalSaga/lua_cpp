@@ -543,7 +543,12 @@ st.call(onFrame, std::int64_t(frame), 1.0 / 60.0);
 - **生成物不带 include/import**：它用 `lua::embed::State`，但把 import 写进去
   会让每个使用它的 TU 重复装配。约定是调用点先 `import lua.embed;` 再 include
   （clang 允许 import 之后 include 普通头）。
-
+- **变异锚点要避开字符串字面量里的花括号**（2026-11-17 第二现场）：插桩模板要
+  把片段搬进 `if (MUT) { … } else { … }`，而整文件的花括号配平检查会数到
+  `"{\"name\":"` 里那个 `{`。整段锚点让 state 文件净花括号 +1，生成器拒绝落盘
+  ⇒ 插桩档 0.1s 就红，而报错看起来像"模板写坏了"。只框 `arity` 那半句就好了。
+  **一般规则：锚点尽量落在"一个表达式/一个子句"上，不要整段带字符串字面量的
+  行。**
 **判据**：`generated_api`（新 spike）只用生成的类型表注册，脚本读
 `v.x/v.y/b.pos.x`，并走 `@lua` 改名与上下文 extern；`apigen check` 两份生成物
 逐字节比对；`apigen --negctl` 七格（空语料、不支持的字段、被 skip 的依赖、

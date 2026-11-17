@@ -3846,8 +3846,12 @@ MUTATIONS = [
     dict(
         name="contract-arity-off-by-one",
         file="src/state/lua.state.cppm",
-        old='    j += "{\\"name\\":\\"" + esc(f.name) + "\\",\\"arity\\":" + num(f.params.size());',
-        new='    j += "{\\"name\\":\\"" + esc(f.name) + "\\",\\"arity\\":" + num(f.params.size() + 1);  // NEGCTL: 多算一个',
+        # 锚点**避开字符串字面量里的花括号**：插桩模板要把片段搬进
+        # `if (MUT) { … } else { … }`，而整文件的花括号配平检查会数到
+        # `"{\"name\":"` 里那个 `{`（实测：整段锚点让 state 文件净花括号 +1，
+        # 生成器拒绝落盘 ⇒ 插桩档 0.1s 就红）。只框 arity 那半句。
+        old='",\\"arity\\":" + num(f.params.size());',
+        new='",\\"arity\\":" + num(f.params.size() + 1);  // NEGCTL: 多算一个',
         claim="契约清单的 arity 是脚本可见签名。多算一个 ⇒ fficontract 的清单自洽"
               "（arity == len(params)）当场红；apigen 的 stub 生成拿它与 C++ 头文件"
               "的参数个数对账，也必须红——那两条是同一份事实的两个消费者。",
