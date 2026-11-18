@@ -828,6 +828,7 @@ int put_result(VM& vm, int slot, Result<T, E>&& r, const RetIds& ids) {
 
 using VM = state::VM;
 using FieldInfo = state::VM::ExternField;
+using ExternFieldCache = state::ExternFieldCache;
 
 inline std::uint32_t field_bytes(VM& vm, const FieldInfo& f) {
   using K = FieldInfo::Kind;
@@ -1115,6 +1116,281 @@ inline int c_extern_newindex(VM& vm, int base, int narg) {
   return 0;
 }
 
+// ---------------------------------------------------------------------------
+// 字段访问的第二档：内联缓存
+// ---------------------------------------------------------------------------
+//
+// 目标形状：同一个 `t.x` 访问点第二次执行时，不再走 `__index` C 调用和
+// 字段名查找，而是在 VM 的 GETFIELD/GETTABUP/SETFIELD/SETTABUP 快路径里做：
+//
+//   类型 id 对得上 → 读/写宿主内存的固定偏移
+//
+// **键是常量**（这四条 opcode 的 C 域都是常量串），所以一个指令位置只需要
+// 一种类型；换类型就覆盖缓存。GETTABLE/SETTABLE 的键是运行期值，暂不进这条
+// 快路径（缓存还要多存一个键身份，收益也比成员访问小）。
+//
+// GETTABUP/SETTABUP 必须和 GETFIELD/SETFIELD 一起接：`local b = body_of(...)`
+// 之后把访问包进闭包/函数，`b.hp` 就编译成 GETTABUP——只接 GETFIELD 会让
+// "换到函数里"静默掉回慢路径（实测 12ns → 89ns）。
+//
+// 三条失败纪律：
+//   ① 元表被脚本改过（`__index`/`__newindex` 不再是内建函数）→ 返回 false，
+//      交给通用路径。直接按偏移读会跳过脚本自己写的 `__index`，那是语义错误，
+//      不是优化。
+//   ② 借用过期/空、owned/shared 已 close → 返回 false，让 `__index` 抛原有
+//      的文案和位置（快路径里不复制 `skip=` 那套规则）。
+//   ③ 字段是 >16B 的 boxed 值、或值类型不匹配 → 返回 false，通用路径负责
+//      分配/报错。缓存只保存**能够无错误完成**的形状。
+
+inline bool extern_meta_builtin(VM& vm, std::uint32_t id, bool write) {
+  obj::Table* m = vm.extern_meta(id);
+  // TmIndex = 0 / TmNewindex = 1（ltm.h 的 ORDER TM）。这里用 VM 的驻留名，
+  // 不新建字符串；`tmname` 由 lts 装配期填好。
+  obj::TString* key = vm.tmname[write ? 1 : 0];
+  if (m == nullptr || key == nullptr) return false;
+  const Value* cur = vm.gc_.t_getstr(m, key);
+  if (cur == nullptr || cur->tt != tt::VLCF) return false;
+  const void* want = write
+                         ? reinterpret_cast<const void*>(&c_extern_newindex)
+                         : reinterpret_cast<const void*>(&c_extern_index);
+  return cur->payload.p == want;
+}
+
+/// 快路径能安全读取的对象：借用未过期且非空、owned/shared 未关闭。
+/// 聚合体/boxed 值总是可读（boxed 值不是可写目标，但字段读可以）。
+inline bool extern_readable(VM& vm, const Value& o) {
+  switch (o.tt) {
+    case tt::VEXTERN_AGG:
+    case tt::VEXTERN_BOX: return true;
+    case tt::VEXTERN_BORROW:
+      return o.payload.raw[1] == vm.borrow_epoch && o.payload.raw[0] != 0;
+    case tt::VEXTERN_OWNED: return !detail::owned_ctrl(o)->closed;
+    case tt::VEXTERN_SHARED: {
+      const detail::SharedCtrl* c = detail::shared_ctrl(o);
+      return !c->closed && c->p != nullptr;
+    }
+    default: return false;
+  }
+}
+
+/// 快路径能安全写入的对象：只有借用/owned/shared。按值副本与 boxed 值
+/// 的赋值必须由通用路径拒绝（带各自的文案），不能在快路径里静默写。
+inline bool extern_writable(VM& vm, const Value& o) {
+  switch (o.tt) {
+    case tt::VEXTERN_BORROW:
+      return o.payload.raw[1] == vm.borrow_epoch && o.payload.raw[0] != 0;
+    case tt::VEXTERN_OWNED: return !detail::owned_ctrl(o)->closed;
+    case tt::VEXTERN_SHARED: {
+      const detail::SharedCtrl* c = detail::shared_ctrl(o);
+      return !c->closed && c->p != nullptr;
+    }
+    default: return false;
+  }
+}
+
+inline const unsigned char* extern_field_ptr(const Value& o,
+                                             std::uint32_t off) {
+  switch (o.tt) {
+    case tt::VEXTERN_AGG:
+      return reinterpret_cast<const unsigned char*>(&o.payload) + off;
+    case tt::VEXTERN_BOX:
+      return reinterpret_cast<const unsigned char*>(
+                 obj::getudatamem(obj::gco2u(o.payload.gc))) +
+             off;
+    case tt::VEXTERN_OWNED:
+      return static_cast<const unsigned char*>(detail::owned_ctrl(o)->p) + off;
+    case tt::VEXTERN_SHARED:
+      return static_cast<const unsigned char*>(detail::shared_ctrl(o)->p) + off;
+    case tt::VEXTERN_BORROW:
+      return reinterpret_cast<const unsigned char*>(
+                 static_cast<std::uintptr_t>(o.payload.raw[0])) +
+             off;
+    default: return nullptr;
+  }
+}
+
+inline unsigned char* extern_field_ptr_mut(const Value& o,
+                                           std::uint32_t off) {
+  switch (o.tt) {
+    case tt::VEXTERN_OWNED:
+      return static_cast<unsigned char*>(detail::owned_ctrl(o)->p) + off;
+    case tt::VEXTERN_SHARED:
+      return static_cast<unsigned char*>(detail::shared_ctrl(o)->p) + off;
+    case tt::VEXTERN_BORROW:
+      return reinterpret_cast<unsigned char*>(
+                 static_cast<std::uintptr_t>(o.payload.raw[0])) +
+             off;
+    default: return nullptr;
+  }
+}
+
+/// 缓存/首访共用的读实现。调用方已保证对象可读、字段在缓存里。
+inline bool extern_read_value(VM& vm, const Value& o,
+                              const ExternFieldCache& c, Value& out) {
+  if (c.nbytes == 0 || c.nbytes > 16) return false;
+  const unsigned char* src = extern_field_ptr(o, c.offset);
+  if (src == nullptr) return false;
+  unsigned char tmp[16] = {};
+  std::memcpy(tmp, src, c.nbytes);
+  using K = FieldInfo::Kind;
+  switch (c.kind) {
+    case K::Integer: {
+      std::int64_t v;
+      std::memcpy(&v, tmp, 8);
+      set_int(&out, v);
+      break;
+    }
+    case K::Number: {
+      double v;
+      std::memcpy(&v, tmp, 8);
+      set_flt(&out, v);
+      break;
+    }
+    case K::Float: {
+      float v;
+      std::memcpy(&v, tmp, 4);
+      set_flt(&out, static_cast<double>(v));
+      break;
+    }
+    case K::Boolean: set_bool(&out, tmp[0] != 0); break;
+    default:
+      if (c.aux == 0 || vm.extern_type_boxed(c.aux)) return false;
+      set_extern_agg(&out, c.aux, tmp, c.nbytes);
+      break;
+  }
+  return true;
+}
+
+/// 缓存/首访共用的写实现。调用方已保证对象可写、字段在缓存里。
+/// 值类型不匹配时返回 false，由通用路径给出原有报错。
+inline bool extern_write_value(const Value& o, const ExternFieldCache& c,
+                               const Value& v) {
+  if (c.nbytes == 0 || c.nbytes > 16) return false;
+  unsigned char tmp[16] = {};
+  using K = FieldInfo::Kind;
+  switch (c.kind) {
+    case K::Integer:
+      if (v.tt != tt::VNUMINT) return false;
+      std::memcpy(tmp, &v.payload.i, 8);
+      break;
+    case K::Number: {
+      double d = 0.0;
+      if (v.tt == tt::VNUMFLT) d = v.payload.n;
+      else if (v.tt == tt::VNUMINT) d = static_cast<double>(v.payload.i);
+      else return false;
+      std::memcpy(tmp, &d, 8);
+      break;
+    }
+    case K::Float: {
+      double d = 0.0;
+      if (v.tt == tt::VNUMFLT) d = v.payload.n;
+      else if (v.tt == tt::VNUMINT) d = static_cast<double>(v.payload.i);
+      else return false;
+      const float f32 = static_cast<float>(d);
+      std::memcpy(tmp, &f32, 4);
+      break;
+    }
+    case K::Boolean:
+      if (v.tt != tt::VTRUE && v.tt != tt::VFALSE) return false;
+      tmp[0] = (v.tt == tt::VTRUE) ? 1 : 0;
+      break;
+    default: {
+      if (!((v.tt == tt::VEXTERN_AGG || v.tt == tt::VEXTERN_BOX) &&
+            v.type_id == c.aux))
+        return false;
+      if (c.nbytes > 16) return false;
+      if (v.tt == tt::VEXTERN_AGG)
+        std::memcpy(tmp, v.payload.raw, c.nbytes);
+      else
+        std::memcpy(tmp, obj::getudatamem(obj::gco2u(v.payload.gc)),
+                    c.nbytes);
+      break;
+    }
+  }
+  unsigned char* dst = extern_field_ptr_mut(o, c.offset);
+  if (dst == nullptr) return false;
+  std::memcpy(dst, tmp, c.nbytes);
+  return true;
+}
+
+/// `GETFIELD` / `GETTABUP` 的快路径。返回 false 时**一条指令都还没有执行**，
+/// 调用方继续走 `finishget`/`step`。
+inline bool extern_fast_get(VM& vm, const state::RProto* p,
+                            std::uint32_t site, const Value& o,
+                            const Value& key, Value& out) {
+  if (!state::is_extern_value(o)) return false;
+  const std::uint32_t tid = o.type_id;
+  // **元表检查必须在键类型检查之前**：脚本可能把 `__index` 换成自己的函数，
+  // 那时 `t[1]` 也要走它。先按内建 `__index` 的语义返回 nil 是错的。
+  if (!extern_meta_builtin(vm, tid, /*write=*/false)) return false;
+  if (tt::novariant(key.tt) != tt::TSTRING) {
+    // 内建 `c_extern_index` 对非字符串键返回 nil（不是报错）。
+    set_nil(&out);
+    return true;
+  }
+  if (!extern_readable(vm, o)) return false;
+
+  ExternFieldCache* slot = vm.extern_cache_slot(p, site);
+  if (slot != nullptr && slot->valid &&
+      slot->revision == vm.extern_revision && slot->type_id == tid)
+    return extern_read_value(vm, o, *slot, out);
+
+  const std::string_view name = VM::string_view_of(key);
+  const FieldInfo* f = vm.find_extern_field(tid, name);
+  // 未知字段/方法名交回通用 `__index`：那里才处理"未知字段 = nil"和
+  // "方法表返回未绑定函数"，也保留它们可能发生的分配与错误位置。快路径
+  // 只负责**已知数据字段**。
+  if (f == nullptr) return false;
+  ExternFieldCache c;
+  c.revision = vm.extern_revision;
+  c.type_id = tid;
+  c.offset = f->offset;
+  c.aux = f->type_id;
+  c.nbytes = field_bytes(vm, *f);
+  c.kind = f->kind;
+  // 大字段（boxed）要分配 UData；把分配留给通用路径。
+  if (c.nbytes == 0 || c.nbytes > 16) return false;
+  if (c.kind == FieldInfo::Extern && vm.extern_type_boxed(c.aux)) return false;
+  if (!extern_read_value(vm, o, c, out)) return false;
+  c.valid = true;
+  if (slot != nullptr) *slot = c;
+  return true;
+}
+
+/// `SETFIELD` / `SETTABUP` 的快路径。语义同 `extern_fast_get`：
+/// false = 完全交回通用路径。
+inline bool extern_fast_set(VM& vm, const state::RProto* p,
+                            std::uint32_t site, const Value& o,
+                            const Value& key, const Value& v) {
+  if (!state::is_extern_value(o)) return false;
+  if (tt::novariant(key.tt) != tt::TSTRING) return false;
+  if (!extern_writable(vm, o)) return false;
+  const std::uint32_t tid = o.type_id;
+  if (!extern_meta_builtin(vm, tid, /*write=*/true)) return false;
+
+  ExternFieldCache* slot = vm.extern_cache_slot(p, site);
+  if (slot != nullptr && slot->valid &&
+      slot->revision == vm.extern_revision && slot->type_id == tid)
+    return extern_write_value(o, *slot, v);
+
+  const std::string_view name = VM::string_view_of(key);
+  const FieldInfo* f = vm.find_extern_field(tid, name);
+  if (f == nullptr) return false;  // 通用路径报 "undeclared field"
+  ExternFieldCache c;
+  c.revision = vm.extern_revision;
+  c.type_id = tid;
+  c.offset = f->offset;
+  c.aux = f->type_id;
+  c.nbytes = field_bytes(vm, *f);
+  c.kind = f->kind;
+  if (c.nbytes == 0 || c.nbytes > 16) return false;
+  if (c.kind == FieldInfo::Extern && vm.extern_type_boxed(c.aux)) return false;
+  if (!extern_write_value(o, c, v)) return false;
+  c.valid = true;
+  if (slot != nullptr) *slot = c;
+  return true;
+}
+
 /// `__gc` / `__close`：VM 拥有对象的终结器。同一个函数干两件事——
 /// 确定性 close（`<close>`/`o:close()`）与 GC 兜底；`OwnedCtrl::closed`
 /// 保证幂等。GC 传进来的是 UData（VUSERDATA），`<close>` 传进来的是
@@ -1151,6 +1427,12 @@ inline void ensure_meta(VM& vm, std::uint32_t id) {
   if (vm.extern_meta(id) != nullptr) return;
   obj::Table* t = vm.gc_.new_table(0, 2);
   vm.set_extern_meta(id, t);
+  // 第一次建外部元表时安装字段访问快路径。没有外部类型时指针恒空，
+  // VM 热路径只多一次判空；有类型之后由缓存决定是否命中。
+  if (vm.extern_get_fn == nullptr) {
+    vm.extern_get_fn = &extern_fast_get;
+    vm.extern_set_fn = &extern_fast_set;
+  }
   Value k, v;
   vm.set_str(&k, "__index");
   state::set_cfunction(&v, &c_extern_index);

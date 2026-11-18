@@ -54,6 +54,26 @@ using proto::Instruction;
 
 struct VM;  // 前置（本模块内定义；CFn 参数用）
 
+/// 外部字段访问的内联缓存（每个 Proto 的每条指令一格，惰性分配）。
+///
+/// 为什么存**值副本**而不是 `FieldInfo*`：`extern_types` / `fields` 是
+/// vector，注册期继续追加会把元素搬走；缓存只保存 offset/kind/type_id，
+/// 并用 `VM::extern_revision` 在注册表变化时整体失效。
+///
+/// `site` 是**指令下标**（不是 `pc`）：`GETFIELD` / `GETTABUP` / `SETFIELD` /
+/// `SETTABUP` 的键都是常量，所以一个访问点只需要记住一种类型。类型切换时
+/// 直接覆盖（单态缓存）；交替出现两种类型会来回 miss，但不会错——miss 走
+/// 通用路径。
+struct ExternFieldCache {
+  std::uint32_t revision = 0;  ///< 填缓存时的 `VM::extern_revision`
+  std::uint32_t type_id = 0;   ///< 接收者的外部类型 id
+  std::uint32_t offset = 0;    ///< 字段在宿主对象里的字节偏移
+  std::uint32_t aux = 0;       ///< kind == Extern 时字段自身的类型 id
+  std::uint32_t nbytes = 0;    ///< 字段字节数（>16 的 boxed 字段不进缓存）
+  std::uint8_t kind = 0;       ///< `FieldInfo::Kind`
+  bool valid = false;
+};
+
 /// 运行时 Proto（M5a）：编译器 Proto 的只读包装 + **interned 常量**
 /// （Constant::Str → TString*，加载期一次转换；参考在 undump/parse 期
 /// 完成同一件事）。code/lineinfo/调试信息经 src 访问。
@@ -64,6 +84,10 @@ struct RProto : GCObject {
   const proto::Proto* src = nullptr;
   std::vector<Value> k;
   std::vector<const RProto*> p;
+  /// 外部字段访问的内联缓存：首次碰到外部字段时按 `src->code.size()`
+  /// 惰性分配。`mutable` 是因为执行路径拿到的是 `const RProto*`，而缓存
+  /// 本来就是"执行期学习"的状态。
+  mutable std::vector<ExternFieldCache> extern_cache;
 };
 
 // 对象头 tt：值挪到 lua.core（收集器要按 tt 分发，却不能 import 本模块）。
@@ -139,6 +163,18 @@ inline bool is_cclosure(const Value* o) { return o->tt == tt::ctb(kTtCCL); }
 inline bool is_lcfunction(const Value* o) { return o->tt == kTtLCF; }
 inline bool is_function(const Value* o) {
   return tt::novariant(o->tt) == tt::TFUNCTION;
+}
+/// 外部值（FFI 的聚合体/借用/boxed/owned/shared）。字段访问的快路径
+/// 只对这几类生效；表/字符串/其他带元表的值仍走通用路径。
+inline bool is_extern_value(const Value& o) {
+  switch (o.tt) {
+    case tt::VEXTERN_AGG:
+    case tt::VEXTERN_BORROW:
+    case tt::VEXTERN_BOX:
+    case tt::VEXTERN_OWNED:
+    case tt::VEXTERN_SHARED: return true;
+    default: return false;
+  }
 }
 inline Closure* cl_value(const Value* o) {
   return static_cast<Closure*>(const_cast<void*>(o->payload.p));
@@ -689,6 +725,21 @@ struct VM {
   int c_calls = 0;                 // LUAI_MAXCCALLS 计数
   // ---- 装配钩子（模块环断点） ----
   int (*call_fn)(VM& vm, int func, int narg, int nresults) = nullptr;  // lua.vm
+  /// 外部字段访问的**内联缓存快路径**（由 lua.ffi 在第一次建元表时安装）。
+  ///
+  /// 方向为什么是 state/vm ← ffi：字段读取要懂 `Borrowed` 的 epoch、`Owned`
+  /// 控制块和错误文案，那些都在 lua.ffi；而 lua.vm 不能 import lua.ffi
+  /// （ffi 依赖 state）。函数指针是既有的反向注入手法（call_fn/tryfunc_fn
+  /// 同款）。没有注册任何外部类型时它是 nullptr，热路径只多一次判空。
+  ///
+  /// 返回 true = 已经处理完（结果/写入都已落地）；false = 交回通用路径。
+  /// **失败一律返回 false，不在快路径里抛错**：错误文案与 `skip=` 的位置
+  /// 语义由 `__index`/`__newindex` 的 C 帧负责，快路径不复制那套规则。
+  bool (*extern_get_fn)(VM& vm, const RProto* p, std::uint32_t site,
+                        const Value& obj, const Value& key, Value& out) = nullptr;
+  bool (*extern_set_fn)(VM& vm, const RProto* p, std::uint32_t site,
+                        const Value& obj, const Value& key,
+                        const Value& val) = nullptr;
   void (*tryfunc_fn)(VM& vm, int func) = nullptr;                      // lua.ltm
   int (*closeprotected_fn)(VM& vm, int boundary,
                            int err_slot) = nullptr;  // lua.ltm：pcall 边界关 tbc
@@ -1068,6 +1119,26 @@ struct VM {
   using ExternField = FieldInfo;
   std::vector<ExternType> extern_types;
   std::unordered_map<std::type_index, std::uint32_t> extern_type_ids;
+  /// 外部类型表/字段表/元表的**变更代数**。内联缓存只比较这个数：
+  /// 追加字段或类型会让旧缓存里的 offset/kind 失效；注册期才改，运行期
+  /// 不该增长。`1` 是初值，缓存 entry 的 0 表示"从未填过"。
+  std::uint32_t extern_revision = 1;
+
+  /// 取某个指令位置的内联缓存槽；第一次访问某 Proto 时按 code 大小分配。
+  /// `site` 是**指令下标**。返回 nullptr 表示这条 Proto 没有可缓存的位置
+  /// （例如 code 为空），调用方仍然可以走快路径，只是不缓存。
+  ExternFieldCache* extern_cache_slot(const RProto* p,
+                                      std::uint32_t site) const noexcept {
+    if (p == nullptr || p->src == nullptr) return nullptr;
+    try {
+      if (p->extern_cache.empty())
+        p->extern_cache.resize(p->src->code.size());
+    } catch (...) {
+      return nullptr;  // 缓存是可选的：分配失败就退化成每次查表
+    }
+    if (site >= p->extern_cache.size()) return nullptr;
+    return const_cast<ExternFieldCache*>(&p->extern_cache[site]);
+  }
 
   /// 宿主侧 `embed::LuaValue` / `LuaTable` 的 GC 根槽。**由宿主 API 管理**：
   /// 句柄存活期间 Value 必须被标根，否则 `run` 返回的表下一轮 GC 就没了。
@@ -1279,6 +1350,7 @@ struct VM {
     t.owned = owned;
     t.shared = shared;
     extern_types.push_back(std::move(t));
+    ++extern_revision;
     return static_cast<std::uint32_t>(extern_types.size());  // id 从 1 起
   }
   void bind_extern_type(std::type_index ti, std::uint32_t id) {
@@ -1323,11 +1395,13 @@ struct VM {
   }
   void add_extern_field(std::uint32_t id, FieldInfo f) {
     extern_types[id - 1].fields.push_back(std::move(f));
+    ++extern_revision;
   }
   /// 元表由 lua.ffi 建（它才知道 __index/__newindex 是哪两个函数），
   /// 建好立刻存进注册表 ⇒ 从这一刻起它就是根。
   void set_extern_meta(std::uint32_t id, obj::Table* t) {
     extern_types[id - 1].meta = t;
+    ++extern_revision;
   }
   obj::Table* extern_meta(std::uint32_t id) const {
     if (id == 0 || id > extern_types.size()) return nullptr;

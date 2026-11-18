@@ -60,6 +60,7 @@ using state::is_lclosure;
 using state::is_cclosure;
 using state::is_lcfunction;
 using state::is_function;
+using state::is_extern_value;
 using state::cl_value;
 using state::f_value;
 using state::set_closure;
@@ -1392,6 +1393,12 @@ inline void step(VM& vm, CallInfo& ci, Instruction i, std::uint32_t& pc,
           return;
         }
       }
+      // 被闭包捕获的外部值（`local b = body_of(...)` 之后 `b.hp`）编译成
+      // GETTABUP，不是 GETFIELD；两条都要接内联缓存，否则"用闭包/函数包一层"
+      // 就把快路径绕过去了（实测 12ns → 89ns 的差别）。
+      if (vm.extern_get_fn != nullptr && is_extern_value(upv) &&
+          vm.extern_get_fn(vm, ci.p, pc - 1, upv, key, vm.s(ra)))
+        return;
       M::finishget(vm, &upv, &key, ra);
       return;
     }
@@ -1448,6 +1455,11 @@ inline void step(VM& vm, CallInfo& ci, Instruction i, std::uint32_t& pc,
           return;
         }
       }
+      // 外部字段访问的内联缓存（lua.ffi 安装；没有外部类型时恒 nullptr）。
+      // false = 完全交回通用路径，错误文案与位置仍由 __index 负责。
+      if (vm.extern_get_fn != nullptr && is_extern_value(vm.s(rb)) &&
+          vm.extern_get_fn(vm, ci.p, pc - 1, vm.s(rb), key, vm.s(ra)))
+        return;
       M::finishget(vm, &vm.s(rb), &key, ra);
       return;
     }
@@ -1461,6 +1473,9 @@ inline void step(VM& vm, CallInfo& ci, Instruction i, std::uint32_t& pc,
       const Value* val = P::get_k(i) ? &k[c] : &vm.s(ci.base + c);
       if (is_table(&upv) &&
           vm.gc_.t_set_existing(obj::gco2t(gc_value(&upv)), key, *val))
+        return;
+      if (vm.extern_set_fn != nullptr && is_extern_value(upv) &&
+          vm.extern_set_fn(vm, ci.p, pc - 1, upv, key, *val))
         return;
       M::finishset(vm, &upv, &key, val);
       return;
@@ -1490,6 +1505,11 @@ inline void step(VM& vm, CallInfo& ci, Instruction i, std::uint32_t& pc,
       const Value* val = P::get_k(i) ? &k[c] : &vm.s(ci.base + c);
       if (is_table(&vm.s(ra)) &&
           vm.gc_.t_set_existing(obj::gco2t(gc_value(&vm.s(ra))), key, *val))
+        return;
+      // 外部字段写：只处理"能无错误完成"的形状；其余交回通用 __newindex，
+      // 由它报 "cannot assign to ..." / 类型不匹配等原有文案。
+      if (vm.extern_set_fn != nullptr && is_extern_value(vm.s(ra)) &&
+          vm.extern_set_fn(vm, ci.p, pc - 1, vm.s(ra), key, *val))
         return;
       M::finishset(vm, &vm.s(ra), &key, val);
       return;
@@ -1993,7 +2013,7 @@ inline constexpr bool kHotOp[P::kNumOpcodes] = {
   true , true , true , true , false,  // MOVE, LOADI, LOADF, LOADK, LOADKX
   true , false, true , true , true ,  // LOADFALSE, LFALSESKIP, LOADTRUE, LOADNIL, GETUPVAL
   false, true , true , true , true ,  // SETUPVAL, GETTABUP, GETTABLE, GETI, GETFIELD
-  false, false, false, false, false,  // SETTABUP, SETTABLE, SETI, SETFIELD, NEWTABLE
+  true , false, false, true , false,  // SETTABUP, SETTABLE, SETI, SETFIELD, NEWTABLE
   false, true , true , true , true ,  // SELF, ADDI, ADDK, SUBK, MULK
   false, false, false, false, false,  // MODK, POWK, DIVK, IDIVK, BANDK
   false, false, false, false, true ,  // BORK, BXORK, SHLI, SHRI, ADD
@@ -2142,10 +2162,10 @@ inline HotExit run_hot(VM& vm, CallInfo& ci, std::uint32_t pc,
     &&L_gettable,      // GETTABLE
     &&L_geti,          // GETI
     &&L_getfield,      // GETFIELD
-    &&L_slow,          // SETTABUP
+    &&L_settabup,      // SETTABUP
     &&L_slow,          // SETTABLE
     &&L_slow,          // SETI
-    &&L_slow,          // SETFIELD
+    &&L_setfield,      // SETFIELD
     &&L_slow,          // NEWTABLE
     &&L_slow,          // SELF
     &&L_addi,          // ADDI
@@ -2402,6 +2422,9 @@ inline HotExit run_hot(VM& vm, CallInfo& ci, std::uint32_t pc,
       goto dispatch;
     }
   }
+  if (vm.extern_get_fn != nullptr && is_extern_value(upv) &&
+      vm.extern_get_fn(vm, ci.p, pc - 1, upv, key, st[ra]))
+    goto dispatch;
   return {pc - 1, HotExit::Cold};  // finishget 在 step
  }
  L_getfield: {
@@ -2415,7 +2438,40 @@ inline HotExit run_hot(VM& vm, CallInfo& ci, std::uint32_t pc,
       goto dispatch;
     }
   }
+  // 外部值的字段读：命中内联缓存就只剩一次类型 id/元表检查 + 固定偏移读。
+  // false = 交回 step 的 finishget（元方法/报错/boxed 分配都在那边）。
+  if (vm.extern_get_fn != nullptr && is_extern_value(st[rb]) &&
+      vm.extern_get_fn(vm, ci.p, pc - 1, st[rb], key,
+                       st[base + P::get_a(i)]))
+    goto dispatch;
   return {pc - 1, HotExit::Cold};  // finishget（元方法/报错）在 step
+ }
+ L_settabup: {
+  Value& upv =
+      state::uv_ref(cl_value(&st[base - 1])->upvals[P::get_a(i)]);
+  const Value key = k[P::get_b(i)];
+  const Value* val = P::get_k(i) ? &k[P::get_c(i)] : &st[base + P::get_c(i)];
+  if (is_table(&upv)) {
+    if (vm.gc_.t_set_existing(obj::gco2t(gc_value(&upv)), key, *val))
+      goto dispatch;
+  } else if (vm.extern_set_fn != nullptr && is_extern_value(upv) &&
+             vm.extern_set_fn(vm, ci.p, pc - 1, upv, key, *val)) {
+    goto dispatch;
+  }
+  return {pc - 1, HotExit::Cold};  // 新键/__newindex/报错在 step
+ }
+ L_setfield: {
+  const int ra = base + P::get_a(i);
+  const Value key = k[P::get_b(i)];
+  const Value* val = P::get_k(i) ? &k[P::get_c(i)] : &st[base + P::get_c(i)];
+  if (is_table(&st[ra])) {
+    if (vm.gc_.t_set_existing(obj::gco2t(gc_value(&st[ra])), key, *val))
+      goto dispatch;
+  } else if (vm.extern_set_fn != nullptr && is_extern_value(st[ra]) &&
+             vm.extern_set_fn(vm, ci.p, pc - 1, st[ra], key, *val)) {
+    goto dispatch;
+  }
+  return {pc - 1, HotExit::Cold};  // 新键/__newindex/报错在 step
  }
  L_slow:
   // 冷 opcode：交回 execute 用 step 跑。**返回指令下标（pc-1）**，让 execute

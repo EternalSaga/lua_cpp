@@ -624,6 +624,66 @@ local okb, errb = pcall(function() b.alive = 1 end)
 assert(not okb)
 assert(string.find(errb, "boolean expected for field 'alive'", 0, true), errb)
 
+-- 内联缓存：同一访问点反复读/写、嵌套字段，都必须走同一条语义路径。
+-- 这里不判性能（会漂），只判"缓存命中之后行为不变"。
+local ic_sum = 0
+for _ = 1, 2000 do ic_sum = ic_sum + b.hp end
+assert(ic_sum == 2000 * 100, ic_sum)
+for _ = 1, 2000 do b.hp = 100 end
+assert(b.hp == 100)
+local ic_nested = 0
+for _ = 1, 2000 do ic_nested = ic_nested + b.pos.x end
+assert(ic_nested == 2000 * 8, ic_nested)
+
+-- 被闭包捕获的 `b` 编译成 GETTABUP/SETTABUP，不是 GETFIELD/SETFIELD。
+-- 两条 opcode 都要进快路径；只测顶层 local 会让"换到函数里就掉回慢路径"
+-- 这条回归完全隐形（实测 12ns → 89ns）。
+local function ic_read() return b.hp end
+local function ic_write(v) b.hp = v end
+local ic_captured = 0
+for _ = 1, 2000 do ic_captured = ic_captured + ic_read() end
+assert(ic_captured == 2000 * 100, ic_captured)
+for _ = 1, 2000 do ic_write(100) end
+assert(b.hp == 100)
+
+-- 同一个访问点遇到两种外部类型：单态缓存必须能重新学习，不能把
+-- 上一次的 type_id/偏移套到新类型上（那会读到错误的字段）。
+local function ic_get_x(v) return v.x end
+local v3 = make_vec3(7, 8, 9)
+assert(ic_get_x(v3) == 7)
+local tr = transform_of(make_entity(5))
+set_pos_x(tr, 3.5)
+assert(ic_get_x(tr) == 3.5)
+assert(ic_get_x(v3) == 7)
+
+-- 缓存不能绕过脚本改过的 __index：先让缓存命中，再把它换掉。
+-- 这是快路径最重要的负语义——直接按偏移读会静默跳过脚本自己的函数。
+local mt = getmetatable(b)
+local orig_index, orig_newindex = mt.__index, mt.__newindex
+mt.__index = function(_, k) return "custom:" .. k end
+assert(b.hp == "custom:hp")
+mt.__index = orig_index
+assert(b.hp == 100)
+
+-- 写快路径同样不能绕过 __newindex：自定义函数不写宿主对象。
+local ic_seen = nil
+mt.__newindex = function(_, k, v) ic_seen = k .. "=" .. tostring(v) end
+b.hp = 7
+assert(ic_seen == "hp=7", ic_seen)
+assert(b.hp == 100, "custom __newindex still wrote the host object")
+mt.__newindex = orig_newindex
+b.hp = 55
+assert(b.hp == 55)
+
+-- 缓存命中之后，借用过期仍要抛原有文案（快路径不能把 epoch 检查省掉）。
+local bic = body_of(make_entity(4))
+bic.hp = 66
+for _ = 1, 100 do local _ = bic.hp end
+assert(not pcall(boom_invalidating, 0))
+local okic, erric = pcall(function() return bic.hp end)
+assert(not okic, "stale borrow still read after IC hit")
+assert(string.find(erric, "stale 'Body' borrow", 0, true), erric)
+
 print("ffi_host: field access ok")
 )LUA";
 
@@ -1498,7 +1558,7 @@ int main(int argc, char** argv) {
   st.Extern("entity_value", &entity_value);
   st.Extern("same_entity", &same_entity);
   st.Extern("next_entity", &next_entity);
-  st.Borrowable<Transform>("Transform");
+  st.Borrowable<Transform>("Transform").Field<&Transform::x>();
   st.Extern("transform_of", &transform_of);
   st.Extern("pos_x", &pos_x);
   st.Extern("set_pos_x", &set_pos_x);

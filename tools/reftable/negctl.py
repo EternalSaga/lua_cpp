@@ -3708,6 +3708,52 @@ MUTATIONS = [
               "不报错）。",
         probes=["ffi-host"],
     ),
+    # 内联缓存的三条语义负对照。缓存把"查表 + C 调用"换成"按偏移读"，
+    # 最容易丢的恰好是三件**不在内存里**的事实：脚本改过的 __index、
+    # 改过的 __newindex、以及借用的 epoch。三条都由 ffi-host 的字段段
+    # 先命中缓存、再改环境来判——只读一次字段是抓不到的。
+    dict(
+        name="extern-ic-ignores-index-meta",
+        file="src/ffi/lua.ffi.cppm",
+        old="  if (!extern_meta_builtin(vm, tid, /*write=*/false)) return false;",
+        new="""  // NEGCTL: 不再确认 __index 仍是内建函数
+  if (false) return false;""",
+        claim="内联缓存只对『__index 还是内建 C 函数』成立。脚本把 "
+              "`getmetatable(t).__index` 换成自己的函数之后，直接按偏移读会"
+              "静默跳过它——字段值仍然读得到，所以值比对型测试会全绿。",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="extern-ic-ignores-newindex-meta",
+        file="src/ffi/lua.ffi.cppm",
+        old="  if (!extern_meta_builtin(vm, tid, /*write=*/true)) return false;",
+        new="""  // NEGCTL: 不再确认 __newindex 仍是内建函数
+  if (false) return false;""",
+        claim="写快路径同理：脚本换了 __newindex 之后，缓存仍直接写宿主对象，"
+              "自定义的写入函数不执行——宿主内存被改而脚本以为没改。",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="extern-ic-ignores-borrow-epoch",
+        file="src/ffi/lua.ffi.cppm",
+        old="""inline bool extern_readable(VM& vm, const Value& o) {
+  switch (o.tt) {
+    case tt::VEXTERN_AGG:
+    case tt::VEXTERN_BOX: return true;
+    case tt::VEXTERN_BORROW:
+      return o.payload.raw[1] == vm.borrow_epoch && o.payload.raw[0] != 0;""",
+        new="""inline bool extern_readable(VM& vm, const Value& o) {
+  switch (o.tt) {
+    case tt::VEXTERN_AGG:
+    case tt::VEXTERN_BOX: return true;
+    case tt::VEXTERN_BORROW:
+      // NEGCTL: 只判空，不比较 borrow_epoch
+      return o.payload.raw[0] != 0;""",
+        claim="缓存命中之后仍必须比较借用 epoch。摘掉之后上一帧存下来的借用"
+              "会读到合法内存里的**别人的对象**——不崩、不报错，值看起来很"
+              "正常，只有跨宿主边界才能判出来。",
+        probes=["ffi-host"],
+    ),
     # 参数槽的类型检查是整个 FFI 的地基：少了它，"声明什么就只收什么"变成
     # "按签名的布局重新解释 payload"——字符串的 payload 是个指针，直接当整数
     # 读出来就是一个巨大的数，`pcall` 还会返回 true。**值比对型测试对此失明**

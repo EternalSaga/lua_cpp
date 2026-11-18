@@ -601,6 +601,50 @@ RGL 侧要跟着改：`function on_start()` 是未声明全局的写 ⇒ 要么
 `global on_start, on_frame`，要么按需求文档 §2 的目标形状
 `local function on_frame` + `return` 出来再用 `LuaFunction` 持住。后者本来就要做。
 
+## 0.2m 外部字段访问的内联缓存（2026-11-18）
+
+用户选了 B1：不改 `ffi_val.member` 的写法，先把字段访问从"每次一次
+`__index` C 调用 + 字段名查找"降到"类型 id 对上就按固定偏移读"。
+
+**实现形状**：`RProto` 每条指令一格缓存（惰性分配，24B/格），存
+`type_id / offset / kind / nbytes / field_type_id / extern_revision`。
+四条带常量键的 opcode 接快路径：`GETFIELD`、`GETTABUP`、`SETFIELD`、
+`SETTABUP`；`GETTABLE/SETTABLE` 的键是运行期值，暂不接（还要多存键身份）。
+
+命中条件是三件事同时成立：类型 id 相同、注册表代数没变、`__index`/
+`__newindex` 仍是 FFI 建的那两个内建 C 函数。**任何一条不成立就返回
+false 交回通用路径**：借用过期/空、owned/shared 已 close、>16B 的 boxed
+字段、值类型不匹配、未知字段/方法，全部不在快路径里复制错误文案——
+`skip=` 的位置语义只由 `__index`/`__newindex` 的 C 帧负责。
+
+**第一版只接了 GETFIELD/SETFIELD，闭包里的 `b.hp` 完全没变快**：它编译成
+`GETTABUP`，不是 `GETFIELD`（实测 89ns 原样不动）。补上 GETTABUP/SETTABUP
+之后才拿到下面的数。这是"按 opcode 接入"最容易漏的一格。
+
+**实测**（同一台机器、A/B 交替、3 次取 min；基线 = 改动前 HEAD，
+1–2×10⁶ 次循环；数字会漂，只作量级）：
+
+| 形状 | 改前 | 改后 |
+|---|---:|---:|
+| `b.hp` 读（顶层 local） | 89.7ns | **10.9ns** |
+| `b.hp` 读（闭包捕获，循环在闭包内） | 101.3ns | **18.1ns** |
+| `b.hp` 写（顶层 local） | 86.9ns | **10.7ns** |
+| `b.pos.x` 读（嵌套，两次字段访问） | 194.0ns | **37.7ns** |
+| 同形状 Lua 表字段读（对照） | ~11–16ns | ~11–16ns |
+
+⇒ 命中后的外部字段读已经和 Lua 表字段同量级；`t.pos.x` 仍付两次访问，
+但每次都是快路径。
+
+**负对照 3 条**（`ffi-host` 全部响应）：`extern-ic-ignores-index-meta`、
+`extern-ic-ignores-newindex-meta`、`extern-ic-ignores-borrow-epoch`。
+它们都先让缓存命中，再改环境/跨宿主边界——只访问一次字段是抓不到的。
+
+**关于 ADR-0015 决策 8 的第三档（类型导向编译，~2ns）**：现在字段访问的
+常数已经从 100ns 量级降到 10–20ns，第三档的边际收益只剩十几纳秒；而它要求
+类型注解/全程序推断、布局变化重编脚本、冻结或守卫外部元表，与热重载冲突。
+⇒ **先不纳入规划**，等出现"每帧逐字段、且字段访问仍占 profile 大头"的真实
+消费者再谈。第二档的内联缓存已经把这笔账结了。
+
 ## 0.3 收尾：`trees` 追到底了，没有可修的地方（2026-11-04）
 
 我原以为 `trees`（分配 + GC 密集）是三道外部锚里**唯一有独立机会**的一格。
