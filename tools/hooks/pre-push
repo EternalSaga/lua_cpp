@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# pre-push —— negctl 的边界。
+#
+# 为什么不在 commit 门：negctl 全量 ≈11 分钟，没人跑 ⇒ 等于没有闸
+# （与 AGENTS §1.3 "永远红的判据与没有判据在输出上一模一样"同一条）。
+# 它必须在某个边界上真的跑；push 是那个边界。
+#
+# 行为：
+#   1. negctl 的输入面（src/tests/判据工具/构建入口）必须干净；
+#   2. 每次 push 跑 `./test.sh full`（≈55s），兜住绕过 commit 门的提交；
+#   3. negctl 按输入面的树哈希去重：哈希与上次通过时相同 ⇒ 跳过。
+#      改文档 / tools/perf 不会触发；改 src / tests / negctl 判据会触发。
+#
+# 装：tools/install_hooks.sh（每个 clone / worktree 各一次）。
+# 钩子测的是当前 HEAD；推的不是 HEAD 时会在末尾警告。
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+INPUTS=(src tests tools/reftable tools/m8 tools/ffi CMakeLists.txt build.sh test.sh)
+
+# 先把待推的 refs 收下来：test.sh 可能读 stdin，不能让钩子的输入被吃掉。
+pushed=()
+while read -r _local_ref local_sha _remote_ref _remote_sha; do
+  [[ -n "${local_sha:-}" ]] && pushed+=("$local_sha")
+done
+
+dirty="$(git status --porcelain -- "${INPUTS[@]}")"
+if [[ -n "$dirty" ]]; then
+  printf 'pre-push: negctl 的输入面有未提交改动，先提交或 stash：\n%s\n' "$dirty" >&2
+  exit 1
+fi
+
+head_sha="$(git rev-parse HEAD)"
+echo "pre-push: test.sh full（HEAD ${head_sha:0:12}，≈55s）…"
+./test.sh full
+
+hash="$(git ls-tree -r HEAD -- "${INPUTS[@]}" | git hash-object --stdin)"
+stamp="$(git rev-parse --git-path negctl.stamp)"
+if [[ -f "$stamp" && "$(cat "$stamp")" == "$hash" ]]; then
+  echo "pre-push: negctl 输入未变（${hash:0:12}），跳过。"
+else
+  echo "pre-push: test.sh negctl（${hash:0:12}，≈11 分钟）…"
+  ./test.sh negctl
+  printf '%s\n' "$hash" >"$stamp"
+fi
+
+zero=0000000000000000000000000000000000000000
+for sha in "${pushed[@]}"; do
+  if [[ "$sha" != "$head_sha" && "$sha" != "$zero" ]]; then
+    echo "pre-push: 注意：本次还推了非 HEAD 的 ${sha:0:12}；它没被这份钩子验证。" >&2
+  fi
+done

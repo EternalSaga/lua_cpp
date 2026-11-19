@@ -20,9 +20,12 @@
    "可观测"的范围由 ADR-0009 界定——它包含 `pairs` 顺序与带洞表的 `#t`。
 3. **每个正向断言都要配"机制缺席必挂"的负对照。** 一个不可能失败的检查比没有
    检查更糟：它造出假的信心。这条不是口号，见第五节。
-4. **提交门槛 = `./test.sh full` 全绿 + `./test.sh negctl` 全绿。** 前者是常规 +
-   asan 双构建 + 八网 + 全部差分网（含 asan 档），后者是每条机制的"摘掉必挂"。
-   少一项就别提交。提交完 `git push origin master`。
+4. **提交门槛 = `./test.sh full` 全绿**（常规 + asan 双构建 + 八网 + 全部差分网，
+   ≈55s）。**push 门槛 = `./test.sh negctl` 全绿**（每条机制的"摘掉必挂"，
+   ≈11 分钟；`tools/hooks/pre-push` 按 negctl 的输入面哈希跳过未变的 push）。
+   为什么 negctl 不在 commit 门：11 分钟的闸没人跑 ⇒ 等于没有闸；它必须在某个
+   边界上真的跑，push 是那个边界。装钩子：`tools/install_hooks.sh`
+   （**每个 clone / worktree 各装一次**）。
 
 标准库的定位（用户定的，别自作主张加戏）：**纯粹为了过测试写的薄壳**，实际部署
 里这些能力来自宿主 FFI。默认档是够用即可。但有两处是**规格**不是质量，不许将就：
@@ -84,6 +87,7 @@ true，于是"25 PASS"的真实含义是"25 个文件在降门档下逐字节同
 ./test.sh quick      # check + 常规构建 + 八网 + 全部差分网 + m8diff   ≈ 37s
 ./test.sh full       # + asan 双构建 + 八网×2 + 差分网×2（asan 档）  ≈ 55s
 ./test.sh negctl     # 负对照两档（插桩档 + 源码变异档，5 路并发）   ≈ 11 分钟
+                     # ↑ push 门槛（tools/hooks/pre-push），commit 不要求
 ./test.sh selftest   # 入口自己的负对照：它必须能为正确的理由变红
 ```
 

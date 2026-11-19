@@ -21,7 +21,8 @@ python3 tools/perf/run_bench.py --only=loop,call --bin=build/luacpp
 3. **A/B 交替 + 取 min**。单跑的数字不能判性能（刚跑完构建的机器噪声能把 0%
    的改动读成"慢了 12%"，PLAN 切片 15 现场）。
 
-比值的目标线来自 PLAN §0：**不慢于参考 20%** ⇒ 比值 ≤ 1.2。
+比值的目标线以 PLAN §0.1 为准（原"不慢于参考 20% ⇒ ≤ 1.2"已降为拉伸目标）：
+**主判据是 `ours/CPython ≤ 2.0`**；真实程序回到参考 Lua **2.5x 以内**是拉伸目标。
 
 ### `instr_audit.py`：验"两侧做的是同一份工作"
 

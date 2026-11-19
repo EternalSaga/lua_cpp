@@ -23,9 +23,17 @@
 原来写的是"解释器不慢于官方 Lua 20%"（1.2x）。**实测下来这个数字既达不到了、
 也不是一个好判据**：
 
-- 微基准（`tools/perf/gen_bench.py` 的 19 格）现在是 **2.55x**；
-- 而 Benchmarks Game 那三道**真程序**是 **2.64–3.56x**。
-  ⇒ **微基准低估了差距**，因为它把分配、函数调用、真实混合都剥掉了。
+- 微基准（`tools/perf/gen_bench.py` 的 19 格）现在是 **1.89x**（2026-11-19 复测，
+  `run_bench.py --rounds=11`，墙钟取 min；短格 <20ms 的读数噪声大）；
+- 而 Benchmarks Game 那三道**真程序**是 **1.69–2.15x**（同日 `run_bg.py --rounds=3`）。
+  ⇒ 微基准和真程序**会分叉**（这一轮 real 是 1.69–2.15x，micro 是 1.89x），
+  所以两个都要看，不能拿一个替代另一个。
+
+2026-11-19 复测机器：AMD Ryzen AI MAX+ 392（24 线程）/ clang 22.1.8 /
+RelWithDebInfo + ThinLTO；参考侧 = `/tmp/opencode/lua551`（`build_ref.sh` 的
+`make linux`，-O2）。**微基准的弱项**：`pcall` 4.92x、`meta` 4.22x、`coroutine`
+3.43x（调用/异常/元表路径仍未瘦身）。标量循环 1.0–1.3x 的读数是 §0.2f 的
+**cycles 口径**，与这里的墙钟 19 格不是同一张表，别混着引用。
 
 所以改成两条，各管一件事。
 
@@ -36,9 +44,9 @@
 
 | 题 | 本侧/参考 Lua | 本侧/CPython | 参考Lua/CPython | 判定 |
 |---|---|---|---|---|
-| spectral（纯 float） | 3.00x | **0.72x（比 Python 快）** | 0.24x | ✓ |
-| nbody（float+数组） | 3.56x | 1.37x | 0.39x | ✓ |
-| trees（分配+GC） | 2.64x | **2.34x** | 0.89x | ✓（放宽线） |
+| spectral（纯 float） | 1.96x | **0.43x（比 Python 快）** | 0.22x | ✓ |
+| nbody（float+数组） | 1.69x | **0.64x（比 Python 快）** | 0.38x | ✓ |
+| trees（分配+GC） | 2.15x | **1.79x** | 0.83x | ✓（放宽线） |
 
 - 主判据：`本侧 / CPython ≤ 2.0x`
 - 归一：若 `参考Lua / CPython ≥ 0.8`（这题上 Lua 没有实质优势），放宽到 **3.0x**。

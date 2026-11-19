@@ -19,7 +19,7 @@
 #      要新增一个 `tier` 键，而它换不来任何东西：整套差分网默认档实测 21 秒。
 #      **不发明不值钱的旋钮**（ADR-0014 记着参数化那笔账）。
 #
-# 提交门槛（AGENTS §1.4）= `full` 全绿 + `negctl` 全绿。
+# 提交门槛 = `full` 全绿；push 门槛 = `negctl` 全绿（tools/hooks/pre-push）。
 set -uo pipefail
 cd "$(dirname "$0")"
 
