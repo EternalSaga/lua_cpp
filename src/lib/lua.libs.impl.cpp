@@ -32,8 +32,18 @@ module;
 // 以及 execl 状态的 WIFEXITED/WEXITSTATUS。**必须照那条分支**：ISO C 的
 // gmtime/localtime 返回静态缓冲区，而 os.date 会同时要 UTC 与本地两种
 // （`!` 前缀），共用一块静态缓冲会互相覆盖。
+// Windows 移植：POSIX 名字（WIFEXITED / mkstemp / popen / gmtime_r / fseeko）
+// 在 MSVC CRT 里没有对应声明，MSVC 侧只给 _popen / _fseeki64 / gmtime_s /
+// tmpnam。语义照参考的非 POSIX 分支（lauxlib.c 的 l_inspectstat 是空宏、
+// loslib.c 的 lua_tmpnam 走 tmpnam）。
+#ifdef _WIN32
+#include <io.h>
+// MSVC CRT 没有 POSIX 的 getc_unlocked；_getc_nolock 是同一语义（不加锁）。
+#define getc_unlocked _getc_nolock
+#else
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 module lua.libs;
 
@@ -5478,13 +5488,19 @@ inline int file_result(VM& vm, int base, bool ok, const char* fname) {
 }
 
 /// l_inspectstat 的 POSIX 分支（lauxlib.c:270）。
+/// 非 POSIX 侧参考把它定义成空宏（system 的返回值已经是退出码，没有 wait 状态）。
 inline void inspect_stat(int& stat, const char*& what) {
+#ifdef _WIN32
+  (void)stat;
+  (void)what;
+#else
   if (WIFEXITED(stat)) {
     stat = WEXITSTATUS(stat);
   } else if (WIFSIGNALED(stat)) {
     stat = WTERMSIG(stat);
     what = "signal";
   }
+#endif
 }
 
 /// luaL_execresult（lauxlib.c:291）。
@@ -5661,11 +5677,18 @@ inline int c_rename(VM& vm, int base, int narg) {
 }
 
 inline int c_tmpname(VM& vm, int base, int) {
+#ifdef _WIN32
+  // 参考 loslib.c 的非 POSIX 分支就是 tmpnam（只生成名字、不建文件）。
+  char buff[L_tmpnam];
+  if (std::tmpnam(buff) == nullptr)
+    vm.error("unable to generate a unique filename");
+#else
   char buff[32];
   std::strcpy(buff, "/tmp/lua_XXXXXX");
   const int fd = mkstemp(buff);
   if (fd != -1) close(fd);
   if (fd == -1) vm.error("unable to generate a unique filename");
+#endif
   set_str(vm, &vm.s(base), buff);
   return 1;
 }
@@ -5747,7 +5770,14 @@ inline int c_date(VM& vm, int base, int narg) {
     fmt.erase(0, 1);
   }
   std::tm tmr{};
+#ifdef _WIN32
+  // MSVC 的 gmtime_s/localtime_s 是"出参在前、时间在后"的逆序形态。
+  std::tm* stm = (utc ? ::gmtime_s(&tmr, &t) : ::localtime_s(&tmr, &t)) == 0
+                     ? &tmr
+                     : nullptr;
+#else
   std::tm* stm = utc ? ::gmtime_r(&t, &tmr) : ::localtime_r(&t, &tmr);
+#endif
   if (stm == nullptr)
     vm.error("date result cannot be represented in this installation");
   if (fmt == "*t") {
@@ -5976,7 +6006,13 @@ inline int io_fclose(VM& vm, int base, int narg) {
 inline int io_pclose(VM& vm, int base, int narg) {
   LStream* p = tolstream(vm, base, narg);
   errno = 0;
-  return oslib::exec_result(vm, base, pclose(p->f));
+  return oslib::exec_result(vm, base,
+#ifdef _WIN32
+                            ::_pclose(p->f)
+#else
+                            pclose(p->f)
+#endif
+  );
 }
 
 /// 标准文件关不掉：把 closef 留在原地，交回 nil + 理由。
@@ -6099,7 +6135,11 @@ inline int io_popen(VM& vm, int base, int narg) {
   LStream* p = new_pre_file_at(vm, slot);
   if (!check_mode_popen(mode)) argerr(vm, 2, "invalid mode");
   errno = 0;
+#ifdef _WIN32
+  p->f = ::_popen(filename.c_str(), mode.c_str());
+#else
   p->f = popen(filename.c_str(), mode.c_str());
+#endif
   p->closef = &io_pclose;
   if (p->f == nullptr)
     return oslib::file_result(vm, base, false, filename.c_str());
@@ -6411,6 +6451,13 @@ inline int f_seek(VM& vm, int base, int narg) {
   static constexpr int kMode[] = {SEEK_SET, SEEK_CUR, SEEK_END};
   const int op = check_option(vm, base, narg, 2, "cur", {"set", "cur", "end"});
   const std::int64_t p3 = opt_int_at(vm, base, narg, 3, 0);
+#ifdef _WIN32
+  const std::int64_t offset = p3;
+  errno = 0;
+  if (::_fseeki64(p->f, offset, kMode[op]) != 0)
+    return oslib::file_result(vm, base, false, nullptr);
+  set_int(&vm.s(base), ::_ftelli64(p->f));
+#else
   const off_t offset = static_cast<off_t>(p3);
   if (static_cast<std::int64_t>(offset) != p3)
     argerr(vm, 3, "not an integer in proper range");
@@ -6418,6 +6465,7 @@ inline int f_seek(VM& vm, int base, int narg) {
   if (fseeko(p->f, offset, kMode[op]) != 0)
     return oslib::file_result(vm, base, false, nullptr);
   set_int(&vm.s(base), static_cast<std::int64_t>(ftello(p->f)));
+#endif
   return 1;
 }
 
