@@ -69,6 +69,8 @@ inline std::int64_t entity_value(Entity e) {
   return static_cast<std::int64_t>(e);
 }
 
+/// 语料的字符串面：只测长度，无机器语义。
+/// @ffi string:freeform
 inline std::int64_t slen(std::string_view s) {
   return static_cast<std::int64_t>(s.size());
 }
