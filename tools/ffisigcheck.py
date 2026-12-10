@@ -24,6 +24,7 @@ lua_core` 再跑"之后，摘掉判据立刻 7 格红。**一个不会因源码�
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -32,7 +33,10 @@ ROOT = os.path.dirname(HERE)
 BUILD = os.environ.get("LUACPP_BUILD") or os.path.join(ROOT, "build")
 MODMAP = os.path.join(
     BUILD, "CMakeFiles/ffi_host.dir/spikes/m7/ffi_host.cpp.o.modmap")
-CXX = os.environ.get("CXX", "/usr/lib/llvm/22/bin/clang++")
+# 必须与构建 `.pcm` 的编译器一致（build.sh 传 `-DCMAKE_CXX_COMPILER=clang++`，即 PATH 上的
+# clang++）。写死某个版本会随机器升级漂：22 会读不了 23 产出的 PCM，报 "module file uses a
+# newer format"，看起来像签名判据红，其实编译器都不是同一套。
+CXX = os.environ.get("CXX") or shutil.which("clang++") or "/usr/lib/llvm/22/bin/clang++"
 
 PREAMBLE = """
 #include <cstdint>
