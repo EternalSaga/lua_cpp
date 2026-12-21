@@ -9,6 +9,7 @@ GC 逐行照抄 `lgc.c`，FFI 重设计为类型化 extern，JIT 接缝第一天
 - FFI 方言手册：[docs/FFI-方言手册.md](docs/FFI-方言手册.md)
 - C++ 读取 Lua table：[docs/host-table.md](docs/host-table.md)
 - 宿主回调句柄 / extern 上下文：[docs/需求-宿主回调与-extern-context.md](docs/需求-宿主回调与-extern-context.md)
+- 可编辑数据表（序列化/反序列化/修改）：[docs/需求-table序列化与修改.md](docs/需求-table序列化与修改.md)
 - 决策记录：[docs/adr/](docs/adr/)
 
 ## 构建与测试
