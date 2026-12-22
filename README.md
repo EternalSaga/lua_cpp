@@ -19,8 +19,9 @@ GC 逐行照抄 `lgc.c`，FFI 重设计为类型化 extern，JIT 接缝第一天
 ./build.sh asan       # ASan + UBSan
 ```
 
-要求：clang ≥ 22、CMake ≥ 3.30、libstdc++ 15。**没有 `import std`**——
-标准库一律在 `.cppm` 的 global module fragment 里 `#include`（PLAN §9）。
+要求：clang ≥ 22、CMake ≥ 30、libstdc++ 15 + Boost 头（探针宿主用
+`Boost.DLL`，头文件库）。**没有 `import std`**——标准库一律在 `.cppm` 的 global
+module fragment 里 `#include`（PLAN §9）。
 
 **测试只有一个入口 `./test.sh`**，网清单从磁盘派生，不手抄：
 
@@ -28,7 +29,7 @@ GC 逐行照抄 `lgc.c`，FFI 重设计为类型化 extern，JIT 接缝第一天
 ./test.sh check       # 完整性 + 资产预检（秒级，不建不跑）
 ./test.sh quick       # + 常规构建 + 八张单测网 + 全部差分网 + m8diff   ≈ 40s
 ./test.sh full        # + asan 双构建 + 单测网×2 + 差分网 asan 档        ≈ 60s
-./test.sh negctl      # 负对照两档（插桩档 + 源码变异档）               ≈ 11 分钟
+./test.sh negctl      # 负对照（共享库变异：每条只重编被改 TU + 重链核心）
 ./test.sh selftest    # 测试入口自己的负对照
 ```
 

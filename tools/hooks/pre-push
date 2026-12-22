@@ -16,7 +16,7 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-INPUTS=(src tests tools/reftable tools/m8 tools/ffi CMakeLists.txt build.sh test.sh)
+INPUTS=(src tests tools/reftable tools/m8 tools/ffi tools/probe_host.cpp tools/probe_entry.cpp vcpkg.json CMakeLists.txt build.sh test.sh)
 
 # 先把待推的 refs 收下来：test.sh 可能读 stdin，不能让钩子的输入被吃掉。
 pushed=()
@@ -39,7 +39,7 @@ stamp="$(git rev-parse --git-path negctl.stamp)"
 if [[ -f "$stamp" && "$(cat "$stamp")" == "$hash" ]]; then
   echo "pre-push: negctl 输入未变（${hash:0:12}），跳过。"
 else
-  echo "pre-push: test.sh negctl（${hash:0:12}，≈11 分钟）…"
+  echo "pre-push: test.sh negctl（${hash:0:12}）…"
   ./test.sh negctl
   printf '%s\n' "$hash" >"$stamp"
 fi

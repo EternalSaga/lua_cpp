@@ -28,8 +28,8 @@ endif()
 # 序列化进 BMI 供消费者内联，而本项目的热路径**全部**由跨模块小 getter 拼成
 # （ADR-0013 的接口/实现分离同向加重它）。
 #
-# 代价实测：干净构建 10.0s → 10.8s（24 核）；negctl 源码档 345s → ~550s
-# （每条变异一次 LTO 链接）。所以没有理由不开。
+# 代价实测：干净构建 10.0s → 10.8s（24 核）。所以没有理由不开；只有验证变异
+# 构建（test.sh negctl）显式关掉 ThinLTO（只验行为、只编单 TU，不走 LTO 链接）。
 # 关掉它只有一种正当场景：怀疑 LTO 本身引入的误编译要 A/B。
 #   cmake -DLUACPP_LTO=OFF …
 # ---------------------------------------------------------------------------
@@ -44,8 +44,78 @@ if(LUACPP_LTO)
   endif()
 endif()
 
+# ---------------------------------------------------------------------------
+# 插件式变异工装（negctl 的共享库路径）
+#
+# 目标：每条变异只编译**被改的那一个 TU** 成一个小的 libmut.so，经 Boost.DLL
+# 装进固定宿主；核心（liblua_core.so）与探针插件（libprobe_*.so）只在常规构建
+# 时编一次。源码树里不再插桩（没有 MUT() 站点 / 生成头），也不在变异时改写源码。
+#
+# 作为子项目（RGL 的 add_subdirectory）时默认 OFF：RGL 侧仍拿静态 lua_core，
+# 不引入运行时 .so 依赖；独立构建默认 ON，所以 ./build.sh / ./test.sh 也持续
+# 验证这条工装路径。
+# ---------------------------------------------------------------------------
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  set(LUACPP_PLUGIN_RIG_DEFAULT ON)
+else()
+  set(LUACPP_PLUGIN_RIG_DEFAULT OFF)
+endif()
+option(LUACPP_PLUGIN_RIG
+       "共享库探针工装：lua_core SHARED + 探针插件 + Boost.DLL 宿主" ${LUACPP_PLUGIN_RIG_DEFAULT})
+
+if(LUACPP_PLUGIN_RIG)
+  find_package(Boost REQUIRED)
+  if(TARGET Boost::headers)
+    set(LUACPP_BOOST_HEADERS Boost::headers)
+  elseif(TARGET Boost::boost)
+    set(LUACPP_BOOST_HEADERS Boost::boost)
+  else()
+    message(FATAL_ERROR "找到 Boost 但没有 Boost::headers / Boost::boost 目标")
+  endif()
+
+  # 固定宿主：所有探针可执行文件共用这一份编译产物（argv[0] 决定加载哪个插件）。
+  add_library(probe_host_obj OBJECT tools/probe_host.cpp)
+  target_compile_features(probe_host_obj PRIVATE cxx_std_23)
+  target_compile_definitions(probe_host_obj PRIVATE BOOST_DLL_USE_STD_FS)
+  target_compile_options(probe_host_obj PRIVATE -w)
+  target_link_libraries(probe_host_obj PRIVATE ${LUACPP_BOOST_HEADERS} ${CMAKE_DL_LIBS})
+endif()
+
+# main() 无参的探针源（probe_entry.cpp 按这个选声明，见其注释）。
+set(LUACPP_PROBES_NOARGS
+  gc_tests str_tests num_tests lex_tests parse_tests dump_tests vm_tests code_tests
+  data_tests data_bridge_tests m5_spike ourfloat ourstr ourtok multivm_host table_host ecs_host)
+
+# 探针目标：普通模式 = 直接链接 lua_core 的可执行文件；
+# 插件模式 = libprobe_<name>.so（探针源，main 改名 lua_probe_main）+ 同名 shim 可执行。
+function(lua_probe name src)
+  if(LUACPP_PLUGIN_RIG)
+    add_library(lua_probe_${name} SHARED ${src} tools/probe_entry.cpp)
+    target_compile_features(lua_probe_${name} PRIVATE cxx_std_23)
+    target_compile_definitions(lua_probe_${name} PRIVATE main=lua_probe_main)
+    if(name IN_LIST LUACPP_PROBES_NOARGS)
+      target_compile_definitions(lua_probe_${name} PRIVATE LUACPP_PROBE_MAIN_NOARGS)
+    endif()
+    set_target_properties(lua_probe_${name} PROPERTIES
+      PREFIX "libprobe_"
+      OUTPUT_NAME "${name}")
+    target_link_libraries(lua_probe_${name} PRIVATE lua_core ${ARGN})
+
+    add_executable(${name} $<TARGET_OBJECTS:probe_host_obj>)
+    target_link_libraries(${name} PRIVATE ${CMAKE_DL_LIBS})
+    add_dependencies(${name} lua_probe_${name})
+  else()
+    add_executable(${name} ${src})
+    target_link_libraries(${name} PRIVATE lua_core ${ARGN})
+  endif()
+endfunction()
+
 # 模块粒度宁粗勿细（PLAN §3）；标准库走各 .cppm 的 GMF #include，无 import std
-add_library(lua_core STATIC)
+if(LUACPP_PLUGIN_RIG)
+  add_library(lua_core SHARED)
+else()
+  add_library(lua_core STATIC)
+endif()
 target_sources(lua_core PUBLIC FILE_SET CXX_MODULES FILES
   src/core/lua.core.cppm
   src/err/lua.err.cppm
@@ -66,7 +136,9 @@ target_sources(lua_core PUBLIC FILE_SET CXX_MODULES FILES
   src/lib/lua.libs.cppm
   src/ffi/lua.ffi.cppm
   src/math/lua.vecmath.cppm
+  src/data/lua.data.cppm
   src/embed/lua.embed.cppm
+  src/data/lua.data_embed.cppm
 )
 
 # lua.libs 的实现（ADR-0013）：模块实现单元，按普通源文件登记。
@@ -74,45 +146,40 @@ target_sources(lua_core PUBLIC FILE_SET CXX_MODULES FILES
 # 当成接口单元，报 "does not provide a module interface unit or partition"。
 target_sources(lua_core PRIVATE src/lib/lua.libs.impl.cpp)
 
-add_executable(luacpp src/main.cpp)
-target_link_libraries(luacpp PRIVATE lua_core)
+lua_probe(luacpp src/main.cpp)
 
 # M5 spike：宪法 3/4/5 共存验证（PLAN §4，先于 M1）
-add_executable(m5_spike spikes/m5/m5_spike.cpp)
-target_link_libraries(m5_spike PRIVATE lua_core)
+lua_probe(m5_spike spikes/m5/m5_spike.cpp)
 
 # M7 spike：FFI 的宿主侧验收（ADR-0015）。脚本自带断言，退出码即判据。
-add_executable(ffi_host spikes/m7/ffi_host.cpp)
-target_link_libraries(ffi_host PRIVATE lua_core)
+lua_probe(ffi_host spikes/m7/ffi_host.cpp)
 
 # 三个方向的单次成本（**测量装置，不进 ./test.sh**：会漂的判据比没有判据更糟）。
 # 它要直接拿 VM 搭回调桥，所以**不能**和宿主验收程序同一个文件——否则
 # "窄接口够不够用"这条判据会被一次 import lua.state 悄悄废掉。
-add_executable(ffi_bench spikes/m7/ffi_bench.cpp)
-target_link_libraries(ffi_bench PRIVATE lua_core)
+lua_probe(ffi_bench spikes/m7/ffi_bench.cpp)
 # vecmath 的测量装置（tools/perf/bg/）：**不进 ./test.sh**，与 ffi_bench 同一档。
-add_executable(vecmath_bench tools/perf/bg/vecmath_bench.cpp)
-target_link_libraries(vecmath_bench PRIVATE lua_core)
+lua_probe(vecmath_bench tools/perf/bg/vecmath_bench.cpp)
 
 # object_host：选定类型 + 成员函数 + boxed Mat4 的最小验收（spike，不进 ./test.sh）。
-add_executable(object_host spikes/m7/object_host.cpp)
-target_link_libraries(object_host PRIVATE lua_core)
+lua_probe(object_host spikes/m7/object_host.cpp)
 
 # table_host：宿主读取 Lua 返回 table 的验收（no table→struct 反射）。
-add_executable(table_host spikes/m7/table_host.cpp)
-target_link_libraries(table_host PRIVATE lua_core)
+lua_probe(table_host spikes/m7/table_host.cpp)
 
 # multivm_host：同一线程两台 State 互不干扰（Collector::ctx，不是 current_vm）。
-add_executable(multivm_host spikes/m7/multivm_host.cpp)
-target_link_libraries(multivm_host PRIVATE lua_core)
+lua_probe(multivm_host spikes/m7/multivm_host.cpp)
 
 # generated_api：**生成出来的类型表**的端到端验收（tools/ffi/apigen.py）。
 # 注册代码不是手写的：`api_registration.gen.hpp` 由 libclang 的 AST 生成，
 # 这个程序只 import 窄接口 + 调 `register_generated_api`，再用脚本验字段
 # 真的可读写。`--dump-contract` 给 apigen.py 的 stub 生成器当语义来源。
-add_executable(generated_api spikes/m7/generated_api.cpp)
-target_include_directories(generated_api PRIVATE tests/ffi_shapes)
-target_link_libraries(generated_api PRIVATE lua_core)
+lua_probe(generated_api spikes/m7/generated_api.cpp)
+if(LUACPP_PLUGIN_RIG)
+  target_include_directories(lua_probe_generated_api PRIVATE tests/ffi_shapes)
+else()
+  target_include_directories(generated_api PRIVATE tests/ffi_shapes)
+endif()
 
 # 编辑器集成（LSP / DAP）。**默认关**：主构建与 ./test.sh 仍然零外部依赖；
 # 这一档需要 vcpkg 的 nlohmann-json（JSON 只在这一档里用，不污染解释器核心）。
@@ -122,11 +189,8 @@ target_link_libraries(generated_api PRIVATE lua_core)
 option(LUACPP_WITH_EDITOR "构建 luapp-lsp / luapp-dap（需要 vcpkg 的 nlohmann-json）" OFF)
 if(LUACPP_WITH_EDITOR)
   find_package(nlohmann_json CONFIG REQUIRED)
-  add_executable(luapp-lsp src/editor/lsp_main.cpp)
-  target_link_libraries(luapp-lsp PRIVATE lua_core nlohmann_json::nlohmann_json)
-
-  add_executable(luapp-dap src/editor/dap_main.cpp)
-  target_link_libraries(luapp-dap PRIVATE lua_core nlohmann_json::nlohmann_json)
+  lua_probe(luapp-lsp src/editor/lsp_main.cpp nlohmann_json::nlohmann_json)
+  lua_probe(luapp-dap src/editor/dap_main.cpp nlohmann_json::nlohmann_json)
 endif()
 
 # M7 spike：加速通道（Lua 编排 + C++ 批量）。**默认关**：主构建不依赖任何外部库，
@@ -137,56 +201,44 @@ endif()
 option(LUACPP_WITH_ENTT "构建 ECS 加速通道 spike（需要 EnTT，经 vcpkg）" OFF)
 if(LUACPP_WITH_ENTT)
   find_package(EnTT CONFIG REQUIRED)
-  add_executable(ecs_host spikes/m7/ecs_host.cpp)
-  target_link_libraries(ecs_host PRIVATE lua_core EnTT::EnTT)
+  lua_probe(ecs_host spikes/m7/ecs_host.cpp EnTT::EnTT)
 endif()
 
 # 单元测试（自研最小 harness，无外部依赖，PLAN §5）
-add_executable(gc_tests tests/unit/gc_test.cpp)
-target_link_libraries(gc_tests PRIVATE lua_core)
-add_executable(str_tests tests/unit/str_test.cpp)
-target_link_libraries(str_tests PRIVATE lua_core)
-add_executable(num_tests tests/unit/num_test.cpp)
-target_link_libraries(num_tests PRIVATE lua_core)
-add_executable(lex_tests tests/unit/lex_test.cpp)
-target_link_libraries(lex_tests PRIVATE lua_core)
-add_executable(parse_tests tests/unit/parse_test.cpp)
-target_link_libraries(parse_tests PRIVATE lua_core)
-add_executable(dump_tests tests/unit/dump_test.cpp)
-target_link_libraries(dump_tests PRIVATE lua_core)
-add_executable(vm_tests tests/unit/vm_test.cpp)
-target_link_libraries(vm_tests PRIVATE lua_core)
-add_executable(code_tests tests/unit/code_test.cpp)
-target_link_libraries(code_tests PRIVATE lua_core)
+lua_probe(gc_tests tests/unit/gc_test.cpp)
+lua_probe(str_tests tests/unit/str_test.cpp)
+lua_probe(num_tests tests/unit/num_test.cpp)
+lua_probe(lex_tests tests/unit/lex_test.cpp)
+lua_probe(parse_tests tests/unit/parse_test.cpp)
+lua_probe(dump_tests tests/unit/dump_test.cpp)
+lua_probe(vm_tests tests/unit/vm_test.cpp)
+lua_probe(code_tests tests/unit/code_test.cpp)
+lua_probe(data_tests tests/unit/data_test.cpp)
+lua_probe(data_bridge_tests tests/unit/data_bridge_test.cpp)
 
 # 差分 harness 本侧驱动（tools/reftable/difftest.py 调用）
 # 采样剖析器（**测量装置，不进 ./test.sh**，与 ffi_bench 同一档）。
 # -no-pie：运行期地址 == 文件 vaddr，addr2line 可以直接吃采样出来的 RIP。
+# prof 是采样剖析器（非探针）：直接链 lua_core；插件模式下它也不是被测路径。
 add_executable(prof tools/perf/prof.cpp)
 target_link_libraries(prof PRIVATE lua_core)
 target_link_options(prof PRIVATE -no-pie)
 
-add_executable(ourdriver tools/reftable/ourdriver.cpp)
-target_link_libraries(ourdriver PRIVATE lua_core)
+lua_probe(ourdriver tools/reftable/ourdriver.cpp)
 
 # 浮点 I/O 差分本侧驱动（tools/reftable/floatdiff.py 调用）
-add_executable(ourfloat tools/reftable/ourfloat.cpp)
-target_link_libraries(ourfloat PRIVATE lua_core)
+lua_probe(ourfloat tools/reftable/ourfloat.cpp)
 
 # 字符串位置差分本侧驱动（tools/reftable/strdiff.py 调用）
-add_executable(ourstr tools/reftable/ourstr.cpp)
-target_link_libraries(ourstr PRIVATE lua_core)
+lua_probe(ourstr tools/reftable/ourstr.cpp)
 
 # 词法差分本侧驱动（tools/reftable/lexdiff.py 调用）
-add_executable(ourtok tools/reftable/ourtok.cpp)
-target_link_libraries(ourtok PRIVATE lua_core)
+lua_probe(ourtok tools/reftable/ourtok.cpp)
 
 # 语法差分本侧驱动（tools/reftable/parsediff.py 调用）
-add_executable(ourparse tools/reftable/ourparse.cpp)
-target_link_libraries(ourparse PRIVATE lua_core)
+lua_probe(ourparse tools/reftable/ourparse.cpp)
 # M8 波 7：方言转换器的输入（AST + 每个节点的字节 span）
-add_executable(astdump tools/m8/astdump.cpp)
-target_link_libraries(astdump PRIVATE lua_core)
+lua_probe(astdump tools/m8/astdump.cpp)
 
 # M7 类型表对账器（tools/ffi/reconcile.py）的**来源 A**：libclang 游标遍历。
 # **为什么非得是 libclang，而不是省事的 `clang -Xclang -ast-dump=json`**：
@@ -227,11 +279,12 @@ else()
 endif()
 
 # 字节码互斥/往返检查驱动（tools/reftable/dumpdiff.py 调用）
-add_executable(ourdump tools/reftable/ourdump.cpp)
-target_link_libraries(ourdump PRIVATE lua_core)
+lua_probe(ourdump tools/reftable/ourdump.cpp)
 
-add_executable(vmrun tools/vmrun.cpp)
-target_link_libraries(vmrun PRIVATE lua_core)
+lua_probe(vmrun tools/vmrun.cpp)
 
-add_executable(vmdriver tools/reftable/vmdriver.cpp)
-target_link_libraries(vmdriver PRIVATE lua_core)
+lua_probe(vmdriver tools/reftable/vmdriver.cpp)
+# vmdriver 的全局 operator new/delete 必须在**宿主可执行文件**里（符号优先级：
+# exe > 插件的 .so），否则插件里那份会被 ASan 运行时的 new 抢占而 delete 走本地 ⇒
+# alloc-dealloc-mismatch。所以单独一个源文件，挂到可执行目标上。
+target_sources(vmdriver PRIVATE tools/reftable/vmdriver_alloc.cpp)

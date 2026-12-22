@@ -198,27 +198,27 @@ static_assert(offsetof(Value, type_id) == 20,
 static_assert(std::is_trivially_copyable_v<Value>);
 
 // ---------- 值的 set / 检查（lobject.h 宏的 inline 版）----------
-inline void set_nil(Value* o) { o->tt = tt::VNIL; }
-inline void set_bool(Value* o, bool b) {
+void set_nil(Value* o) { o->tt = tt::VNIL; }
+void set_bool(Value* o, bool b) {
   o->tt = b ? tt::VTRUE : tt::VFALSE;
 }
-inline void set_int(Value* o, std::int64_t v) {
+void set_int(Value* o, std::int64_t v) {
   o->payload.i = v;
   o->tt = tt::VNUMINT;
 }
-inline void set_flt(Value* o, double v) {
+void set_flt(Value* o, double v) {
   o->payload.n = v;
   o->tt = tt::VNUMFLT;
 }
 /// 存可回收对象：值 tt = ctb(对象 tt)，与对象头一致（righttt 不变式）。
-inline void set_gc(Value* o, GCObject* x) {
+void set_gc(Value* o, GCObject* x) {
   o->payload.gc = x;
   o->tt = tt::ctb(x->tt);
 }
 /// 借用句柄：指针 + 创建时的 epoch。**epoch 不是可选的装饰**——C++ 用类型系统
 /// 禁止把借用存下来，Lua 没有类型系统，`cached = world.transform(e)` 一行就存了，
 /// 下一次宿主调用就是悬垂。有了 epoch，它变成"解引用时报错"而不是"读垃圾"。
-inline void set_extern_borrow(Value* o, std::uint32_t type_id, void* p,
+void set_extern_borrow(Value* o, std::uint32_t type_id, void* p,
                               std::uint32_t epoch) {
   o->payload.raw[0] = reinterpret_cast<std::uintptr_t>(p);
   o->payload.raw[1] = epoch;
@@ -227,7 +227,7 @@ inline void set_extern_borrow(Value* o, std::uint32_t type_id, void* p,
 }
 
 /// 外部值（ADR-0015）：值放 payload，类型身份放 type_id。标量按 `payload.i` 存。
-inline void set_extern(Value* o, std::uint32_t type_id, std::int64_t bits) {
+void set_extern(Value* o, std::uint32_t type_id, std::int64_t bits) {
   o->payload.i = bits;
   o->tt = tt::VEXTERN;
   o->type_id = type_id;
@@ -235,7 +235,7 @@ inline void set_extern(Value* o, std::uint32_t type_id, std::int64_t bits) {
 /// 聚合体（≤16B）整块内联进 payload。**必须先把 16 字节清零**再拷：结构体尾部
 /// 的 padding 字节是未初始化的，而相等判据比的是整个 payload——不清零就会
 /// "两个字段完全相同的值不相等"，且随栈上残留而抖动。
-inline void set_extern_agg(Value* o, std::uint32_t type_id, const void* data,
+void set_extern_agg(Value* o, std::uint32_t type_id, const void* data,
                            std::size_t n) {
   o->payload.raw[0] = 0;
   o->payload.raw[1] = 0;
@@ -247,14 +247,14 @@ inline void set_extern_agg(Value* o, std::uint32_t type_id, const void* data,
 /// boxed 值（>16B 平凡外部类型）：payload 指向一个 UData，UData 的 payload
 /// 里是 `sizeof(T)` 个字节。**带 collectable 位**，GC 沿 Value 标记 UData。
 /// **不在这里分配**：调用方先 `new_udata`、填字节，再立刻写进一个已生根的槽。
-inline void set_extern_box(Value* o, std::uint32_t type_id, GCObject* box) {
+void set_extern_box(Value* o, std::uint32_t type_id, GCObject* box) {
   o->payload.gc = box;
   o->tt = tt::VEXTERN_BOX;
   o->type_id = type_id;
 }
 
 /// 拥有的对象句柄：payload 指向 UData 控制块（见 `VEXTERN_OWNED`）。
-inline void set_extern_owned(Value* o, std::uint32_t type_id,
+void set_extern_owned(Value* o, std::uint32_t type_id,
                              GCObject* ctrl) {
   o->payload.gc = ctrl;
   o->tt = tt::VEXTERN_OWNED;
@@ -262,7 +262,7 @@ inline void set_extern_owned(Value* o, std::uint32_t type_id,
 }
 
 /// 共享对象句柄：payload 指向 UData 里的控制块（shared_ptr + p + closed）。
-inline void set_extern_shared(Value* o, std::uint32_t type_id,
+void set_extern_shared(Value* o, std::uint32_t type_id,
                               GCObject* ctrl) {
   o->payload.gc = ctrl;
   o->tt = tt::VEXTERN_SHARED;
@@ -271,7 +271,7 @@ inline void set_extern_shared(Value* o, std::uint32_t type_id,
 
 /// 外部值的相等与哈希：**只有这一份实现**（gc 的表键与 vm 的 `==` 共用）。
 /// 两处各写一遍迟早漂移，而漂移的后果是"能当键但 `==` 说不相等"。
-inline bool extern_equal(const Value& a, const Value& b) {
+bool extern_equal(const Value& a, const Value& b) {
   if (a.type_id != b.type_id) return false;
   if (a.tt == tt::VEXTERN_BORROW)
     return a.payload.raw[0] == b.payload.raw[0];  // 身份 = 地址（同帧内）
@@ -285,7 +285,7 @@ inline bool extern_equal(const Value& a, const Value& b) {
     return a.payload.raw[0] == b.payload.raw[0];
   return a.payload.i == b.payload.i;
 }
-inline std::uint64_t extern_hash(const Value& k) {
+std::uint64_t extern_hash(const Value& k) {
   if (k.tt == tt::VEXTERN_BORROW)
     return k.payload.raw[0] >> 4;  // 与 hashpointer 同形（低位对齐比特丢掉）
   if (k.tt == tt::VEXTERN_AGG)
@@ -300,35 +300,35 @@ inline std::uint64_t extern_hash(const Value& k) {
 /// setuivalue（lobject.h）：轻 userdata **不带 collectable 位**（它是裸指针，
 /// 收集器不认识它）。`debug.upvalueid` 是本仓第一个造它的地方——之前没有任何
 /// 语言级 API 会产出轻 userdata，所以这条 setter 一直没建。
-inline void set_lightuserdata(Value* o, void* p) {
+void set_lightuserdata(Value* o, void* p) {
   o->payload.p = p;
   o->tt = tt::variant(tt::TLIGHTUSERDATA, 0);
 }
-inline GCObject* gc_value(const Value* o) { return o->payload.gc; }
-inline GCObject* gc_value_n(const Value* o) {  // gcvalueN：非回收物返回 null
+GCObject* gc_value(const Value* o) { return o->payload.gc; }
+GCObject* gc_value_n(const Value* o) {  // gcvalueN：非回收物返回 null
   return o->is_collectable() ? o->payload.gc : nullptr;
 }
-inline bool is_nil(const Value* o) { return o->tt == tt::VNIL; }
+bool is_nil(const Value* o) { return o->tt == tt::VNIL; }
 /// tagisempty：VNIL 与 VEMPTY 都算空（lobject.h:204）
-inline bool is_empty(const Value* o) { return tt::novariant(o->tt) == tt::TNIL; }
-inline void set_empty(Value* o) { o->tt = tt::VEMPTY; }
-inline bool is_table(const Value* o) {
+bool is_empty(const Value* o) { return tt::novariant(o->tt) == tt::TNIL; }
+void set_empty(Value* o) { o->tt = tt::VEMPTY; }
+bool is_table(const Value* o) {
   return o->tt == tt::ctb(tt::VTABLE);
 }
-inline bool is_string(const Value* o) {
+bool is_string(const Value* o) {
   return tt::novariant(o->tt) == tt::TSTRING;
 }
-inline bool is_number(const Value* o) {
+bool is_number(const Value* o) {
   return tt::novariant(o->tt) == tt::TNUMBER;
 }
-inline bool is_integer(const Value* o) { return o->tt == tt::VNUMINT; }
-inline bool is_float(const Value* o) { return o->tt == tt::VNUMFLT; }
+bool is_integer(const Value* o) { return o->tt == tt::VNUMINT; }
+bool is_float(const Value* o) { return o->tt == tt::VNUMFLT; }
 /// l_isfalse：nil 或 false
-inline bool is_false(const Value* o) {
+bool is_false(const Value* o) {
   return o->tt == tt::VNIL || o->tt == tt::VFALSE;
 }
 /// tointegerns（lvm.h，LUA_FLOORN2I=F2Ieq）：整数或整值浮点，无串强转
-inline bool to_integer_ns(const Value* o, std::int64_t* p) {
+bool to_integer_ns(const Value* o, std::int64_t* p) {
   if (o->tt == tt::VNUMINT) {
     *p = o->payload.i;
     return true;
@@ -346,7 +346,7 @@ inline bool to_integer_ns(const Value* o, std::int64_t* p) {
   return false;
 }
 /// tonumberns（lvm.h）：数（含 int→float），无串强转
-inline bool to_number_ns(const Value* o, double* p) {
+bool to_number_ns(const Value* o, double* p) {
   if (o->tt == tt::VNUMFLT) {
     *p = o->payload.n;
     return true;

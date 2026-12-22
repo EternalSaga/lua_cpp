@@ -1539,7 +1539,7 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; i++) {
     const std::string_view a(argv[i]);
     if (a == "--libs=external") {
-      which = embed::Lib::External;
+      which = embed::external_lib();
       external = true;
     } else if (a == "--libs=all") {
       which = embed::Lib::All;

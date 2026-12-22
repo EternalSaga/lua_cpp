@@ -51,7 +51,8 @@ LIBRARIES = ("libdiff",)
 # 额外两张不叫 *diff.py 的网（AGENTS §2 的差分网清单里有它们的位置）
 EXTRA_NETS = ("difftest", "memcap")
 UNIT_NETS = ("gc_tests", "str_tests", "num_tests", "lex_tests",
-             "parse_tests", "dump_tests", "code_tests", "vm_tests")
+             "parse_tests", "dump_tests", "code_tests", "vm_tests",
+             "data_tests", "data_bridge_tests")
 # refdriver 在 .gitignore 里（其余是入库的静态二进制），所以 `build_ref.sh`
 # 之后必须手工重建它——AGENTS §3 记着这个坑，这里把它变成机器检查。
 REF_DRIVERS = ("refdriver", "strdriver", "parsedriver", "tokdump_ref",

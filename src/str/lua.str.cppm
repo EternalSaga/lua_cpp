@@ -20,7 +20,7 @@ export namespace lua::str {
 /// posrelatI（lstrlib.c:56）的 0-based 重写——**pos==0→1 特例消失**
 /// （0 就是首字符），`len+pos+1` 变 `len+pos`。返回起始偏移（不夹上界，
 /// 空区间由 start>end 自然涌现）。
-inline std::int64_t posrelat0(std::int64_t pos, std::size_t len) {
+std::int64_t posrelat0(std::int64_t pos, std::size_t len) {
   if (pos >= 0) return pos;
   if (pos < -static_cast<std::int64_t>(len)) return 0;  // 夹到首
   return static_cast<std::int64_t>(len) + pos;
@@ -30,7 +30,7 @@ inline std::int64_t posrelat0(std::int64_t pos, std::size_t len) {
 /// "空区间哨兵"（参考的 0——"首字符之前"，方言里 -1 承担此职；注意
 /// 参考 j==0 的"空区间写法"在方言中是"只取首字符"，转换工具须特判，
 /// 已记 ADR-0009）。
-inline std::int64_t getendpos0(std::int64_t pos, std::size_t len) {
+std::int64_t getendpos0(std::int64_t pos, std::size_t len) {
   const auto l = static_cast<std::int64_t>(len);
   if (pos > l - 1) return l - 1;
   if (pos >= 0) return pos;
@@ -39,7 +39,7 @@ inline std::int64_t getendpos0(std::int64_t pos, std::size_t len) {
 }
 
 /// string.sub（str_sub:88）：0-based 闭区间。
-inline std::string sub(std::string_view s, std::int64_t i, std::int64_t j) {
+std::string sub(std::string_view s, std::int64_t i, std::int64_t j) {
   const std::int64_t start = posrelat0(i, s.size());
   const std::int64_t end = getendpos0(j, s.size());
   if (start > end) return "";
@@ -49,7 +49,7 @@ inline std::string sub(std::string_view s, std::int64_t i, std::int64_t j) {
 
 /// string.byte（str_byte:170）：返回字节列表；空区间 = 空列表（参考返回
 /// 0 个值）。j 默认 = i（参考 getendpos(L,3,pi,l)）。
-inline std::vector<int> byte(std::string_view s, std::int64_t i,
+std::vector<int> byte(std::string_view s, std::int64_t i,
                              std::optional<std::int64_t> j) {
   const std::int64_t start = posrelat0(i, s.size());
   const std::int64_t end = getendpos0(j.value_or(i), s.size());
@@ -123,14 +123,14 @@ struct MatchError {
   int index = 0;  ///< 仅 kInvalidCaptureIndex：用户写的那个 %N
 };
 
-[[noreturn]] inline void match_error(MatchErrKind k, int index = 0) {
+[[noreturn]] void match_error(MatchErrKind k, int index = 0) {
   throw MatchError{k, index};
 }
 
 /// 消息文本逐字照抄（luaL_error 的格式串里 `%%` 是字面 `%`）。
 /// 注意 kInvalidCaptureIndex 的数字是**用户写的 %N**（`l + 1`，lstrlib.c:392），
 /// 两侧同形，不随 0-based 变——捕获编号不是字符串位置。
-inline std::string match_err_message(const MatchError& e) {
+std::string match_err_message(const MatchError& e) {
   switch (e.kind) {
     case MatchErrKind::kInvalidCaptureIndex:
       return "invalid capture index %" + std::to_string(e.index);
@@ -175,10 +175,10 @@ struct MatchState {
 };
 
 /// 递归函数（lstrlib.c:376 同款前向声明：helpers 与 match 互相调用）
-inline const char* match(MatchState& ms, const char* s, const char* p);
+const char* match(MatchState& ms, const char* s, const char* p);
 
 /// check_capture（lstrlib.c:389）：入参是**字符** '1'..'9'。
-inline int check_capture(const MatchState& ms, int l) {
+int check_capture(const MatchState& ms, int l) {
   l -= '1';
   if (l < 0 || l >= ms.level || ms.capture[l].len == kCapUnfinished)
     match_error(MatchErrKind::kInvalidCaptureIndex, l + 1);
@@ -186,7 +186,7 @@ inline int check_capture(const MatchState& ms, int l) {
 }
 
 /// capture_to_close（lstrlib.c:396）
-inline int capture_to_close(const MatchState& ms) {
+int capture_to_close(const MatchState& ms) {
   int level = ms.level;
   for (level--; level >= 0; level--)
     if (ms.capture[level].len == kCapUnfinished) return level;
@@ -194,7 +194,7 @@ inline int capture_to_close(const MatchState& ms) {
 }
 
 /// classend（lstrlib.c:404）：指向"可选后缀"的位置
-inline const char* class_end(const MatchState& ms, const char* p) {
+const char* class_end(const MatchState& ms, const char* p) {
   switch (*p++) {
     case kLEsc: {
       if (p == ms.p_end()) match_error(MatchErrKind::kMalformedEndsEsc);
@@ -214,7 +214,7 @@ inline const char* class_end(const MatchState& ms, const char* p) {
 }
 
 /// match_class（lstrlib.c:427）：%a %c %d %g %l %p %s %u %w %x %z 及其大写取反
-inline bool match_class(int c, int cl) {
+bool match_class(int c, int cl) {
   bool res;
   switch (std::tolower(cl)) {
     case 'a': res = std::isalpha(c) != 0; break;
@@ -234,7 +234,7 @@ inline bool match_class(int c, int cl) {
 }
 
 /// matchbracketclass（lstrlib.c:447）：p 指 '['，ec 指 ']'
-inline bool match_bracket_class(int c, const char* p, const char* ec) {
+bool match_bracket_class(int c, const char* p, const char* ec) {
   bool sig = true;
   if (*(p + 1) == '^') {
     sig = false;
@@ -256,7 +256,7 @@ inline bool match_bracket_class(int c, const char* p, const char* ec) {
 }
 
 /// singlematch（lstrlib.c:468）：s 处是否匹配 p..ep 这一个类
-inline bool single_match(const MatchState& ms, const char* s, const char* p,
+bool single_match(const MatchState& ms, const char* s, const char* p,
                          const char* ep) {
   if (s >= ms.src_end()) return false;
   const int c = static_cast<unsigned char>(*s);
@@ -269,7 +269,7 @@ inline bool single_match(const MatchState& ms, const char* s, const char* p,
 }
 
 /// matchbalance（lstrlib.c:488）：%b
-inline const char* match_balance(const MatchState& ms, const char* s,
+const char* match_balance(const MatchState& ms, const char* s,
                                  const char* p) {
   if (p >= ms.p_end() - 1) match_error(MatchErrKind::kMalformedBalanceArgs);
   if (*s != *p) return nullptr;
@@ -286,7 +286,7 @@ inline const char* match_balance(const MatchState& ms, const char* s,
 }
 
 /// max_expand（lstrlib.c:506）：贪婪 `*` / `+`
-inline const char* max_expand(MatchState& ms, const char* s, const char* p,
+const char* max_expand(MatchState& ms, const char* s, const char* p,
                               const char* ep) {
   std::ptrdiff_t i = 0;  // 最大可扩展次数
   while (single_match(ms, s + i, p, ep)) i++;
@@ -298,7 +298,7 @@ inline const char* max_expand(MatchState& ms, const char* s, const char* p,
 }
 
 /// min_expand（lstrlib.c:520）：非贪婪 `-`
-inline const char* min_expand(MatchState& ms, const char* s, const char* p,
+const char* min_expand(MatchState& ms, const char* s, const char* p,
                               const char* ep) {
   for (;;) {
     if (const char* res = match(ms, s, ep + 1)) return res;
@@ -310,7 +310,7 @@ inline const char* min_expand(MatchState& ms, const char* s, const char* p,
 }
 
 /// start_capture（lstrlib.c:533）
-inline const char* start_capture(MatchState& ms, const char* s, const char* p,
+const char* start_capture(MatchState& ms, const char* s, const char* p,
                                  std::ptrdiff_t what) {
   const int level = ms.level;
   if (level >= kMaxCaptures) match_error(MatchErrKind::kTooManyCaptures);
@@ -323,7 +323,7 @@ inline const char* start_capture(MatchState& ms, const char* s, const char* p,
 }
 
 /// end_capture（lstrlib.c:547）
-inline const char* end_capture(MatchState& ms, const char* s, const char* p) {
+const char* end_capture(MatchState& ms, const char* s, const char* p) {
   const int l = capture_to_close(ms);
   ms.capture[l].len = s - ms.capture[l].init;  // 关掉捕获
   const char* res = match(ms, s, p);
@@ -335,7 +335,7 @@ inline const char* end_capture(MatchState& ms, const char* s, const char* p) {
 /// **照抄一条容易"顺手修错"的行为**：捕获若是位置捕获，len 是 kCapPosition
 /// （负数），`cast_sizet` 之后是个天文数字 ⇒ 长度检查必假 ⇒ 永不匹配。
 /// 参考如此，本侧如此，别"优化"。
-inline const char* match_capture(const MatchState& ms, const char* s, int l) {
+const char* match_capture(const MatchState& ms, const char* s, int l) {
   l = check_capture(ms, l);
   const std::size_t len = static_cast<std::size_t>(ms.capture[l].len);
   if (static_cast<std::size_t>(ms.src_end() - s) >= len &&
@@ -348,7 +348,7 @@ inline const char* match_capture(const MatchState& ms, const char* s, int l) {
 /// 照抄——它不是风格问题，去掉它，`string.find(s, "a*a*a*a*a*b")` 这类
 /// 模式的 C 栈深度会翻倍（参考注释明说 "using goto to optimize tail
 /// recursion"）。
-inline const char* match(MatchState& ms, const char* s, const char* p) {
+const char* match(MatchState& ms, const char* s, const char* p) {
   if (ms.matchdepth-- == 0) match_error(MatchErrKind::kPatternTooComplex);
   // 参考在这里放 `init:` 标签。下面各处 `goto init` 是**尾递归优化**，不是
   // 控制流糖：一个 case 处理完就落到函数尾返回。**不许**把它改成循环——那
@@ -460,7 +460,7 @@ init:
 /// str_find_aux（:812）与 str_gsub（:955）剥 `^` 并把它当锚；
 /// **gmatch 不剥**（:868 直接把原模式塞进 prepstate），所以 gmatch 的模式里
 /// `^` 是个普通字符。这不是 bug，是参考的形状，本侧逐处对齐。
-inline bool prep(MatchState& ms, std::string_view src, std::string_view pat,
+bool prep(MatchState& ms, std::string_view src, std::string_view pat,
                  bool strip_anchor) {
   ms.src = src;
   bool anchor = false;
@@ -481,7 +481,7 @@ struct MatchRange {
 
 /// str_find_aux 的 do-while（lstrlib.c:820）：从 init 起逐位试，锚定只试一次。
 /// 命中时 ms 里留着那一轮的捕获状态（调用方须在下次 reprep 前取走）。
-inline bool search(MatchState& ms, bool anchor, std::int64_t init,
+bool search(MatchState& ms, bool anchor, std::int64_t init,
                    MatchRange& out) {
   const char* s1 = ms.src_init() + init;
   const char* const p = ms.pat.data();
@@ -505,7 +505,7 @@ struct CapVal {
   std::int64_t off;      ///< 0-based 偏移
   std::int64_t len;      ///< 字节长度（位置捕获无意义）
 };
-inline CapVal one_capture(const MatchState& ms, int i, const char* s,
+CapVal one_capture(const MatchState& ms, int i, const char* s,
                           const char* e) {
   if (i >= ms.level) {
     if (i != 0) match_error(MatchErrKind::kInvalidCaptureIndex, i + 1);
@@ -522,7 +522,7 @@ inline CapVal one_capture(const MatchState& ms, int i, const char* s,
 
 /// push_captures 的 nlevels（lstrlib.c:745）：`find` 传 s=NULL ⇒ 就是 level；
 /// `match`/`gmatch` 传整个匹配 ⇒ 没有捕获时算 1 个（整个匹配本身）。
-inline int n_levels(const MatchState& ms, bool has_subject) {
+int n_levels(const MatchState& ms, bool has_subject) {
   return (ms.level == 0 && has_subject) ? 1 : ms.level;
 }
 
@@ -531,7 +531,7 @@ inline int n_levels(const MatchState& ms, bool has_subject) {
 /// 因为"数字格式化只有一处实现"是 PLAN §4 的红线（格式化留在 lua.libs，
 /// 那里本来就在用 num::int_tostr）。
 template <class AppendInt>
-inline void add_s(std::string& out, const MatchState& ms, const char* s,
+void add_s(std::string& out, const MatchState& ms, const char* s,
                   const char* e, std::string_view repl, AppendInt&& append_int) {
   std::size_t begin = 0;
   while (begin < repl.size()) {
@@ -567,7 +567,7 @@ inline void add_s(std::string& out, const MatchState& ms, const char* s,
 /// 处停，所以 "a\\0b" 这种带内嵌 NUL 的模式要一段一段看（`upto +=
 /// strlen(p+upto) + 1`）。用 string_view 一把 find_first_of 会把 NUL 之后的
 /// 字节也算进去——那是行为偏差，不是简化。
-inline bool nospecials(std::string_view p) {
+bool nospecials(std::string_view p) {
   std::size_t upto = 0;
   do {
     std::size_t i = upto;

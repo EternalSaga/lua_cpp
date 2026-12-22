@@ -154,19 +154,19 @@ struct Closure : GCObject {
   bool is_lua() const { return tt == kTtLCL; }
 };
 
-inline bool is_lclosure(const Value* o) { return o->tt == tt::ctb(kTtLCL); }
-inline bool is_cclosure(const Value* o) { return o->tt == tt::ctb(kTtCCL); }
+bool is_lclosure(const Value* o) { return o->tt == tt::ctb(kTtLCL); }
+bool is_cclosure(const Value* o) { return o->tt == tt::ctb(kTtCCL); }
 /// 轻 C 函数值**不带 collectable 位**（lobject.h:668 的 setfvalue 用裸
 /// LUA_VLCF，对比 setthvalue 的 ctb(LUA_VTHREAD)）：payload.f 是宿主函数指针，
 /// 不是 GCObject*。M5a 误加了 ctb，M5b-2a 接上标记路径后立刻变成"把函数指针
 /// 当对象去标"——GC 抓到的第一个真 bug。
-inline bool is_lcfunction(const Value* o) { return o->tt == kTtLCF; }
-inline bool is_function(const Value* o) {
+bool is_lcfunction(const Value* o) { return o->tt == kTtLCF; }
+bool is_function(const Value* o) {
   return tt::novariant(o->tt) == tt::TFUNCTION;
 }
 /// 外部值（FFI 的聚合体/借用/boxed/owned/shared）。字段访问的快路径
 /// 只对这几类生效；表/字符串/其他带元表的值仍走通用路径。
-inline bool is_extern_value(const Value& o) {
+bool is_extern_value(const Value& o) {
   switch (o.tt) {
     case tt::VEXTERN_AGG:
     case tt::VEXTERN_BORROW:
@@ -176,19 +176,19 @@ inline bool is_extern_value(const Value& o) {
     default: return false;
   }
 }
-inline Closure* cl_value(const Value* o) {
+Closure* cl_value(const Value* o) {
   return static_cast<Closure*>(const_cast<void*>(o->payload.p));
 }
-inline CFn f_value(const Value* o) {  // 轻 C 函数指针存 payload.p
+CFn f_value(const Value* o) {  // 轻 C 函数指针存 payload.p
   return reinterpret_cast<CFn>(const_cast<void*>(o->payload.p));
 }
 
 /// setclLvalue / setclCvalue / setfvalue（lobject.h）
-inline void set_closure(Value* o, Closure* cl) {
+void set_closure(Value* o, Closure* cl) {
   o->payload.p = cl;
   o->tt = tt::ctb(cl->tt);
 }
-inline void set_cfunction(Value* o, CFn f) {
+void set_cfunction(Value* o, CFn f) {
   o->payload.p = reinterpret_cast<void*>(f);
   o->tt = kTtLCF;  // 不带 ctb，理由见 is_lcfunction
 }
@@ -196,7 +196,7 @@ inline void set_cfunction(Value* o, CFn f) {
 /// luaF_closeupval（level 及以上全部关闭）：值从栈槽拷贝——getter 由
 /// 调用方给出。返回关闭个数。
 template <class Getter, class OnClose>
-inline int do_close_upvals(std::vector<UpVal*>& open, int level, Getter&& get,
+int do_close_upvals(std::vector<UpVal*>& open, int level, Getter&& get,
                            OnClose&& on_close) {
   int n = 0;
   while (!open.empty() && open.back()->p_slot >= level) {
@@ -248,7 +248,7 @@ inline constexpr int kMinStack = 20;    // LUA_MINSTACK（钩子/调用点保证
 /// 参考为什么没有这一格：它的 CallInfo 是**链表**，`resetCI`（lstate.c）只把
 /// `L->ci` 挪回 `base_ci`、`nci = 0`，**不释放节点**。本侧换成按值存的 deque
 /// 之后，"重置不释放"这条隐含前提没人继承过来。
-[[noreturn]] inline void ci_chain_lost(const char* site) {
+[[noreturn]] void ci_chain_lost(const char* site) {
   // 只用 fputs，不用 fprintf：模块接口里引 libc 的格式化函数会触发
   // `-WTU-local-entity-exposure`（AGENTS §6，`hex_ptr` 是同一个坑的先例）。
   std::fputs("CI chain lost at ", stderr);
@@ -564,11 +564,11 @@ struct Thread {
 /// 开态上值的值引用：**始终按所属线程的栈**解析（vm.s() 走 cur，协程里
 /// 读别的线程的上值会读错栈——参考用 TValue* 天然无此问题，索引世界需带
 /// owner）。闭态则指向 uv->value。对应参考 UpVal 的 u.v / u.open.next 二态。
-inline Value& uv_ref(UpVal* uv) {
+Value& uv_ref(UpVal* uv) {
   return uv->closed ? uv->value
                     : uv->owner->stack[static_cast<std::size_t>(uv->p_slot)];
 }
-inline const Value& uv_ref(const UpVal* uv) {
+const Value& uv_ref(const UpVal* uv) {
   return uv->closed ? uv->value
                     : uv->owner->stack[static_cast<std::size_t>(uv->p_slot)];
 }
@@ -601,11 +601,11 @@ struct Coroutine : GCObject {
   Value err{};
 };
 
-inline Coroutine* co_value(const Value* o) {
+Coroutine* co_value(const Value* o) {
   return static_cast<Coroutine*>(const_cast<void*>(o->payload.p));
 }
-inline bool is_thread(const Value* o) { return o->tt == tt::ctb(tt::VTHREAD); }
-inline void set_thread(Value* o, Coroutine* co) {
+bool is_thread(const Value* o) { return o->tt == tt::ctb(tt::VTHREAD); }
+void set_thread(Value* o, Coroutine* co) {
   o->payload.p = co;
   o->tt = tt::ctb(tt::VTHREAD);
 }
@@ -615,7 +615,7 @@ inline void set_thread(Value* o, Coroutine* co) {
 /// 为什么不能像参考的 luaC_newobj 那样一步到位：见 Collector::alloc_object
 /// 的注释（placement new 会覆盖刚写好的头字段）。
 template <class T, class... A>
-inline T* gc_new(gc::Collector& gc, std::uint8_t tag, A&&... a) {
+T* gc_new(gc::Collector& gc, std::uint8_t tag, A&&... a) {
   void* p = gc.alloc_object(sizeof(T));
   T* x = ::new (p) T(std::forward<A>(a)...);
   gc.link_object(static_cast<GCObject*>(x), tag);
@@ -624,13 +624,13 @@ inline T* gc_new(gc::Collector& gc, std::uint8_t tag, A&&... a) {
 
 /// Proto 的 source 字段（参考的 `ar->source`）：**没有源码时是 "=?"**
 /// （funcinfo：`p->source == NULL` 用 "=?"，dump 剥掉调试信息就是这个形状）。
-inline std::string_view proto_source(const proto::Proto& p) {
+std::string_view proto_source(const proto::Proto& p) {
   return p.source ? std::string_view(*p.source) : std::string_view("=?");
 }
 /// short_src = luaO_chunkid(source)（funcinfo 末尾那句）。pos_prefix 与
 /// debug.getinfo 共用这一条——**曾经有第二份"简化版"住在 VM 里**，它把字符串
 /// 源码渲染成 5.1 的 (string)xxx 且完全不截断，两份还互不知情。
-inline std::string proto_short_src(const proto::Proto& p) {
+std::string proto_short_src(const proto::Proto& p) {
   return chunk_id(proto_source(p));
 }
 
@@ -1667,7 +1667,7 @@ struct VM {
 /// 契约清单的 JSON。手写而不用库，是为了**两次 dump 逐字节相同**：字段顺序
 /// 固定、不迭代任何哈希容器（`contract_fns` / `extern_types` 都是 vector，
 /// 按注册序）。清单要进版本库比对、要喂给仓库外的校验器，能 diff 是硬需求。
-inline std::string VM::contract_json() const {
+std::string VM::contract_json() const {
   // 转义按 JSON 最小集。名字来自 C++ 标识符，但读清单的工具在仓库外，
   // 不能假设它一定安全。
   auto esc = [](std::string_view s) {
@@ -1774,7 +1774,7 @@ inline std::string VM::contract_json() const {
 
 /// objsize（lgc.c:113）。参考把柔性数组一并算入（sizeLclosure(n) 等）；
 /// 本侧 vector 的堆块另计，这里只算对象本体——只影响步长按量，不影响生死。
-inline std::int64_t ext_objsize(const GCObject* o) {
+std::int64_t ext_objsize(const GCObject* o) {
   switch (o->tt) {
     case tt::VLCL:
     case tt::VCCL:
@@ -1793,7 +1793,7 @@ inline std::int64_t ext_objsize(const GCObject* o) {
 /// remarkupvals 的"每个死线程那一半"：把开态上值标上（VUPVAL 的 traverse
 /// 会连槽值一起标）。参考只标值不标上值对象——本侧必须连对象一起标，因为
 /// 老闭包不会在 minor 里重新遍历，没人再标它。
-inline void ext_mark_upvals(gc::Collector& c, GCObject* o) {
+void ext_mark_upvals(gc::Collector& c, GCObject* o) {
   auto* co = static_cast<Coroutine*>(o);
   for (UpVal* uv : co->thread.openupvals) {
     // 参考 remarkupvals：**只有本轮已访问过的上值**（!iswhite）才重标它的
@@ -1807,7 +1807,7 @@ inline void ext_mark_upvals(gc::Collector& c, GCObject* o) {
 
 /// getgclist（lgc.c:163）。走到 UpVal 就是 bug：开态恒灰不入链、闭态恒黑，
 /// 参考的 getgclist 同样没有它的分支（lobject.h:680 的 UpVal 没有 gclist）。
-inline GCObject** ext_gclist(GCObject* o) {
+GCObject** ext_gclist(GCObject* o) {
   switch (o->tt) {
     case tt::VLCL:
     case tt::VCCL:
@@ -1823,7 +1823,7 @@ inline GCObject** ext_gclist(GCObject* o) {
 }
 
 /// traversethread（lgc.c:695）。
-inline std::int64_t traverse_thread(gc::Collector& c, Coroutine* co) {
+std::int64_t traverse_thread(gc::Collector& c, Coroutine* co) {
   Thread& th = co->thread;
   if (th.stack.empty()) return 0;  // 栈还没建好（参考同判据）
   for (int i = 0; i < th.top; i++) c.mark(&th.stack[i]);
@@ -1871,7 +1871,7 @@ inline std::int64_t traverse_thread(gc::Collector& c, Coroutine* co) {
 
 /// reallymarkobject（lgc.c:339）与 propagatemark（lgc.c:727）里属于本模块的
 /// 那半边：标这个对象的全部直接引用，返回扫描的槽数（步长按量计费）。
-inline std::int64_t ext_traverse(gc::Collector& c, GCObject* o) {
+std::int64_t ext_traverse(gc::Collector& c, GCObject* o) {
   switch (o->tt) {
     case tt::VUPVAL:  // 只标值；定色（开态留灰/闭态转黑）由 gc 做
       c.mark(&uv_ref(static_cast<UpVal*>(o)));
@@ -1902,7 +1902,7 @@ inline std::int64_t ext_traverse(gc::Collector& c, GCObject* o) {
 }
 
 /// freeobj（lgc.c:836）里属于本模块的半边：析构 C++ 成员，再释放对象本体。
-inline void ext_destroy(gc::Collector& c, GCObject* o) {
+void ext_destroy(gc::Collector& c, GCObject* o) {
   switch (o->tt) {
     case tt::VUPVAL: {
       auto* uv = static_cast<UpVal*>(o);
@@ -1956,7 +1956,7 @@ inline void ext_destroy(gc::Collector& c, GCObject* o) {
 /// markmt + 本侧多出来的 globals/tmname。
 /// **不标 cur**：正在跑的协程一定挂在 resumer 栈上那个 resume 的参数槽里，
 /// 从主线程沿栈链可达——参考也只标 mainthread，不对当前线程做特殊处理。
-inline void mark_roots_vm(gc::Collector& c) {
+void mark_roots_vm(gc::Collector& c) {
   VM* vm = static_cast<VM*>(c.ctx());
   if (vm == nullptr || vm->cur == nullptr) return;  // VM 构造中，无物可标
   c.mark(vm->main_co);
@@ -1987,7 +1987,7 @@ inline void mark_roots_vm(gc::Collector& c) {
 /// 帧顶**，否则"刚 new 出来还躺在 top 之上槽里"的对象会被当成垃圾收掉。
 /// 只在当前帧是 **Lua 帧**时抬：C 帧的 `CallInfo::top` 没人赋值，抬它等于把
 /// top 归零，反而制造悬垂（C 函数那一格归锚点管）。
-inline int enter_emergency(gc::Collector& col) {
+int enter_emergency(gc::Collector& col) {
   VM* vm = static_cast<VM*>(col.ctx());
   if (vm == nullptr || vm->cur == nullptr) return -1;
   const auto& cis = vm->cur->thread.cis;
@@ -1997,12 +1997,12 @@ inline int enter_emergency(gc::Collector& col) {
   vm->top() = cis.back().top;
   return saved;
 }
-inline void leave_emergency(gc::Collector& c, int saved) {
+void leave_emergency(gc::Collector& c, int saved) {
   if (VM* vm = static_cast<VM*>(c.ctx()); vm != nullptr) vm->top() = saved;
 }
 
 /// 装配（lua.vm::setup 调）：把上面这组接进 Collector。
-inline void install_gc_hooks(gc::Collector& c) {
+void install_gc_hooks(gc::Collector& c) {
   c.set_ext(gc::Collector::Ext{
       .size = &ext_objsize,
       .gclist = &ext_gclist,

@@ -255,7 +255,7 @@ class Printer {
   void stat(const Stmt* s);
 };
 
-inline const char* unop_name(UnOp op) {
+const char* unop_name(UnOp op) {
   switch (op) {
     case UnOp::Not: return "not";
     case UnOp::Minus: return "-";
@@ -264,7 +264,7 @@ inline const char* unop_name(UnOp op) {
   }
   return "?";
 }
-inline const char* binop_name(BinOp op) {
+const char* binop_name(BinOp op) {
   switch (op) {
     case BinOp::Add: return "+";    case BinOp::Sub: return "-";
     case BinOp::Mul: return "*";    case BinOp::Mod: return "%";
@@ -281,7 +281,7 @@ inline const char* binop_name(BinOp op) {
   return "?";
 }
 
-inline void Printer::expr(const Expr* e) {
+void Printer::expr(const Expr* e) {
   switch (e->kind) {
     case Kind::Nil: out_ += "nil"; break;
     case Kind::True: out_ += "true"; break;
@@ -346,7 +346,7 @@ inline void Printer::expr(const Expr* e) {
   }
 }
 
-inline void Printer::stat(const Stmt* s) {
+void Printer::stat(const Stmt* s) {
   switch (s->kind) {
     case Kind::Block: block(*static_cast<const BlockStmt*>(s)); break;
     case Kind::ExprStmt: out_ += "(expr "; expr(static_cast<const ExprStmt*>(s)->e); out_ += ")"; break;

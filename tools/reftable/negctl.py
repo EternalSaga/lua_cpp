@@ -1,87 +1,72 @@
 #!/usr/bin/env python3
-"""negctl.py —— 负对照编排器（M5b-2b 缺口 ⑥）。
+"""negctl.py —— 负对照编排器（共享库变异工装）。
 
-**要回答的问题只有一个：这些网真的会响吗？** 一个不可能失败的检查比没有检查
-更糟——它造出假的信心。本轮已经实证过两次这种假信心：
-  * `check_invariant` 的 `fail_inv` 是 assert，而两个构建都带 -DNDEBUG，
-    于是"有三色不变式自检"这句话从 M1 起就是空的；
-  * T31d 自己踩的 UAF 在**常规构建里 PASS**（释放的内存还留着旧字节）。
-所以本脚本必须跑 **asan 构建**，且必须跑**语料**——只跑 `build/` 的单测会给出
-假的"机制已覆盖"（M5b-2a 那个开态上值 UAF：4000 例里 121 例命中，单测零抓）。
+**要回答的问题只有一个：这些网真的会响吗？** 变异不能靠改源码重建 asan 树
+（那会把每个探针可执行文件都重编一遍），也不在源码里插桩。现在的做法：
 
-做法：逐个把"某个机制"摘掉（源码级变异），重建 asan，跑一组探针，
-**每个探针都必须失败**。哪个变异没人抓到，就是盲区，直接报出来。
+  1. 常规构建把 lua_core 编成共享库 `liblua_core.so`，探针源码编成
+     `libprobe_<name>.so`，每个可执行文件只是一份很小的 Boost.DLL 宿主 shim；
+  2. 一条变异 = 把被改的那个 TU 用同一条编译命令编成临时对象、链成一个
+     `libmut.so`（**只编译共享库部分**），不碰源码树；
+  3. 探针运行时用 `LD_LIBRARY_PATH` 指向临时目录加载这个 `liblua_core.so`；
+     `src/main.cpp` 的变异则重链临时 `libprobe_luacpp.so` 并用
+     `LUACPP_MUT_PLUGIN` 指定；Boost.DLL 只负责加载探针插件；
+  4. 探针返回非 0 即"抓到"；每条变异仍做预检、复跑防 flaky、锚点静态校验。
+
+构建目录默认 `/tmp/opencode/bneg`（`./test.sh negctl` 会配置：ASan + LTO OFF +
+`-DLUACPP_PLUGIN_RIG=ON`），可用 `--build-dir=` 或 `NEGCTL_BUILD=` 覆盖。
 
 用法：
-  tools/reftable/negctl.py                 # 跑全部变异（慢：每个一次增量重建）
-  tools/reftable/negctl.py --only=upval    # 只跑名字含 upval 的
+  tools/reftable/negctl.py --build-dir=/tmp/opencode/bneg
+  tools/reftable/negctl.py --only=upval --build-dir=/tmp/opencode/bneg
   tools/reftable/negctl.py --list
-探针脚本（bar3 那种"白对象只活在没被扫的槽里"的形状）由本文件生成，不依赖
-/tmp 里的历史产物。
-
-**本工具已经推翻过一条结论**，值得留在这里：上一轮我写"自检必须挂在 step()
-之前，否则 GC 会把违规擦掉"，依据是"换顺序后负对照不响"。但那个探针用的是
-`bar.lua`（白元表挂在**当前帧的槽**里），而 `--gc-stress` 会把 top 抬到
-`ci->top`，当前帧槽位全是根——**那个形状在两种顺序下都不响**。
-**顺序不承重，承重的是白对象的可达形状。** 所以这里没有"顺序"这条变异：
-它不是任何网的保护对象。教训写死：**观察到一次失败，先问换个形状还成立吗**。
-
-**上面那句"bar3.lua 前/后都是 SIGABRT"已经不再成立**（本轮实测：摘掉元表屏障后
-`bar3-inv` 退出 0，源码档与插桩档都不响；`gc_tests` 的 T31d/T31e 抓到）。
-`setmt` 确实走 `set_metatable`（vmdriver.cpp:35），所以不是"探针没打到被测函数"，
-而是**这个形状在当前的 GC 参数/自检时机下不再产生可观测违规**——为什么以前响、
-现在不响，**没查**，别把它当已解释的现象引用。三条 bar* 探针的共同根因见
-`hash-value-barrier` 的 miss_why：`--gc-stress` 会在白对象入表前先把它标了。
+  tools/reftable/negctl.py --static            # 锚点/探针名静态预检
+  tools/reftable/negctl.py --static-negctl     # 静态预检自己的负对照
 """
 import argparse
-import atexit
+import collections
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 from testconfig import load_config, print_config, split_config_args
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# `NEGCTL_ROOT`：让同一个工具在**另一棵树**上工作（并行分片用——每个分片一份
-# `git worktree` + 自己的 build-asan，见 AGENTS「要并行就给它一份独立的树」）。
-# 默认仍是本仓库。注意 `HERE`（工具代码/语料/参考资产）**永远取本仓库**，
-# 只有被变异、被编译的源码树跟着 ROOT 走。
 ROOT = os.environ.get("NEGCTL_ROOT") or os.path.dirname(os.path.dirname(HERE))
 CFG = None
-ASAN = None
+# 共享库变异构建目录。默认与 ./test.sh negctl 的 configure 目录一致。
+ASAN = os.environ.get("NEGCTL_BUILD") or "/tmp/opencode/bneg"
 RUN_TIMEOUT = 1800
-# **单次探针的超时**。RUN_TIMEOUT（1800s）只适合"整条命令"的兜底；一条探针
-# 正常 <5s，一旦某条变异让它进入长循环（实测：摘掉 table.sort 的非法比较器
-# 自检后，语料不再报错而是久久不返回），1800s 的兜底会把一个并行分片从 45s
-# 拖到 400s+。这里给"一次探针运行"设上限：超时 = rc 124 ≠ 0，对变异就是
-# "抓到了"，对预检就是"这条探针自己会挂"（两种都是该知道的结论）。
 PROBE_TIMEOUT = 60
 
 
 def init_config(argv):
-    """先剥 `--config= / --no-config / --print-config`，再让 argparse 看剩下的。
-
-    这一步必须在任何 `CFG.get(...)` 之前：`ASAN` 与探针注册表都从配置来。
-    """
-    global CFG, ASAN, RUN_TIMEOUT
+    """先剥 `--config= / --no-config / --print-config`，再让 argparse 看剩下的。"""
+    global CFG, ASAN, RUN_TIMEOUT, PROBE_TIMEOUT
     rest, opts = split_config_args(argv)
     CFG = load_config(opts["path"], enabled=opts["enabled"])
     if opts["print"]:
         print_config(CFG)
         raise SystemExit(0)
-    # 分片树里构建目录也跟着树走（否则 N 个分片会抢同一份 build-asan）。
-    ASAN = (os.path.join(ROOT, "build-asan")
-            if os.environ.get("NEGCTL_ROOT")
-            else str(CFG.path("paths.build_asan")))
+    ASAN = os.environ.get("NEGCTL_BUILD") or "/tmp/opencode/bneg"
     RUN_TIMEOUT = int(CFG.get("negctl.run_timeout_s", 1800))
-    global PROBE_TIMEOUT
     PROBE_TIMEOUT = int(CFG.get("negctl.probe_timeout_s", 60))
     return rest
 
+
+def set_build(path: str) -> None:
+    """切到共享库变异构建目录。单独成函数避免 main 里 global 语法问题。"""
+    global ASAN
+    ASAN = os.path.abspath(path)
+
+
+# ---------------------------------------------------------------- 探针
 # ---------------------------------------------------------------- 探针
 # 探针 = (名字, 命令, 期望)。期望 "fail" 表示这个机制被摘掉后它必须失败。
 TABLE_SCRATCH = """-- __index 每次现造一个新串；insert 的移位把它放在临时槽里，
@@ -101,30 +86,6 @@ local s = table.concat(setmetatable({}, {
   __len = function() return 6 end}), ",")
 print("len", #s)
 """
-
-
-def set_asan(path: str) -> None:
-    """切到插桩构建目录。单独成函数是因为 `main()` 里 `ASAN` 在预检阶段已被读过，
-    在函数中段写 `global ASAN` 会撞 SyntaxError。"""
-    global ASAN
-    ASAN = path
-
-
-def instrumented_ids() -> set[str]:
-    """从生成的 id 表读"哪些变异可以运行期激活"。
-
-    读的是 `src/core/lua.negctl_gen.h`（站点与它由 negctl_instrument.py 同步生成）。
-    **表读不到就必须硬失败**：返回空集会让每条变异都走"未插桩"分支、一条都不跑，
-    而汇总只看 `results` 非空与否——那是一次彻底的空跑冒充完成（§5 的头号病）。
-    """
-    hdr = os.path.join(HERE, "..", "..", "src", "core", "lua.negctl_gen.h")
-    if not os.path.exists(hdr):
-        sys.exit(f"插桩档需要 {hdr}（先跑 negctl_instrument.py --all --verify）")
-    text = open(hdr, encoding="utf-8").read()
-    names = re.findall(r'\{\s*"([A-Za-z0-9._\-]+)"\s*,\s*k_\w+\s*\}', text)
-    if not names:
-        sys.exit(f"{hdr} 里一个 id 都没有 ⇒ 插桩档会一条都不跑，拒绝继续")
-    return set(names)
 
 
 def probes(tmp):
@@ -1314,7 +1275,6 @@ def run(cmd, env=None, timeout=None):
 # 编出来的二进制"上——只按命令行匹配会误杀用户手跑的 vmdriver，只按 RSS 匹配
 # 会杀到 clangd。再加"不是本次运行的后代"和"活了 5 分钟以上"两道闸。
 STRAY_MIN_AGE_S = 300
-# main() 解析完参数再补进来的额外构建目录（插桩档的 --instrumented、分片树）。
 STRAY_ROOTS = []
 
 
@@ -3348,8 +3308,8 @@ MUTATIONS = [
     dict(
         name="contract-not-recorded",
         file="src/ffi/lua.ffi.cppm",
-        old="    vm.record_contract(std::move(c));",
-        new="    // NEGCTL: 不往清单里记（c 仍被上面的 lambda 使用，不会变未引用）",
+        old="  vm.record_contract(std::move(c));",
+        new="  // NEGCTL: 不往清单里记（c 仍被上面的 lambda 使用，不会变未引用）",
         claim="注册表必须能被机器读。ADR-0008 说\"注册表是契约的唯一真相源\"，"
               "而\"真相源\"只有在能被机器读的时候才成立。不记 ⇒ 清单为空 ⇒ "
               "fficontract 一路走到\"✓ 没有静态可判的错\"，那是最危险的绿",
@@ -3358,8 +3318,8 @@ MUTATIONS = [
     dict(
         name="contract-params-not-recorded",
         file="src/ffi/lua.ffi.cppm",
-        old="      c.params.push_back(detail::Label<std::decay_t<T>>::of(vm));",
-        new="      if (false) c.params.push_back(  // NEGCTL: 参数不记\n            detail::Label<std::decay_t<T>>::of(vm));",
+        old="  c.params.push_back(std::move(label));",
+        new="  if (false) c.params.push_back(  // NEGCTL: 参数不记\n        std::move(label));",
         claim="参数表是清单的主体（arity 与逐位类型标签都从它来）。不记参数时"
               "清单**自洽检查照样过**——arity 与 params 一起变成 0，两边互相"
               "印证。只有拿真实脚本对调用点才会红，所以探针必须扫真语料",
@@ -3368,8 +3328,8 @@ MUTATIONS = [
     dict(
         name="contract-label-drops-borrow-mark",
         file="src/ffi/lua.ffi.cppm",
-        old="""               static_cast<std::uint32_t>(registered_id<Borrowed<T>>(vm)))) + "&";""",
-        new="""               static_cast<std::uint32_t>(registered_id<Borrowed<T>>(vm))));""",
+        old="             static_cast<std::uint32_t>(id))) + \"&\";",
+        new="             static_cast<std::uint32_t>(id)));",
         claim="借用与按值聚合体在清单里必须分得开（`Transform&` vs `Vec3`）："
               "两者的脚本用法完全不同（借用不能当表键、活不过本次宿主调用），"
               "而清单的消费者看不见 C++ 类型。少了那个 `&`，两者在清单里同名，"
@@ -3590,9 +3550,9 @@ MUTATIONS = [
     dict(
         name="sigint-ignored",
         file="src/vm/lua.vm.cppm",
-        old="inline void check_interrupt(VM& vm) {\n"
+        old="void check_interrupt(VM& vm) {\n"
             "  if (vm.interrupt_requested.load(std::memory_order_relaxed)) {",
-        new="inline void check_interrupt(VM& vm) {\n"
+        new="void check_interrupt(VM& vm) {\n"
             "  if (false) {  // NEGCTL: 不看中断标志",
         claim="中断请求必须有人看。摘掉之后 Ctrl-C 对正在跑的 Lua 代码完全没有"
               "作用（信号处理器只翻了一个没人读的标志）⇒ 死循环停不下来，"
@@ -3695,14 +3655,8 @@ MUTATIONS = [
     dict(
         name="extern-field-name-hand-copied",
         file="src/ffi/lua.ffi.cppm",
-        old="""  template <auto M>
-  TypeBuilder& Field() {
-    return Field(member_name<M>(), M);
-  }""",
-        new="""  template <auto M>
-  TypeBuilder& Field() {
-    return Field("field", M);  // NEGCTL: 退回"手抄一个名字"
-  }""",
+        old="  return derived;",
+        new="  (void)derived;\n  return \"field\";  // NEGCTL: 退回\"手抄一个名字\"",
         claim="字段名从成员指针推，与偏移同一个来源；手抄的字符串会让『宿主"
               "结构体改名字段』变成运行期静默 nil（`v.x` 拿不到值，但注册成功、"
               "不报错）。",
@@ -3736,13 +3690,13 @@ MUTATIONS = [
     dict(
         name="extern-ic-ignores-borrow-epoch",
         file="src/ffi/lua.ffi.cppm",
-        old="""inline bool extern_readable(VM& vm, const Value& o) {
+        old="""bool extern_readable(VM& vm, const Value& o) {
   switch (o.tt) {
     case tt::VEXTERN_AGG:
     case tt::VEXTERN_BOX: return true;
     case tt::VEXTERN_BORROW:
       return o.payload.raw[1] == vm.borrow_epoch && o.payload.raw[0] != 0;""",
-        new="""inline bool extern_readable(VM& vm, const Value& o) {
+        new="""bool extern_readable(VM& vm, const Value& o) {
   switch (o.tt) {
     case tt::VEXTERN_AGG:
     case tt::VEXTERN_BOX: return true;
@@ -3764,8 +3718,8 @@ MUTATIONS = [
     dict(
         name="extern-scalar-type-id-unchecked",
         file="src/ffi/lua.ffi.cppm",
-        old="      if (v.tt == tt::VEXTERN && v.type_id == want)",
-        new="      if (v.tt == tt::VEXTERN /* NEGCTL: 不比 type_id */)",
+        old="  if (v.tt == tt::VEXTERN && v.type_id == want)",
+        new="  if (v.tt == tt::VEXTERN /* NEGCTL: 不比 type_id */)",
         claim="外部标量的类型身份只由 type_id 承担；两个不同的 enum class 在"
               "内存里长得一模一样（TEXTERN + 整数 payload）。不比较 type_id 就是"
               "把 entity 当 tag 用而毫无察觉——值比对型测试对此完全失明。",
@@ -3866,10 +3820,8 @@ MUTATIONS = [
     dict(
         name="extern-context-dropped",
         file="src/ffi/lua.ffi.cppm",
-        old="""      vm, name, reinterpret_cast<void*>(fn), static_cast<void*>(&context),
-      attrs);""",
-        new="""      vm, name, reinterpret_cast<void*>(fn), nullptr,  // NEGCTL: 丢上下文
-      attrs);""",
+        old="  return static_cast<void*>(context);",
+        new="  return nullptr;  // NEGCTL: 丢上下文",
         claim="强类型上下文必须在调用点真的传进去。摘成 nullptr ⇒ extern 内部"
               "解引用空 Context（bump 的计数器）。**脚本可见签名不变**这一半由"
               "另一条变异（extern-contract-counts-context）钉着，两条合起来才"
@@ -3880,9 +3832,8 @@ MUTATIONS = [
     dict(
         name="extern-contract-counts-context",
         file="src/ffi/lua.ffi.cppm",
-        old="    (add_param(std::type_identity<A>{}), ...);",
-        new="""    (add_param(std::type_identity<A>{}), ...);
-    if constexpr (HasCtx) c.params.push_back("number");  // NEGCTL: 把上下文算进 arity""",
+        old="  (void)add_ctx_param;",
+        new="  if (HasCtx) c.params.push_back(\"number\");  // NEGCTL: 把上下文算进 arity",
         claim="上下文的承诺是\"脚本可见签名里没有它\"。把它塞进 params ⇒ "
               "contract_sample.lua 里 `bump_a()` 的 0 个实参与清单的 arity=1 "
               "对不上，fficontract 当场报。这是唯一一条能在**跑之前**抓到"
@@ -3912,12 +3863,8 @@ MUTATIONS = [
     dict(
         name="field-name-always-x",
         file="src/ffi/lua.ffi.cppm",
-        old="""  TypeBuilder& Field() {
-    return Field(member_name<M>(), M);
-  }""",
-        new="""  TypeBuilder& Field() {
-    return Field("x", M);  // NEGCTL: 字段名不来自成员指针
-  }""",
+        old="  return derived;",
+        new="  (void)derived;\n  return \"x\";  // NEGCTL: 字段名不来自成员指针",
         claim="`Field<&T::y>()` 的名字与偏移必须来自**同一个**成员指针。名字改成"
               "常量后注册仍然成功（`Field(name, M)` 照样算偏移），只有脚本侧"
               "`v.y` 变成 nil。这条也顺带钉住「生成器的字段名来自 AST」那一半："
@@ -3928,8 +3875,8 @@ MUTATIONS = [
     dict(
         name="extern-has-context-not-recorded",
         file="src/ffi/lua.ffi.cppm",
-        old="    c.has_context = HasCtx;",
-        new="    c.has_context = false;  // NEGCTL: 不记录上下文",
+        old="  c.has_context = HasCtx;",
+        new="  c.has_context = false;  // NEGCTL: 不记录上下文",
         claim="清单里的 has_context 是宿主侧唯一能问\"这个函数是不是带着对象\"的"
               "地方（arity/params 刻意不含它）。不记录 ⇒ 文档/校验器/诊断都失去"
               "这个区分，而脚本面完全正常——最容易被当成\"没有差别\"。",
@@ -3997,8 +3944,8 @@ MUTATIONS = [
     dict(
         name="vecmath-add-becomes-sub",
         file="src/math/lua.vecmath.cppm",
-        old="inline glm::vec3 add(glm::vec3 a, glm::vec3 b) { return a + b; }",
-        new="inline glm::vec3 add(glm::vec3 a, glm::vec3 b) { return a - b; }",
+        old="glm::vec3 add(glm::vec3 a, glm::vec3 b) { return a + b; }",
+        new="glm::vec3 add(glm::vec3 a, glm::vec3 b) { return a - b; }",
         claim="vec3.add 的语义是加法；自测的 add.x/add.y/add.z 三条断言必须响。",
         probes=["vecmath-selftest"],
     ),
@@ -4060,8 +4007,8 @@ MUTATIONS = [
     dict(
         name="extern-owned-closed-check-ignored",
         file="src/ffi/lua.ffi.cppm",
-        old="      if (!c->closed) return Borrowed<T>{static_cast<T*>(c->p)};",
-        new="      if (true) return Borrowed<T>{static_cast<T*>(c->p)};  // NEGCTL",
+        old="  if (!c->closed)\n    return true;",
+        new="  if (true)\n    return true;  // NEGCTL",
         claim="close 只置 closed + delete；句柄本身还在，直到 GC 回收控制块。"
               "摘掉 closed 检查之后 `o:close(); o:get()` 解引用已释放对象。",
         probes=["object-host"],
@@ -4091,10 +4038,8 @@ MUTATIONS = [
     dict(
         name="extern-shared-closed-check-ignored",
         file="src/ffi/lua.ffi.cppm",
-        old="      if (!c->closed && c->p != nullptr)\n"
-            "        return Borrowed<T>{static_cast<T*>(c->p)};",
-        new="      if (true)\n"
-            "        return Borrowed<T>{static_cast<T*>(c->p)};  // NEGCTL",
+        old="  if (!c->closed && c->p != nullptr)\n    return true;",
+        new="  if (true)\n    return true;  // NEGCTL",
         claim="shared 的 close 只释放引用并置 p=null；句柄还在直到 GC。"
               "摘掉 closed 检查之后 close 后的方法调用解引用 nullptr。",
         probes=["object-host"],
@@ -4118,8 +4063,8 @@ MUTATIONS = [
     dict(
         name="extern-no-catch-all",
         file="src/ffi/lua.ffi.cppm",
-        old="    host_failed(vm, cl->upvalues[kUpHostErr], name);",
-        new="    throw;  // NEGCTL: 不转成 Lua 错误，让宿主异常穿出去",
+        old="  host_failed(vm, preinterned, name);",
+        new="  throw;  // NEGCTL: 不转成 Lua 错误，让宿主异常穿出去",
         claim="宿主抛出的 C++ 异常必须在边界转成 Lua 错误。放它穿出去会留下"
               "脏调用帧与脏栈顶，而解释器看起来还在正常工作。",
         # ffi-host 报"按道理的"证据（帧数 0→3）；vm_tests 是第二张网（V137b
@@ -4131,10 +4076,8 @@ MUTATIONS = [
     dict(
         name="extern-raise-converted-as-host-error",
         file="src/ffi/lua.ffi.cppm",
-        old="""  } catch (const Raise&) {
-    throw;  // 方言自己的错误：原样走，不当宿主异常、也不推 epoch
-  } catch (...) {""",
-        new="""  } catch (...) {  // NEGCTL: 没有 Raise 那一支，一切异常都当宿主错误""",
+        old="  (void)vm;\n  (void)preinterned;\n  (void)name;\n  throw;  // 方言自己的错误：原样走，不当宿主异常、也不推 epoch",
+        new="  host_failed(vm, preinterned, name);  // NEGCTL: Raise 也当宿主错误",
         claim="Raise 必须原样上抛。把它转成宿主异常，脚本里 error() 的消息就"
               "被 'error in host function' 覆盖掉了。",
         # 判据在 vm_tests（V137a）：宿主验收程序只许窄接口，构造不了 Raise。
@@ -4144,11 +4087,8 @@ MUTATIONS = [
     dict(
         name="extern-throw-skips-epoch",
         file="src/ffi/lua.ffi.cppm",
-        old="""    if (invalidates && !bumped) {  // 抛出路径的 epoch（负对照锚点）
-      bumped = true;
-      ++vm.borrow_epoch;
-    }""",
-        new="    // NEGCTL: 抛异常不推 epoch（只有正常返回才推）",
+        old="  if (invalidates && !bumped) {  // 抛出路径的 epoch（负对照锚点）\n    bumped = true;\n    ++vm.borrow_epoch;\n  }",
+        new="  // NEGCTL: 抛异常不推 epoch（只有正常返回才推）",
         claim="声明了 invalidates_borrows 的函数抛异常也算毁对象：池子改了"
               "一半，借用还指向合法内存、里面是别的实体的组件。",
         probes=["ffi-host"],
@@ -4174,12 +4114,8 @@ MUTATIONS = [
     dict(
         name="result-fail-returns-one-value",
         file="src/ffi/lua.ffi.cppm",
-        old="""    set_nil(&vm.s(slot));
-    set_extern(&vm.s(slot + 1), static_cast<std::uint32_t>(ids.err),
-               static_cast<std::int64_t>(r.error()));
-    return 2;""",
-        new="""    set_nil(&vm.s(slot));
-    return 1;  // NEGCTL: 只给 nil，错误码丢了""",
+        old="  set_nil(&vm.s(slot));\n  set_extern(&vm.s(slot + 1), static_cast<std::uint32_t>(ids.err),\n             static_cast<std::int64_t>(err_code));\n  return 2;",
+        new="  set_nil(&vm.s(slot));\n  return 1;  // NEGCTL: 只给 nil，错误码丢了",
         claim="声明可失败的函数，失败必须返回 (nil, code) 两个值：只给 nil 的话"
               "脚本知道失败了但不知道为什么，而所有 `if v == nil` 的写法照常工作。",
         probes=["ffi-host"],
@@ -4190,9 +4126,8 @@ MUTATIONS = [
     dict(
         name="result-void-returns-nothing",
         file="src/ffi/lua.ffi.cppm",
-        old="""    set_bool(&vm.s(slot), true);  // **不是 0 个值**，见 Result<void,E> 的注释
-    return 1;""",
-        new="""    return 0;  // NEGCTL: 成功返回 0 个值（条件里就是 nil ⇒ 假）""",
+        old="  set_bool(&vm.s(slot), true);  // **不是 0 个值**，见 Result<void,E> 的注释\n  return 1;",
+        new="  return 0;  // NEGCTL: 成功返回 0 个值（条件里就是 nil ⇒ 假）",
         claim="Result<void,E> 成功必须返回 true：返回 0 个值时 `if not f() then`"
               "在成功时也成立，那是能潜伏几个月、评审也看不出来的静默 bug。",
         probes=["ffi-host"],
@@ -4202,10 +4137,8 @@ MUTATIONS = [
     dict(
         name="result-err-code-loses-type-id",
         file="src/ffi/lua.ffi.cppm",
-        old="""    set_extern(&vm.s(slot + 1), static_cast<std::uint32_t>(ids.err),
-               static_cast<std::int64_t>(r.error()));""",
-        new="""    set_int(&vm.s(slot + 1),
-            static_cast<std::int64_t>(r.error()));  // NEGCTL: 丢掉类型身份""",
+        old="  set_extern(&vm.s(slot + 1), static_cast<std::uint32_t>(ids.err),\n             static_cast<std::int64_t>(err_code));",
+        new="  set_int(&vm.s(slot + 1),\n          static_cast<std::int64_t>(err_code));  // NEGCTL: 丢掉类型身份",
         claim="错误码是强类型标量：丢掉 type_id 之后它退化成裸整数，与另一个枚举"
               "的同值不再可分（`type()` 说 number、跨类型相等判真、表键串位）。",
         probes=["ffi-host"],
@@ -4217,8 +4150,8 @@ MUTATIONS = [
     dict(
         name="result-fail-second-slot-unensured",
         file="src/ffi/lua.ffi.cppm",
-        old="    vm.ensure(slot + 2);",
-        new="    // NEGCTL: 不 ensure 第二个结果槽",
+        old="  vm.ensure(slot + 2);",
+        new="  // NEGCTL: 不 ensure 第二个结果槽",
         claim="失败写两个槽，第二个可能越过调用方保证的范围（vmcall 只 ensure"
               "到 func + narg + 2，narg=0 时 base+1 不在其中）。",
         uncatchable="std::vector 的倍增容量几乎总给得到富余，asan 追不到越界；"
@@ -4229,8 +4162,8 @@ MUTATIONS = [
     dict(
         name="extern-invalidates-flag-ignored",
         file="src/ffi/lua.ffi.cppm",
-        old="  set_int(&ups[kUpAttrs], attrs.invalidates_borrows ? 1 : 0);",
-        new="  set_int(&ups[kUpAttrs], 0);  // NEGCTL: 声明被忽略",
+        old="  set_int(&ups[idx], invalidates ? 1 : 0);",
+        new="  set_int(&ups[idx], 0);  // NEGCTL: 声明被忽略",
         claim="会毁掉对象的宿主函数必须让已发出的借用失效；忽略声明之后，池子"
               "压缩了而借用照样能解引用，读到的是别的实体的组件。",
         probes=["ffi-host"],
@@ -4238,8 +4171,8 @@ MUTATIONS = [
     dict(
         name="borrow-epoch-unchecked",
         file="src/ffi/lua.ffi.cppm",
-        old="      if (v.payload.raw[1] == vm.borrow_epoch)",
-        new="      if (true /* NEGCTL: 不比 epoch */)",
+        old="  if (v.payload.raw[1] == vm.borrow_epoch)",
+        new="  if (true /* NEGCTL: 不比 epoch */)",
         claim="借用句柄解引用必须比 epoch：脚本把 `world.transform(e)` 存下来、"
               "宿主返回过一次之后再用的话，那是已经不该再有效的引用。摘掉之后"
               "跨帧使用静默成功。",
@@ -4269,8 +4202,8 @@ MUTATIONS = [
     dict(
         name="ffi-skip-arg-type-check",
         file="src/ffi/lua.ffi.cppm",
-        old="    if (v.tt == tt::VNUMINT) return v.payload.i;",
-        new="    if (true) return v.payload.i;  // NEGCTL: 不查 tag，直接读 payload",
+        old="  if (v.tt == tt::VNUMINT) return v.payload.i;",
+        new="  if (true) return v.payload.i;  // NEGCTL: 不查 tag，直接读 payload",
         claim="extern 的实参必须**先验 tag 再读 payload**。摘掉之后 "
               "`add(1, 'x')` 把字符串的 payload（一个指针）当整数读，"
               "pcall 返回 true 且值是个巨大的数——类型检查静默失效。",
@@ -4566,14 +4499,14 @@ MUTATIONS = [
         # "恰好一次"判，不带签名就是 0 次或 2 次）。
         patches=[
             ("src/vm/lua.vm.cppm",
-             "inline std::string got_text(std::uint8_t tt, bool present) {\n"
+             "std::string got_text(std::uint8_t tt, bool present) {\n"
              '  if (!present) return "no value";',
-             "inline std::string got_text(std::uint8_t tt, bool present) {\n"
+             "std::string got_text(std::uint8_t tt, bool present) {\n"
              "  // NEGCTL: 缺席不当 no value"),
             ("src/vm/lua.vm.cppm",
-             "inline std::string got_text(VM& vm, const Value& v, bool present) {\n"
+             "std::string got_text(VM& vm, const Value& v, bool present) {\n"
              '  if (!present) return "no value";',
-             "inline std::string got_text(VM& vm, const Value& v, bool present) {\n"
+             "std::string got_text(VM& vm, const Value& v, bool present) {\n"
              "  // NEGCTL: 缺席不当 no value"),
         ],
         claim="缺席实参在参考里是 LUA_TNONE ⇒ 文案 'X expected, got **no value**'。"
@@ -5642,6 +5575,79 @@ MUTATIONS = [
               "这么漏掉的，见 sigintcheck 的 LOOP_SHAPES）。",
         probes=["sigintcheck"],
     ),
+    # ---- lua.data：纯数据 table 序列化/反序列化/修改（需求-table序列化与修改）----
+    dict(
+        name="data-string-quote-not-escaped",
+        file="src/data/lua.data.cppm",
+        old=r'''      case '"': out += "\\\""; break;''',
+        new=r'''      case '"': out += "\"";  // NEGCTL: 不转义引号
+        break;''',
+        claim="字符串里的双引号必须转义成 \\\"，否则规范化写出的 Lua 源码提前闭合"
+              "字符串；data_tests 的控制字符/引号往返会编译失败或读回值不等。",
+        probes=["data-tests"],
+    ),
+    dict(
+        name="data-float-no-dot-suffix",
+        file="src/data/lua.data.cppm",
+        old="""  if (text.find_first_of(".eE") == std::string::npos)
+    text += ".0";""",
+        new="""  if (false && text.find_first_of(".eE") == std::string::npos)
+    text += ".0";  // NEGCTL: 浮点整数外观不补 .0（1.0 变 1 丢失浮点 tag）""",
+        claim="浮点序列化必须在没有 `.`/`e` 时补 `.0`，否则 `1.0` 写出成 `1`、"
+              "再解析变 Integer，往返语义不再相等（-0.0 也会丢符号）。",
+        probes=["data-tests"],
+    ),
+    dict(
+        name="data-empty-table-not-canonical",
+        file="src/data/lua.data.cppm",
+        old="""  if (table.array().empty() && table.entries().empty()) {
+    out += "{}";
+    return {};
+  }""",
+        new="""  if (table.array().empty() && table.entries().empty()) {
+    out += "{ }";  // NEGCTL: 空表不是规范形式 {}
+    return {};
+  }""",
+        claim="空表规范化写出必须是 `{}`（需求 §2.4 固定字节契约）；写成 `{ }` "
+              "破坏确定性与 golden 判据。",
+        probes=["data-tests"],
+    ),
+    dict(
+        name="data-depth-limit-disabled",
+        file="src/data/lua.data.cppm",
+        old="""    if (limits_.max_depth != 0 && depth > limits_.max_depth)""",
+        new="""    if (false && limits_.max_depth != 0 && depth > limits_.max_depth)  // NEGCTL: 关深度上限""",
+        claim="解析器必须在递归前检查嵌套深度上限；摘掉它之后超限输入不再报 "
+              "max_depth 限制（200 层会被解析成一张合法的深层表）。",
+        probes=["data-tests"],
+    ),
+    dict(
+        name="data-name-expression-accepted",
+        file="src/data/lua.data.cppm",
+        old="""    return std::unexpected(fail(
+        current_, DataError::Code::Rejected,
+        "identifier '" + name +
+            "' is not a data literal (variables/field references/expressions are not allowed)"));""",
+        new="""    if (auto advanced = advance(); !advanced)
+      return std::unexpected(std::move(advanced.error()));
+    return Value::nil();  // NEGCTL: 变量引用不拒绝（返回 nil）""",
+        claim="数据源里的裸标识符是未求值变量引用，必须拒绝；摘掉后 `return x` "
+              "会静默解析成 nil，正是需求 §2.1 禁止的静默降级。",
+        probes=["data-tests"],
+    ),
+    dict(
+        name="data-embed-drops-function",
+        file="src/data/lua.data_embed.cppm",
+        old="""    case Kind::Function:
+      return std::unexpected(make_value_error(
+          DataError::Code::Rejected, label,
+          "function values cannot be converted to data values"));""",
+        new="""    case Kind::Function:
+      return Value::nil();  // NEGCTL: 函数不报错，静默丢成 nil""",
+        claim="from_embed 遇到函数/userdata 必须报错点名路径，不能静默丢字段；"
+              "摘掉后 VM 表里的函数值会变成 nil，data_bridge_tests 的正反用例会红。",
+        probes=["data-bridge-tests"],
+    ),
 ]
 
 def patches_of(m):
@@ -5651,76 +5657,195 @@ def patches_of(m):
     return [(m["file"], m["old"], m["new"])]
 
 
-# ---------------------------------------------------------------- 按需构建
-# 为什么要挑目标（实测，改 src/vm/lua.vm.cppm 之后）：
-#   asan 全量 20.9s，其中 `tools/reftable/vmdriver.cpp` 7.0s、
-#   `tests/unit/vm_test.cpp` 8.9s —— **两个普通 TU 占 76%**；模块本体只 1.0s，
-#   下游模块（lua.libs / lua.load，已并行）1.4s，15 个链接 0.2s。
-#   只建 vmdriver 是 9.0s（2.3×）。
-# 顺带记一条**否掉的方案**，别下次又试一遍：把 modules 依赖图从"连环珠"压平
-# 不解决问题——模块链总共只占 2.3s，而且第 3、4 层本来就是 2 宽、ninja 已经在
-# 并行它们。真正花钱的是**扇出**：普通 TU 间接 import 被改的模块，BMI 一变就
-# 重编。要治它得做接口/实现分离（module partition，让改函数体不动 BMI），
-# 那是另一个量级的改造，且与 AGENTS §6"模块宁粗勿细"要对表。
+# 探针要跑的可执行文件清单：只用来在预检里确认插件/目标真的建出来了
+# （共享库工装里每个名字还对应同目录的 libprobe_<name>.so）。
 PROBE_TARGETS = {
     "vmdriver", "vm_tests", "gc_tests", "lex_tests", "str_tests", "num_tests",
     "parse_tests", "dump_tests", "code_tests", "vmrun", "luacpp", "ourdriver",
     "ourtok", "ourparse", "ourdump", "ourstr", "ourfloat", "m5_spike",
     "ffi_host", "object_host", "table_host", "multivm_host", "vecmath_bench", "astdump",
-    "generated_api", "sig_dump",
+    "generated_api", "sig_dump", "data_tests", "data_bridge_tests",
 }
 
 
-def targets_for(wanted, tmp):
-    """这批探针真正要跑的可执行文件；返回 None = 认不出探针，**回落到全量**。
-    宁可慢，不可漏建：漏建一个目标 = 探针跑的是上一轮变异留下的旧二进制，
-    那比慢更糟（它会把"没抓到"记成结论）。"""
-    out = set()
-    for name, cmd, _ in probes(tmp):
-        if name not in wanted:
-            continue
-        p = CFG.probe(name)
-        if p["kind"] == "tool":
-            # tool 探针的 cmd[0] 是 python3，从它推不出真正要跑的东西。清单里
-            # 声明 `targets`（工具会跑哪些可执行文件），否则**回落全量**——
-            # 猜错 = 探针跑旧二进制 = 把"没抓到"记成结论。
-            ts = p.get("targets")
-            if not ts:
-                return None
-            out.update(ts)
-            continue
-        if cmd is None or cmd[0] == "caps":
-            out.add("vmdriver")     # 语料类网与内存帽档都跑 build/vmdriver
-            continue
-        exe = os.path.basename(cmd[0])
-        if exe not in PROBE_TARGETS:
-            return None
-        out.add(exe)
-    return sorted(out) or None
+# ---------------------------------------------------------------- 共享库变异编译
+def _compile_commands() -> dict:
+    path = os.path.join(ASAN, "compile_commands.json")
+    if not os.path.exists(path):
+        sys.exit(f"缺 {path}（用 cmake 配置过共享库工装构建吗？）")
+    entries = json.load(open(path, encoding="utf-8"))
+    table = {}
+    for e in entries:
+        table[os.path.abspath(e["file"])] = e
+    return table
 
 
-def apply_mut(m, root):
+def _strip_response_for_mutation(res_abs: str, tmpdir: str, stem: str) -> str:
+    """复制 @response 文件，把 -fmodule-output 指到临时目录（不覆盖干净 PCM）。"""
+    out = []
+    for line in open(res_abs, encoding="utf-8").read().splitlines():
+        if line.startswith("-fmodule-output="):
+            out.append('-fmodule-output="' +
+                       os.path.join(tmpdir, stem + ".pcm") + '"')
+        else:
+            out.append(line)
+    new_res = os.path.join(tmpdir, stem + ".modmap")
+    open(new_res, "w", encoding="utf-8").write("\n".join(out) + "\n")
+    return new_res
+
+
+def _compile_mut_file(rel: str, edits, cmap: dict, tmpdir: str, idx: int):
+    """把一个被改过的 TU 编成临时 .o；返回 obj 路径，失败抛 RuntimeError。"""
+    abs_src = os.path.abspath(os.path.join(ROOT, rel))
+    e = cmap.get(abs_src)
+    if e is None:
+        raise RuntimeError(f"compile_commands.json 里没有 {rel}（先构建一遍共享库工装）")
+    text = open(abs_src, encoding="utf-8").read()
+    for old, new in edits:
+        n = text.count(old)
+        if n != 1:
+            raise RuntimeError(f"锚点在 {rel} 里出现 {n} 次（需恰好 1 次）")
+        text = text.replace(old, new, 1)
+    tmp_src = os.path.join(tmpdir, f"mut{idx}_{os.path.basename(rel)}")
+    open(tmp_src, "w", encoding="utf-8").write(text)
+    obj = os.path.join(tmpdir, f"mut{idx}_{os.path.basename(rel)}.o")
+    toks = shlex.split(e["command"])
+    out = []
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t.startswith("@"):
+            res = os.path.join(e["directory"], t[1:])
+            if os.path.isabs(t[1:]):
+                res = t[1:]
+            out.append("@" + _strip_response_for_mutation(
+                res, tmpdir, f"mut{idx}_{os.path.basename(rel)}"))
+        elif t == "-o":
+            out.append("-o")
+            i += 1
+            out.append(obj)
+        elif t == "-c":
+            out.append("-c")
+            i += 1
+            out.append(tmp_src)
+        elif t in ("-MD", "-MMD", "-MP", "-MF", "-MT"):
+            i += 1
+        else:
+            out.append(t)
+        i += 1
+    r = subprocess.run(out, cwd=e["directory"], capture_output=True, text=True)
+    if r.returncode != 0:
+        err = (r.stdout + r.stderr).strip().splitlines()
+        msg = "\n".join([l for l in err if "error:" in l][:5]) or "\n".join(err[-5:])
+        raise RuntimeError(f"编译 {rel} 失败：{msg[:600]}")
+    return obj
+
+
+def _ninja_link_tokens(target: str) -> list[str]:
+    """取 ninja 里某目标的链接命令（剥掉 `: && … && :` 壳）。"""
+    r = subprocess.run(["ninja", "-C", ASAN, "-t", "commands", target],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"ninja -t commands {target} 失败：{r.stderr[-300:]}")
+    lines = [l for l in r.stdout.splitlines() if l.strip()]
+    if not lines:
+        raise RuntimeError(f"ninja -t commands {target} 没有输出")
+    link_line = lines[-1]
+    toks = shlex.split(link_line)
+    return [t for t in toks if t not in (":", "&&")]
+
+
+def _relink_with(mut_objs: dict, tmpdir: str, target: str, out_name: str,
+                 old_obj_fmt: str) -> str:
+    """用 ninja 的同款链接命令重链一个共享库，替换掉被变异的对象。"""
+    toks = _ninja_link_tokens(target)
+    out_path = os.path.join(tmpdir, out_name)
+    res = []
+    i = 0
+    replaced = 0
+    while i < len(toks):
+        t = toks[i]
+        if t == "-o":
+            res.append("-o")
+            i += 1
+            res.append(out_path)
+        elif t in mut_objs:
+            res.append(mut_objs[t])
+            replaced += 1
+        else:
+            # 链接命令里的对象路径是相对构建目录的；与 rel 对应表比对。
+            hit = None
+            for rel, obj in mut_objs.items():
+                if t == old_obj_fmt.format(rel=rel):
+                    hit = obj
+                    break
+            res.append(hit if hit is not None else t)
+            if hit is not None:
+                replaced += 1
+        i += 1
+    if replaced != len(mut_objs):
+        raise RuntimeError(f"重链 {target} 时只替换了 {replaced}/{len(mut_objs)} 个对象")
+    r = subprocess.run(res, cwd=ASAN, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"重链 {target} 失败：" + (r.stdout + r.stderr)[-600:])
+    return out_path
+
+
+def build_mutation(m, tmpdir: str, cmap: dict) -> dict:
+    """编译并重链：核心变异 → 临时 liblua_core.so；main.cpp → 临时探针插件。
+
+    返回 {"lib_dir": 目录或 None, "plugin": 路径或 None}。
+    """
+    by_file = collections.OrderedDict()
     for rel, old, new in patches_of(m):
-        path = os.path.join(root, rel)
-        s = open(path).read()
-        if s.count(old) != 1:
-            raise RuntimeError(f"{m['name']}: {rel} 锚点出现 "
-                               f"{s.count(old)} 次，不唯一")
-        open(path, "w").write(s.replace(old, new, 1))
+        by_file.setdefault(rel, []).append((old, new))
+    core_objs, main_obj = {}, None
+    for idx, (rel, edits) in enumerate(by_file.items()):
+        obj = _compile_mut_file(rel, edits, cmap, tmpdir, idx)
+        if rel == "src/main.cpp":
+            main_obj = obj
+        else:
+            core_objs[f"CMakeFiles/lua_core.dir/{rel}.o"] = obj
+    out = {"lib_dir": None, "plugin": None}
+    if core_objs:
+        _relink_with(core_objs, tmpdir, "lua_core", "liblua_core.so",
+                     "CMakeFiles/lua_core.dir/{rel}.o")
+        out["lib_dir"] = tmpdir
+    if main_obj is not None:
+        mut_main = {"CMakeFiles/lua_probe_luacpp.dir/src/main.cpp.o": main_obj}
+        out["plugin"] = _relink_with(
+            mut_main, tmpdir, "lua_probe_luacpp", "libprobe_luacpp.so",
+            "CMakeFiles/lua_probe_luacpp.dir/{rel}.o")
+    return out
+
+
+def set_mutation_env(info: dict):
+    """让探针进程加载临时共享库（LD_LIBRARY_PATH / 探针插件覆盖）。"""
+    old_ld = os.environ.get("LD_LIBRARY_PATH")
+    old_plugin = os.environ.get("LUACPP_MUT_PLUGIN")
+    if info.get("lib_dir"):
+        ld = os.environ.get("LD_LIBRARY_PATH", "")
+        os.environ["LD_LIBRARY_PATH"] = info["lib_dir"] + (
+            (":" + ld) if ld else "")
+    if info.get("plugin"):
+        os.environ["LUACPP_MUT_PLUGIN"] = info["plugin"]
+    return old_ld, old_plugin
+
+
+def restore_mutation_env(saved):
+    old_ld, old_plugin = saved
+    if old_ld is None:
+        os.environ.pop("LD_LIBRARY_PATH", None)
+    else:
+        os.environ["LD_LIBRARY_PATH"] = old_ld
+    if old_plugin is None:
+        os.environ.pop("LUACPP_MUT_PLUGIN", None)
+    else:
+        os.environ["LUACPP_MUT_PLUGIN"] = old_plugin
 
 
 def _static_negctl():
-    """`static_preflight` 的负对照：四条格子，两格必须红、两格必须绿。
-
-    一个不会为正确的理由变红的检查等于没有检查（AGENTS 宪法 3）。这里四格：
-      A 锚点在源码里**一次都没有** ⇒ 必须判红
-      B 锚点**匹配多处** ⇒ 必须判红（模糊锚点与没有锚点一样危险：apply_mut 的
-        精确替换会把每一处都改掉，变异范围远超那条机制）
-      C 探针名不存在 ⇒ 必须判红
-      D 原样 ⇒ 必须判绿（缺了它，一个恒返回 2 的预检在 A/B/C 上"全过"）
-    全部在**内存里**改 MUTATIONS 的条目，不碰磁盘——这个函数跑的时候工作树
-    可能是干净的 HEAD，写盘会污染并行的分片。
-    """
+    """`static_preflight` 的负对照：四条格子，两格必须红、两格必须绿。"""
     names = {n for n, _, _ in probes("static")}
     simple = next(i for i, m in enumerate(MUTATIONS) if "old" in m)
     fails = []
@@ -5732,11 +5857,11 @@ def _static_negctl():
         buf = io.StringIO()
         try:
             with contextlib.redirect_stdout(buf):
-                rc, _hint = static_preflight(names, instrumented=False)
+                rc, _hint = static_preflight(names)
         finally:
             MUTATIONS[simple] = orig
         if bool(rc) != bool(want_rc):
-            print(buf.getvalue().rstrip())  # 判定错了才需要看诊断
+            print(buf.getvalue().rstrip())
         got = "红" if rc else "绿"
         want = "红" if want_rc else "绿"
         hit = bool(rc) == bool(want_rc)
@@ -5760,16 +5885,8 @@ def _static_negctl():
     return 0
 
 
-def static_preflight(all_probes, instrumented=False):
-    """两条**静态**预检：探针名存在 + 变异锚点恰好一次。0.2 秒，不建不跑。
-
-    为什么单独成函数并给 `--static` 一个入口：这两条此前只在 negctl 的 main 里
-    跑，而 main 在它们之前要写 40 多个探针文件、在它们之后才碰昂贵的行为预检。
-    实测一次锚点失配（改 `src/load` 的签名，三条变异对不上）的代价是**整条
-    negctl 流水线的 200 秒**——5 棵工作树都建完了才报"锚点对不上"，而 `quick`
-    和 `full` 全程不知道。现在它是 `./test.sh check` 的一步（秒级档）。
-    判据的负对照：`--negctl` 会故意改坏一条锚点，验这一步真的变红。
-    """
+def static_preflight(all_probes):
+    """静态预检：探针名存在 + 变异锚点恰好一次。0.2 秒，不建不跑。"""
     bad = 0
     for m in MUTATIONS:
         for key in ("probes", "blind"):
@@ -5781,32 +5898,19 @@ def static_preflight(all_probes, instrumented=False):
     if bad:
         print("探针名写错 = 那条变异从来没被任何网验过，先修名字")
         return 2, None
-    # **锚点也必须开工前核。** 变异写的是源码里的**精确文本**，源码一改（本批
-    # 摘掉 luaL_check* 的名字参数，一次就改了 125 处）就会让锚点失配；失配本身
-    # 会在 apply_mut 里响，但那要等前面几条变异跑完（每条一次重建），一条一条
-    # 撞过去。放在预检：几秒钟之内把"哪几条已经对不上"全列出来。
     stale = []
     for m in MUTATIONS:
         for rel, old, _new in patches_of(m):
             path = os.path.join(ROOT, rel)
             if not os.path.exists(path):
                 stale.append(f"{m['name']}: 没有 {rel}")
-            elif open(path, encoding='utf-8').read().count(old) != 1:
+            elif open(path, encoding="utf-8").read().count(old) != 1:
                 stale.append(f"{m['name']}: 锚点在 {rel} 里不是恰好一次")
-    if stale and not instrumented:
+    if stale:
         print(f"{len(stale)} 条变异的锚点已经对不上源码（源码改过，变异要跟着改）：")
         for x in stale:
             print("  " + x)
         return 2, None
-    if stale and instrumented:
-        # 插桩档**不 patch 源码**，锚点早被生成器换成了 `if (MUT(id)) {…} else {…}`
-        # ⇒ 这里报"失配"是必然的，不是问题。它的等价守卫是生成器的
-        # `negctl_instrument.py --check`（核 else 支是否仍逐字等于原始代码），
-        # 那条不在这里做，是因为它需要 git 里的原始版本，语义完全不同。
-        print(f"插桩档：{len(stale)} 条锚点已被插桩替换（预期）；"
-              "等价守卫请跑 negctl_instrument.py --check")
-
-    # 反向提示（不判失败）：没人挂的探针只在预检里响过，抓不到任何东西
     used = {p for m in MUTATIONS
             for p in list(m.get("probes", [])) + list(m.get("blind", []))}
     hint = None
@@ -5824,47 +5928,23 @@ def main():
     ap.add_argument("--seeds", default=CFG.get("negctl.seeds", "1-3"))
     ap.add_argument("--per", default=str(CFG.get("negctl.per", 80)))
     ap.add_argument("--jobs", type=int, default=CFG.get("negctl.jobs", 8))
-    # 逃生阀 + A/B 用：默认按需建（只建探针要跑的目标）。加这个就退回"每条变异
-    # 全量重建"，两条路径的结果必须一致——不一致说明 targets_for 认漏了目标。
-    ap.add_argument("--full-build", action="store_true")
-    # 把逐条判定写成 JSON。**A/B 门的判据是"每条变异的谁抓住"逐字一致，光有
-    # 退出码不够**——退出码只说"有盲区"，不说"哪条变异的哪条探针漏了"。
-    # 插桩档（LUACPP_NEGCTL）与源码变异档比判定集时，这是唯一的公共口径。
+    ap.add_argument("--build-dir", default=None,
+                    help="共享库变异构建目录（默认 /tmp/opencode/bneg 或 NEGCTL_BUILD）")
     ap.add_argument("--emit-verdicts", default=None)
-    # 只跑预检（干净构建上探针必须安静）然后退出。并行分片时**只跑一次**
-    # 就够：各分片用的是同一份构建、同一批探针，重复 N 遍纯属浪费。
     ap.add_argument("--preflight-only", action="store_true")
-    # **只跑静态预检**（探针名 + 锚点），0.2 秒。给 `./test.sh check` 用：锚点失配
-    # 过去要等 5 棵工作树建完才报，而 quick/full 全程不响。
     ap.add_argument("--static", action="store_true",
                     help="只跑静态预检（探针名 + 变异锚点），不建不跑")
     ap.add_argument("--static-negctl", action="store_true",
                     help="静态预检自己的负对照（两格必须红、两格必须绿）")
     ap.add_argument("--skip-preflight", action="store_true")
-    # 插桩档：用**已经编好的** `-DLUACPP_NEGCTL` 构建跑变异，不 patch 源码、不重建。
-    # 值是那个构建目录。183 次编译收敛到 1 次就靠它。
-    ap.add_argument("--instrumented", default=None,
-                    help="插桩构建目录；给了就走运行期选变异，不改源码不重建")
-    # 把源码档切成 N 份里的第 I 份（1-based）。**为什么要切**：源码档单条要
-    # 增量重建（~11-14s），合法总耗时曾经贴到 560s，而 10 分钟的挂死上限是硬
-    # 规矩（用户 2026-11-02 定）——再涨一点就会把"慢"报成"坏"。切块之后每步
-    # ~3 分钟，阈值重新变成诚实的挂死探测器。**切的是过滤后的序列**（已插桩
-    # 的变异不归源码档），所以 I/N 的并集恰好等于原来的全集。
+    ap.add_argument("--baseline", action="store_true",
+                    help="只跑干净构建预检（不跑变异）")
     ap.add_argument("--chunk", default=None,
-                    help="源码档切片：I/N（1-based），例如 2/3")
+                    help="切片：I/N（1-based），并行分片用")
     a = ap.parse_args(argv)
-    # **孤儿清扫**（见 sweep_strays 的注释）：开头清掉上一轮漏的，退出时再清一次
-    # 本轮的。用 atexit 而不是在 return 前手写——main() 有七八个 return 分支，
-    # 漏掉一个就等于那条路径继续泄漏；而 SIGKILL 本来就不走 atexit，那一种由
-    # **下一次运行的开头清扫**兜住（这正是它放在开头的原因）。
-    if a.instrumented:
-        STRAY_ROOTS.append(os.path.abspath(a.instrumented))
-    sweep_strays("预检")
-    atexit.register(lambda: sweep_strays("收尾"))
+    if a.build_dir:
+        set_build(a.build_dir)
 
-    # --only 支持逗号分隔多条（以前写成整串子串匹配，`--only=a,b` 静默筛空，
-    # 跑完还报"每个被摘掉的机制都有网响应"——0 条变异也算全过，正是本工具
-    # 立身要防的那种假绿）
     only = set(a.only.split(",")) if a.only else None
     muts = [m for m in MUTATIONS if only is None or m["name"] in only]
     if only is not None:
@@ -5877,29 +5957,15 @@ def main():
             print(f"{m['name']:22s} {m['claim']}")
         return 0
 
-    # ---- 源码档：只跑插桩档覆盖不了的形状 ----
-    # 模板表达得了的变异在插桩档里已经跑过（1 次构建 + 每条 ~1s）；源码档再
-    # 逐条重建一次纯属重复——160 条 × 13.8s ≈ 37 分钟，把 10 分钟的 negctl
-    # 顶回 50 分钟，于是 `test.sh negctl` 的 1800s 挂死探测直接把它砍成 HANG
-    # （波 8 现场）。分工本来就是这样：**插桩档管能插的，源码档管插不了的，
-    # 两档合起来才是全量**（AGENTS §2 补二）。
-    # 三条边界：
-    #   * `--only` 显式点名时**不跳过**（点名要看的就是源码变异本身，
-    #     `negctl_instr_ab.py` 的两档对拍也靠它）；
-    #   * 生成表不存在（没跑过生成器）时**不跳过**——宁可慢，不可少跑；
-    #   * 跳过的条数必须报出来，否则"本档只跑了 38 条"会被读成"187 条都过了"。
-    skipped_here = 0
-    if not a.instrumented and only is None:
-        try:
-            covered = instrumented_ids()
-        except OSError:
-            covered = set()
-        if covered:
-            before = len(muts)
-            muts = [m for m in muts if m["name"] not in covered]
-            skipped_here = before - len(muts)
-            print(f"源码档：跳过 {skipped_here} 条已由插桩档覆盖的变异"
-                  f"（本档跑 {len(muts)} 条）")
+    if a.static_negctl:
+        return _static_negctl()
+    if a.static:
+        rc, hint = static_preflight({n for n, _, _ in probes("static")})
+        if hint:
+            print(hint)
+        if rc == 0:
+            print(f"静态预检：{len(MUTATIONS)} 条变异的锚点与探针名全部有效")
+        return rc
 
     if a.chunk is not None:
         try:
@@ -5913,14 +5979,17 @@ def main():
             return 2
         total = len(muts)
         muts = muts[ci - 1::cn]
-        print(f"源码档切片 {ci}/{cn}：{total} 条里跑 {len(muts)} 条")
+        print(f"变异切片 {ci}/{cn}：{total} 条里跑 {len(muts)} 条")
 
-    if not os.path.exists(os.path.join(ASAN, "vmdriver")):
-        sys.exit(f"缺 asan 构建 {ASAN}（先 ./build.sh asan）")
+    if not os.path.exists(ASAN):
+        sys.exit(f"缺变异构建 {ASAN}（先配置共享库工装，见 test.sh negctl）")
+    if not os.path.exists(os.path.join(ASAN, "liblua_core.so")):
+        sys.exit(f"{ASAN} 不是共享库工装构建：缺 liblua_core.so。"
+                 "请用 -DLUACPP_PLUGIN_RIG=ON -DLUACPP_SANITIZERS=ON -DLUACPP_LTO=OFF 配置")
+    if not os.path.exists(os.path.join(ASAN, "libprobe_vmdriver.so")):
+        sys.exit(f"{ASAN} 缺探针插件 libprobe_vmdriver.so（先完整构建一遍）")
 
-    # **参考侧必须真的能跑**，否则语料探针会"因为起不来而失败"，于是挂在它
-    # 上面的每个变异都看起来被抓到。现场教训：/tmp 被清之后跑了一轮，四个变异
-    # 全绿，其实 matchdiff 连参考都没启动（本工具立身要防的正是这种假绿）。
+    # 参考侧必须真的能跑，否则语料探针"因为起不来而失败"会被读成抓到。
     refdir = str(CFG.refdir())
     reflua = os.path.join(refdir, "refrun")
     if not os.path.exists(reflua):
@@ -5934,78 +6003,17 @@ def main():
         sys.exit(f"参考侧跑不起来（{reflua} 退出 {rc}）：{out.strip()[:200]}\n"
                  f"重建：bash tools/build_ref.sh && bash tools/fetch_tests.sh")
 
-    # **按需构建的目标表必须核。** 它写错一个名字（或新增可执行目标后忘了补），
-    # 后果不是慢就是假结论：ninja 报"unknown target" ⇒ 那条变异记成 build_fail
-    # （假对照，判红，还算响）；更糟的是若哪天探针跑的 exe 不在这张表里而表又被
-    # 放宽，就会跑上一轮变异留下的旧二进制，把"没抓到"写成结论。所以在预检里
-    # 就要它全部存在（与"参考侧必须能跑"同一类：先确认工具自己站在地上）。
     ghost = [t for t in sorted(PROBE_TARGETS)
-             if not os.path.exists(os.path.join(ASAN, t))]
+             if not os.path.exists(os.path.join(ASAN, t))
+             and not os.path.exists(os.path.join(ASAN, f"libprobe_{t}.so"))]
     if ghost:
-        sys.exit(f"PROBE_TARGETS 里这些目标在 {ASAN} 下不存在：{ghost}\n"
-                 f"要么名字写错，要么 CMakeLists 里删了目标要跟着删表项；"
-                 f"要么 asan 构建没建全（./build.sh asan）")
-
-    # tool 探针（跑仓库里的 Python 判据工具）自己声明它要跑哪些可执行文件。
-    # 这张表写错一个名字，`targets_for` 就会让 ninja 报 unknown target ⇒ 那条
-    # 变异记成 build_fail（假对照）。预检拦下，别烧掉一次重建。
+        sys.exit(f"PROBE_TARGETS 里这些目标在 {ASAN} 下不存在：{ghost}")
     for p in CFG.get("negctl.probes"):
         if p["kind"] != "tool":
             continue
         bad = [t for t in p.get("targets", []) if t not in PROBE_TARGETS]
         if bad:
-            sys.exit(f"探针 {p['name']} 的 targets {bad} 不在 PROBE_TARGETS 里"
-                     f"⇒ 按需构建会猜错（宁可回落全量，不可跑旧二进制）")
-
-    # **开工前给所有会被改写的文件拍一张权威快照，并检查有没有上一轮的残留。**
-    # 第六批现场：某条变异没还原，下一条把"带着上一条变异"的内容当成原始文件存
-    # 下来，还原链一路传染，最后工具绿着退出、树里却留着一条被摘掉的机制
-    # （V121 挂、mathdiff 4 处差异，差点就这么提交了）。所以：还原只认这张快照。
-    if a.instrumented:
-        # 插桩档**不 patch 源码**，"变异没还原"这个风险类别对它不存在；而插桩后的
-        # 源码**合法地**带着 `NEGCTL-INSTR` 标记（且变异支里保留 `// NEGCTL:` 尾
-        # 注释），残留预检会把整套插桩误判成"上一轮没还原干净"而拒绝开工。
-        # 它真正的风险是**二进制与源码不同步**（拿旧插桩构建下结论），所以换成
-        # 那条判据——比原来更强，不是更松。
-        print("插桩档：跳过 NEGCTL 残留预检（本档不改源码），改查构建是否最新")
-        r = subprocess.run(["ninja", "-C", a.instrumented, "-n"],
-                           capture_output=True, text=True)
-        stale = [l for l in (r.stdout or "").splitlines()
-                 if l.strip() and "no work to do" not in l
-                 and not l.startswith("ninja:")]
-        if stale:
-            print(f"插桩构建不是最新的（{len(stale)} 个目标待建）：\n  "
-                  + "\n  ".join(stale[:5]))
-            print("⇒ 拿它下结论等于用旧二进制。先 ninja -C "
-                  f"{a.instrumented}")
-            return 2
-        print("  ✓ 插桩构建与源码同步")
-        snapshot = {}
-    else:
-        snapshot = {}
-        for m in muts:
-            for rel, _, _ in patches_of(m):
-                if rel not in snapshot:
-                    snapshot[rel] = open(os.path.join(ROOT, rel),
-                                         encoding="utf-8").read()
-        residue = [rel for rel, text in snapshot.items() if "NEGCTL" in text]
-        if residue:
-            sys.exit(f"开工前这些文件里就有 NEGCTL 标记（上一轮没还原干净）："
-                     f"{residue}\n先手工复原再跑，否则这一轮的结论建立在变异的源码上")
-
-    if a.static_negctl:
-        return _static_negctl()
-
-    if a.static:
-        # 探针注册表来自 testconfig，`probes()` 只要一个目录字符串拼命令，
-        # **不需要文件真的存在**（那是行为预检的事），所以这里不写任何探针。
-        rc, hint = static_preflight({n for n, _, _ in probes("static")},
-                                    instrumented=bool(a.instrumented))
-        if hint:
-            print(hint)
-        if rc == 0:
-            print(f"静态预检：{len(MUTATIONS)} 条变异的锚点与探针名全部有效")
-        return rc
+            sys.exit(f"探针 {p['name']} 的 targets {bad} 不在 PROBE_TARGETS 里")
 
     tmp = tempfile.mkdtemp(prefix="negctl.")
     for name, src in (("bar3.lua", BAR3), ("bar4.lua", BAR4),
@@ -6049,57 +6057,27 @@ def main():
                       ("cstack_count.lua", CSTACK_COUNT)):
         open(os.path.join(tmp, name), "w").write(src)
 
-    # **变异里写的探针名必须真的存在。** 写错一个字母 ⇒ `wanted` 匹配不到任何
-    # 探针 ⇒ 零条探针跑完，汇总照样打"全部探针响应 ✓"。这是三天里第三类"零工作
-    # 量也算通过"的假绿（前两类：`--only` 筛出空集、参考资产被 /tmp 清掉后探针
-    # 起不来）。本工具的全部价值在于"没有检查会白过"，所以它自己要先被检查。
     all_probes = {name for name, _, _ in probes(tmp)}
-    rc, used_hint = static_preflight(all_probes, instrumented=bool(a.instrumented))
+    rc, used_hint = static_preflight(all_probes)
     if rc:
         return rc
 
-    results, touched = {}, {}
-    # build_fail：变异编不过（不是"抓到了"）；partial：某条探针漏了但别的抓到了
-    build_fail, partial = {}, []
-    # flaky_mut：判为"漏"但复跑不一致的变异。**不能记盲区**——那会把一个
-    # 不存在的问题写进台账，比漏一条盲区严重得多。
-    flaky_mut = {}
-    # 插桩档：能运行期激活的变异名（来自生成的 id 表），以及本档跑不了的
-    instr_ids, not_instr = set(), []
-    # **插桩档的构建目录必须在预检之前切过来**（波 8 现场）：预检是
-    # `probes(tmp)` 拼出来就直接跑的，而 `probes` 用的是全局 `ASAN`。此前
-    # `set_asan(a.instrumented)` 写在预检**后面**，于是预检跑的是默认
-    # `build-asan/`——那一份在上一次 `test.sh negctl` 的源码档之后**留着最后
-    # 一条变异的产物**（实测 gc_tests 在 check_invariant 里 SEGV、vm_tests
-    # 355/356、lex_tests 27/28）⇒ 5 个探针被误判成"干净构建上就在响"，
-    # 整档直接退出 1。**工具的次序错了，报出来的却是"探针坏了"。**
-    if a.instrumented:
-        set_asan(a.instrumented)
-        drv = os.path.join(ASAN, "vmdriver")
-        if not os.path.exists(drv):
-            print(f"插桩档缺 {drv}（先 cmake … -DCMAKE_CXX_FLAGS=-DLUACPP_NEGCTL"
-                  f" && ninja）")
-            return 2
-        # 探针必须**真的跑在插桩构建上**：LUACPP_BUILD 是 nets 找 vmdriver 的入口，
-        # 不覆盖它就会拿干净的 build-asan/ 去跑，`LUACPP_MUT` 无人读取 ⇒
-        # 所有变异都表现为"没生效" ⇒ 183 条全判盲区（响，但响的是错的因）。
-        os.environ["LUACPP_BUILD"] = ASAN
-        instr_ids = instrumented_ids()
-        print(f"=== 插桩档：{len(instr_ids)} 条变异可运行期激活 "
-              f"（构建 {ASAN}）===")
+    cmap = _compile_commands()
+    os.environ["LUACPP_BUILD"] = ASAN
+    sweep_strays("预检")
 
-    # **预检：干净构建上每个窄探针都必须安静。** 少了这一步，一条"无论如何都
-    # 失败"的探针会让挂在它上面的每个变异都看起来被抓到——那正是本工具立身的
-    # 理由（不可能失败的检查比没有检查更糟），却也正是它自己最容易犯的错。
-    # 语料类探针（corpus-*）跑一遍太贵，预检跳过；窄探针一个不落。
-    import time as _time
-    _t_pf = _time.time()
-    blind0 = 0
-    flaky0 = []
+    import atexit
+    atexit.register(lambda: sweep_strays("收尾"))
+
+    results, build_fail, partial, flaky_mut = {}, {}, [], {}
+
     if a.skip_preflight:
         print("\n=== 预检：跳过（由父进程统一跑过一次）===")
     else:
         print("\n=== 预检：干净构建上探针必须全部安静 ===")
+        t_pf = time.time()
+        blind0 = 0
+        flaky0 = []
 
         def once(nm, cd):
             if cd[0] == "caps":
@@ -6108,18 +6086,12 @@ def main():
             return run(cd, env=probe_env(nm), timeout=PROBE_TIMEOUT)
 
         for name, cmd, _ in probes(tmp):
-            # 语料类（cmd is None 的、以及 corpus-*/gen-corpus）跑一遍太贵，预检跳过
             if cmd is None or name.startswith("corpus-") or name == "gen-corpus":
                 continue
             rc, out = once(name, cmd)
             if rc == 0:
                 print(f"  ✓  {name}")
                 continue
-            # **失败必须复跑。** 预检的结论是"这条探针坏了"，而它会直接终止整档
-            # ——一个抖动的预检与一个真坏的预检，在"整档红"上完全一样，但处置
-            # 完全不同（前者要查并发/内存，后者要修探针）。复跑只在失败时发生，
-            # happy path 零成本。这与变异判定那条"判漏就复跑"是同一条规矩
-            # （AGENTS §5：不可复现绝不记成结论）。
             rc2, out2 = once(name, cmd)
             if rc2 == 0:
                 print(f"  ⚠  {name}：首跑失败、复跑通过 ⇒ **不可复现**")
@@ -6127,81 +6099,46 @@ def main():
                 flaky0.append(name)
                 blind0 += 1
                 continue
-            # **打全量，不打 140 字符。** 预检失败会终止整档，是这套工具里最
-            # 需要"当场就能看出是哪个断言"的一处；截断的代价是事后只能看到
-            # "vm_tests 367/368"而不知道是哪一条（现场：2026-11-02 查一次
-            # 插桩档预检抖动，日志里根本没有失败用例名）。
             print(f"  ✗ 探针自己就在响  {name}（退出 {rc2}）")
             print("     ---- 完整输出（尾部 4000 字节）----")
             for line in out2.strip()[-4000:].splitlines():
                 print("     " + line)
             blind0 += 1
-        print(f"（预检耗时 {_time.time() - _t_pf:.1f}s）")
-    if blind0:
-        # 措辞必须分开：**"探针坏了"与"探针会抖"是两种病，处置不同**。
-        # 前者要改用例，后者要查并发/内存/构建是否最新（历史上这个签名出现过
-        # 一次，根因是预检跑在了错误的构建上——见上面 set_asan 的注释）。
-        if flaky0:
-            print(f"预检不可复现：{flaky0} —— 首跑失败、复跑通过。"
-                  f"**不要**据此改探针：先查这一档跑在哪份构建上、机器当时多忙。")
-        if blind0 != len(flaky0):
-            print(f"{blind0 - len(flaky0)} 个探针在干净构建上稳定失败——"
-                  f"先修探针，再谈负对照")
-        return 1
-    if a.preflight_only:
-        return 1 if blind0 else 0
-    _t_run = _time.time()
+        print(f"（预检耗时 {time.time() - t_pf:.1f}s）")
+        if blind0:
+            if flaky0:
+                print(f"预检不可复现：{flaky0} —— 首跑失败、复跑通过。"
+                      f"**不要**据此改探针：先查机器负载/构建。")
+            if blind0 != len(flaky0):
+                print(f"{blind0 - len(flaky0)} 个探针在干净构建上稳定失败——"
+                      f"先修探针，再谈负对照")
+            return 1
+    if a.preflight_only or a.baseline:
+        return 0
 
+    t_run = time.time()
     try:
         for m in muts:
-            _t_m = _time.time()
-            plist = patches_of(m)
-            rels = [rel for rel, _, _ in plist]
-            # `wanted` 必须在**建之前**算：它同时决定"建哪些目标"。
+            t_m = time.time()
             wanted = set(m.get("probes", [])) | set(m.get("blind", []))
             if not wanted:
-                # 登记为 uncatchable 的变异（没有任何探针可挂）：不 apply、不建、不跑。
-                # 这与旧行为**逐字等价**——旧版建完也一条探针都不跑，而汇总里
-                # `if m.get("uncatchable")` 排在 build_fail 检查之前，连"它编不过"
-                # 都是吞掉的。锚点失配另有预检兜底（对所有变异核，含这一类）。
                 print(f"\n=== 变异 {m['name']}：整条已登记压不到，不建不跑")
                 results[m["name"]] = {}
                 continue
-            tgts = None if a.full_build else targets_for(wanted, tmp)
-            print(f"\n=== 变异 {m['name']}：{m['claim']}"
-                  + ("" if a.instrumented else
-                     (f"\n  只建：{' '.join(tgts)}" if tgts
-                      else "\n  建全部（探针认不全）")))
+            print(f"\n=== 变异 {m['name']}：{m['claim']}")
+            mtmp = tempfile.mkdtemp(prefix="negctl.mut.")
+            saved_env = None
             try:
-                if a.instrumented:
-                    # **插桩档：不改源码、不重建**，只把要激活的变异名塞进环境。
-                    # 没插桩的变异必须**点名**，绝不能混进"跑过了"里——那正是
-                    # §5 记的"零工作量也算通过"。它们留给源码变异通道单独跑。
-                    if m["name"] not in instr_ids:
-                        not_instr.append(m["name"])
-                        print("  · 未插桩 ⇒ 本档跳过（留给源码变异通道）")
-                        continue
-                    os.environ["LUACPP_MUT"] = m["name"]
-                else:
-                    apply_mut(m, ROOT)
-                    r = subprocess.run(["ninja", "-C", ASAN, f"-j{a.jobs}"]
-                                       + (tgts or []),
-                                       capture_output=True, text=True,
-                                       timeout=int(CFG.get("negctl.build_timeout_s",
-                                                           3600)))
-                    if r.returncode != 0:
-                        errs = [l for l in r.stdout.split("\n") if "error:" in l]
-                        print("  重建失败：\n" + "\n".join(errs)[:800])
-                        # **绝不能记成"抓到"**。旧版记的是 {"build": "FAIL"}，而汇总
-                        # 里 `missed = [k for k, v in r.items() if not v]` 见它值为真
-                        # ⇒ missed 为空 ⇒ 打印"全部探针响应 ✓"。一条**编不过**的变异
-                        # 根本没产出可运行的程序，任何探针都不可能响——它是假对照，
-                        # 与本工具立身要防的"不可能失败的检查"同类，而且更隐蔽。
-                        build_fail[m["name"]] = (errs[0][:160] if errs
-                                                 else "（无 error 行）")
-                        results[m["name"]] = None
-                        continue
-                touched[m["name"]] = rels
+                t_b = time.time()
+                try:
+                    info = build_mutation(m, mtmp, cmap)
+                except RuntimeError as e:
+                    print(f"  变异构建失败：{e}")
+                    build_fail[m["name"]] = str(e)[:200]
+                    results[m["name"]] = None
+                    continue
+                print(f"  变异共享库 {info}（{time.time() - t_b:.2f}s）")
+                saved_env = set_mutation_env(info)
 
                 def one_pass(label: str) -> dict:
                     caught = {}
@@ -6225,16 +6162,10 @@ def main():
                                 os.path.join(ASAN, "vmdriver"), cmd[1],
                                 cmd[2] if len(cmd) > 2 else None)
                         else:
-                            # tool 类探针（跑仓库里的 Python 判据工具）由 probe_env
-                            # 指到 asan 树；其余探针的 cmd 本身就是 build-asan 里的
-                            # 可执行文件，env 为 None（继承当前环境）。
                             rc, out = run(cmd, env=probe_env(name),
                                           timeout=PROBE_TIMEOUT)
                         want = ("blind" not in m
                                 or name not in m.get("blind", []))
-                        # miss_why：报名"这张探针本来就抓不到这个机制"（附原因）。
-                        # 报名要写清为什么，且**它响的时候照样打印**（只是不算盲区）
-                        # ——悄悄少一条判据与悄悄多一条判据一样糟（AGENTS §1.3）。
                         why = m.get("miss_why", {}).get(name) or \
                               ("**整条变异已登记为压不到**：" + m["uncatchable"]
                                if "uncatchable" in m else None)
@@ -6252,14 +6183,6 @@ def main():
                     return caught
 
                 caught = one_pass("")
-                # **判为"漏"的必须复跑一遍。** 盲区是这套工具最重的结论——它说
-                # "这条机制没有任何网会响"。而它可能只是**不可复现**：长跑里的
-                # 构建状态、机器负载、上一轮的残留都可能让它翻脸。把 flaky 记成
-                # 盲区，比漏一条盲区严重得多：前者会让人去"补探针"或"登记
-                # uncatchable"，把一个不存在的问题写进台账。
-                # 现场：111 条的 A/B 里 `load-sheb-keeps-newline` 两条探针全漏，
-                # 单独跑、11 条切片跑都是全抓到。原因至今没定位，所以先让工具
-                # 自己抓得住，而不是再猜第四个假设。
                 hard = [n for n, v in caught.items() if not v]
                 if hard:
                     print(f"  · {len(hard)} 条判为漏 ⇒ 复跑核可复现性")
@@ -6267,69 +6190,21 @@ def main():
                     flaky = [n for n in hard if again.get(n) != caught.get(n)]
                     if flaky:
                         flaky_mut[m["name"]] = flaky
-                        print(f"  !! 不可复现：{flaky}"
-                              " ⇒ 不记盲区，本轮判红（结论不可信，请重跑并查因）")
+                        print(f"  !! 不可复现：{flaky} ⇒ 不记盲区，本轮判红")
                 results[m["name"]] = caught
             finally:
-                if a.instrumented:
-                    # 插桩档没碰过源码，也没什么可还原的；**必须清掉
-                    # LUACPP_MUT**，否则下一条变异继承上一条的激活态——那等于
-                    # 两条变异同时生效，而"谁抓住"就不再对应任何登记过的机制。
-                    os.environ.pop("LUACPP_MUT", None)
-                else:
-                    for rel in rels:  # 认权威快照，不认"我以为的原始内容"
-                        open(os.path.join(ROOT, rel), "w",
-                             encoding="utf-8").write(snapshot[rel])
-                # 每条变异的耗时打在日志里：分片并行的**负载均衡**只能靠这个看
-                # （实测有一次一个分片 402s、另两个 45s，全被一条拖住）。
-                _dt_m = _time.time() - _t_m
-                print(f"  · 本条耗时 {_dt_m:.1f}s"
-                      + ("  ← 异常慢，查它" if _dt_m > 60 else ""))
-                # 这里**不再重建**（原来每条变异收尾都全量建一次）。按需建之后，
-                # 下一条变异会自己把它要的目标建出来，而 ninja 按 mtime 判定：
-                # 还原写回文件 ⇒ 时间戳变 ⇒ 依赖它的目标必然重编，不会拿旧二进制。
-                # 收尾统一建一次全量（见下面的 finally），树的可执行文件才回到干净态。
+                if saved_env is not None:
+                    restore_mutation_env(saved_env)
+                import shutil
+                shutil.rmtree(mtmp, ignore_errors=True)
+                dt = time.time() - t_m
+                print(f"  · 本条耗时 {dt:.1f}s"
+                      + ("  ← 异常慢，查它" if dt > 60 else ""))
     except KeyboardInterrupt:
-        print("\n中断——正在恢复源码…")
-        os.environ.pop("LUACPP_MUT", None)
-        for rel, text in snapshot.items():
-            open(os.path.join(ROOT, rel), "w", encoding="utf-8").write(text)
+        print("\n中断——正在清理临时变异库…")
         raise
-    finally:
-        # 插桩档全程没改过源码、也没重建过任何东西 ⇒ 不需要收尾补全量。
-        # 少这一层不是省事：它让"插桩档不碰工作树"成为**可验证的**性质
-        # （跑完 `git status --porcelain src/` 必须为空）。
-        if not a.instrumented:
-            # 本轮只建了探针要用的目标 ⇒ 离开循环时必须把整棵树补全，否则下一个
-            # 用 build-asan/ 的人（包括 memcap.py、手工复现）会看到上一轮变异留下的
-            # 旧可执行文件。走 finally 是为了中断时也补。失败只打印不抛：它不该
-            # 掩盖本轮的盲区结论（那比一棵没建干净的树更值得看）。
-            rb = subprocess.run(["ninja", "-C", ASAN, f"-j{a.jobs}"],
-                                capture_output=True,
-                                timeout=int(CFG.get("negctl.build_timeout_s",
-                                                    3600)))
-            if rb.returncode != 0:
-                print("!! 收尾的全量重建失败（build-asan/ 可能还留着变异的产物）：\n"
-                      + (rb.stdout or b"").decode(errors="replace")[-600:])
 
-    # **收尾自查**：跑完必须一个字节都不差。本工具的全部价值是"没有检查会白过"，
-    # 所以它自己改过的东西没还原干净时，绝不能报"全部有网响应"。
-    dirty = [rel for rel, text in snapshot.items()
-             if open(os.path.join(ROOT, rel), encoding="utf-8").read() != text]
-    if dirty:
-        for rel in dirty:
-            open(os.path.join(ROOT, rel), "w",
-                 encoding="utf-8").write(snapshot[rel])
-        print(f"!! 收尾发现这些文件没还原干净（已强制复原）：{dirty}\n"
-              f"   本轮结论不可信：请重跑，并查为什么 finally 没写回去")
-        return 3
-
-    if flaky_mut:
-        print(f"\n!! {len(flaky_mut)} 条变异的判定**不可复现**：")
-        for k, v in sorted(flaky_mut.items()):
-            print(f"   {k:38s} {v}")
-        print("   ⇒ 本轮结论不可信。这些既不算盲区也不算通过，先查因。")
-    print(f"（本轮变异执行耗时 {_time.time() - _t_run:.1f}s）")
+    print(f"（本轮变异执行耗时 {time.time() - t_run:.1f}s）")
     print("\n================ 负对照汇总 ================")
     blind = 0
     for m in muts:
@@ -6344,18 +6219,9 @@ def main():
                       f"如预期变瞎 ✓（说明那张网确实依赖这个顺序）")
             continue
         if not r:
-            # 三种"没有结果"，必须分开报：
-            #   * 整条登记为压不到（probes 为空，压根不跑）；
-            #   * **本档没插桩**（模板表达不了）——它由源码通道负责，不是盲区；
-            #   * 构建失败/中断（真出事）。
-            # 把第二种混进第三种，本档就会**永远红**（43 条 × 每条算一处盲区），
-            # 而它其实是正常的分工；把第三种混进第二种，就等于把"没跑"伪装成
-            # "跑过且认了"（那是更糟的方向）。
             if m.get("uncatchable"):
                 print(f"  {m['name']:22s} 整条已登记压不到（不跑）："
                       f"{m['uncatchable']}")
-            elif m["name"] in not_instr:
-                print(f"  {m['name']:22s} 本档未插桩 ⇒ 跳过（源码通道负责）")
             else:
                 print(f"  {m['name']:22s} 未跑成（构建失败/中断？）")
                 blind += 1
@@ -6366,8 +6232,6 @@ def main():
                   f"探针不可能响）：{build_fail[m['name']]}")
             continue
         if m["name"] in flaky_mut:
-            # 复跑不一致 ⇒ 既不是盲区也不是通过。**绝不能记盲区**：那会让人去
-            # "补探针"或"登记 uncatchable"，把一个不存在的问题写进台账。
             blind += 1
             print(f"  {m['name']:22s} **判定不可复现**（复跑结果不同）⇒ 不记盲区，"
                   f"本轮判红：{flaky_mut[m['name']]}")
@@ -6377,30 +6241,18 @@ def main():
             blind += 1
             print(f"  {m['name']:22s} **无人抓到**（{len(r)} 条探针全漏）")
         elif missed:
-            # 另一条探针抓到了 ⇒ 不算盲区；但漏的那条是**弱检查**，值得单独列出来
             partial.append((m["name"], missed))
             print(f"  {m['name']:22s} 部分漏：{' '.join(missed)} 没抓到"
                   f"（其余探针抓到了 ⇒ 不是盲区，但那条探针弱）")
         else:
             print(f"  {m['name']:22s} 全部探针响应 ✓")
     print("==========================================")
-    if not_instr:
-        # **未插桩的变异必须点名**（否则"本档跳过了 43 条"这件事会被读成
-        # "它们都通过了"）——但它们**不是盲区**：模板表达不了的形状由源码通道
-        # 跑，两档结论合起来才是全量。所以这里只点名、不计数、不判红。
-        # 判红的是 `blind`（构建失败 / 无人抓到 / 判定不可复现）。
-        print(f"!! {len(not_instr)} 条变异本档**未插桩**（模板表达不了，"
-              f"由源码通道负责）：")
-        print(f"   {sorted(not_instr)[:10]}{' …' if len(not_instr) > 10 else ''}")
     if a.emit_verdicts:
-        # 给父进程/A/B 门的机器可读出口。**必须在 `partial` 打印之前写**，
-        # 否则中途任何 print 异常会让判定丢失，父进程只能看到"子进程没交卷"。
         with open(a.emit_verdicts, "w", encoding="utf-8") as fh:
             json.dump({"results": results, "build_fail": build_fail,
                        "partial": partial, "blind": blind,
                        "flaky": {k: v for k, v in flaky_mut.items()},
-                       "not_instrumented": sorted(not_instr),
-                       "instrumented": bool(a.instrumented),
+                       "channel": "shared-library",
                        "uncatchable": sorted(m["name"] for m in muts
                                              if m.get("uncatchable"))},
                       fh, ensure_ascii=False, sort_keys=True)
@@ -6412,9 +6264,7 @@ def main():
     if blind:
         print(f"{blind} 处盲区：这些机制被摘掉后**没有任何网**会响")
         return 1
-    extra = (f"（本档另跳过 {skipped_here} 条已由插桩档覆盖的变异）"
-             if skipped_here else "")
-    print("每个被摘掉的机制都有网响应" + extra)
+    print("每个被摘掉的机制都有网响应")
     return 0
 
 

@@ -425,43 +425,44 @@ def check_gate_scanner_not_vacuous():
         assert hits == ["build.sh"], f"扫描器漏掉了 planted 的宏定义：{hits}"
 
 
-def check_negctl_instrumentation_is_gated():
-    """插桩脚手架必须**可证明地**不进发布版，而不是靠注释里的一句承诺。
+def check_negctl_source_has_no_instrumentation():
+    """源码必须保持干净：没有运行期插桩头/站点，且模块函数不能 inline 进探针。
 
-    这条是 `check_deletable` 的姊妹：那条管"Python 配置层别漏进生产"，这条管
-    "C++ 侧的变异开关别漏进生产"。四件事逐条核：
-
-      1. `CMakeLists.txt` / `build.sh` 里**不许定义** `LUACPP_NEGCTL`——开关只能由
-         `tools/reftable` 的脚本在 cmake 命令行上传（`-DCMAKE_CXX_FLAGS=…`）。
-         于是删掉 tools/reftable/ 之后，没有任何构建变体会带上变异分支。
-      2. 机制头必须在 `LUACPP_NEGCTL` 未定义时把 `MUT(id)` 定义成 `(false)`。
-      3. 每个用了 `MUT(` 的源文件必须 include 机制头（否则是野宏）。
-      4. 站点必须带 `NEGCTL-INSTR` 标记 ⇒ 能一条 grep 全量列出、能一键 revert。
+    共享库变异工装的两个承重前提：
+      1. `CMakeLists.txt` / `build.sh` 不再定义 `LUACPP_NEGCTL`，源码里没有
+         `MUT(...)` 站点、也没有 `src/core/lua.negctl.h`；
+      2. `.cppm` 里的普通函数**不许再写 `inline`**——否则 clang 会把函数体编进
+         每个探针插件（或内联进插件），变异只重链 `liblua_core.so` 时探针仍在
+         跑旧副本，读数变成"漏了"而不是"没生效"。`constexpr` 函数/变量与
+         `inline namespace` 不在此列（constexpr 函数隐式 inline，不是变异靶）。
     """
     hits = _scan_build_for_negctl_macro(ROOT)
     assert not hits, (f"{hits} 里定义了 LUACPP_NEGCTL ⇒ 发布构建会带变异分支；"
-                      "开关只能由 tools/reftable 的脚本在 cmake 命令行上传")
+                      "共享库工装不需要源码插桩开关")
+    mech = ROOT / "src" / "core" / "lua.negctl.h"
+    assert not mech.exists(), "插桩机制头 src/core/lua.negctl.h 应已删除"
 
-    mech = (ROOT / "src" / "core" / "lua.negctl.h")
-    if not mech.exists():
-        return          # 机制还没落地，没什么可核
-    m = mech.read_text(encoding="utf-8")
-    assert "#define MUT(id) (false)" in m, \
-        "机制头缺 `#define MUT(id) (false)` ⇒ 发布版会带着变异分支编译"
-    assert "#ifdef LUACPP_NEGCTL" in m, "机制头没按 LUACPP_NEGCTL 分档"
-
-    users = []
+    import re as _re
+    offenders = []
     for q in (ROOT / "src").rglob("*"):
         if not q.is_file() or q.suffix not in {".cppm", ".cpp", ".h"}:
             continue
         t = q.read_text(encoding="utf-8")
-        if re.search(r"\bMUT\(k_", t):
-            users.append(q)
-            assert "lua.negctl.h" in t, \
-                f"{q.relative_to(ROOT)} 用了 MUT() 却没 include 机制头"
-            assert "NEGCTL-INSTR" in t or "NEGCTL" in t, \
-                f"{q.relative_to(ROOT)} 的站点没有可 grep 的标记，删不干净"
-    return users
+        if _re.search(r"\bMUT\s*\(", t):
+            offenders.append(f"{q.relative_to(ROOT)}: MUT(...) 站点")
+        if q.suffix != ".cppm":
+            continue
+        for i, ln in enumerate(t.splitlines(), 1):
+            m = _re.match(r"^\s*(?:\[\[[^\]]*\]\]\s*)*inline\b(.*)$", ln)
+            if not m:
+                continue
+            rest = m.group(1).lstrip()
+            if rest.startswith(("namespace", "constexpr")):
+                continue
+            head = _re.split(r"[=;]", rest, maxsplit=1)[0]
+            if "(" in head:
+                offenders.append(f"{q.relative_to(ROOT)}:{i}: inline 函数会把实现编进探针")
+    assert not offenders, "共享库变异工装前提被破坏：\n  " + "\n  ".join(offenders[:20])
 
 
 def check_scanner_not_vacuous():
@@ -627,7 +628,7 @@ CHECKS = [
     ("判据不可配", check_no_criteria_configurable),
     ("推导值不落盘", check_derived_values_not_persisted),
     ("生产侧零耦合", check_deletable),
-    ("插桩脚手架有门控", check_negctl_instrumentation_is_gated),
+    ("源码干净且无 inline 实现", check_negctl_source_has_no_instrumentation),
     ("门控扫描器自己会响", check_gate_scanner_not_vacuous),
     ("耦合扫描器会响", check_scanner_not_vacuous),
     ("并行默认值保真", check_parallel_defaults_are_faithful),

@@ -70,6 +70,10 @@ inline constexpr Lib operator&(Lib a, Lib b) {
 /// 得到的是"这些位全都设置了没有"，那不是调用方想要的判据。
 inline constexpr bool has(Lib set, Lib one) { return (set & one) == one; }
 
+/// 运行期读取外部档位（`External` 是枚举常量，会被探针插件编译期折叠；
+/// 返回它能让变异只重编共享库时，探针经此函数看到新的枚举值）。
+Lib external_lib() { return Lib::External; }
+
 /// 装配 `which` 指定的那些标准库。
 ///
 /// **装配顺序是固定的**，与 `which` 无关：base → package → table → io → os →

@@ -87,7 +87,7 @@ using proto::Proto;
 /// 参考 lauxlib.c:841 在"shebang 之后紧跟二进制签名"时把换行**撤掉**（`lf.n = 0`），
 /// 否则签名不在首字节、走不到 undump。官方 files.lua 的
 /// "loading binary file with initial comment" 一格测的就是这条。
-inline bool loadfile_semantics(std::string& src) {
+bool loadfile_semantics(std::string& src) {
   if (src.starts_with("\xEF\xBB\xBF")) src.erase(0, 3);
   if (!src.empty() && src[0] == '#') {
     const auto nl = src.find('\n');
@@ -1977,7 +1977,7 @@ class Parser {
 
 // （testnext 的条件位置一律先 LUA_TRY 取值——advance 的词法错误只可能
 // 来自未闭合长串等，已在 token 消费点暴露，与参考 luaX_next 一致。）
-inline std::expected<Stmt*, SyntaxError> Parser::statement() {
+std::expected<Stmt*, SyntaxError> Parser::statement() {
   const std::int64_t ln = this->line();
   if (!enter_level()) return cstack_overflow();
   std::expected<Stmt*, SyntaxError> result = static_cast<Stmt*>(nullptr);

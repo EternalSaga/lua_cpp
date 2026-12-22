@@ -63,7 +63,7 @@ inline constexpr std::size_t kMaxShortLen = 40;
 /// 递归建 RProto：**返回的 proto 仍然锚着**，由调用方（父 proto 或 load_main）
 /// 把它挂上一个已有根的对象之后解锚。这个"不自己解锚"的约定是刻意的——
 /// 在本函数末尾解锚等于"交出去的那一格还没接上就松手"。
-inline const RProto* load_proto(
+const RProto* load_proto(
     VM& vm, const proto::Proto& p,
     std::unordered_map<std::string, Value>* strpool = nullptr) {
   gc::Collector& g = vm.gc_;
@@ -138,7 +138,7 @@ inline const RProto* load_proto(
 /// push"那段窗口又得靠一条锚来盖，而那条锚只能由调用方解——契约一旦写成
 /// "调用方必须在下一次分配之前 push"，迟早有人忘。参考同样是 f_parser 自己
 /// `setclLvalue2s(L, L->top.p++, cl)`。返回闭包所在**槽索引**。
-inline int load_main(VM& vm, std::unique_ptr<proto::Proto> p,
+int load_main(VM& vm, std::unique_ptr<proto::Proto> p,
                      obj::Table* env = nullptr) {
   gc::Collector& g = vm.gc_;
   if (env == nullptr) env = vm.globals;
@@ -183,7 +183,7 @@ inline int load_main(VM& vm, std::unique_ptr<proto::Proto> p,
 }
 
 /// 便捷：注册轻 C 函数到 globals
-inline void set_cfn(VM& vm, std::string_view name, state::CFn f) {
+void set_cfn(VM& vm, std::string_view name, state::CFn f) {
   Value k;
   vm.set_str(&k, name);
   Value v;
@@ -212,7 +212,7 @@ inline void set_cfn(VM& vm, std::string_view name, state::CFn f) {
 /// * 二进制判定**只看首字节** 0x1b，不看四字节签名（实测 `load("\027x","c")` 走
 ///   undump 并报 `c: bad binary format (truncated chunk)`）。本侧此前判的是
 ///   `starts_with("\x1bLua")`，两字节输入会被误当文本 —— 波 3 实测改掉的偏差。
-inline int load_chunk(VM& vm, std::string src, const std::string& chunkname,
+int load_chunk(VM& vm, std::string src, const std::string& chunkname,
                       const char* mode, bool file_semantics, std::string& err,
                       bool default_strict = false,
                       const std::set<std::string>* predeclared = nullptr) {
@@ -279,7 +279,7 @@ inline int load_chunk(VM& vm, std::string src, const std::string& chunkname,
 ///      真会读到目录：ifstream 抛 std::__ios_failure → 无人接 → terminate
 ///      （本侧实测 core dump），而 fread 只是返回短读 + ferror。
 ///   3. 参考的 getF 也是 fread，连"短读但没出错"的判据都一样。
-inline bool read_stream(std::FILE* f, std::string& src, std::string& err,
+bool read_stream(std::FILE* f, std::string& src, std::string& err,
                         const std::string& name) {
   char buf[8192];
   for (;;) {
@@ -300,7 +300,7 @@ inline bool read_stream(std::FILE* f, std::string& src, std::string& err,
 /// 用；mode 留空 = 参考的 NULL = "bt"，require 走的就是这一条）。与 vmdriver 走
 /// **同一条**加载链，差别只在 chunkname 是 "@path"（参考同判据），以及失败要把
 /// 消息交回调用方而不是打印。
-inline int load_file_chunk(VM& vm, const std::string& path, std::string& err,
+int load_file_chunk(VM& vm, const std::string& path, std::string& err,
                            const char* mode = nullptr,
                            bool default_strict = false,
                            const std::set<std::string>* predeclared = nullptr) {
@@ -323,7 +323,7 @@ inline int load_file_chunk(VM& vm, const std::string& path, std::string& err,
 /// （lauxlib.c:828-831），于是 errfile 里的文件名是剥掉前缀的 "stdin"。
 /// 官方套件没有零实参的 loadfile/dofile（实测 grep 过 *.lua），但 `loadfile()`
 /// 与 `dofile()` 这两个写法在用户脚本里合法，照抄而不是报错。
-inline int load_stdin_chunk(VM& vm, std::string& err, const char* mode = nullptr,
+int load_stdin_chunk(VM& vm, std::string& err, const char* mode = nullptr,
                             bool default_strict = false,
                             const std::set<std::string>* predeclared = nullptr) {
   std::string src;
@@ -334,7 +334,7 @@ inline int load_stdin_chunk(VM& vm, std::string& err, const char* mode = nullptr
 
 /// luaL_loadbufferx(L, s, len, name, mode) 的对应物：`load(串或数字, ...)`。
 /// **不走 file_semantics**（BOM/shebang 只在读文件时跳，实测）。
-inline int load_text_chunk(VM& vm, std::string src, const std::string& chunkname,
+int load_text_chunk(VM& vm, std::string src, const std::string& chunkname,
                            const char* mode, std::string& err,
                            bool default_strict = false,
                            const std::set<std::string>* predeclared = nullptr) {
@@ -346,14 +346,14 @@ inline int load_text_chunk(VM& vm, std::string src, const std::string& chunkname
 /// RProto 留着 `src`（编译期完整 Proto，含 lineinfo/abslineinfo/locvars/上值名），
 /// 那是 ADR-0007"运行时不搬走调试信息"留下的现账。
 /// 调用方负责先判"是 Lua 函数"（参考 str_dump 的 luaL_argcheck）。
-inline std::string dump_chunk(VM& vm, const Value& f, bool strip) {
+std::string dump_chunk(VM& vm, const Value& f, bool strip) {
   const state::RProto* rp = state::cl_value(&f)->p;
   std::vector<std::uint8_t> bytes;
   dump::write(bytes, *rp->src, strip);
   return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
 }
 
-inline void open(VM& vm) {
+void open(VM& vm) {
   vm::setup(vm);
   // 钩子在装配期装：require 的 Lua searcher 用它加载文件，而 lua.libs 在
   // lua.load 之下（模块依赖方向），拿不到 load_file_chunk 本体。

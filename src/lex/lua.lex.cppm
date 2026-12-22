@@ -58,7 +58,7 @@ inline constexpr const char* kTokenNames[] = {
 
 /// luaX_token2str（llex.c:87）：单字符 "'c'" / 控制符 "'<\\%d>'"；
 /// 保留字与符号加引号；EOS/数字/名字/串裸写。
-inline std::string token_str(int token) {
+std::string token_str(int token) {
   if (token < kFirstReserved) {
     if (token >= 0x20 && token < 0x7f)  // lisprint，C locale
       return std::string("'") + static_cast<char>(token) + "'";
@@ -99,7 +99,7 @@ struct Token {
 /// luaO_utf8esc（lobject.c）：\u{XX} 码点 → UTF-8 字节（逆向写入 8 字节
 /// 缓冲尾部）。>0x7F 的编码规则逐位照抄（含超范围码点的"合法"宽编码——
 /// 5.5 词法不校验 U+D800/0x10FFFF，校验在 utf8lib 层）。
-inline int utf8_esc(char* buff, std::uint32_t x) {
+int utf8_esc(char* buff, std::uint32_t x) {
   int n = 1;
   if (x < 0x80)
     buff[7] = static_cast<char>(x);

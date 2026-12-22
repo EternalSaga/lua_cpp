@@ -59,22 +59,22 @@ inline constexpr std::string_view kTmName[TmN] = {
     "__lt",     "__le",       "__concat", "__call", "__close"};
 
 // ---------- 元方法查找（luaT_gettm / gettmbyobj） ----------
-inline const Value* gettm(VM& vm, obj::Table* mt, int event) {
+const Value* gettm(VM& vm, obj::Table* mt, int event) {
   if (mt == nullptr) return nullptr;
   Value k;
   set_gc(&k, reinterpret_cast<GCObject*>(vm.tmname[event]));
   const Value* v = vm.gc_.t_get(mt, k);
   return (v != nullptr && !is_nil(v)) ? v : nullptr;  // notm
 }
-inline const Value* gettmbyobj(VM& vm, const Value* o, int event) {
+const Value* gettmbyobj(VM& vm, const Value* o, int event) {
   return gettm(vm, vm.metatable_of(*o), event);
 }
 
 // ---------- 命名回溯（ldebug.c findsetreg/getobjname 移植） ----------
-inline int filterpc(int pc, int jmptarget) { return pc < jmptarget ? -1 : pc; }
+int filterpc(int pc, int jmptarget) { return pc < jmptarget ? -1 : pc; }
 
 /// findsetreg（ldebug.c:443）：lastpc 之前最后一条改写 reg 的指令
-inline int findsetreg(const proto::Proto& p, int lastpc, int reg) {
+int findsetreg(const proto::Proto& p, int lastpc, int reg) {
   int setreg = -1;
   int jmptarget = 0;
   if (const int op0 = proto::get_op(p.code[static_cast<std::size_t>(lastpc)]);
@@ -109,18 +109,18 @@ inline int findsetreg(const proto::Proto& p, int lastpc, int reg) {
   return setreg;
 }
 
-inline const std::string* kname(const proto::Proto& p, int index) {
+const std::string* kname(const proto::Proto& p, int index) {
   const auto& k = p.k[static_cast<std::size_t>(index)];
   return k.tag == proto::Constant::Str ? &k.s : nullptr;
 }
-inline const std::string* upvalname(const proto::Proto& p, int idx) {
+const std::string* upvalname(const proto::Proto& p, int idx) {
   return p.upvalues[static_cast<std::size_t>(idx)].name
       ? &*p.upvalues[static_cast<std::size_t>(idx)].name
       : nullptr;
 }
 
 /// luaF_getlocalname（lfunc.c:303）：第 local_number 个活跃局部（1 基）
-inline const std::string* get_localname(const proto::Proto& p,
+const std::string* get_localname(const proto::Proto& p,
                                         int local_number, int pc) {
   for (std::size_t i = 0;
        i < p.locvars.size() && p.locvars[i].startpc <= pc; i++) {
@@ -135,7 +135,7 @@ inline const std::string* get_localname(const proto::Proto& p,
 
 /// basicgetobjname（ldebug.c:497）：局部名 → 赋值指令回溯（MOVE/GETUPVAL/
 /// LOADK/LOADKX 子集）
-inline const char* basicgetobjname(const proto::Proto& p, int* ppc, int reg,
+const char* basicgetobjname(const proto::Proto& p, int* ppc, int reg,
                                    const std::string** name) {
   int pc = *ppc;
   if (const std::string* n = get_localname(p, reg + 1, pc)) {
@@ -177,7 +177,7 @@ inline const char* basicgetobjname(const proto::Proto& p, int* ppc, int reg,
   return nullptr;
 }
 
-inline void rname(const proto::Proto& p, int pc, int c,
+void rname(const proto::Proto& p, int pc, int c,
                   const std::string** name) {
   static const std::string kUnknown = "?";
   const char* what = basicgetobjname(p, &pc, c, name);
@@ -186,7 +186,7 @@ inline void rname(const proto::Proto& p, int pc, int c,
 }
 
 /// isEnv（ldebug.c:551）：索引基是 _ENV 则报 "global"，否则 "field"
-inline const char* is_env(const proto::Proto& p, int pc, Instruction i,
+const char* is_env(const proto::Proto& p, int pc, Instruction i,
                           bool isup, const std::string*& scratch) {
   const int t = proto::get_b(i);
   const std::string* name = nullptr;
@@ -208,7 +208,7 @@ inline const char* is_env(const proto::Proto& p, int pc, Instruction i,
 
 /// getobjname（ldebug.c:574）：表访问类指令的命名（GETTABUP/GETTABLE/
 /// GETVARG/GETI/GETFIELD/SELF）
-inline const char* getobjname(const proto::Proto& p, int lastpc, int reg,
+const char* getobjname(const proto::Proto& p, int lastpc, int reg,
                               const std::string** name) {
   int scan = lastpc;
   const char* kind = basicgetobjname(p, &scan, reg, name);
@@ -260,7 +260,7 @@ inline const char* getobjname(const proto::Proto& p, int lastpc, int reg,
 /// 元方法名的短形。参考是 `getshrstr(G(L)->tmname[tm]) + 2`——**跳过 "__"
 /// 前缀**，所以 `__lt` 报错写的是 `'lt'`（实测：`setmetatable({}, {__lt =
 /// string.rep}) < "x"` → "bad argument #1 to 'lt'"）。
-inline const std::string* tmname_short(int event) {
+const std::string* tmname_short(int event) {
   // 越界夹取：event 来自 OP_MMBIN 的 C 域，正常字节码只可能是合法事件号，但
   // **手造/加载来的字节码可以写任何数**。参考直接 `tmname[tm]` 也越界，我们不跟
   // 它比谁崩得更好看——这一条是避免 UB，不是对齐行为（ nets 覆盖不到，也不该覆盖）。
@@ -281,7 +281,7 @@ inline const std::string* tmname_short(int event) {
 ///   * **OP_GETVARG 不在表里**（参考的 getobjname 有它、funcnamefromcode 没有），
 ///     所以经变参索引触发 __index 时报不出名字，退回全局搜索。
 ///   * OP_EQI/OP_EQK 不触发元方法，参考明确注释没有它们的 case。
-inline const char* funcname_fromcode(const proto::Proto& p, int pc,
+const char* funcname_fromcode(const proto::Proto& p, int pc,
                                      const std::string** name) {
   const Instruction i = p.code[static_cast<std::size_t>(pc)];
   int tm = -1;
@@ -332,7 +332,7 @@ inline const char* funcname_fromcode(const proto::Proto& p, int pc,
 /// 那条在本侧没有对应程序。
 /// 参考的签名要 `lua_State *L`，只为那一条分支服务；不做它，所以本函数
 /// **不接 VM**（接了就是个没人用的参数）。
-inline const char* funcname_fromcall(const CallInfo& ci,
+const char* funcname_fromcall(const CallInfo& ci,
                                      const std::string** name) {
   if (ci.hooked) {  // CIST_HOOKED：钩子里报错。位置算不出（钩子是被 VM 调的，
     static const std::string kHookName("?");  // 没有调用点那条字节码可走）
@@ -354,14 +354,14 @@ inline const char* funcname_fromcall(const CallInfo& ci,
 /// 参考还有一条 `!(ci->callstatus & CIST_TAIL)`：尾调用只复用 **Lua** 帧
 /// （luaD_pretailcall 里只有 Lua 分支置 CIST_TAIL，C 目标走 precallC 新推帧），
 /// 而这条路只被 C 函数走到，所以对本侧恒真，不必加标志位。
-inline const char* getfuncname(VM& vm, const std::string** name) {
+const char* getfuncname(VM& vm, const std::string** name) {
   const auto& cis = vm.cis();
   if (cis.size() < 2) return nullptr;  // 没有调用者帧
   return funcname_fromcall(cis[cis.size() - 2], name);
 }
 
 /// varinfo（ldebug.c:727）：" (upvalue 'x')" / " (local 'y')" / ... / ""
-inline std::string varinfo(VM& vm, const Value* o) {
+std::string varinfo(VM& vm, const Value* o) {
   if (vm.cis().empty()) return {};
   const CallInfo& ci = vm.cis().back();  // 参考用 L->ci（C 帧无名可找）
   if (ci.is_c || ci.p == nullptr) return {};
@@ -389,7 +389,7 @@ inline std::string varinfo(VM& vm, const Value* o) {
 }
 
 // ---------- 错误（ldebug.c luaG_* 族） ----------
-[[noreturn]] inline void typeerror(VM& vm, const Value* o,
+[[noreturn]] void typeerror(VM& vm, const Value* o,
                                    std::string_view op) {
   vm.error(std::string("attempt to ").append(op) + " a " + vm.objtypename(*o) +
            " value" + varinfo(vm, o));
@@ -400,7 +400,7 @@ inline std::string varinfo(VM& vm, const Value* o) {
 /// 实测：参考对 `for k in nil do end` 报
 /// "attempt to call a nil value (for iterator 'for iterator')"，本侧此前只报
 /// "attempt to call a nil value"（整段括号是缺的）。
-[[noreturn]] inline void call_error(VM& vm, const Value* o) {
+[[noreturn]] void call_error(VM& vm, const Value* o) {
   const std::string* name = nullptr;
   if (!vm.cis().empty()) {
     if (const char* kind = funcname_fromcall(vm.cis().back(), &name);
@@ -410,24 +410,24 @@ inline std::string varinfo(VM& vm, const Value* o) {
   }
   typeerror(vm, o, "call");
 }
-[[noreturn]] inline void opinterror(VM& vm, const Value* p1, const Value* p2,
+[[noreturn]] void opinterror(VM& vm, const Value* p1, const Value* p2,
                                     std::string_view op) {
   // luaG_opinterror（ldebug.c:790）：p1 非数则报 p1，否则报 p2
   if (!is_number(p1)) p2 = p1;
   typeerror(vm, p2, op);
 }
-[[noreturn]] inline void tointerror(VM& vm, const Value* p1, const Value* p2) {
+[[noreturn]] void tointerror(VM& vm, const Value* p1, const Value* p2) {
   std::int64_t tmp = 0;
   if (!to_integer_ns(p1, &tmp)) p2 = p1;
   vm.error(std::string("number") + varinfo(vm, p2) +
            " has no integer representation");
 }
-[[noreturn]] inline void ordererror(VM& vm, const Value* p1, const Value* p2) {
+[[noreturn]] void ordererror(VM& vm, const Value* p1, const Value* p2) {
   const std::string t1 = vm.objtypename(*p1), t2 = vm.objtypename(*p2);
   if (t1 == t2) vm.error("attempt to compare two " + t1 + " values");
   else vm.error("attempt to compare " + t1 + " with " + t2);
 }
-[[noreturn]] inline void concaterror(VM& vm, const Value* p1,
+[[noreturn]] void concaterror(VM& vm, const Value* p1,
                                      const Value* p2) {
   // luaG_concaterror（ldebug.c:782）：p1 可串化（串或数）才报 p2，否则报 p1
   typeerror(vm, (is_string(p1) || is_number(p1)) ? p2 : p1, "concatenate");
@@ -436,7 +436,7 @@ inline std::string varinfo(VM& vm, const Value* o) {
 // ---------- 元方法调用（luaT_callTMres / callTM / callbinTM） ----------
 /// savestate 等价（lvm.c:1157）：元方法调用前把 top 抬到帧顶，push 才不
 /// 踩寄存器。C 帧的 top 已由 run_c 维护在参数之上，不动。
-inline void raise_top(VM& vm) {
+void raise_top(VM& vm) {
   // **只升不降**。参考的 savestate 是"把 top 抬到 ci->top"，前提是此刻 top
   // 不可能高于 ci->top；但多返回值调用会让结果**暂时越过 ci->top**（`return
   // f()` 的 result 窗口就在 frame 的 maxstacksize 之外，luaD_precall 的
@@ -455,18 +455,18 @@ inline void raise_top(VM& vm) {
 /// `callnoyield`，yield 得到 "attempt to yield across a C-call boundary"。
 /// **这不是可选的细节**：coroutine.lua 的 "yields inside metamethods" 整段
 /// 与 errors.lua:401 的 "yield across" 分别钉住两侧。
-inline bool tm_yieldable(VM& vm) {
+bool tm_yieldable(VM& vm) {
   if (vm.cis().empty()) return false;
   const CallInfo& ci = vm.cis().back();
   return !ci.is_c && !ci.hooked;
 }
 /// 元方法调用（给 ltm 内部那些直接拿 func/narg 的调用点用）。
-inline int tm_call(VM& vm, int func, int narg, int nres) {
+int tm_call(VM& vm, int func, int narg, int nres) {
   if (tm_yieldable(vm)) return vm.callk(func, narg, nres);
   return vm.call(func, narg, nres);
 }
 
-inline std::uint8_t call_tmres(VM& vm, const Value* f, const Value* p1,
+std::uint8_t call_tmres(VM& vm, const Value* f, const Value* p1,
                                const Value* p2, int res, bool raise = true) {
   if (raise) raise_top(vm);
   const Value fv = *f, a = *p1, b = *p2;  // 先拷贝：ensure 可能重分配栈
@@ -481,7 +481,7 @@ inline std::uint8_t call_tmres(VM& vm, const Value* f, const Value* p1,
   vm.top() = func;
   return vm.s(res).tt;
 }
-inline void call_tm(VM& vm, const Value* f, const Value* p1, const Value* p2,
+void call_tm(VM& vm, const Value* f, const Value* p1, const Value* p2,
                     const Value* p3) {
   raise_top(vm);
   const Value fv = *f, a = *p1, b = *p2, c = *p3;  // 先拷贝（同上）
@@ -498,7 +498,7 @@ inline void call_tm(VM& vm, const Value* f, const Value* p1, const Value* p2,
 
 // ---------- __close（lfunc.c callclosemethod / checkclosemth） ----------
 /// luaG_findlocal 子集：槽位对应当前帧的局部名（checkclosemth 报错用）
-inline std::string local_name_at(VM& vm, int slot) {
+std::string local_name_at(VM& vm, int slot) {
   if (vm.cis().empty()) return "?";
   const CallInfo& ci = vm.cis().back();
   if (ci.is_c || ci.p == nullptr) return "?";
@@ -508,13 +508,13 @@ inline std::string local_name_at(VM& vm, int slot) {
   return "?";
 }
 /// checkclosemth（lfunc.c:213）：值必须有 __close，否则报 non-closable
-inline void check_closemth(VM& vm, int slot) {
+void check_closemth(VM& vm, int slot) {
   if (gettmbyobj(vm, &vm.s(slot), TmClose) == nullptr)
     vm.error("variable '" + local_name_at(vm, slot) +
              "' got a non-closable value");
 }
 /// luaF_newtbcupval（lfunc.c:238）：false/nil 跳过；否则须有 __close，登记
-inline void register_tbc(VM& vm, int slot) {
+void register_tbc(VM& vm, int slot) {
   if (!is_false(&vm.s(slot))) {
     check_closemth(vm, slot);
     vm.tbclist().push_back(slot);
@@ -522,7 +522,7 @@ inline void register_tbc(VM& vm, int slot) {
 }
 /// callclosemethod（lfunc.c:222）：调 __close(obj[, err])，0 结果。
 /// err=nullptr 正常关闭（1 参）；否则错误关闭（2 参，err 作第 2 参）。
-inline void call_close(VM& vm, int obj_slot, const Value* err) {
+void call_close(VM& vm, int obj_slot, const Value* err) {
   const Value* tm = gettmbyobj(vm, &vm.s(obj_slot), TmClose);
   // **元方法可能在注册之后被删掉/改坏**（locals.lua:557-562 的
   // `getmetatable(xyz).__close = nil`、:574 的 `= 4`）：参考的
@@ -549,7 +549,7 @@ inline void call_close(VM& vm, int obj_slot, const Value* err) {
 /// luaF_close 的 tbc 部分：跑 tbclist 中槽 >= level 的所有 <close> 的
 /// __close（内层先关）。err=nullptr 正常关闭；否则错误关闭（传 err）。
 /// 某 __close 自身报错 → 异常上抛（tbclist 已弹掉该槽，剩余留给上层续关）。
-inline void close_tbc(VM& vm, int level, const Value* err) {
+void close_tbc(VM& vm, int level, const Value* err) {
   while (!vm.tbclist().empty() && vm.tbclist().back() >= level) {
     const int slot = vm.tbclist().back();
     vm.tbclist().pop_back();
@@ -558,7 +558,7 @@ inline void close_tbc(VM& vm, int level, const Value* err) {
 }
 /// luaD_closeprotected（ldo.c:1061）：pcall 边界错误展开时关 tbc；__close
 /// 再报错则换新错误对象继续关剩余的，直到无错。返回最终错误槽。
-inline int closeprotected(VM& vm, int boundary, int err_slot) {
+int closeprotected(VM& vm, int boundary, int err_slot) {
   for (;;) {
     const Value errval = vm.s(err_slot);
     try {
@@ -574,7 +574,7 @@ inline int closeprotected(VM& vm, int boundary, int err_slot) {
 }
 
 /// 返回结果 tag；无元方法返回 -1（luaT_callbinTM）
-inline int callbin_tm(VM& vm, const Value* p1, const Value* p2, int res,
+int callbin_tm(VM& vm, const Value* p1, const Value* p2, int res,
                       int event, bool raise = true) {
   const Value* tm = gettmbyobj(vm, p1, event);
   if (tm == nullptr) tm = gettmbyobj(vm, p2, event);
@@ -583,7 +583,7 @@ inline int callbin_tm(VM& vm, const Value* p1, const Value* p2, int res,
 }
 
 /// 二元算术/位运算回退（luaT_trybinTM）
-inline void trybin_tm(VM& vm, const Value* p1, const Value* p2, int res,
+void trybin_tm(VM& vm, const Value* p1, const Value* p2, int res,
                       int event) {
   if (callbin_tm(vm, p1, p2, res, event) >= 0) return;
   switch (event) {
@@ -595,14 +595,14 @@ inline void trybin_tm(VM& vm, const Value* p1, const Value* p2, int res,
       opinterror(vm, p1, p2, "perform arithmetic on");
   }
 }
-inline void trybinassoc_tm(VM& vm, const Value* p1, const Value* p2, int flip,
+void trybinassoc_tm(VM& vm, const Value* p1, const Value* p2, int flip,
                            int res, int event) {
   if (flip)
     trybin_tm(vm, p2, p1, res, event);
   else
     trybin_tm(vm, p1, p2, res, event);
 }
-inline void trybini_tm(VM& vm, const Value* p1, std::int64_t i2, int flip,
+void trybini_tm(VM& vm, const Value* p1, std::int64_t i2, int flip,
                        int res, int event) {
   Value aux;
   set_int(&aux, i2);
@@ -610,7 +610,7 @@ inline void trybini_tm(VM& vm, const Value* p1, std::int64_t i2, int flip,
 }
 
 /// 比较元方法（luaT_callorderTM）：结果非 false 即真
-inline bool callorder_tm(VM& vm, const Value* p1, const Value* p2, int event) {
+bool callorder_tm(VM& vm, const Value* p1, const Value* p2, int event) {
   // **先抬顶，再取结果槽**。参考的前提是 `L->top.p` 已经过 savestate 抬到
   // `ci->top`（luaT_callorderTM 直接把 L->top.p 当结果槽）；本侧的解释器在
   // 表达式求值期间 top 可以停在活跃寄存器窗口里。取早了的后果不是"结果写错
@@ -630,7 +630,7 @@ inline bool callorder_tm(VM& vm, const Value* p1, const Value* p2, int event) {
   }
   ordererror(vm, p1, p2);
 }
-inline bool callorderi_tm(VM& vm, const Value* p1, std::int64_t v2, int flip,
+bool callorderi_tm(VM& vm, const Value* p1, std::int64_t v2, int flip,
                           int isfloat, int event) {
   Value aux;
   if (isfloat)
@@ -642,7 +642,7 @@ inline bool callorderi_tm(VM& vm, const Value* p1, std::int64_t v2, int flip,
 }
 
 /// __concat 回退（luaT_tryconcatTM）：操作数在 top-2/top-1
-inline void tryconcat_tm(VM& vm) {
+void tryconcat_tm(VM& vm) {
   const int top = vm.top();
   const int p1 = top - 2;
   // **不 raise_top**：concat 的 yield 之后 `finish_op` 要按"结果槽 − 起始槽"
@@ -658,7 +658,7 @@ inline void tryconcat_tm(VM& vm) {
 }
 
 /// __call（luaD_tryfuncTM）：元方法插到 func 槽下；参数上移一位
-inline void tryfunc_tm(VM& vm, int func) {
+void tryfunc_tm(VM& vm, int func) {
   const Value* tm = gettmbyobj(vm, &vm.s(func), TmCall);
   if (tm == nullptr) call_error(vm, &vm.s(func));  // luaG_callerror，不是 typeerror
   const Value tmv = *tm;  // 拷贝：shift 可能覆盖 tm 所在栈槽
@@ -669,7 +669,7 @@ inline void tryfunc_tm(VM& vm, int func) {
 }
 
 // ---------- __index / __newindex 链（luaV_finishget / finishset） ----------
-inline std::uint8_t finishget(VM& vm, const Value* t0, const Value* key,
+std::uint8_t finishget(VM& vm, const Value* t0, const Value* key,
                               int val) {
   // t 用**指针**：首迭代 = 原栈槽（varinfo 可按地址回溯变量名），后续
   // 沿 __index 链换成元表字段（堆指针，varinfo 自然无名，与参考一致）。
@@ -702,7 +702,7 @@ inline std::uint8_t finishget(VM& vm, const Value* t0, const Value* key,
   vm.error("'__index' chain too long; possible loop");
 }
 
-inline void finishset(VM& vm, const Value* t0, const Value* key,
+void finishset(VM& vm, const Value* t0, const Value* key,
                       const Value* val) {
   const Value* t = t0;  // 指针：首迭代=原栈槽（varinfo 可追），后=元表字段
   bool is_tab = is_table(t);
@@ -733,7 +733,7 @@ inline void finishset(VM& vm, const Value* t0, const Value* key,
 }
 
 // ---------- 运行时原始算术（luaO_rawarith + intarith/numarith） ----------
-inline std::int64_t shiftl(std::int64_t x, std::int64_t y) {  // luaV_shiftl
+std::int64_t shiftl(std::int64_t x, std::int64_t y) {  // luaV_shiftl
   if (y < 0) {
     if (y <= -64) return 0;
     return static_cast<std::int64_t>(static_cast<std::uint64_t>(x) >> -y);
@@ -741,7 +741,7 @@ inline std::int64_t shiftl(std::int64_t x, std::int64_t y) {  // luaV_shiftl
   if (y >= 64) return 0;
   return static_cast<std::int64_t>(static_cast<std::uint64_t>(x) << y);
 }
-inline std::int64_t int_arith_rt(VM& vm, int op, std::int64_t v1,
+std::int64_t int_arith_rt(VM& vm, int op, std::int64_t v1,
                                  std::int64_t v2) {
   const auto u = [](std::int64_t x) { return static_cast<std::uint64_t>(x); };
   const auto s = [](std::uint64_t x) { return static_cast<std::int64_t>(x); };
@@ -772,7 +772,7 @@ inline std::int64_t int_arith_rt(VM& vm, int op, std::int64_t v1,
     default: return 0;
   }
 }
-inline double num_arith_rt(VM& vm, int op, double v1, double v2) {
+double num_arith_rt(VM& vm, int op, double v1, double v2) {
   (void)vm;  // 与 int_arith_rt 对称保留；float 算术不报错（参考 luaV_*f 不抛）
   switch (op) {
     case OpAdd: return v1 + v2;
@@ -805,7 +805,7 @@ inline double num_arith_rt(VM& vm, int op, double v1, double v2) {
 /// 交回原实现，由原实现去 `vm.error`。所以这条不是"重写算术"，是"给编译器一份
 /// 可折叠的表"。判据：`tools/perf/instr_audit.py`（两侧指令数逐格相等）+ 全部
 /// 差分网（`./test.sh full`）。
-inline bool int_arith_fast(int op, std::int64_t v1, std::int64_t v2,
+bool int_arith_fast(int op, std::int64_t v1, std::int64_t v2,
                            std::int64_t* out) {
   const auto u = [](std::int64_t x) { return static_cast<std::uint64_t>(x); };
   const auto s = [](std::uint64_t x) { return static_cast<std::int64_t>(x); };
@@ -838,7 +838,7 @@ inline bool int_arith_fast(int op, std::int64_t v1, std::int64_t v2,
 
 /// 同上，浮点子集。POW/IDIV/MOD 走 libm（`std::pow`/`std::floor`/`std::fmod`），
 /// 折叠省不下调用成本，留在 `num_arith_rt` 里。
-inline bool num_arith_fast(int op, double v1, double v2, double* out) {
+bool num_arith_fast(int op, double v1, double v2, double* out) {
   switch (op) {
     case OpAdd: *out = v1 + v2; return true;
     case OpSub: *out = v1 - v2; return true;
@@ -852,7 +852,7 @@ inline bool num_arith_fast(int op, double v1, double v2, double* out) {
 /// luaO_rawarith：int/int → int；number/number → float；位运算走
 /// tointegerns（整值浮点可）；DIV/POW 只走 float。失败返回 false
 /// （调用方走元方法/报错）。
-inline bool rawarith(VM& vm, int op, const Value* p1, const Value* p2,
+bool rawarith(VM& vm, int op, const Value* p1, const Value* p2,
                      Value* res) {
   switch (op) {
     case OpBand: case OpBor: case OpBxor: case OpShl: case OpShr: case OpBnot: {
@@ -888,7 +888,7 @@ inline bool rawarith(VM& vm, int op, const Value* p1, const Value* p2,
 
 // ---------- 字符串元表（lstrlib.c:259-342 移植） ----------
 /// tonum（lstrlib.c:259）：数字直通；纯数值串全串转换
-inline bool to_num_coerce(VM&, const Value* o, Value& out) {
+bool to_num_coerce(VM&, const Value* o, Value& out) {
   if (is_number(o)) {
     out = *o;
     return true;
@@ -918,7 +918,7 @@ inline bool to_num_coerce(VM&, const Value* o, Value& out) {
 
 /// trymt（lstrlib.c:277）：第二操作数的同名元方法；否则
 /// "attempt to add a 'string' with a 'table'"（luaL_error 带位置前缀）
-inline void trymt(VM& vm, int base, std::string_view mtname, int op) {
+void trymt(VM& vm, int base, std::string_view mtname, int op) {
   vm.top() = base + 2;  // lua_settop(L, 2)：回到原始两参数
   const Value* a2 = &vm.s(base + 1);
   const Value* tm =
@@ -937,7 +937,7 @@ inline void trymt(VM& vm, int base, std::string_view mtname, int op) {
 
 /// __add..__unm 的 C 元方法（lstrlib.c arith/arith_*）：上值 0=Op 编号，
 /// 上值 1="__add" 名
-inline int str_arith(VM& vm, int base, int narg) {
+int str_arith(VM& vm, int base, int narg) {
   (void)narg;
   const auto* cl = state::cl_value(&vm.s(base - 1));
   const int op = static_cast<int>(cl->upvalues[0].payload.i);
@@ -963,7 +963,7 @@ inline int str_arith(VM& vm, int base, int narg) {
 /// 中间有 8×2 次 intern 和 8 次闭包分配——每一次都是紧急回收的入口。参考不给
 /// 它设锚，是因为参考 `lua_createtable` 一建好就压在 Lua 栈上（栈即根）；
 /// 本侧建表返回裸指针，同一格窗口得靠锚点表盖（缺口 ② 的同一机制）。
-inline void init(VM& vm) {
+void init(VM& vm) {
   for (int i = 0; i < TmN; i++) vm.tmname[i] = vm.intern(kTmName[i]);
   obj::Table* sm = vm.gc_.new_table(0, 8);
   vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(sm));

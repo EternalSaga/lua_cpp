@@ -86,7 +86,7 @@ true，于是"25 PASS"的真实含义是"25 个文件在降门档下逐字节同
 ./test.sh check      # 完整性 + 资产预检（秒级，不建不跑）
 ./test.sh quick      # check + 常规构建 + 八网 + 全部差分网 + m8diff   ≈ 37s
 ./test.sh full       # + asan 双构建 + 八网×2 + 差分网×2（asan 档）  ≈ 55s
-./test.sh negctl     # 负对照两档（插桩档 + 源码变异档，5 路并发）   ≈ 11 分钟
+./test.sh negctl     # 负对照（共享库变异，5 路并发）
                      # ↑ push 门槛（tools/hooks/pre-push），commit 不要求
 ./test.sh selftest   # 入口自己的负对照：它必须能为正确的理由变红
 ```
@@ -210,31 +210,35 @@ LUACPP_BUILD=build-asan python3 tools/reftable/vmdiff.py --seeds=1-20 --per=200
 开并行会把争抢报成"本侧变慢"（而且是判红的红）。vmdiff 是唯一默认并行的网
 （它没有墙钟类判据）。开过并行的网要连带重定 `budget_s`。
 
-### 二·补二：negctl 有两种跑法，**结论必须一致**
+### 二·补二：negctl 只有一条路——共享库变异，**不插桩、不改源码**
 
 ```bash
-python3 tools/reftable/negctl.py                      # 源码变异档：改码→增量重建→探针
-python3 tools/reftable/negctl_instrument.py --all     # 插桩（默认带 --verify）
-cmake … -DCMAKE_CXX_FLAGS=-DLUACPP_NEGCTL && ninja -C <dir>
-python3 tools/reftable/negctl.py --instrumented=<dir> # 插桩档：换环境变量，不重建
-python3 tools/reftable/negctl_instr_ab.py --only=…    # A/B：两档逐条判定必须一致
+cmake -S . -B /tmp/opencode/bneg -G Ninja -DCMAKE_CXX_COMPILER=clang++ \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLUACPP_SANITIZERS=ON \
+  -DLUACPP_LTO=OFF -DLUACPP_PLUGIN_RIG=ON
+cmake --build /tmp/opencode/bneg -j8
+python3 tools/reftable/negctl.py --build-dir=/tmp/opencode/bneg [--only=…]
 ```
 
-实测：negctl 全量 42.8 分钟里**约 100% 是增量重建**（183 条 × 13.8s）。插桩把 183 次
-编译收敛成 1 次构建 + 每条 1.04s 跑探针；模板做不了的形状留在源码档（13.3s/条）。
-**两档的分工必须由工具自己执行**：源码档会读生成表，**自动跳过已插桩的变异**并报出
-跳过条数（此前源码档把 187 条全重跑一遍 ⇒ 43 分钟，`test.sh negctl` 的 1800s 直接
-砍成 HANG）。实测全量 ≈ 16 分钟：生成器 109s + 插桩档 459s + 源码档 345s。
-
-**插桩档的四道判据，每道各抓过一类别人抓不到的**（详见 ADR-0014）：逐文件编译
-（**必须隔离**，否则依赖模块的坏 BMI 会误杀本站点）、合验、**八网行为**、
-**插桩构建编译**。最后那道不能省：常规构建把 `MUT(id)` 折叠成 `false`、**根本不引用
-枚举**，所以"id 表缺项"在它眼里完全正常——**只验"功能关掉时一切正常"，等于没验这个
-功能存在过。**
-
-RAII 守卫声明（`NoYieldGuard nog{vm};` 这类）**不许包进 `{}`**：作用域缩到语句末、
-守卫提前析构，编译得过、八网可能也过（V133f 是靠行为判据才抓到的）。生成器对
-"块内含声明"一律拒绝。
+- **构建形态**：独立构建默认 `LUACPP_PLUGIN_RIG=ON` ⇒ `lua_core` 是共享库，
+  探针源文件编成 `libprobe_<name>.so`，可执行文件只是 Boost.DLL 固定宿主
+  （`tools/probe_host.cpp`）。每个 `.cppm` 里的普通函数**不许写 `inline`**
+  （`constexpr`/`inline constexpr` 除外）——否则实现会被编进探针插件/内联进
+  调用方，变异只重链 `liblua_core.so` 时探针还在跑旧副本。这条由
+  `testconfig_selftest.py` 的「源码干净且无 inline 实现」机器检查。
+- **一条变异**：`negctl` 在内存里把补丁文本写进临时源码，按
+  `compile_commands.json` 的原命令只编被改的那个 TU，再用 ninja 的同款链接命令
+  重链临时 `liblua_core.so`（`src/main.cpp` 则重链临时 `libprobe_luacpp.so`），
+  通过 `LD_LIBRARY_PATH` / `LUACPP_MUT_PLUGIN` 注入探针进程；**不碰源码树、
+  不重建探针可执行文件、不需要 worktree**。并行分片共用同一棵树与构建目录。
+- **跨探针共享库边界的模板/常量**：FFI 模板里的运行期判定都抽到了非模板核心函数
+  （`extern_scalar_tag_match`、`put_result_fail`、`finish_contract` 等），探针
+  只保留类型转换；`Lib::External` 经 `embed::external_lib()` 运行期读取。新增
+  变异若落在模板体或探针编译期折叠的常量上，这条路会**静默失效**——先跑
+  `negctl --static`，再在窄探针上验红。
+- **自检**：`--static` 核 327 条锚点恰好命中一次 + 探针名存在（秒级，进
+  `./test.sh check`）；`--static-negctl` 四格验它自己会响；`--skip-preflight`
+  只供并行分片跳过重复预检。
 
 `vmdriver` 的开关：`--gc-stress`（每个指令边界推进一步 GC，等价官方 tracegc）、
 `--inv-check[=N]`（三色不变式自检，**必须和 `--gc-stress` 成对**，单独开是空转：
@@ -336,20 +340,19 @@ CLI 走 `luaL_newstate → luai_makeseed`，**每进程随机**。它恰好是�
 
 ## 五、负对照：怎么算做过
 
-`tools/reftable/negctl.py` 是编排器：逐个把机制摘掉（源码级变异）→ 增量重建
-**asan**（只建这批探针要跑的目标，见 §2）→ 跑一组探针 → **每个都必须失败**，
-没人抓到的就是盲区。
+`tools/reftable/negctl.py` 是编排器：把每条变异编成临时共享库（只编被改的
+TU + 重链 `liblua_core.so`）→ 跑一组探针 → **每个都必须失败**，没人抓到的就是
+盲区。源码树全程只读。
 
 ```bash
 python3 tools/reftable/negctl.py --list
-python3 tools/reftable/negctl.py --only=metatable-barrier
-python3 tools/reftable/negctl.py            # 全跑，慢：每个变异一次重建
-python3 tools/reftable/negctl.py --full-build   # 退回每条全量重建：A/B 用
+python3 tools/reftable/negctl.py --only=metatable-barrier --build-dir=/tmp/opencode/bneg
+python3 tools/reftable/negctl.py --static       # 锚点/探针名静态预检（0.2s）
+python3 tools/reftable/negctl.py --static-negctl # 静态预检的负对照
 ```
 
-**按需建的正确性判据是"两条路径结论逐字一致"**，不是"跑完了"。新增探针时若它跑的
-可执行文件不在 `PROBE_TARGETS` 里，`targets_for` 会**回落全量**（宁可慢，不可让探针
-跑上一轮变异留下的旧二进制）；表里写一个不存在的目标则由预检当场拦下。
+探针目标必须真的建出来（预检会检查 `PROBE_TARGETS` 里的可执行文件或同名
+`libprobe_<name>.so` 存在）；缺了当场判红，不会静默跳过。
 
 它已经抓到过三类东西，都记在 PLAN 里，别重新踩：
 
@@ -383,38 +386,21 @@ python3 tools/reftable/negctl.py --full-build   # 退回每条全量重建：A/B
 运行期行为"的机制用的——契约清单的判据是"跑之前能不能发现契约破了"，它没有
 vmdriver 也没有语料，但同样必须能被"摘掉机制 ⇒ 有东西变红"验一遍。两类坑：
 
-- 工具自己读 `LUACPP_BUILD` 找可执行文件，而 negctl 只重建 asan 那棵树 ⇒
-  **env 只能有一处出处**（`negctl.py` 的 `probe_env`）。此前预检与变异循环各写
-  一份，只有循环里指了 asan，于是分片树上"探针自己就在响"——**预检验证的二进制
-  与真正跑的不是同一个，预检等于没验**。
-- `tool` 探针的 `cmd[0]` 是 `python3`，按需构建从命令推不出要建什么 ⇒ 必须显式
-  写 `targets = [...]`；没写就**回落全量**（宁可慢，不可让探针跑上一轮变异留下
-  的旧二进制），且预检核这些目标在 `PROBE_TARGETS` 里。
+- 工具自己读 `LUACPP_BUILD` 找可执行文件 ⇒ **env 只能有一处出处**
+  （`negctl.py` 的 `probe_env`），否则预检验证的二进制与真正跑的不是同一个。
+- `tool` 探针的 `targets = [...]` 仍在：预检核它要用的目标在 `PROBE_TARGETS`
+  且真的存在，不静默跳过。
 
 **变异的锚点要在施加之前自证，不是跑一遍重建之后**（切片 14 现场）：一条把
 `) + "&";` 换成 `);` 的变异少闭一个括号 ⇒ 编不过，被判"未跑成"。判定本身是对的
 （没产出可运行程序的变异是假对照，判红），但红的理由是锚点写错。做法：把变异后
 的文本在内存里拼出来、打印所在函数体，数一眼括号——0.1 秒的事，省一次 13s 重建。
 
-**`git checkout -- src/` 会抹掉未提交的 src 改动**（2026-11-02 自己踩的，不是
-negctl 干的，是我手工还原变异时干的）：它的还原粒度是**整个文件**，不认"我以为只
-改了一行"。症状极具误导性——`git status` 干净、`ninja` 报 "no work to do"、跑起来
-还是崩，看起来像"还原之后仍有第二个 bug"，其实是被还原的那个修复根本没回来。
-**凡是准备 `checkout -- src/`，先 `git commit`**（negctl 的 `finally` 也是同一个
-动作，所以这条对它同样成立）。
-
-**跑 negctl 期间不许碰工作树**（波 2c 现场，两个后果都花了时间）：
-`apply_mut` 之后 `finally` 里的还原是**整文件覆盖启动快照**（"认权威快照，不认我以为
-的原始内容"），所以我中途改的 `src/` 一行在下一个变异边界就被静默抹掉；而我自己另起
-一个 `ninja -C build-asan` 会和它的重建抢同一棵树，结果是**上一条变异的产物出现在
-下一条变异的结果里**（实测：`hook-call-no-frame-top-protect` 的探针输出里带着前一条
-`skip=1` 变异的文案，看起来像"反向断言失败"）。要并行就给它一份独立的树。
-**跑之前先提交**：`还原 src/` 的"启动快照"是 git 里的版本，**未提交的 src 改动会被
-整文件覆盖掉**（波 8 现场：改好 `string.rep` 与 `run_c` 后直接跑 negctl，跑完发现
-`git diff src/` 全空，两处修改都没了）。tools/ 不受影响——只有 src/ 被覆盖。
-**要停它就前台停**：后台跑（`&` / `nohup`）时 SIGINT 被非交互 bash 设成 SIG_IGN，
-叫不动；SIGTERM 能杀但不走 `finally` ⇒ 树里留一条变异，得先确认那段 diff 里有
-`NEGCTL` 标记再 `git checkout -- src`，然后手工全量重建。
+**negctl 现在不写源码树**：变异文本只进临时文件，临时共享库经
+`LD_LIBRARY_PATH` 注入进程；下面这几条是旧源码变异档留下的历史教训，仍适用于
+任何"改源码再还原"的手工实验：
+`git checkout -- src/` 会抹掉未提交改动；整文件覆盖还原会吞掉并发修改；后台跑
+SIGINT 叫不动、SIGTERM 不走 `finally`。**手工做变异实验时仍要先 commit。**
 
 **超时/杀进程必须杀整个进程组**（这条漏过一次，代价是"跑几次 negctl 之后微信被
 OOM 杀掉"）：探针是 `python3 tablediff.py`，它再 fork `vmdriver`；外层 30s 超时
@@ -510,7 +496,7 @@ OOM 杀掉"）：探针是 `python3 tablediff.py`，它再 fork `vmdriver`；外
 ## 六、代码位置
 
 ```
-src/core obj gc state vm ltm load lex parse ast proto code num str err lib
+src/core obj gc state vm ltm load lex parse ast proto code num str err lib data
 ```
 
 依赖方向 `core ← obj ← gc ← state ← vm`，所以 **gc 认得 `tt` 常量但认不得 state

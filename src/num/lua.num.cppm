@@ -30,7 +30,7 @@ inline constexpr std::size_t kN2SBuf = 64;           // LUA_N2SBUFFSZ (lua.h:374
 // ---------- 引擎薄层（M7 替换点，签名即接缝） ----------
 /// 定精度 %g 格式化。TODO(M7): dragon4（正确舍入 + tie half-even 对齐
 /// glibc），差分 fuzz 必须位相同。
-inline int gfmt(char* buf, std::size_t sz, const char* fmt, double n) {
+int gfmt(char* buf, std::size_t sz, const char* fmt, double n) {
   return std::snprintf(buf, sz, fmt, n);
 }
 /// **通用** snprintf 薄层（M6 波 4 起给 string.format 用）。
@@ -43,9 +43,9 @@ inline int gfmt(char* buf, std::size_t sz, const char* fmt, double n) {
 /// "与参考逐字节同"，而参考跑的就是 libc 的 `l_sprintf`（luaconf.h:570），
 /// 且它支持 `%[flags][width][.prec][hlL]` 全套——那是 libc 的行为规格，不是
 /// 本仓 `float_tostr` 的"最短可回读"语义。两条路第 17 位就会分叉。
-inline int sfmt(char* buf, std::size_t sz, const char* fmt, ...)
+int sfmt(char* buf, std::size_t sz, const char* fmt, ...)
     __attribute__((format(printf, 3, 4)));
-inline int sfmt(char* buf, std::size_t sz, const char* fmt, ...) {
+int sfmt(char* buf, std::size_t sz, const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
   const int n = std::vsnprintf(buf, sz, fmt, ap);
@@ -54,17 +54,17 @@ inline int sfmt(char* buf, std::size_t sz, const char* fmt, ...) {
 }
 /// 十进制/十六进制浮点解析（strtod 语义：0x 十六进制、inf/nan 词）。
 /// TODO(M7): fast_float 快路径 + hex/inf/nan 回退 strtod。
-inline double pstrtod(const char* s, char** end) { return std::strtod(s, end); }
+double pstrtod(const char* s, char** end) { return std::strtod(s, end); }
 
 // ---------- C locale 手写 ctype（方言钉死 C，不用 locale 的 <cctype>） ----------
-inline bool cisspace(char c) {
+bool cisspace(char c) {
   return c == ' ' || (c >= '\t' && c <= '\r');  // \t\n\v\f\r
 }
-inline bool cisdigit(char c) { return c >= '0' && c <= '9'; }
-inline bool cisxdigit(char c) {
+bool cisdigit(char c) { return c >= '0' && c <= '9'; }
+bool cisxdigit(char c) {
   return cisdigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
-inline int hexval(char c) {
+int hexval(char c) {
   if (cisdigit(c)) return c - '0';
   return (c | 0x20) - 'a' + 10;
 }
@@ -72,7 +72,7 @@ inline int hexval(char c) {
 // ---------- 数 → 串 ----------
 
 /// lua_integer2str（lobject.c）：%lld。
-inline std::size_t int_tostr(std::int64_t v, char* buf, std::size_t sz) {
+std::size_t int_tostr(std::int64_t v, char* buf, std::size_t sz) {
   const int len = std::snprintf(buf, sz, "%lld", static_cast<long long>(v));
   return static_cast<std::size_t>(len);
 }
@@ -80,7 +80,7 @@ inline std::size_t int_tostr(std::int64_t v, char* buf, std::size_t sz) {
 /// tostringbuffFloat（lobject.c:427）：先 `%.15g`（消噪，1.1 不出
 /// 1.1000000000000001），strtod 读回不等则 `%.17g`；结果"长得像整数"
 /// （只有 [+-]数字）则补 ".0"。NaN：读回恒不等 → 恒走 17g（与参考同）。
-inline std::size_t float_tostr(double n, char* buf, std::size_t sz) {
+std::size_t float_tostr(double n, char* buf, std::size_t sz) {
   std::size_t len = static_cast<std::size_t>(gfmt(buf, sz, kNumberFmt, n));
   const double check = pstrtod(buf, nullptr);  // lua_str2number(buff, NULL)
   if (check != n)
@@ -102,7 +102,7 @@ struct Num_result {
 };
 
 /// isneg（lobject.c）：'-' 置位并前进；'+' 前进。
-inline int isneg(const char** s) {
+int isneg(const char** s) {
   if (**s == '-') {
     *s = *s + 1;
     return 1;
@@ -114,7 +114,7 @@ inline int isneg(const char** s) {
 /// l_str2int（lobject.c:344）：手写解析。前导空白、符号、0x 十六进制
 /// （**回绕不检查**，照抄）；十进制溢出 → 拒整数（落浮点路径）；
 /// 尾随空白；必须全消费。
-inline const char* l_str2int(const char* s, std::int64_t* out) {
+const char* l_str2int(const char* s, std::int64_t* out) {
   std::uint64_t a = 0;
   bool empty = true;
   while (cisspace(*s)) s++;
@@ -146,7 +146,7 @@ inline const char* l_str2int(const char* s, std::int64_t* out) {
 
 /// l_str2dloc（lobject.c:291）：strtod；须有消费、尾随空白后须到串尾。
 /// mode=='x' 在 luaconf 里就是同一个 strtod（glibc 自动认 0x），不分叉。
-inline const char* l_str2dloc(const char* s, double* result) {
+const char* l_str2dloc(const char* s, double* result) {
   char* endptr;
   *result = pstrtod(s, &endptr);
   if (endptr == s) return nullptr;  // 什么都没认
@@ -158,7 +158,7 @@ inline const char* l_str2dloc(const char* s, double* result) {
 /// inf/nan**（5.5 语义）。mode 的其余取值只影响 lua_strx2number，而
 /// luaconf 把它定义为同一个 strtod（glibc 自动认 0x），故唯一可观测
 /// 效果就是 'n' 拒收；locale 回退分支在 C locale 恒等，不移植。
-inline const char* l_str2d(const char* s, double* result) {
+const char* l_str2d(const char* s, double* result) {
   const char* pmode = std::strpbrk(s, ".xXnN");
   if (pmode != nullptr && (*pmode == 'n' || *pmode == 'N'))
     return nullptr;  // "inf"/"nan" 不是数字（5.5 定死）
@@ -167,7 +167,7 @@ inline const char* l_str2d(const char* s, double* result) {
 
 /// luaO_str2num（lobject.c:371）：int 优先，float 其次。输入 NUL 结尾
 /// （TString 恒有终止符，内嵌 NUL 即截断——与 C 的 strtod 语义一致）。
-inline Num_result str2num(const char* s) {
+Num_result str2num(const char* s) {
   Num_result r;
   if (const char* e = l_str2int(s, &r.i)) {
     r.kind = Num_result::integer;

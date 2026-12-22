@@ -41,7 +41,7 @@ enum class DeoptReason : std::uint8_t {
 };
 
 /// 不经错误展开、直接穿到 resume 的展开原因（漏一处就是隐蔽 bug）。
-inline bool raw_unwind(DeoptReason r) {
+bool raw_unwind(DeoptReason r) {
   return r == DeoptReason::Yield || r == DeoptReason::CoClose ||
          r == DeoptReason::BudgetAbort;
 }
@@ -88,7 +88,7 @@ export namespace lua {
 /// `(string)xxx` 且**完全不截断**——错误消息里没人发现，是因为两个驱动的
 /// chunk 名都短（`vm`、`vmtest`），走的是不截断的那一支。debug.getinfo 的
 /// `short_src` 让它变成直接可观察的面（官方 14 处），所以合并成一份。
-inline std::string chunk_id(std::string_view source) {
+std::string chunk_id(std::string_view source) {
   constexpr std::size_t kIdSize = 60;  // LUA_IDSIZE
   constexpr std::string_view kPre = "[string \"";
   constexpr std::string_view kRets = "...";

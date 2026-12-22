@@ -60,6 +60,9 @@ export namespace lua::embed {
 /// 留在那个模块里。
 using Lib = libs::Lib;
 
+/// 运行期读取外部档位（见 lua.libs `external_lib`）。
+Lib external_lib();
+
 /// 一次宿主调用的结果。**只有值通道**：解释器的错误在这里是返回值，不是异常。
 struct Outcome {
   bool ok = true;
@@ -156,6 +159,9 @@ class LuaValue {
 /// 需要元方法语义时先在脚本里 `local t = ...` 求值完再返回。
 class LuaTable {
  public:
+  LuaTable() = default;
+  /// 表句柄仍指向一张真实的表（默认构造/State 析构后为 false）。
+  bool valid() const;
   /// 缺失键返回 nil（`LuaValue{}`）。索引是 **0-based**。
   LuaValue get(std::string_view key) const;
   /// 字符串字面量的精确入口：没有它，`t.get("name")` 会选中 `get(bool)`
@@ -185,6 +191,8 @@ class LuaTable {
   bool set(std::string_view key, const char* v) {
     return set(key, std::string_view(v));
   }
+  /// 任意标量键（布尔/整数/浮点/字符串）的原始写；`key`/`v` 必须与表同源。
+  bool set(const LuaValue& key, const LuaValue& v);
 
   /// `#t`（0-based 方言的边界）。
   std::size_t length() const;
@@ -274,8 +282,8 @@ concept CallArgCompatible =
     (std::is_array_v<std::remove_cvref_t<T>> &&
      std::is_same_v<std::remove_extent_t<std::remove_cvref_t<T>>, char>);
 
-inline CallArg::CallArg(const LuaTable& v) : value_(v.value()) {}
-inline CallArg::CallArg(const LuaFunction& v) : value_(v.value()) {}
+CallArg::CallArg(const LuaTable& v) : value_(v.value()) {}
+CallArg::CallArg(const LuaFunction& v) : value_(v.value()) {}
 
 /// `run_values` / `call` 的结果：错误通道与 `run` 相同，额外带回脚本的返回值。
 struct RunResult {
@@ -389,6 +397,14 @@ class State {
   /// 同 `run`，但把脚本返回值带回。值已经被**宿主根槽**钉住，可以活过
   /// `collectgarbage`；句柄在 `State` 析构后自动变成 nil/no-op（不会悬垂）。
   RunResult run_values(std::string_view src, std::string_view chunkname);
+
+  // ---- 宿主构造 Lua 值（数据树桥 / 配置生成的最小入口）----
+  // 返回值同样被根槽钉住；内存不足返回 nil/无效句柄（不把 Raise 抛过宿主栈）。
+  LuaValue new_bool(bool v);
+  LuaValue new_int(std::int64_t v);
+  LuaValue new_number(double v);
+  LuaValue new_string(std::string_view v);
+  LuaTable new_table();
 
   /// 调用一个由本 State 取出的 Lua 函数（**宿主顶层入口**）。
   ///
@@ -512,7 +528,9 @@ class State {
   bool strict_ = true;
 };
 
-inline State::State(libs::Lib which) : vm_(collector_), which_(which) {
+Lib external_lib() { return libs::external_lib(); }
+
+State::State(libs::Lib which) : vm_(collector_), which_(which) {
   load::open(vm_);
   // **`load::open` 与 `libs::open` 是两步，不是一回事**：前者建 VM（globals /
   // loaded / base 桩 / **coroutine 库**），后者按掩码挂标准库。所以 coroutine
@@ -520,7 +538,7 @@ inline State::State(libs::Lib which) : vm_(collector_), which_(which) {
   libs::open(vm_, which);
 }
 
-inline State::~State() {
+State::~State() {
   // 先让存活令牌失效：**之后**任何仍活着的 `LuaValue`/`LuaTable` 句柄都不会
   // 回头碰已经析构的 VM。句柄的 Root 析构时 weak_ptr 已过期，直接跳过。
   alive_.reset();
@@ -533,7 +551,7 @@ namespace detail {
 /// 为什么是注释而不是关键字：零 grammar 成本、不产生保留字，且与 `global`
 /// 逐 chunk 生效同构（ADR-0011）。第一行之外的 pragma 不认（不做全文扫描：
 /// "注释在哪儿生效"一旦变成规则，就是第二套作用域）。
-inline bool pragma_strict(std::string_view src, bool host_strict) {
+bool pragma_strict(std::string_view src, bool host_strict) {
   const auto nl = src.find('\n');
   std::string_view first =
       src.substr(0, nl == std::string_view::npos ? src.size() : nl);
@@ -549,7 +567,7 @@ inline bool pragma_strict(std::string_view src, bool host_strict) {
 }
 }  // namespace detail
 
-inline Outcome State::run_impl(std::string_view src, std::string_view chunkname,
+Outcome State::run_impl(std::string_view src, std::string_view chunkname,
                                std::vector<LuaValue>* values) {
   Outcome out;
   // **入口栈顶：所有失败路径都要收回到这里**（见下面 restore() 的注释）。
@@ -627,7 +645,7 @@ inline Outcome State::run_impl(std::string_view src, std::string_view chunkname,
   return call_pushed(func, 0, values, oom0, entry_top);
 }
 
-inline Outcome State::call_pushed(int func, int narg,
+Outcome State::call_pushed(int func, int narg,
                                   std::vector<LuaValue>* values,
                                   std::size_t oom0, int entry_top) {
   Outcome out;
@@ -707,11 +725,11 @@ struct Root {
 };
 }  // namespace detail
 
-inline Outcome State::run(std::string_view src, std::string_view chunkname) {
+Outcome State::run(std::string_view src, std::string_view chunkname) {
   return run_impl(src, chunkname, nullptr);
 }
 
-inline RunResult State::run_values(std::string_view src,
+RunResult State::run_values(std::string_view src,
                                    std::string_view chunkname) {
   RunResult rr;
   try {
@@ -726,7 +744,7 @@ inline RunResult State::run_values(std::string_view src,
   return rr;
 }
 
-inline LuaValue State::make_value(const Value& v) {
+LuaValue State::make_value(const Value& v) {
   int idx = -1;
   if (vm_.host_root_free.empty()) {
     idx = static_cast<int>(vm_.host_roots.size());
@@ -745,7 +763,7 @@ inline LuaValue State::make_value(const Value& v) {
   }
 }
 
-inline void State::release_root(int index) {
+void State::release_root(int index) {
   if (index < 0 || static_cast<std::size_t>(index) >= vm_.host_roots.size())
     return;
   set_nil(&vm_.host_roots[static_cast<std::size_t>(index)]);
@@ -756,14 +774,14 @@ inline void State::release_root(int index) {
 // LuaValue / LuaTable：宿主侧的安全句柄
 // ---------------------------------------------------------------------------
 
-inline const Value* lua_value_of(const std::shared_ptr<detail::Root>& r) {
+const Value* lua_value_of(const std::shared_ptr<detail::Root>& r) {
   if (!r || r->index < 0 || r->alive.expired()) return nullptr;
   const auto& roots = r->state->vm_.host_roots;
   if (static_cast<std::size_t>(r->index) >= roots.size()) return nullptr;
   return &roots[static_cast<std::size_t>(r->index)];
 }
 
-inline LuaValue::Kind LuaValue::kind() const {
+LuaValue::Kind LuaValue::kind() const {
   const Value* v = lua_value_of(root_);
   if (v == nullptr) return Kind::Nil;
   switch (tt::novariant(v->tt)) {
@@ -778,7 +796,7 @@ inline LuaValue::Kind LuaValue::kind() const {
   }
 }
 
-inline std::optional<bool> LuaValue::as_bool() const {
+std::optional<bool> LuaValue::as_bool() const {
   const Value* v = lua_value_of(root_);
   if (v == nullptr) return std::nullopt;
   if (v->tt == tt::VTRUE) return true;
@@ -786,13 +804,13 @@ inline std::optional<bool> LuaValue::as_bool() const {
   return std::nullopt;
 }
 
-inline std::optional<std::int64_t> LuaValue::as_int() const {
+std::optional<std::int64_t> LuaValue::as_int() const {
   const Value* v = lua_value_of(root_);
   if (v != nullptr && v->tt == tt::VNUMINT) return v->payload.i;
   return std::nullopt;
 }
 
-inline std::optional<double> LuaValue::as_number() const {
+std::optional<double> LuaValue::as_number() const {
   const Value* v = lua_value_of(root_);
   if (v == nullptr) return std::nullopt;
   if (v->tt == tt::VNUMFLT) return v->payload.n;
@@ -800,41 +818,43 @@ inline std::optional<double> LuaValue::as_number() const {
   return std::nullopt;
 }
 
-inline std::optional<std::string> LuaValue::as_string() const {
+std::optional<std::string> LuaValue::as_string() const {
   const Value* v = lua_value_of(root_);
   if (v == nullptr || tt::novariant(v->tt) != tt::TSTRING)
     return std::nullopt;
   return std::string(state::VM::string_view_of(*v));
 }
 
-inline std::optional<LuaTable> LuaValue::as_table() const {
+std::optional<LuaTable> LuaValue::as_table() const {
   if (kind() != Kind::Table) return std::nullopt;
   return LuaTable(*this);  // 共用同一个根
 }
 
-inline std::optional<LuaFunction> LuaValue::as_function() const {
+std::optional<LuaFunction> LuaValue::as_function() const {
   if (kind() != Kind::Function) return std::nullopt;
   return LuaFunction(*this);  // 同一个根：不是拷贝闭包，是钉住它
 }
 
-inline bool LuaFunction::valid() const {
+bool LuaFunction::valid() const {
   const Value* v = lua_value_of(fn_.root_);
   return v != nullptr && tt::novariant(v->tt) == tt::TFUNCTION;
 }
 
-inline const Value* LuaTable::table_value() const {
+const Value* LuaTable::table_value() const {
   const Value* v = lua_value_of(table_.root_);
   if (v == nullptr || tt::novariant(v->tt) != tt::VTABLE) return nullptr;
   return v;
 }
 
-inline bool LuaTable::same_state(const LuaValue& v) const {
+bool LuaTable::valid() const { return table_value() != nullptr; }
+
+bool LuaTable::same_state(const LuaValue& v) const {
   if (!table_.root_ || table_.root_->alive.expired()) return false;
   if (!v.root_) return true;  // 默认 nil，无 State
   return v.root_->state == table_.root_->state && !v.root_->alive.expired();
 }
 
-inline LuaValue LuaTable::get(std::string_view key) const {
+LuaValue LuaTable::get(std::string_view key) const {
   const Value* tv = table_value();
   if (tv == nullptr) return {};
   State* s = table_.root_->state;
@@ -854,7 +874,7 @@ inline LuaValue LuaTable::get(std::string_view key) const {
   }
 }
 
-inline LuaValue LuaTable::get(std::int64_t index) const {
+LuaValue LuaTable::get(std::int64_t index) const {
   const Value* tv = table_value();
   if (tv == nullptr) return {};
   State* s = table_.root_->state;
@@ -869,7 +889,7 @@ inline LuaValue LuaTable::get(std::int64_t index) const {
   }
 }
 
-inline LuaValue LuaTable::get(double key) const {
+LuaValue LuaTable::get(double key) const {
   const Value* tv = table_value();
   if (tv == nullptr) return {};
   State* s = table_.root_->state;
@@ -885,7 +905,7 @@ inline LuaValue LuaTable::get(double key) const {
 }
 
 
-inline bool LuaTable::set(std::string_view key, const LuaValue& v) {
+bool LuaTable::set(std::string_view key, const LuaValue& v) {
   const Value* tv = table_value();
   if (tv == nullptr || !same_state(v)) return false;
   State* s = table_.root_->state;
@@ -910,7 +930,7 @@ inline bool LuaTable::set(std::string_view key, const LuaValue& v) {
   return true;
 }
 
-inline bool LuaTable::set(std::int64_t index, const LuaValue& v) {
+bool LuaTable::set(std::int64_t index, const LuaValue& v) {
   const Value* tv = table_value();
   if (tv == nullptr || !same_state(v)) return false;
   State* s = table_.root_->state;
@@ -932,7 +952,7 @@ inline bool LuaTable::set(std::int64_t index, const LuaValue& v) {
   return true;
 }
 
-inline bool LuaTable::set(std::string_view key, std::int64_t v) {
+bool LuaTable::set(std::string_view key, std::int64_t v) {
   return set(key, [&] {
     const Value* tv = table_value();
     if (tv == nullptr) return LuaValue{};
@@ -943,7 +963,7 @@ inline bool LuaTable::set(std::string_view key, std::int64_t v) {
   }());
 }
 
-inline bool LuaTable::set(std::string_view key, double v) {
+bool LuaTable::set(std::string_view key, double v) {
   const Value* tv = table_value();
   if (tv == nullptr) return false;
   State* s = table_.root_->state;
@@ -956,7 +976,7 @@ inline bool LuaTable::set(std::string_view key, double v) {
   }
 }
 
-inline bool LuaTable::set(std::string_view key, bool v) {
+bool LuaTable::set(std::string_view key, bool v) {
   const Value* tv = table_value();
   if (tv == nullptr) return false;
   State* s = table_.root_->state;
@@ -969,7 +989,7 @@ inline bool LuaTable::set(std::string_view key, bool v) {
   }
 }
 
-inline bool LuaTable::set(std::string_view key, std::string_view v) {
+bool LuaTable::set(std::string_view key, std::string_view v) {
   const Value* tv = table_value();
   if (tv == nullptr) return false;
   State* s = table_.root_->state;
@@ -982,14 +1002,41 @@ inline bool LuaTable::set(std::string_view key, std::string_view v) {
   }
 }
 
-inline std::size_t LuaTable::length() const {
+bool LuaTable::set(const LuaValue& key, const LuaValue& v) {
+  const Value* tv = table_value();
+  if (tv == nullptr || !same_state(key) || !same_state(v)) return false;
+  State* s = table_.root_->state;
+  try {
+    Value val;
+    if (!v.root_) set_nil(&val);
+    else
+      val = s->vm_.host_roots[static_cast<std::size_t>(v.root_->index)];
+    Value k;
+    if (!key.root_) set_nil(&k);
+    else
+      k = s->vm_.host_roots[static_cast<std::size_t>(key.root_->index)];
+    // 两个句柄的根槽都可能因 make_value 扩容而移动；先各自生根再重取表指针。
+    LuaValue kr = s->make_value(k);
+    LuaValue vr = s->make_value(val);
+    tv = table_value();
+    if (tv == nullptr) return false;
+    k = s->vm_.host_roots[static_cast<std::size_t>(kr.root_->index)];
+    val = s->vm_.host_roots[static_cast<std::size_t>(vr.root_->index)];
+    s->vm_.gc_.t_set(obj::gco2t(gc_value(tv)), k, val);
+  } catch (...) {
+    return false;
+  }
+  return true;
+}
+
+std::size_t LuaTable::length() const {
   const Value* tv = table_value();
   if (tv == nullptr) return 0;
   return static_cast<std::size_t>(
       table_.root_->state->vm_.gc_.t_len(obj::gco2t(gc_value(tv))));
 }
 
-inline std::vector<LuaValue> LuaTable::array() const {
+std::vector<LuaValue> LuaTable::array() const {
   std::vector<LuaValue> out;
   const std::size_t n = length();
   out.reserve(n);
@@ -998,7 +1045,7 @@ inline std::vector<LuaValue> LuaTable::array() const {
   return out;
 }
 
-inline std::vector<std::pair<LuaValue, LuaValue>> LuaTable::entries() const {
+std::vector<std::pair<LuaValue, LuaValue>> LuaTable::entries() const {
   std::vector<std::pair<LuaValue, LuaValue>> out;
   const Value* tv = table_value();
   if (tv == nullptr) return out;
@@ -1021,9 +1068,61 @@ inline std::vector<std::pair<LuaValue, LuaValue>> LuaTable::entries() const {
   return out;
 }
 
-inline LuaValue LuaTable::value() const { return table_; }
+LuaValue LuaTable::value() const { return table_; }
 
-inline RunResult State::call(const LuaFunction& fn,
+LuaValue State::new_bool(bool v) {
+  try {
+    Value value;
+    set_bool(&value, v);
+    return make_value(value);
+  } catch (...) {
+    return {};
+  }
+}
+
+LuaValue State::new_int(std::int64_t v) {
+  try {
+    Value value;
+    set_int(&value, v);
+    return make_value(value);
+  } catch (...) {
+    return {};
+  }
+}
+
+LuaValue State::new_number(double v) {
+  try {
+    Value value;
+    set_flt(&value, v);
+    return make_value(value);
+  } catch (...) {
+    return {};
+  }
+}
+
+LuaValue State::new_string(std::string_view v) {
+  try {
+    Value value;
+    vm_.set_str(&value, v);
+    return make_value(value);
+  } catch (...) {
+    return {};
+  }
+}
+
+LuaTable State::new_table() {
+  try {
+    obj::Table* t = collector_.new_table(0, 0);
+    Value value;
+    set_gc(&value, reinterpret_cast<GCObject*>(t));
+    LuaValue rooted = make_value(value);
+    return rooted.as_table().value_or(LuaTable{});
+  } catch (...) {
+    return {};
+  }
+}
+
+RunResult State::call(const LuaFunction& fn,
                              std::span<const CallArg> args) {
   RunResult rr;
   // 入口栈顶：**所有**失败路径都收回到这里（与 run_impl 同一条纪律）。
@@ -1132,7 +1231,7 @@ inline RunResult State::call(const LuaFunction& fn,
   return rr;
 }
 
-inline Idle State::idle() {
+Idle State::idle() {
   return Idle{vm_.cis().size(), vm_.cur->thread.top};
 }
 

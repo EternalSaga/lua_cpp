@@ -205,7 +205,7 @@ class Writer {
   }
 };
 
-inline void write(std::vector<std::uint8_t>& out, const Proto& f, bool strip) {
+void write(std::vector<std::uint8_t>& out, const Proto& f, bool strip) {
   Writer(out).run(f, strip);
 }
 
@@ -796,7 +796,7 @@ class Printer {
   }
 };
 
-inline std::string print(const Proto& f, bool full) {
+std::string print(const Proto& f, bool full) {
   return Printer().run(f, full);
 }
 

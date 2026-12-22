@@ -50,84 +50,84 @@ enum class OpMode : std::uint8_t { iABC, ivABC, iABx, iAsBx, iAx, isJ };
 // OpCode 枚举 / 名称 / opmodes：机械提取自参考（gen_opcodes.py）
 #include "opcodes_gen.inc"
 
-inline int get_op(Instruction i) { return (i >> kPosOp) & 0x7f; }
-inline void set_op(Instruction& i, int o) {
+int get_op(Instruction i) { return (i >> kPosOp) & 0x7f; }
+void set_op(Instruction& i, int o) {
   i = (i & ~(Instruction(0x7f) << kPosOp)) | (Instruction(o) << kPosOp);
 }
-inline int get_a(Instruction i) { return (i >> kPosA) & kMaxArgA; }
-inline void set_a(Instruction& i, int v) {
+int get_a(Instruction i) { return (i >> kPosA) & kMaxArgA; }
+void set_a(Instruction& i, int v) {
   i = (i & ~(Instruction(kMaxArgA) << kPosA)) | (Instruction(v) << kPosA);
 }
-inline int get_k(Instruction i) { return (i >> kPosK) & 1; }
-inline void set_k(Instruction& i, int v) {
+int get_k(Instruction i) { return (i >> kPosK) & 1; }
+void set_k(Instruction& i, int v) {
   i = (i & ~(Instruction(1) << kPosK)) | (Instruction(v) << kPosK);
 }
-inline int get_b(Instruction i) { return (i >> kPosB) & kMaxArgB; }
-inline void set_b(Instruction& i, int v) {
+int get_b(Instruction i) { return (i >> kPosB) & kMaxArgB; }
+void set_b(Instruction& i, int v) {
   i = (i & ~(Instruction(kMaxArgB) << kPosB)) | (Instruction(v) << kPosB);
 }
-inline int get_vb(Instruction i) { return (i >> kPosVB) & kMaxArgVB; }
-inline void set_vb(Instruction& i, int v) {
+int get_vb(Instruction i) { return (i >> kPosVB) & kMaxArgVB; }
+void set_vb(Instruction& i, int v) {
   i = (i & ~(Instruction(kMaxArgVB) << kPosVB)) | (Instruction(v) << kPosVB);
 }
-inline int get_c(Instruction i) { return (i >> kPosC) & kMaxArgC; }
-inline void set_c(Instruction& i, int v) {
+int get_c(Instruction i) { return (i >> kPosC) & kMaxArgC; }
+void set_c(Instruction& i, int v) {
   i = (i & ~(Instruction(kMaxArgC) << kPosC)) | (Instruction(v) << kPosC);
 }
-inline int get_vc(Instruction i) { return (i >> kPosVC) & kMaxArgVC; }
-inline void set_vc(Instruction& i, int v) {
+int get_vc(Instruction i) { return (i >> kPosVC) & kMaxArgVC; }
+void set_vc(Instruction& i, int v) {
   i = (i & ~(Instruction(kMaxArgVC) << kPosVC)) | (Instruction(v) << kPosVC);
 }
-inline int get_sbc(Instruction i) { return get_b(i) - kOffsetSc; }  // sB
-inline int get_scc(Instruction i) { return get_c(i) - kOffsetSc; }  // sC
-inline int get_bx(Instruction i) { return (i >> kPosBx) & kMaxArgBx; }
-inline void set_bx(Instruction& i, int v) {
+int get_sbc(Instruction i) { return get_b(i) - kOffsetSc; }  // sB
+int get_scc(Instruction i) { return get_c(i) - kOffsetSc; }  // sC
+int get_bx(Instruction i) { return (i >> kPosBx) & kMaxArgBx; }
+void set_bx(Instruction& i, int v) {
   i = (i & ~(Instruction(kMaxArgBx) << kPosBx)) | (Instruction(v) << kPosBx);
 }
-inline int get_sbx(Instruction i) { return get_bx(i) - kOffsetSbX; }
-inline void set_sbx(Instruction& i, int b) { set_bx(i, b + kOffsetSbX); }
-inline int get_ax(Instruction i) { return (i >> kPosAx) & kMaxArgAx; }
-inline void set_ax(Instruction& i, int v) {
+int get_sbx(Instruction i) { return get_bx(i) - kOffsetSbX; }
+void set_sbx(Instruction& i, int b) { set_bx(i, b + kOffsetSbX); }
+int get_ax(Instruction i) { return (i >> kPosAx) & kMaxArgAx; }
+void set_ax(Instruction& i, int v) {
   i = (i & ~(Instruction(kMaxArgAx) << kPosAx)) | (Instruction(v) << kPosAx);
 }
-inline int get_sj(Instruction i) { return ((i >> kPosSj) & kMaxArgSj) - kOffsetSj; }
-inline void set_sj(Instruction& i, int j) {
+int get_sj(Instruction i) { return ((i >> kPosSj) & kMaxArgSj) - kOffsetSj; }
+void set_sj(Instruction& i, int j) {
   const auto v = static_cast<std::uint32_t>(j + kOffsetSj);
   i = (i & ~(Instruction(kMaxArgSj) << kPosSj)) | (Instruction(v) << kPosSj);
 }
 
-inline Instruction create_abc(int o, int a, int b, int c, int k = 0) {
+Instruction create_abc(int o, int a, int b, int c, int k = 0) {
   return (Instruction(o) << kPosOp) | (Instruction(a) << kPosA) |
          (Instruction(b) << kPosB) | (Instruction(c) << kPosC) |
          (Instruction(k) << kPosK);
 }
-inline Instruction create_vabc(int o, int a, int b, int c, int k) {
+Instruction create_vabc(int o, int a, int b, int c, int k) {
   return (Instruction(o) << kPosOp) | (Instruction(a) << kPosA) |
          (Instruction(b) << kPosVB) | (Instruction(c) << kPosVC) |
          (Instruction(k) << kPosK);
 }
-inline Instruction create_abx(int o, int a, int bc) {
+Instruction create_abx(int o, int a, int bc) {
   return (Instruction(o) << kPosOp) | (Instruction(a) << kPosA) |
          (Instruction(bc) << kPosBx);
 }
-inline Instruction create_asbx(int o, int a, int sbc) {  // 有符号 iAsBx
+Instruction create_asbx(int o, int a, int sbc) {  // 有符号 iAsBx
   return create_abx(o, a, sbc + kOffsetSbX);
 }
-inline Instruction create_ax(int o, int a) {
+Instruction create_ax(int o, int a) {
   return (Instruction(o) << kPosOp) | (Instruction(a) << kPosAx);
 }
-inline Instruction create_sj(int o, int j, int k) {
+Instruction create_sj(int o, int j, int k) {
   return (Instruction(o) << kPosOp) |
          ((Instruction(std::uint32_t(j)) + kOffsetSj) << kPosSj) |
          (Instruction(k) << kPosK);
 }
 
-inline OpMode op_mode(int op) {
+OpMode op_mode(int op) {
   return static_cast<OpMode>(kOpModes[op] & 7);
 }
-inline bool op_test(int op) { return kOpModes[op] & (1 << 4); }
-inline bool op_sets_a(int op) { return kOpModes[op] & (1 << 3); }
-inline const char* op_name(int op) { return kOpNames[op]; }
+bool op_test(int op) { return kOpModes[op] & (1 << 4); }
+bool op_sets_a(int op) { return kOpModes[op] & (1 << 3); }
+const char* op_name(int op) { return kOpNames[op]; }
 
 // ---------- 常量 ----------
 // dump 线上的 tag 字节（lobject.h makevariant，实测值）
@@ -157,7 +157,7 @@ struct LocVar {
 };
 
 inline constexpr std::uint8_t kPfVaHid = 1, kPfVaTab = 2;  // PF_VAHID/PF_VATAB
-inline bool is_vararg(const struct Proto& f);
+bool is_vararg(const struct Proto& f);
 
 struct Proto {
   std::vector<Instruction> code;
@@ -173,13 +173,13 @@ struct Proto {
   int lastlinedefined = -1;
   std::uint8_t numparams = 0, flag = 0, maxstacksize = 0;
 };
-inline bool is_vararg(const Proto& f) { return f.flag & (kPfVaHid | kPfVaTab); }
+bool is_vararg(const Proto& f) { return f.flag & (kPfVaHid | kPfVaTab); }
 
 inline constexpr std::int8_t kAbsLineInfo = -0x80;  // ABSLINEINFO
 
 // luaG_getfuncline（ldebug.c:85）+ getbaseline 照抄（行号语义 = 方言
 // 0-based；无调试信息返回 -1 同参考）
-inline int get_func_line(const Proto& f, int pc) {
+int get_func_line(const Proto& f, int pc) {
   if (f.lineinfo.empty()) return -1;
   int basepc;
   int baseline = [&]() -> int {
@@ -204,7 +204,7 @@ inline int get_func_line(const Proto& f, int pc) {
 /// （>= MAXIWTHABS/2）或中间有绝对行号时退回"两端各算一次绝对行号"。
 /// `oldpc` 可以是 **-1**（函数定义行那个虚拟位置，见 get_func_line），
 /// 所以循环从 `++pc` 起步而不是从 `pc` 起步——照抄参考，别"顺手改成" pc。
-inline bool changed_line(const Proto& f, int oldpc, int newpc) {
+bool changed_line(const Proto& f, int oldpc, int newpc) {
   if (f.lineinfo.empty()) return false;  // 无调试信息（strip 过的 dump）
   if (newpc - oldpc < 128 / 2) {         // MAXIWTHABS
     int delta = 0;

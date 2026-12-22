@@ -66,9 +66,9 @@ class Root {
 };
 
 // ---------- 颜色（lgc.h 宏 → inline 函数，字段布局见 lua.core::color） ----------
-inline bool iswhite(const GCObject* o) { return o->marked & color::WHITEBITS; }
-inline bool isblack(const GCObject* o) { return o->marked & color::BLACK; }
-inline bool isgray(const GCObject* o) {
+bool iswhite(const GCObject* o) { return o->marked & color::WHITEBITS; }
+bool isblack(const GCObject* o) { return o->marked & color::BLACK; }
+bool isgray(const GCObject* o) {
   return !(o->marked & (color::WHITEBITS | color::BLACK));
 }
 
@@ -77,8 +77,8 @@ enum class State : std::uint8_t {
   Pause, Propagate, EnterAtomic, Atomic,
   SweepAllgc, SweepFinobj, SweepTobefnz, SweepEnd, CallFin  // lgc.h 全序
 };
-inline bool keepinvariant(State s) { return s <= State::Atomic; }
-inline bool issweepphase(State s) {
+bool keepinvariant(State s) { return s <= State::Atomic; }
+bool issweepphase(State s) {
   return s >= State::SweepAllgc && s <= State::SweepEnd;
 }
 
@@ -2873,10 +2873,10 @@ class Collector {
 };
 
 // ---------- 紧急回收抬根（声明见类前注释） ----------
-inline Emergency_roots::Emergency_roots(Collector& c) : c_(&c), saved_(-1) {
+Emergency_roots::Emergency_roots(Collector& c) : c_(&c), saved_(-1) {
   if (c.emergency_enter_ != nullptr) saved_ = c.emergency_enter_(c);
 }
-inline Emergency_roots::~Emergency_roots() {
+Emergency_roots::~Emergency_roots() {
   // 析构器必须 noexcept 且**一定**跑到：`full_gc` 里再失败会 raise_oom 抛
   // Raise（宪法 4），展开穿过这里——所以还原动作不能写在调用点后面。
   if (saved_ >= 0) c_->emergency_leave_(*c_, saved_);

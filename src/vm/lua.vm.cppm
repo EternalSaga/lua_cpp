@@ -71,7 +71,7 @@ namespace M = ltm;
 
 // ---------- 字符串比较（l_strcmp，lvm.c:397；C locale strcoll==strcmp） ----------
 // '\0' 分段比较：段内 strcmp；段等则越过 '\0' 续比剩余段。
-inline int ts_strcmp(obj::TString* t1, obj::TString* t2) {
+int ts_strcmp(obj::TString* t1, obj::TString* t2) {
   std::string_view s1 = t1->view(), s2 = t2->view();
   for (;;) {
     const std::size_t zl1 = s1.find('\0') == std::string_view::npos
@@ -94,7 +94,7 @@ inline int ts_strcmp(obj::TString* t1, obj::TString* t2) {
 // ---------- 数值转换助手 ----------
 enum F2Imode : int { kF2Ieq, kF2Ifloor, kF2Iceil };
 
-inline bool flt_to_integer(double n, std::int64_t* p, int mode) {  // luaV_flttointeger
+bool flt_to_integer(double n, std::int64_t* p, int mode) {  // luaV_flttointeger
   const double f = std::floor(n);
   double fv = f;
   if (n != f) {
@@ -106,7 +106,7 @@ inline bool flt_to_integer(double n, std::int64_t* p, int mode) {  // luaV_fltto
   *p = static_cast<std::int64_t>(fv);
   return true;
 }
-inline bool to_integer_mode(const Value* o, std::int64_t* p, int mode) {
+bool to_integer_mode(const Value* o, std::int64_t* p, int mode) {
   if (is_integer(o)) {
     *p = o->payload.i;
     return true;
@@ -115,7 +115,7 @@ inline bool to_integer_mode(const Value* o, std::int64_t* p, int mode) {
   return false;
 }
 /// tointeger（含串强转，lvm.h:62）：串先整体转数再按 mode 取整
-inline bool str_to_num(VM& vm, const Value* o, Value& out) {
+bool str_to_num(VM& vm, const Value* o, Value& out) {
   (void)vm;
   if (is_number(o)) {
     out = *o;
@@ -143,14 +143,14 @@ inline bool str_to_num(VM& vm, const Value* o, Value& out) {
   }
   return false;
 }
-inline bool to_integer_coerce(VM& vm, const Value* o, std::int64_t* p,
+bool to_integer_coerce(VM& vm, const Value* o, std::int64_t* p,
                               int mode) {
   Value v;
   if (is_string(o) && str_to_num(vm, o, v)) o = &v;
   return to_integer_mode(o, p, mode);
 }
 /// tonumber（含串强转，luaV_tonumber_）
-inline bool to_number_coerce(const Value* o, double* p) {
+bool to_number_coerce(const Value* o, double* p) {
   if (is_float(o)) {
     *p = o->payload.n;
     return true;
@@ -180,7 +180,7 @@ inline bool to_number_coerce(const Value* o, double* p) {
 }
 
 // ---------- 相等/比较（luaV_equalobj / lessthan / lessequal） ----------
-inline bool equalobj(VM& vm, const Value* t1, const Value* t2, bool raw = false) {
+bool equalobj(VM& vm, const Value* t1, const Value* t2, bool raw = false) {
   if (tt::novariant(t1->tt) != tt::novariant(t2->tt)) return false;
   if (t1->tt != t2->tt) {  // 同类型不同变体：int/float、短串/长串
     switch (tt::novariant(t1->tt)) {
@@ -239,7 +239,7 @@ inline bool equalobj(VM& vm, const Value* t1, const Value* t2, bool raw = false)
       return gc_value(t1) == gc_value(t2);
   }
 }
-inline bool rawequalobj(const Value* t1, const Value* t2) {
+bool rawequalobj(const Value* t1, const Value* t2) {
   // luaV_rawequalobj：无元方法路径（EQK 用）
   if (tt::novariant(t1->tt) != tt::novariant(t2->tt)) return false;
   if (t1->tt != t2->tt) {
@@ -281,36 +281,36 @@ inline bool rawequalobj(const Value* t1, const Value* t2) {
 // 整数来比（LTintfloat 用 ceil、LEintfloat 用 floor，方向不同），取整失败
 // （浮点超出所有整数）时才按符号给答案。
 /// 参考 `l_intfitsf`（llimits.h）：整数能否**精确**表示为 double（|i| <= 2^53）
-inline bool int_fits_double(std::int64_t i) {
+bool int_fits_double(std::int64_t i) {
   constexpr std::int64_t b = std::int64_t{1} << 53;
   return -b <= i && i <= b;
 }
-inline bool lt_intfloat(std::int64_t i, double f) {  // LTintfloat（lvm.c:432）
+bool lt_intfloat(std::int64_t i, double f) {  // LTintfloat（lvm.c:432）
   if (int_fits_double(i)) return static_cast<double>(i) < f;
   std::int64_t fi = 0;  // i < f  <=>  i < ceil(f)
   if (flt_to_integer(f, &fi, kF2Iceil)) return i < fi;
   return f > 0;  // f 超出所有整数：只有它是正无穷这类时 i < f 才成立
 }
-inline bool le_intfloat(std::int64_t i, double f) {  // LEintfloat（lvm.c:449）
+bool le_intfloat(std::int64_t i, double f) {  // LEintfloat（lvm.c:449）
   if (int_fits_double(i)) return static_cast<double>(i) <= f;
   std::int64_t fi = 0;  // i <= f  <=>  i <= floor(f)
   if (flt_to_integer(f, &fi, kF2Ifloor)) return i <= fi;
   return f > 0;
 }
-inline bool lt_floatint(double f, std::int64_t i) {  // LTfloatint（lvm.c:465）
+bool lt_floatint(double f, std::int64_t i) {  // LTfloatint（lvm.c:465）
   if (int_fits_double(i)) return f < static_cast<double>(i);
   std::int64_t fi = 0;  // f < i  <=>  floor(f) < i
   if (flt_to_integer(f, &fi, kF2Ifloor)) return fi < i;
   return f < 0;
 }
-inline bool le_floatint(double f, std::int64_t i) {  // LEfloatint（lvm.c:482）
+bool le_floatint(double f, std::int64_t i) {  // LEfloatint（lvm.c:482）
   if (int_fits_double(i)) return f <= static_cast<double>(i);
   std::int64_t fi = 0;  // f <= i  <=>  ceil(f) <= i
   if (flt_to_integer(f, &fi, kF2Iceil)) return fi <= i;
   return f < 0;
 }
 /// LTnum：两条都是数字时的 `<`（NaN 的任何比较都是 false，与 `luai_numlt` 同）
-inline bool num_lt(const Value* l, const Value* r) {
+bool num_lt(const Value* l, const Value* r) {
   if (is_integer(l)) {
     const std::int64_t li = l->payload.i;
     return is_integer(r) ? li < r->payload.i : lt_intfloat(li, r->payload.n);
@@ -319,7 +319,7 @@ inline bool num_lt(const Value* l, const Value* r) {
   return is_integer(r) ? lt_floatint(lf, r->payload.i) : lf < r->payload.n;
 }
 /// LEnum：两条都是数字时的 `<=`
-inline bool num_le(const Value* l, const Value* r) {
+bool num_le(const Value* l, const Value* r) {
   if (is_integer(l)) {
     const std::int64_t li = l->payload.i;
     return is_integer(r) ? li <= r->payload.i : le_intfloat(li, r->payload.n);
@@ -327,7 +327,7 @@ inline bool num_le(const Value* l, const Value* r) {
   const double lf = l->payload.n;
   return is_integer(r) ? le_floatint(lf, r->payload.i) : lf <= r->payload.n;
 }
-inline bool lessthan(VM& vm, const Value* l, const Value* r) {
+bool lessthan(VM& vm, const Value* l, const Value* r) {
   // **数字与串比较是错误**（参考 lessthanothers 直接 ordererror），不是"转成
   // 数字再比"：实测 max(1,"2") 报 attempt to compare number with string
   if (is_number(l) && is_number(r)) return num_lt(l, r);
@@ -335,7 +335,7 @@ inline bool lessthan(VM& vm, const Value* l, const Value* r) {
     return ts_strcmp(obj::gco2ts(gc_value(l)), obj::gco2ts(gc_value(r))) < 0;
   return M::callorder_tm(vm, l, r, M::TmLt);
 }
-inline bool lessequal(VM& vm, const Value* l, const Value* r) {
+bool lessequal(VM& vm, const Value* l, const Value* r) {
   if (is_number(l) && is_number(r)) return num_le(l, r);
   if (is_string(l) && is_string(r))
     return ts_strcmp(obj::gco2ts(gc_value(l)), obj::gco2ts(gc_value(r))) <= 0;
@@ -343,7 +343,7 @@ inline bool lessequal(VM& vm, const Value* l, const Value* r) {
 }
 
 // ---------- tostring / concat（luaO_tostring / luaV_concat） ----------
-inline void tostring_inplace(VM& vm, int slot) {
+void tostring_inplace(VM& vm, int slot) {
   Value& o = vm.s(slot);
   char buff[num::kN2SBuf];
   std::size_t len;
@@ -354,7 +354,7 @@ inline void tostring_inplace(VM& vm, int slot) {
   vm.set_str(&o, std::string_view(buff, len));
 }
 
-inline void concat(VM& vm, int total) {
+void concat(VM& vm, int total) {
   if (total == 1) return;
   do {
     const int top = vm.top();
@@ -410,7 +410,7 @@ inline void concat(VM& vm, int total) {
 }
 
 // ---------- 取长（luaV_objlen） ----------
-inline void objlen(VM& vm, int ra, const Value* rb) {
+void objlen(VM& vm, int ra, const Value* rb) {
   if (is_table(rb)) {
     auto* h = obj::gco2t(gc_value(rb));
     if (const Value* tm = M::gettm(vm, h->metatable, M::TmLen); tm != nullptr) {
@@ -437,7 +437,7 @@ inline void objlen(VM& vm, int ra, const Value* rb) {
 /// 第七批 ipairsaux 那条"C 函数够不到 GETI 路径"的将就，到这里收口成一个原语
 /// （negctl 的 geti-no-metamethod 变异就钉在这一处，不散着复制）。
 /// 调用方负责：slot 已在栈容量内且被 top 盖住（见 libs 的 Scratch）。
-inline void geti(VM& vm, const Value& t0, std::int64_t i, int slot) {
+void geti(VM& vm, const Value& t0, std::int64_t i, int slot) {
   // **先拷**：下面那次 ensure 可能重分配栈，而 `t` 是**调用方栈槽的引用**
   // （库函数传的是 `vm.s(base)`/`arg_at(...)`）。本仓同一条纪律在 call_tm
   // （ltm.cppm:430/445 "先拷贝（同上）"）与 add_field 里都写明了。
@@ -461,7 +461,7 @@ inline void geti(VM& vm, const Value& t0, std::int64_t i, int slot) {
 }
 /// lua_seti：键已存在就 raw 写，否则交给 finishset（__newindex 链；无元方法
 /// 时它自己 rawset，含 rehash 与屏障）。
-inline void seti(VM& vm, const Value& t, std::int64_t i, const Value& v) {
+void seti(VM& vm, const Value& t, std::int64_t i, const Value& v) {
   Value key;
   set_int(&key, i);
   if (tt::novariant(t.tt) == tt::TTABLE &&
@@ -471,13 +471,13 @@ inline void seti(VM& vm, const Value& t, std::int64_t i, const Value& v) {
 }
 
 // ---------- 数值 for（forprep/floatforloop，lvm.c:176-285） ----------
-[[noreturn]] inline void forerror(VM& vm, const Value* o,
+[[noreturn]] void forerror(VM& vm, const Value* o,
                                   std::string_view what) {
   vm.error(std::string("bad 'for' ") + std::string(what) +
            " (number expected, got " + vm.objtypename(*o) + ")");
 }
 
-inline bool forlimit(VM& vm, std::int64_t init, const Value* lim,
+bool forlimit(VM& vm, std::int64_t init, const Value* lim,
                      std::int64_t* p, std::int64_t step) {
   if (!to_integer_coerce(vm, lim, p, step < 0 ? kF2Iceil : kF2Ifloor)) {
     double flim = 0;
@@ -493,7 +493,7 @@ inline bool forlimit(VM& vm, std::int64_t init, const Value* lim,
   return step > 0 ? init > *p : init < *p;  // 不跑？
 }
 
-inline bool forprep(VM& vm, int ra) {  // 返回 true = 跳过循环
+bool forprep(VM& vm, int ra) {  // 返回 true = 跳过循环
   Value& vinit = vm.s(ra);
   Value& vlim = vm.s(ra + 1);
   Value& vstep = vm.s(ra + 2);
@@ -528,7 +528,7 @@ inline bool forprep(VM& vm, int ra) {  // 返回 true = 跳过循环
   return false;
 }
 
-inline bool floatforloop(VM& vm, int ra) {
+bool floatforloop(VM& vm, int ra) {
   const double step = vm.s(ra + 1).payload.n;
   const double limit = vm.s(ra).payload.n;
   double idx = vm.s(ra + 2).payload.n;
@@ -541,7 +541,7 @@ inline bool floatforloop(VM& vm, int ra) {
 }
 
 // ---------- vararg（luaT_adjustvarargs / getvarargs / getvararg） ----------
-inline void adjustvarargs(VM& vm, CallInfo& ci, const P::Proto& p) {
+void adjustvarargs(VM& vm, CallInfo& ci, const P::Proto& p) {
   const int totalargs = vm.top() - ci.func - 1;
   const int nfix = p.numparams;
   const int nextra = totalargs - nfix;
@@ -575,7 +575,7 @@ inline void adjustvarargs(VM& vm, CallInfo& ci, const P::Proto& p) {
   }
 }
 
-inline int getnumargs(VM& vm, const CallInfo& ci, obj::Table* h) {
+int getnumargs(VM& vm, const CallInfo& ci, obj::Table* h) {
   if (h == nullptr) return ci.nextraargs;
   Value nkey;
   vm.set_str(&nkey, "n");
@@ -587,7 +587,7 @@ inline int getnumargs(VM& vm, const CallInfo& ci, obj::Table* h) {
   return static_cast<int>(n->payload.i);
 }
 
-inline void getvarargs(VM& vm, CallInfo& ci, int where, int wanted,
+void getvarargs(VM& vm, CallInfo& ci, int where, int wanted,
                        int vatab) {
   obj::Table* h = vatab < 0 ? nullptr : obj::gco2t(gc_value(&vm.s(ci.func + vatab + 1)));
   const int nargs = getnumargs(vm, ci, h);
@@ -616,7 +616,7 @@ inline void getvarargs(VM& vm, CallInfo& ci, int where, int wanted,
 }
 
 /// GETVARG（`...r[k]`）——**方言 0-based**（参考 1-based，lvm.c/ltm.c）
-inline void getvararg(VM& vm, const CallInfo& ci, int ra, const Value* rc) {
+void getvararg(VM& vm, const CallInfo& ci, int ra, const Value* rc) {
   const int nextra = ci.nextraargs;
   std::int64_t n = 0;
   if (to_integer_ns(rc, &n)) {
@@ -635,7 +635,7 @@ inline void getvararg(VM& vm, const CallInfo& ci, int ra, const Value* rc) {
 }
 
 // ---------- 闭包创建（pushclosure） ----------
-inline void pushclosure(VM& vm, const RProto& p, Closure& enccl, int base,
+void pushclosure(VM& vm, const RProto& p, Closure& enccl, int base,
                         int ra) {
   Closure* ncl = vm.new_lua_closure(&p);
   set_closure(&vm.s(ra), ncl);
@@ -652,7 +652,7 @@ inline void pushclosure(VM& vm, const RProto& p, Closure& enccl, int base,
 }
 
 // ---------- 调用机制（precall/poscall/moveresults/execute） ----------
-inline void moveresults(VM& vm, int res, int nres, int wanted) {
+void moveresults(VM& vm, int res, int nres, int wanted) {
   if (wanted == kMultRet) {
     const int first = vm.top() - nres;
     for (int i = 0; i < nres; i++) vm.s(res + i) = vm.s(first + i);
@@ -686,13 +686,13 @@ namespace hook {
 constexpr int kCall = 0, kRet = 1, kLine = 2, kCount = 3, kTailCall = 4;
 constexpr int kMaskCall = 1 << 0, kMaskRet = 1 << 1, kMaskLine = 1 << 2,
               kMaskCount = 1 << 3;
-inline void call_hook(VM& vm, int event, int line, int ftransfer, int ntransfer);
-inline void hook_call(VM& vm, CallInfo& ci);
-inline void trace_call(VM& vm, CallInfo& ci);
-inline void rethook(VM& vm, std::size_t idx, int nres);
+void call_hook(VM& vm, int event, int line, int ftransfer, int ntransfer);
+void hook_call(VM& vm, CallInfo& ci);
+void trace_call(VM& vm, CallInfo& ci);
+void rethook(VM& vm, std::size_t idx, int nres);
 }  // namespace hook
 
-inline void poscall(VM& vm, int nres) {
+void poscall(VM& vm, int nres) {
   // 参考 luaD_poscall（ldo.c:607）：RET 钩子在**把结果挪给调用者之前**发，
   // 因为它读的是被返回函数自己留在栈上的那串值（firstres = top - nres）。
   // 有 <close> 要关的帧不走这条：参考在 moveresults 里关完之后补发
@@ -708,7 +708,7 @@ inline void poscall(VM& vm, int nres) {
 /// 补做被"关闭本帧 tbc"推迟的 RETURN（参考 moveresults 里 CIST_CLSRET +
 /// ci->u2.nres 的"just redo luaD_poscall"）。func 右移必须在关闭**之后**：
 /// 关闭期间 __close 里报错要用本帧的 func 找函数名与调用位置。
-inline void finish_return(VM& vm, CallInfo& ci) {
+void finish_return(VM& vm, CallInfo& ci) {
   const int ra = ci.ret_ra, n = ci.ret_n, np1 = ci.ret_np1;
   ci.close_level = -1;
   ci.ret_n = -1;
@@ -717,7 +717,7 @@ inline void finish_return(VM& vm, CallInfo& ci) {
   poscall(vm, n);
 }
 
-inline void precall(VM& vm, int func, int nresults, int nccmt0 = 0) {
+void precall(VM& vm, int func, int nresults, int nccmt0 = 0) {
   for (int tries = 0;; tries++) {
     Value& fv = vm.s(func);
     if (is_lclosure(&fv)) {
@@ -791,14 +791,14 @@ inline void precall(VM& vm, int func, int nresults, int nccmt0 = 0) {
 /// 放在 run_c 这一层而不是逐个库函数：**每个薄壳都在算大小**（rep 的
 /// total、pack 的 c 尺寸、concat、gsub 的缓冲），一处漏接就是一次 abort，
 /// 而"漏了哪个"没法靠人眼守住。
-[[noreturn]] inline void raise_no_memory(VM& vm) {
+[[noreturn]] void raise_no_memory(VM& vm) {
   // OOM 路径**不跑 msgh**（参考 luaM_error → luaD_throw(LUA_ERRMEM) 绕开
   // luaG_errormsg）；跑的话报错本身还要分配，是无限递归。
   if (vm.gc_.has_memerrmsg()) vm.raise_plain(vm.gc_.memerrmsg());
   vm.error_plain("not enough memory");
 }
 
-inline void run_c(VM& vm) {
+void run_c(VM& vm) {
   CallInfo& ci = vm.cis().back();
   const int base = ci.func + 1;
   const int narg = vm.top() - base;
@@ -859,12 +859,12 @@ inline void run_c(VM& vm) {
 /// `step` 的 OP_TAILCALL，而 `vararg` 格（大量尾调用）实测因为这里在调用者里
 /// 物化了一个 `Error` 局部 + 一个抛出点，整体慢 6.8%（21 轮）。挪出来之后
 /// 热路径只剩"一个不返回的 call"，异常表归 helper。
-[[gnu::noinline]] [[noreturn]] inline void rethrow_escape(const Error& e) {
+[[gnu::noinline]] [[noreturn]] void rethrow_escape(const Error& e) {
   throw Raise{e.value, e.deopt};
 }
-[[nodiscard]] inline Expected<void> execute(VM& vm, std::size_t entry);  // 前向
+[[nodiscard]] Expected<void> execute(VM& vm, std::size_t entry);  // 前向
 
-inline int vmcall(VM& vm, int func, int narg, int nresults, int nccmt0 = 0) {
+int vmcall(VM& vm, int func, int narg, int nresults, int nccmt0 = 0) {
   vm.ensure(func + narg + 2);
   vm.top() = func + narg + 1;
   const std::size_t entry = vm.cis().size();
@@ -889,7 +889,7 @@ inline int vmcall(VM& vm, int func, int narg, int nresults, int nccmt0 = 0) {
 namespace hook {
 
 /// hooknames（ldblib.c:327）。"tail call" 中间是空格，不是下划线。
-inline std::string_view event_name(int event) {
+std::string_view event_name(int event) {
   switch (event) {
     case kCall: return "call";
     case kRet: return "return";
@@ -901,7 +901,7 @@ inline std::string_view event_name(int event) {
 
 /// luaP_isIT（lopcodes.c:120）：**用 top 当"参数个数"的指令**。这些指令的
 /// top 是语义量，抬到帧顶会把它踩掉（参考 ldebug.c:957 就为此分了两支）。
-inline bool uses_top(Instruction i) {
+bool uses_top(Instruction i) {
   switch (P::get_op(i)) {
     case P::OP_SETLIST: return P::get_vb(i) == 0;
     case P::OP_VARARGPREP: return true;  // 恒真：它自己就要读 top
@@ -916,7 +916,7 @@ inline bool uses_top(Instruction i) {
 /// 返回 nullptr = 这一项不是函数（没装过、已关、或线程值被回收后弱表项消失）。
 /// **每次事件都查表**不是浪费：参考也是每事件查一次，而"表项在两次事件之间被
 /// 改掉"是可观察的（debug.setmetatable 能换掉 _HOOKKEY 的元表 ⇒ 弱性变强）。
-inline const Value* find_hook(VM& vm) {
+const Value* find_hook(VM& vm) {
   if (vm.registry == nullptr) return nullptr;
   Value k;
   vm.set_str(&k, "_HOOKKEY");
@@ -942,7 +942,7 @@ inline const Value* find_hook(VM& vm) {
 /// C-call boundary"（实测），`coroutine.isyieldable()` 返回 false。本侧用
 /// NoYieldGuard 对齐同一机制，因此 ldo.c/ldebug.c 里那套 CIST_HOOKYIELD
 /// （钩子里 yield 后 resume 要回退一条指令）在本侧**没有对应程序**。
-inline void call_hook(VM& vm, int event, int line, int ftransfer,
+void call_hook(VM& vm, int event, int line, int ftransfer,
                       int ntransfer) {
   Thread& th = vm.cur->thread;
   if (th.hookmask == 0 || !th.allowhook) return;  // 参考：if (hook && L->allowhook)
@@ -992,7 +992,7 @@ inline void call_hook(VM& vm, int event, int line, int ftransfer,
 /// `pc++ / pc--` 那对不是笔误：钩子里 `debug.getinfo(2,"l")` 看到的是
 /// **第一条指令之后**的位置（参考"hooks assume 'pc' is already incremented"），
 /// 而 CALL 事件的行号是 -1 ⇒ 交回 nil。
-inline void hook_call(VM& vm, CallInfo& ci) {
+void hook_call(VM& vm, CallInfo& ci) {
   Thread& th = vm.cur->thread;
   th.oldpc = 0;  // 新函数：给行钩子一个"换行了"的起点
   if ((th.hookmask & kMaskCall) == 0) return;
@@ -1009,7 +1009,7 @@ inline void hook_call(VM& vm, CallInfo& ci) {
 /// 后半句即使 return 钩子关着也要做——行钩子拿 oldpc 判"行变过没有"，漏了它，
 /// 函数返回后的第一条指令会被当成换行（多一次 line 事件）。
 /// `idx` 是**正在返回的帧**在 cis 里的下标（此时还没弹栈，调用者是 idx-1）。
-inline void rethook(VM& vm, std::size_t idx, int nres) {
+void rethook(VM& vm, std::size_t idx, int nres) {
   Thread& th = vm.cur->thread;
   CallInfo& ci = vm.cis()[idx];
   if (th.hookmask & kMaskRet) {
@@ -1034,7 +1034,7 @@ inline void rethook(VM& vm, std::size_t idx, int nres) {
 ///   * `ci.pc != 0`：不是刚进来（参考判 savedpc == p->code）。
 ///   * **变参函数**：trap 照装，但 CALL 钩子推迟到 OP_VARARGPREP——因为
 ///     adjustvarargs 会**移动 func/base**，在它之前发钩子，钩子看到的帧是歪的。
-inline void trace_call(VM& vm, CallInfo& ci) {
+void trace_call(VM& vm, CallInfo& ci) {
   Thread& th = vm.cur->thread;
   // 参考 startfunc 的 `trap = L->hookmask`。多出来的 `budget_armed` 是预算进场
   // 的地方：预算**不新增逐指令检查点**，它复用这个已经存在的闸门（AGENTS §4
@@ -1048,7 +1048,7 @@ inline void trace_call(VM& vm, CallInfo& ci) {
 /// luaG_traceexec（ldebug.c:935）：每条指令前的行/计数钩子。
 /// 返回**要执行的指令下标**。钩子会把 ci.pc 前移一位（参考的 savedpc 同款
 /// 口径），这样钩子里 `debug.getinfo(2,"l")` 看到的才是正在执行的那条指令。
-inline std::size_t trace_exec(VM& vm, CallInfo& ci) {
+std::size_t trace_exec(VM& vm, CallInfo& ci) {
   Thread& th = vm.cur->thread;
   const int mask = th.hookmask;
   const std::size_t k = ci.pc;  // 即将执行的指令（参考的 pcRel(pc, p)）
@@ -1097,7 +1097,7 @@ inline std::size_t trace_exec(VM& vm, CallInfo& ci) {
 /// 帧的 trap 还是 false，不沿 CI 链补一遍，本层剩下的代码一条行事件都不会发
 /// （官方 db.lua:27 `debug.sethook(f,"l"); load(s)()` 那类形状测不到它，
 /// 因为它装钩子时栈上只有刚进来的那一帧）。
-inline void set_hooks(VM& vm, Thread& th, int mask, int count) {
+void set_hooks(VM& vm, Thread& th, int mask, int count) {
   (void)vm;
   if (mask == 0) count = 0;
   th.hookmask = mask;
@@ -1110,7 +1110,7 @@ inline void set_hooks(VM& vm, Thread& th, int mask, int count) {
 
 /// makemask（ldblib.c:341）：串掩码 → 位掩码。`count > 0` 才置 count 位，
 /// 而串里认不出的字母**不报错**（实测 `debug.sethook(f, "x")` 静默无效）。
-inline int make_mask(std::string_view smask, int count) {
+int make_mask(std::string_view smask, int count) {
   int mask = 0;
   if (smask.find('c') != std::string_view::npos) mask |= kMaskCall;
   if (smask.find('r') != std::string_view::npos) mask |= kMaskRet;
@@ -1121,7 +1121,7 @@ inline int make_mask(std::string_view smask, int count) {
 
 /// unmakemask（ldblib.c:352）：位掩码 → 串掩码。**顺序固定 c,r,l**，
 /// 且 count 位不占字符（所以 `sethook(f,"",4)` 之后 gethook 给的是空串）。
-inline std::string mask_string(int mask) {
+std::string mask_string(int mask) {
   std::string s;
   if (mask & kMaskCall) s += 'c';
   if (mask & kMaskRet) s += 'r';
@@ -1148,7 +1148,7 @@ inline std::string mask_string(int mask) {
 ///
 /// **别再挪回循环头**：那条路径每条字节码都要付，而中断是只有 Ctrl-C 才会
 /// 变真的东西。
-inline void check_interrupt(VM& vm) {
+void check_interrupt(VM& vm) {
   if (vm.interrupt_requested.load(std::memory_order_relaxed)) {
     vm.interrupt_requested.store(false, std::memory_order_relaxed);
     // `error()` 走普通错误展开 ⇒ **能被 pcall 接住**（参考同规：`lstop` 用
@@ -1167,7 +1167,7 @@ inline constexpr std::uint32_t kFrameChanged = 0xFFFFFFFFu;
 /// 只有"要报错/要被外部读到"的时刻才写回 `ci.pc`（参考的 savepc 同款）。
 /// 帧切换（CALL/TAILCALL/RETURN*）把 `pc` 设成 `kFrameChanged` 并立刻返回，
 /// 由 `execute` 外层重新取帧——**绝不能在这里 pop 之后碰 `ci`**。
-inline void step(VM& vm, CallInfo& ci, Instruction i, std::uint32_t& pc,
+void step(VM& vm, CallInfo& ci, Instruction i, std::uint32_t& pc,
                  const Instruction* code, const Value* k) {
   const int op = P::get_op(i);
   const int a = P::get_a(i);
@@ -2102,7 +2102,7 @@ struct HotExit {
 /// GC 压力/不变式自检的一步（`--gc-stress` / `--inv-check`）。**推进前必须
 /// 把 top 抬到本帧顶**：参考只在 checkGC 落点扫栈，那些点上 L->top 天然覆盖
 /// 全部活局部变量；任意指令边界不成立（见 execute 里的长注释）。
-inline void stress_step(VM& vm, CallInfo& ci) {
+void stress_step(VM& vm, CallInfo& ci) {
   const int saved = vm.top();
   const int frame_top = ci.top;
   struct Restore {
@@ -2118,7 +2118,7 @@ inline void stress_step(VM& vm, CallInfo& ci) {
 /// 热 GETFIELD/GETTABUP 的键查找：短串走指针比较的 t_getstr，其余走
 /// 通用 t_get。**noinline**：让 run_hot 的代码保持小（spectral 这类
 /// 不用 GETFIELD 的负载对 run_hot 的布局/icache 很敏感）。
-[[gnu::noinline]] inline const Value* getfield_hot(VM& vm, obj::Table* t,
+[[gnu::noinline]] const Value* getfield_hot(VM& vm, obj::Table* t,
                                                    const Value& key) {
   if (tt::novariant(key.tt) == tt::VSHRSTR)
     return vm.gc_.t_getstr(t, obj::gco2ts(gc_value(&key)));
@@ -2140,7 +2140,7 @@ inline void stress_step(VM& vm, CallInfo& ci) {
 /// **热分支是 step 对应 case 的复制**：改一边必须改另一边。差分网（vmdiff/
 /// m8diff/clidiff/dbgdiff）和 negctl 的 `hot-add-becomes-sub` 钉住"热路径真的
 /// 在跑、且语义与 step 一致"。
-inline HotExit run_hot(VM& vm, CallInfo& ci, std::uint32_t pc,
+HotExit run_hot(VM& vm, CallInfo& ci, std::uint32_t pc,
                        const Instruction* code, const Value* k, bool stress) {
   Instruction i;
   int base = ci.base;  // 帧基址；VARARGPREP 是冷路径，重进时重读
@@ -2494,7 +2494,7 @@ inline HotExit run_hot(VM& vm, CallInfo& ci, std::uint32_t pc,
 /// 查的是 VM 上的**粘滞标志**而不是异常的 reason：错误值可能已经被 `__close`
 /// 换过一手（`close_at_boundary` 的循环就是干这个的），reason 传不到投递点，
 /// 而"本次入口已耗尽"这个事实与错误对象是什么无关。
-inline void retrip_if_budget(VM& vm, int errslot) {
+void retrip_if_budget(VM& vm, int errslot) {
   if (!vm.budget_tripped) return;
   throw Raise{SlotIndex{errslot}, DeoptReason::Budget};
 }
@@ -2503,7 +2503,7 @@ inline void retrip_if_budget(VM& vm, int errslot) {
 /// 第 2 参），再把最终错误落到续延的结果位、标记走错误路径。/// `__close` 里 yield 时状态**全在 CI 上**（close_level + cont_errval），重入
 /// 本帧从数据续关——close_tbc 的 C++ 循环会随 yield 一起解退，参考侧则是
 /// lfunc.c 的 closecont 续延（M5c-2 Stage 3）。
-inline void close_at_boundary(VM& vm, CallInfo& ci) {
+void close_at_boundary(VM& vm, CallInfo& ci) {
   const int b = ci.func + 1;  // 被保护调用的 func 槽 = 续延的结果位
   Value errval = ci.cont_errval;
   for (;;) {
@@ -2527,7 +2527,7 @@ inline void close_at_boundary(VM& vm, CallInfo& ci) {
 /// 为什么必须有：Lua 帧里 yield 出去的元方法，返回值没人搬（`call_tmres` 的
 /// C++ 帧随 yield 解退），比较类也没人跳。只有"结果要落寄存器 / 要决定跳转"
 /// 的那几族需要补；普通 CALL 由 poscall 收尾，所以列不进表。
-inline void finish_op(VM& vm, CallInfo& ci, std::size_t k) {
+void finish_op(VM& vm, CallInfo& ci, std::size_t k) {
   const Instruction inst = ci.code[k];
   const int ra = ci.base + proto::get_a(inst);
   switch (proto::get_op(inst)) {
@@ -2579,7 +2579,7 @@ inline void finish_op(VM& vm, CallInfo& ci, std::size_t k) {
   }
 }
 
-[[nodiscard]] inline Expected<void> execute(VM& vm, std::size_t entry) {
+[[nodiscard]] Expected<void> execute(VM& vm, std::size_t entry) {
   while (vm.cis().size() > entry) {
     if (vm.pending().has_value()) {
       // 参考 findpcall + precover（ldo.c:886/957）：在本循环范围内找
@@ -2816,7 +2816,7 @@ inline void finish_op(VM& vm, CallInfo& ci, std::size_t k) {
 /// 参考遍历 loaded、本侧也遍历 loaded，键集相同才谈得上同序——还取决于建表
 /// 历史（大小与碰撞链），所以别名场景不保证逐字节复现，namediff 刻意不放
 /// 别名用例。库函数（`string.rep` 这类）不受影响：一层就命中。
-inline bool find_field(VM& vm, const Value& obj, obj::Table* t, int level,
+bool find_field(VM& vm, const Value& obj, obj::Table* t, int level,
                        std::string& out) {
   if (level == 0 || t == nullptr) return false;
   Value key{};  // lua_pushnil：从第一个键开始
@@ -2844,14 +2844,14 @@ inline bool find_field(VM& vm, const Value& obj, obj::Table* t, int level,
 /// pushglobalfuncname（lauxlib.c:74）：字节码回溯拿不到名字时（调用者是 C 帧，
 /// 典型是 `pcall(table.insert, ...)`），改到 **loaded 表**里搜当前函数对象，
 /// 拼出点号名，并剥掉参考特判的 `"_G."` 前缀（`pcall(print,...)` → `'print'`）。
-inline bool pushglobalfuncname(VM& vm, const Value& f, std::string& out) {
+bool pushglobalfuncname(VM& vm, const Value& f, std::string& out) {
   if (vm.loaded == nullptr) return false;
   if (!find_field(vm, f, vm.loaded, 2, out)) return false;
   if (out.rfind("_G.", 0) == 0) out = out.substr(3);
   return true;
 }
 /// 上面那条的"当前帧"便捷式（argerr 那族用）。
-inline bool pushglobalfuncname(VM& vm, std::string& out) {
+bool pushglobalfuncname(VM& vm, std::string& out) {
   if (vm.cis().empty()) return false;
   return pushglobalfuncname(vm, vm.s(vm.cis().back().func), out);
 }
@@ -2872,7 +2872,7 @@ inline bool pushglobalfuncname(VM& vm, std::string& out) {
 ///
 /// **没有名字参数**（参考的 luaL_checkinteger 也一样）：名字既然是推出来的，
 /// 再传一个"传了却不生效"的名字进来，就是留给下一个人的陷阱。
-[[noreturn]] inline void argerr(VM& vm, int arg, std::string_view what) {
+[[noreturn]] void argerr(VM& vm, int arg, std::string_view what) {
   if (vm.cis().empty())  // 参考：!lua_getstack(L, 0, &ar)
     vm.error("bad argument #" + std::to_string(arg) + " (" + std::string(what) + ")",
              /*skip=*/1);
@@ -2902,7 +2902,7 @@ inline bool pushglobalfuncname(VM& vm, std::string& out) {
                name + "' (" + std::string(what) + ")",
            /*skip=*/1);
 }
-[[noreturn]] inline void err_expected(VM& vm, int arg) {
+[[noreturn]] void err_expected(VM& vm, int arg) {
   argerr(vm, arg, "value expected");
 }
 /// 第 k 个实参（1 基）的值，**缺席时给 nil 而不是去读那个槽**。
@@ -2910,14 +2910,14 @@ inline bool pushglobalfuncname(VM& vm, std::string& out) {
 /// 读它等于拿悬垂指针当值（实测：`rawset()` 曾报 "table expected, got string"，
 /// 那个 string 就是同一条栈上更早一次调用的残留）。参考侧不会踩到，因为
 /// `lua_type(L, k)` 对缺席返回 LUA_TNONE。
-inline const Value& arg_at(VM& vm, int base, int narg, int k) {
+const Value& arg_at(VM& vm, int base, int narg, int k) {
   static const Value kAbsent{};  // 全零 = nil，不含 GC 指针
   return k <= narg ? vm.s(base + k - 1) : kAbsent;
 }
 /// "got <X>" 的 X：缺席就是 "no value"（参考 LUA_TNONE 的名字）。
 /// **这条只做后两档**（轻 userdata 特判 + 类型名），因为它手上只有标签。
 /// 需要 `__name` 的调用点走下面收 Value 的重载。
-inline std::string got_text(std::uint8_t tt, bool present) {
+std::string got_text(std::uint8_t tt, bool present) {
   if (!present) return "no value";
   // **轻 userdata 只有这里说 "light userdata"**（lauxlib.c:202）。`type()` 说的是
   // "userdata"——它走 luaL_typename，没有这条特判。两条文案同源不同规，别合并。
@@ -2930,7 +2930,7 @@ inline std::string got_text(std::uint8_t tt, bool present) {
 /// 都查，所以 `debug.setmetatable(1, {__name = "Num"})` 之后数字也叫 Num。这与
 /// `luaT_objtypename`（只看表与全 userdata，见 `VM::objtypename`）**是两个函数**，
 /// 别互相"顺手统一"。判据：官方 errors.lua 的 "named objects (field '__name')" 块。
-inline std::string got_text(VM& vm, const Value& v, bool present) {
+std::string got_text(VM& vm, const Value& v, bool present) {
   if (!present) return "no value";
   if (obj::Table* mt = vm.metatable_of(v)) {
     // 每次报错 intern 一枚 "__name"：参考同一路（luaS_new），且报错路径不是
@@ -2950,7 +2950,7 @@ inline std::string got_text(VM& vm, const Value& v, bool present) {
 /// 止血），第七批拆掉。`present` 是"这个实参到底给了没有"：缺席要说
 /// "got no value"，而且**绝不能**去读那个槽（上一个调用的垃圾；实测
 /// `coroutine.resume()` 曾报 "thread expected, got string"）。
-[[noreturn]] inline void argerr(VM& vm, int arg, std::string_view want,
+[[noreturn]] void argerr(VM& vm, int arg, std::string_view want,
                                 std::uint8_t got, bool present = true) {
   argerr(vm, arg, std::string(want) + " expected, got " + got_text(got, present));
 }
@@ -2959,7 +2959,7 @@ namespace base {
 
 /// pcall 收尾（参考 finishpcall）：在结果前插 ok 位。err=true 时"结果"就是
 /// 那一个错误值 → (false, err)。inline 路径与 yield 续延路径共用。
-inline int c_pcall_cont(VM& vm, int base, int, bool err) {
+int c_pcall_cont(VM& vm, int base, int, bool err) {
   const int n = vm.top() - base;
   vm.ensure(base + n + 1);
   for (int i = n; i > 0; i--) vm.s(base + i) = vm.s(base + i - 1);
@@ -2968,7 +2968,7 @@ inline int c_pcall_cont(VM& vm, int base, int, bool err) {
 }
 
 /// pcall(f, ...) → ok, ...（参考 luaB_pcall + finishpcall）
-inline int c_pcall(VM& vm, int base, int narg) {
+int c_pcall(VM& vm, int base, int narg) {
   if (narg < 1) err_expected(vm, 1);  // 参考 luaB_pcall 的 luaL_checkany(L, 1)
   // deque 端插不失效**引用**（标准保证，迭代器才失效），故 self 跨 call 有效
   CallInfo* self = &vm.cis().back();
@@ -3021,7 +3021,7 @@ inline int c_pcall(VM& vm, int base, int narg) {
 
 /// error(msg [, level])：字符串且 level>0 才加位置前缀；非串值原样抛出
 /// （参考 luaB_error：luaL_where(level) .. msg → lua_error）
-inline int c_error(VM& vm, int base, int narg) {
+int c_error(VM& vm, int base, int narg) {
   // **不能直接读 vm.s(base)**：`error()` 一个参数都没有，那个槽是上一个调用
   // 留下的垃圾（实测本侧曾把垃圾串当错误对象抛出去，把后面的输出都冲掉了）。
   // 参考的 lua_settop(L, 1) 让"缺席"变成 nil，再由 luaG_errormsg 换成
@@ -3048,7 +3048,7 @@ inline int c_error(VM& vm, int base, int narg) {
 /// collectgarbage(1) 是 "invalid option '1'" 而不是类型错误（实测）。
 /// 浮点这里参考用 %.14g（luaL_tolstring），本侧复用 tostring 的 %.15g——
 /// 差异只出现在"拿一个浮点当 GC 选项"这种必然报错的消息里，记在案不追。
-inline std::string option_name(VM& vm, const Value& v) {
+std::string option_name(VM& vm, const Value& v) {
   if (is_string(&v)) return std::string(vm.string_view_of(v));
   char buf[64];
   std::size_t n = 0;
@@ -3067,7 +3067,7 @@ inline std::string option_name(VM& vm, const Value& v) {
 /// 的总字节，本侧只统计走 Collector 的对象（VM 的 vector/deque 不在内）。
 /// 所以差分语料只断言它的"量级与单调性"（回收后变小、分配后变大），
 /// 不逐字节比。
-inline int c_collectgarbage(VM& vm, int base, int narg) {
+int c_collectgarbage(VM& vm, int base, int narg) {
   // 顺序即 lua_gc 的选项码（参考用 opts[]/optsnum[] 两张表对出来）
   static constexpr std::string_view opts[] = {
       "stop", "restart", "collect", "count", "step",
@@ -3176,7 +3176,7 @@ inline int c_collectgarbage(VM& vm, int base, int narg) {
 namespace co {
 
 /// coroutine.create(f) → thread
-inline int c_create(VM& vm, int base, int narg) {
+int c_create(VM& vm, int base, int narg) {
   if (narg < 1 || !state::is_function(&vm.s(base)))
     argerr(vm, 1, "function", arg_at(vm, base, narg, 1).tt, narg >= 1);
   Coroutine* c = vm.new_coroutine();
@@ -3187,13 +3187,13 @@ inline int c_create(VM& vm, int base, int narg) {
 }
 
 /// coroutine.wrap(f) → 可调用的"自动 resume"函数（C 闭包，上值 0 = 协程）
-inline int c_wrap(VM& vm, int base, int narg);
+int c_wrap(VM& vm, int base, int narg);
 
 /// coroutine.yield(...)：把参数作为交回 resume 的值，抛 Yield 挂起。
 /// 参数在 [base, base+narg)，top=base+narg。yield CI 留在 cis 上供下次
 /// resume 收尾；**尾调用形态（return yield(x)）不推 CI**，故实参基址记在
 /// 协程里（参考用 ci->u2.nyield + 续延，等价）。
-inline int c_yield(VM& vm, int base, int) {
+int c_yield(VM& vm, int base, int) {
   if (vm.cur == vm.main_co)
     // **skip=0**：参考是 lua_yieldk（ldo.c:1019）里的 luaG_runerror，而
     // luaG_runerror 只在 `isLua(ci)` 时加位置前缀——此刻 ci 是 coroutine.yield
@@ -3220,7 +3220,7 @@ inline int c_yield(VM& vm, int base, int) {
 enum class Kind : std::uint8_t { Returned, Yielded, Errored, NoSpace };
 
 /// 不可 resume 的判定（参考 lua_resume 开头，ldo.c:972-979）。空 = 可 resume。
-inline std::string_view resumable_err(const Coroutine* c) {
+std::string_view resumable_err(const Coroutine* c) {
   if (c->status == state::CoStatus::Running)
     return "cannot resume non-suspended coroutine";
   if (c->status == state::CoStatus::Dead) return "cannot resume dead coroutine";
@@ -3229,7 +3229,7 @@ inline std::string_view resumable_err(const Coroutine* c) {
 
 /// 跑协程直到 yield / 返回 / 出错（参考 auxresume + lua_resume）。值写到
 /// 调用者栈 resbase..（不含 ok 位）。切 cur 指针，main 的栈在协程运行期不动。
-inline std::pair<Kind, int> resume_into(VM& vm, Coroutine* c,
+std::pair<Kind, int> resume_into(VM& vm, Coroutine* c,
                                         const std::vector<Value>& args,
                                         int resbase) {
   Coroutine* caller = vm.cur;
@@ -3334,7 +3334,7 @@ inline std::pair<Kind, int> resume_into(VM& vm, Coroutine* c,
 
 /// coroutine.resume(co, ...) → ok, ...。参考 resume 从不抛错：dead/active
 /// 等一律返回 (false, msg)（luaB_coresume 的 r<0 分支）。
-inline int c_resume(VM& vm, int base, int narg) {
+int c_resume(VM& vm, int base, int narg) {
   auto fail = [&](std::string_view msg) {
     vm.ensure(base + 2);
     set_bool(&vm.s(base), false);
@@ -3365,7 +3365,7 @@ inline int c_resume(VM& vm, int base, int narg) {
 /// 而 `coroutine.resume` 不会。所以"协程里 error 之后 <close> 还要跑"
 /// 这条**只对 wrap 成立**（locals.lua:1031-1051 的现场：pcall(co) 之后
 /// x 必须已经变 true）。漏了它，__close 永远不跑，且没有别的路径会补。
-inline Value reset_dead_thread(VM& vm, Coroutine* c) {
+Value reset_dead_thread(VM& vm, Coroutine* c) {
   Value errval = c->err;
   bool failed = c->errored;
   // **cis()/top() 都是 `vm.cur` 的**：c_close 里先 `vm.cur = c` 再清。
@@ -3407,7 +3407,7 @@ inline Value reset_dead_thread(VM& vm, Coroutine* c) {
 
 /// wrap 产物的实现（参考 luaB_auxwrap）：出错则先把协程内的 tbc 变量关掉
 /// （lua_closethread，见 reset_dead_thread），再给错误值加调用点位置后 raise。
-inline int c_wrap_call(VM& vm, int base, int narg) {
+int c_wrap_call(VM& vm, int base, int narg) {
   Coroutine* c = state::co_value(&state::cl_value(&vm.s(base - 1))->upvalues[0]);
   if (auto e = resumable_err(c); !e.empty()) vm.error(std::string(e), 1);
   std::vector<Value> args;
@@ -3445,7 +3445,7 @@ inline int c_wrap_call(VM& vm, int base, int narg) {
 ///   normal（它 resume 了我）→ raise "cannot close a normal coroutine"
 ///   关自己            → **不返回**：协程就此结束（0 结果，或 __close 的错误）
 ///   关 main（当前）   → raise "cannot close main thread"
-inline int c_close(VM& vm, int base, int narg) {
+int c_close(VM& vm, int base, int narg) {
   Coroutine* c = vm.cur;  // 无参 = 关当前线程（参考 getoptco）
   if (narg >= 1) {
     if (!state::is_thread(&vm.s(base)))
@@ -3538,7 +3538,7 @@ inline int c_close(VM& vm, int base, int narg) {
 }
 
 /// coroutine.running() → co, ismain
-inline int c_running(VM& vm, int base, int) {
+int c_running(VM& vm, int base, int) {
   vm.ensure(base + 2);
   state::set_thread(&vm.s(base), vm.cur);
   set_bool(&vm.s(base + 1), vm.cur == vm.main_co);
@@ -3546,7 +3546,7 @@ inline int c_running(VM& vm, int base, int) {
 }
 
 /// coroutine.status(co) → "running"|"suspended"|"normal"|"dead"
-inline int c_status(VM& vm, int base, int narg) {
+int c_status(VM& vm, int base, int narg) {
   // 参考是 luaL_checktype(L, 1, LUA_TTHREAD) ⇒ `coroutine.status()` 报
   // "thread expected, got no value"（实测），所以这里**要**看 narg
   if (narg < 1 || !state::is_thread(&vm.s(base)))
@@ -3563,7 +3563,7 @@ inline int c_status(VM& vm, int base, int narg) {
   return 1;
 }
 
-inline int c_isyieldable(VM& vm, int base, int narg) {
+int c_isyieldable(VM& vm, int base, int narg) {
   // 参考 lcorolib.c:163 luaB_yieldable：getoptco = 无参取当前线程，有参必须是
   // thread（否则 "bad argument #1 to 'coroutine.isyieldable' (thread expected,
   // got X)"），然后答 yieldable(co)。
@@ -3591,7 +3591,7 @@ inline int c_isyieldable(VM& vm, int base, int narg) {
   return 1;
 }
 
-inline int c_wrap(VM& vm, int base, int narg) {
+int c_wrap(VM& vm, int base, int narg) {
   if (narg < 1 || !state::is_function(&vm.s(base)))
     argerr(vm, 1, "function", arg_at(vm, base, narg, 1).tt, narg >= 1);
   Coroutine* c = vm.new_coroutine();
@@ -3619,7 +3619,7 @@ namespace fin {
 /// 名表（依赖方向），所以整条判据做成钩子；命中才把对象迁进 finobj。
 /// 参考用 `gfasttm(g, mt, TM_GC)`——那是个带失效协议的缓存，语义上等价于
 /// 直接查字段，本侧没有缓存（少一处"改了元表忘了失效"的可观测偏差）。
-inline void check_finalizer(gc::Collector& c, GCObject* o, obj::Table* mt) {
+void check_finalizer(gc::Collector& c, GCObject* o, obj::Table* mt) {
   VM* vm = static_cast<VM*>(c.ctx());
   if (vm == nullptr || vm->tmname[ltm::TmGc] == nullptr) return;
   Value k;
@@ -3637,7 +3637,7 @@ inline void check_finalizer(gc::Collector& c, GCObject* o, obj::Table* mt) {
 ///     终结器写错而整个失败；
 ///   * **期间不推 GC 步**（参考 `gcstp |= GCSTPGC`）：否则 `__gc` 里一次分配
 ///     就能在回收中途再插一轮回收。
-inline void call_gc(gc::Collector& c, GCObject* o) {
+void call_gc(gc::Collector& c, GCObject* o) {
   VM* vm = static_cast<VM*>(c.ctx());
   if (vm == nullptr) return;  // VM 已销毁（关闭期不跑 __gc，见 PLAN 的已知偏差）
   Value v;
@@ -3700,7 +3700,7 @@ inline void call_gc(gc::Collector& c, GCObject* o) {
 }  // namespace fin
 
 /// 注册 base 桩（pcall/error）到 globals（M6 迁入正式 base 库）
-inline void register_base_stub(VM& vm) {
+void register_base_stub(VM& vm) {
   auto reg = [&](std::string_view n, CFn f) {
     Value k, v;
     vm.set_str(&k, n);
@@ -3713,7 +3713,7 @@ inline void register_base_stub(VM& vm) {
 }
 
 /// 注册协程库到 globals（M6 正式 base 库落地后迁移）
-inline void register_coroutine_lib(VM& vm) {
+void register_coroutine_lib(VM& vm) {
   // 注册成 **coroutine 表**（与参考一致：官方套件写的是 coroutine.create）。
   // 之前只挂扁平全局名，官方文件第一行 coroutine.running() 就撞墙。
   // 扁平名仍要保留的话走 libs::alias_flat，由测试驱动自己加，不塞进 VM。
@@ -3745,7 +3745,7 @@ inline void register_coroutine_lib(VM& vm) {
 }
 
 // ---------- 装配 ----------
-inline void setup(VM& vm) {
+void setup(VM& vm) {
   // vmcall 多了个默认参数（尾调用要传 __call 穿透计数），函数指针类型对不上，
   // 用无捕获 lambda 包一层（与 tryfunc_fn 同一套办法）。
   vm.call_fn = [](VM& v, int f, int a, int r) { return vmcall(v, f, a, r); };

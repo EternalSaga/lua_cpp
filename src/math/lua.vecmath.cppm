@@ -76,29 +76,29 @@ import lua.ffi;
 export namespace lua::vecmath {
 
 // ---------- vec3：全部按值进出（12 字节，一次 movaps 都装得下） ----------
-inline glm::vec3 make(double x, double y, double z) {
+glm::vec3 make(double x, double y, double z) {
   return glm::vec3(static_cast<float>(x), static_cast<float>(y),
                    static_cast<float>(z));
 }
-inline glm::vec3 add(glm::vec3 a, glm::vec3 b) { return a + b; }
-inline glm::vec3 sub(glm::vec3 a, glm::vec3 b) { return a - b; }
-inline glm::vec3 mul(glm::vec3 a, double k) {
+glm::vec3 add(glm::vec3 a, glm::vec3 b) { return a + b; }
+glm::vec3 sub(glm::vec3 a, glm::vec3 b) { return a - b; }
+glm::vec3 mul(glm::vec3 a, double k) {
   return a * static_cast<float>(k);
 }
-inline double dot(glm::vec3 a, glm::vec3 b) { return glm::dot(a, b); }
-inline glm::vec3 cross(glm::vec3 a, glm::vec3 b) { return glm::cross(a, b); }
-inline double length(glm::vec3 v) { return glm::length(v); }
-inline glm::vec3 normalize(glm::vec3 v) { return glm::normalize(v); }
-inline glm::vec3 lerp(glm::vec3 a, glm::vec3 b, double t) {
+double dot(glm::vec3 a, glm::vec3 b) { return glm::dot(a, b); }
+glm::vec3 cross(glm::vec3 a, glm::vec3 b) { return glm::cross(a, b); }
+double length(glm::vec3 v) { return glm::length(v); }
+glm::vec3 normalize(glm::vec3 v) { return glm::normalize(v); }
+glm::vec3 lerp(glm::vec3 a, glm::vec3 b, double t) {
   return glm::mix(a, b, static_cast<float>(t));
 }
-inline glm::vec3 vmin(glm::vec3 a, glm::vec3 b) { return glm::min(a, b); }
-inline glm::vec3 vmax(glm::vec3 a, glm::vec3 b) { return glm::max(a, b); }
-inline double dist(glm::vec3 a, glm::vec3 b) { return glm::distance(a, b); }
+glm::vec3 vmin(glm::vec3 a, glm::vec3 b) { return glm::min(a, b); }
+glm::vec3 vmax(glm::vec3 a, glm::vec3 b) { return glm::max(a, b); }
+double dist(glm::vec3 a, glm::vec3 b) { return glm::distance(a, b); }
 /// `a + b*k` —— 融合乘加。**为什么它比 `add(a, mul(b,k))` 重要得多**：
 /// 实测量出来一次 FFI 调用约 24ns，而一次内联的浮点运算约 3ns，
 /// 所以"少一次跨界"比"少几次浮点运算"值钱得多（PLAN §0.2 的实测）。
-inline glm::vec3 madd(glm::vec3 a, glm::vec3 b, double k) {
+glm::vec3 madd(glm::vec3 a, glm::vec3 b, double k) {
   return a + b * static_cast<float>(k);
 }
 // ---------- 游戏常用的融合动词 ----------
@@ -107,40 +107,40 @@ inline glm::vec3 madd(glm::vec3 a, glm::vec3 b, double k) {
 // 内部做 2–3 次 glm 操作，对外仍然只跨一次界。边界是 16B payload：输出必须
 // 是一个 vec3/vec4 或标量；双输出（位置+速度、一对速度）一次跨界做不到，
 // 那类形状要么拆成两次调用，要么走宿主缓冲（批量档）。
-inline double length_sq(glm::vec3 v) { return glm::dot(v, v); }
+double length_sq(glm::vec3 v) { return glm::dot(v, v); }
 /// 零长度安全：`v == 0` 返回零向量（游戏里方向向量常见）。
-inline glm::vec3 normalize_or_zero(glm::vec3 v) {
+glm::vec3 normalize_or_zero(glm::vec3 v) {
   const float l2 = glm::dot(v, v);
   return l2 > 0.0f ? v * glm::inversesqrt(l2) : glm::vec3(0.0f);
 }
 /// `v` 关于法线 `n` 的反射。**`n` 必须已归一化**（与 GLSL reflect 同规）。
-inline glm::vec3 reflect(glm::vec3 v, glm::vec3 n) {
+glm::vec3 reflect(glm::vec3 v, glm::vec3 n) {
   return glm::reflect(v, n);
 }
 
 // ---------- vec4：和 vec3 一样是值（16B inline，`=` 是拷贝） ----------
-inline glm::vec4 vec4_make(double x, double y, double z, double w) {
+glm::vec4 vec4_make(double x, double y, double z, double w) {
   return glm::vec4(static_cast<float>(x), static_cast<float>(y),
                    static_cast<float>(z), static_cast<float>(w));
 }
-inline glm::vec4 vec4_add(glm::vec4 a, glm::vec4 b) { return a + b; }
-inline glm::vec4 vec4_sub(glm::vec4 a, glm::vec4 b) { return a - b; }
-inline glm::vec4 vec4_mul(glm::vec4 a, double k) {
+glm::vec4 vec4_add(glm::vec4 a, glm::vec4 b) { return a + b; }
+glm::vec4 vec4_sub(glm::vec4 a, glm::vec4 b) { return a - b; }
+glm::vec4 vec4_mul(glm::vec4 a, double k) {
   return a * static_cast<float>(k);
 }
-inline double vec4_dot(glm::vec4 a, glm::vec4 b) { return glm::dot(a, b); }
-inline double vec4_length(glm::vec4 v) { return glm::length(v); }
-inline glm::vec4 vec4_normalize(glm::vec4 v) { return glm::normalize(v); }
-inline bool vec4_equals(glm::vec4 a, glm::vec4 b) { return a == b; }
+double vec4_dot(glm::vec4 a, glm::vec4 b) { return glm::dot(a, b); }
+double vec4_length(glm::vec4 v) { return glm::length(v); }
+glm::vec4 vec4_normalize(glm::vec4 v) { return glm::normalize(v); }
+bool vec4_equals(glm::vec4 a, glm::vec4 b) { return a == b; }
 // 融合原语：一次跨界做 2 个 glm 操作。**不是惰性求值**，就是一个固定的
 // C++ 函数体；输出仍是一个 vec4（≤16B payload），所以能保持值语义。
-inline glm::vec4 vec4_madd(glm::vec4 a, glm::vec4 b, double k) {
+glm::vec4 vec4_madd(glm::vec4 a, glm::vec4 b, double k) {
   return a + b * static_cast<float>(k);
 }
-inline glm::vec4 vec4_normalize_add(glm::vec4 a, glm::vec4 b) {
+glm::vec4 vec4_normalize_add(glm::vec4 a, glm::vec4 b) {
   return glm::normalize(a + b);
 }
-inline glm::vec4 vec4_lerp(glm::vec4 a, glm::vec4 b, double t) {
+glm::vec4 vec4_lerp(glm::vec4 a, glm::vec4 b, double t) {
   return glm::mix(a, b, static_cast<float>(t));
 }
 
@@ -148,28 +148,28 @@ inline glm::vec4 vec4_lerp(glm::vec4 a, glm::vec4 b, double t) {
 //
 // **不是 Borrowed**：`a * b` 的结果是宿主临时值，C++ 没有对象可以借。
 // boxed 值由 GC 管生命周期，脚本可以存、可以跨宿主调用、可以再乘。
-inline glm::mat4 mat4_identity() { return glm::mat4(1.0f); }
-inline glm::mat4 mat4_from_cols(glm::vec4 c0, glm::vec4 c1, glm::vec4 c2,
+glm::mat4 mat4_identity() { return glm::mat4(1.0f); }
+glm::mat4 mat4_from_cols(glm::vec4 c0, glm::vec4 c1, glm::vec4 c2,
                                 glm::vec4 c3) {
   return glm::mat4(c0, c1, c2, c3);
 }
-inline glm::mat4 mat4_mul(glm::mat4 a, glm::mat4 b) { return a * b; }
-inline glm::vec4 mat4_mul_vec(glm::mat4 m, glm::vec4 v) { return m * v; }
+glm::mat4 mat4_mul(glm::mat4 a, glm::mat4 b) { return a * b; }
+glm::vec4 mat4_mul_vec(glm::mat4 m, glm::vec4 v) { return m * v; }
 /// 变换一个**点**：`m * vec4(v, 1)`，平移会生效。游戏里最常用的一格。
-inline glm::vec3 mat4_transform_point(glm::mat4 m, glm::vec3 v) {
+glm::vec3 mat4_transform_point(glm::mat4 m, glm::vec3 v) {
   return glm::vec3(m * glm::vec4(v, 1.0f));
 }
 /// 变换一个**方向/法线**：`m * vec4(v, 0)`，平移不生效。
 /// 非均匀缩放下的法线要用逆转置矩阵，这条只做 `m * v`（与常见引擎的
 /// `transformDirection` 同义）。
-inline glm::vec3 mat4_transform_dir(glm::mat4 m, glm::vec3 v) {
+glm::vec3 mat4_transform_dir(glm::mat4 m, glm::vec3 v) {
   return glm::vec3(m * glm::vec4(v, 0.0f));
 }
-inline glm::mat4 mat4_transpose(glm::mat4 m) { return glm::transpose(m); }
-inline glm::mat4 mat4_inverse(glm::mat4 m) { return glm::inverse(m); }
-inline bool mat4_equals(glm::mat4 a, glm::mat4 b) { return a == b; }
+glm::mat4 mat4_transpose(glm::mat4 m) { return glm::transpose(m); }
+glm::mat4 mat4_inverse(glm::mat4 m) { return glm::inverse(m); }
+bool mat4_equals(glm::mat4 a, glm::mat4 b) { return a == b; }
 /// 列主序：`m[col][row]`（与 glm 一致）。0-based 方言里 col/row 从 0 起。
-inline double mat4_at(glm::mat4 m, std::int64_t col, std::int64_t row) {
+double mat4_at(glm::mat4 m, std::int64_t col, std::int64_t row) {
   return static_cast<double>(m[static_cast<glm::length_t>(col)]
                               [static_cast<glm::length_t>(row)]);
 }
@@ -181,7 +181,7 @@ namespace detail {
 /// `ffi::Extern` 只认 `vm.globals`（ADR-0015 决策 6：注册表挂 VM 实例上），
 /// 没有"注册到指定表"的入口。这里走"先落全局（那一刻它就有根）→ 复制进表
 /// → 把全局删掉"这条路：**中间任何一步都不会出现无根的值**。
-inline void move_from_globals(state::VM& vm, obj::Table* lib,
+void move_from_globals(state::VM& vm, obj::Table* lib,
                               std::string_view lua_name, std::string_view tmp) {
   Value k;
   vm.set_str(&k, tmp);
@@ -196,7 +196,7 @@ inline void move_from_globals(state::VM& vm, obj::Table* lib,
 }
 
 template <class R, class... A>
-inline void reg_ns(state::VM& vm, obj::Table* lib, std::string_view ns,
+void reg_ns(state::VM& vm, obj::Table* lib, std::string_view ns,
                    std::string_view name, R (*fn)(A...)) {
   std::string tmp;
   tmp.reserve(ns.size() + 1 + name.size());
@@ -208,14 +208,14 @@ inline void reg_ns(state::VM& vm, obj::Table* lib, std::string_view ns,
 }
 
 template <class R, class... A>
-inline void reg(state::VM& vm, obj::Table* lib, std::string_view name,
+void reg(state::VM& vm, obj::Table* lib, std::string_view name,
                 R (*fn)(A...)) {
   reg_ns(vm, lib, "vec3", name, fn);
 }
 
 /// 建一个名字空间表并挂进全局。**GC 顺序**：`new_table` 后立刻上锚，
 /// 中间任何一步（intern、t_set 建哈希）都可能分配。
-inline obj::Table* make_lib(state::VM& vm, std::string_view name,
+obj::Table* make_lib(state::VM& vm, std::string_view name,
                             std::uint32_t hint) {
   obj::Table* lib = vm.gc_.new_table(0, hint);
   vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(lib));
@@ -229,7 +229,7 @@ inline obj::Table* make_lib(state::VM& vm, std::string_view name,
 
 }  // namespace detail
 
-inline void open_vec4(state::VM& vm) {
+void open_vec4(state::VM& vm) {
   // 16B、平凡 ⇒ 内联值，`=` 拷贝（与 vec3 同一档）。
   ffi::Aggregate<glm::vec4>(vm, "Vec4")
       .Field<&glm::vec4::x>()
@@ -251,7 +251,7 @@ inline void open_vec4(state::VM& vm) {
   detail::reg_ns(vm, lib, "vec4", "lerp", &vec4_lerp);
 }
 
-inline void open_mat4(state::VM& vm) {
+void open_mat4(state::VM& vm) {
   // 64B、平凡但放不进 16B payload ⇒ boxed 值，生命周期归 GC。
   ffi::Boxed<glm::mat4>(vm, "Mat4");
 
@@ -277,7 +277,7 @@ inline void open_mat4(state::VM& vm) {
 /// **GC 顺序照 `libs::open_string` 的范例**（AGENTS §4.3）：
 /// `new_table` 之后立刻 `anchor_obj`，因为下面每一步（intern 名字、
 /// `t_set` 建哈希）都可能分配。
-inline void open(state::VM& vm) {
+void open(state::VM& vm) {
   // 1. 类型身份：`Vec3` 这个名字进注册表，字段表给 `.x/.y/.z`。
   //    12 字节、平凡可复制 ⇒ 按值进出、零分配（ADR-0008 决策 1）。
   ffi::Aggregate<glm::vec3>(vm, "Vec3")

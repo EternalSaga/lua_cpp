@@ -1,6 +1,12 @@
 # 需求：可编辑数据表的序列化 / 反序列化 / 修改
 
-> **状态**：需求 / 草案（2026-12-21 立，未实现）。
+> **状态**：已实现（2026-12-22）。
+> 落点：`src/data/lua.data.cppm`（`module lua.data`，不 import VM/GC/embed）、
+> `src/data/lua.data_embed.cppm`（`module lua.data_embed`，显式深拷贝桥
+> `from_embed` / `to_embed`）、`tests/unit/data_test.cpp` 与
+> `tests/unit/data_bridge_test.cpp`；负对照在 `tools/reftable/negctl.py` 的
+> `data-*` 六条。重复键采用**后写覆盖**（与 Lua/配置语义一致）；位置元素与显式
+> 整数键分开存（`{[1]=v}` 留在映射，`{v}` 在数组）；空表两形态都规范写成 `{}`。
 > 第一消费者 = RGL 编辑器的项目配置读写（`project.lua`、`scenes/*.lua`、后续编辑器拥有的
 > 数据文档）。RGL 当前用 `fmt::format` 拼模板、`mesh_cell_map_io::toLuaSource` 手写规范化
 > 输出；编辑已有配置则没有统一的 table 读写面。本文只写要什么、边界与验收，不规定实现顺序。

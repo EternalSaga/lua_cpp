@@ -6,7 +6,7 @@
 #   ./test.sh check        # 只跑完整性 + 资产预检（不建不跑，秒级）
 #   ./test.sh quick        # check + 常规构建 + 八网 + 全部差分网
 #   ./test.sh full         # quick + asan 构建 + asan 八网 + 差分网 asan 档
-#   ./test.sh negctl [--only=…]   # 负对照（插桩档 + 源码变异档）
+#   ./test.sh negctl [--only=…]   # 负对照（共享库变异：每条只重编被改 TU）
 #
 # 为什么要有这个文件：此前"跑哪些测试"散在 build.sh 的内联行、AGENTS 的表格和
 # 我的记忆里。三处不一致时没有任何东西会响——**新增一张网而没人跑它，与那张网
@@ -29,9 +29,9 @@ JOBS=${JOBS:-$(nproc 2>/dev/null || echo 8)}
 # 今天有一次生成器在二分定位里打转 42 分钟没人发现——判据再对，跑不完就等于没有。
 # 阈值必须高于合法最坏情况，否则它会把"慢"报成"坏"：
 #   quick/full 单步最慢 <1 分钟 ⇒ 600s 是极安全的挂死探测
-#   negctl 单步 legitimately ~8 分钟 ⇒ 那一档单独放宽（见下）
+#   negctl 单步可能要跑几百条变异 ⇒ 那一档单独放宽（见下）
 STEP_TIMEOUT=${STEP_TIMEOUT:-600}
-UNIT_NETS="gc_tests str_tests num_tests lex_tests parse_tests dump_tests code_tests vm_tests"
+UNIT_NETS="gc_tests str_tests num_tests lex_tests parse_tests dump_tests code_tests vm_tests data_tests data_bridge_tests"
 FAILS=()
 STEP_LINES=()
 
@@ -111,9 +111,7 @@ gate() {   # 资产/清单不齐就别跑：在那种树上跑网只会给出假
   step "netcheck" $PY tools/reftable/netcheck.py
   # **变异锚点也属于"清单"**：锚点是源码里的精确文本，源码一改就失配。它此前
   # 只在 negctl 的 main 里核，而 main 在核它之前要写 40 多个探针文件、在它之后
-  # 才碰昂贵的行为预检 ⇒ 实测一次失配（改 src/load 的签名，三条变异对不上）
-  # 烧掉整条 negctl 流水线的 200 秒——5 棵工作树都建完了才报"锚点对不上"，
-  # 而 quick/full 全程不响。挪到秒级档，0.2s。
+  # 才碰昂贵的行为预检。挪到秒级档，0.2s，源码改过时当场点名。
   step "negctl-anchors" $PY tools/reftable/negctl.py --static
   if [ ${#FAILS[@]} -gt 0 ]; then
     echo; echo "!! 完整性/资产预检没过 —— 先修它。在这种树上跑网会给出假绿"
@@ -123,12 +121,10 @@ gate() {   # 资产/清单不齐就别跑：在那种树上跑网只会给出假
 
 # ---------------- negctl 并行分片 ----------------
 # **分片不是"把测试拆开"**（那不减总墙钟，用户 2026-11-02 否过）：这里是
-# **并发**——插桩档共用同一份二进制、各分片只读语料；源码档每个分片一棵
-# `git worktree` + 自己的 `build-asan`（AGENTS：「要并行就给它一份独立的树」）。
-# 墙钟 = 单份耗时（不是 N 份相加），代价是 N 棵树各一次 asan 构建（实测
-# 一棵 43s / -j8，并行准备 ~90s）。
+# **并发**。共享库变异不改源码、不改构建产物（临时 liblua_core.so 放各自的
+# temp 目录，经 LD_LIBRARY_PATH 加载），所以 N 片可以共用同一棵树和构建目录，
+# 不再需要 worktree / N 份 asan 构建。
 NEGCTL_WORKERS=${NEGCTL_WORKERS:-5}
-NEGCTL_TREES=${NEGCTL_TREES:-/tmp/opencode/negctl-trees}
 
 # ---------------------------------------------------------------- 分片看守
 # 分片日志**必须无缓冲**：被信号杀掉时，块缓冲的 stdout 会整块丢掉 ⇒ 日志 0 字节，
@@ -219,140 +215,6 @@ negctl_fan() {
     tail -20 "/tmp/opencode/negctl.$label.$i.log" | sed 's/^/    /'
   done
   return $rc
-}
-
-# 源码档专用：每个分片把 ROOT 指到自己的树（NEGCTL_ROOT），构建目录跟着走。
-# `--jobs=2`：N 份各开 8 路会互相踩，2 路 × 3 份才是这台机器的甜点。
-negctl_fan_trees() {
-  local n="$1" label="$2"; shift 2
-  local i pids=() fails=() rc=0
-  for i in $(seq 1 "$n"); do
-    local extra=()
-    [ "$i" -gt 1 ] && extra=(--skip-preflight)
-    negctl_shard "$label" "$i" "$n" env NEGCTL_ROOT="$NEGCTL_TREES/w$i" \
-      timeout -k 5 "$STEP_TIMEOUT" "$@" --jobs=3 \
-      ${extra[@]+"${extra[@]}"}
-    pids+=("$NEGCTL_LAST_PID")
-  done
-  for i in "${!pids[@]}"; do
-    wait "${pids[$i]}" || fails+=("$((i+1))")
-  done
-  for i in "${fails[@]}"; do
-    rc=1
-    echo "— 分片 $i/$n 失败，尾部："
-    tail -20 "/tmp/opencode/negctl.$label.$i.log" | sed 's/^/    /'
-  done
-  return $rc
-}
-
-# **并行分片的前提：工作区 == HEAD**。worktree 来自 HEAD，未提交的改动在分片里
-# 根本不存在——那样跑出来的"全绿"验的不是你手上的代码。这条要在生成器**之前**
-# 查（生成器会把 src 改成插桩态，之后再查必然误报）。
-negctl_require_clean() {
-  local d m
-  d=$(git status --porcelain -- src test.sh tools/reftable/negctl.py 2>/dev/null)
-  # **也要查插桩残留**：`git status` 干净不等于源码干净——插桩态的 src 被
-  # `git add -A` 提交过两次（都是我在生成器之后直接提交），那时 status 是干净的，
-  # 而每个分片的 worktree 都带着 MUT 标记 ⇒ 源码档整档拒绝开工。
-  m=$(grep -rl "NEGCTL-INSTR" src/ 2>/dev/null | head -5)
-  if [ -n "$d$m" ]; then
-    [ -n "$d" ] && { echo "工作树有未提交改动 ⇒ 分片会用 HEAD 的代码，结论对不上："; echo "$d" | sed 's/^/  /'; }
-    [ -n "$m" ] && { echo "源码里还有插桩标记（NEGCTL-INSTR）："; echo "$m" | sed 's/^/  /'; echo "修复：git checkout -- src/（若已提交，先 checkout 到干净版本再提交）"; }
-    echo "或 NEGCTL_WORKERS=1 走单树。"
-    return 3
-  fi
-}
-
-# 建 N 棵树并各自 cmake configure + 并行构建。
-# **脏树拒绝开工**：worktree 来自 HEAD，未提交的改动在分片里不存在——那样
-# 跑出来的"全绿"验的不是你手上的代码。要本地试就跑 NEGCTL_WORKERS=1。
-# **构建并发要按可用内存夹一道**（2026-11-02 OOM 的第二因；第一因是孤儿探针，
-# 见 tools/reftable/procreap_selftest.py）。实测：这台 24 核 / 30G 的机器上
-# `ninja -j8` 编 asan，clang++ 的**峰值合计** 11.5G ⇒ 每路约 1.4G。五棵树各开
-# 两路就是 10 路并发 ≈ 14G，再和插桩档那一段重叠，机器长期贴在 OOM 边缘——
-# 那时任何一点泄漏都会立刻杀掉不相干的程序（实测被杀的是微信和 clangd，
-# 不是我们的进程，于是"negctl 把系统搞坏了"这件事在 dmesg 里根本看不出来）。
-# 并发不写死，按**当下可用内存**算：总路数 = 可用MB / 1792（实测每路 1.4G，
-# 留 25% 余量），平摊到每棵树，至少 1。健康机器上这个夹子基本不咬（可用 19G
-# ⇒ 总 10 路 ⇒ 每树 2 路，与原来写死的值相同）；内存已经紧张时才生效，正是该
-# 退让的时候——**宁可慢，不要把机器推到 OOM 边缘让内核去杀不相干的程序**。
-mem_jobs_per_tree() {
-  local workers="$1" avail_mb total ncpu per
-  avail_mb=$(awk '/MemAvailable/ {print int($2/1024); exit}' /proc/meminfo)
-  [ -z "$avail_mb" ] && { echo 2; return; }
-  ncpu=$(nproc 2>/dev/null || echo 8)
-  total=$(( avail_mb / 1792 ))
-  [ "$total" -lt 1 ] && total=1
-  [ "$total" -gt "$ncpu" ] && total="$ncpu"
-  per=$(( total / workers ))
-  [ "$per" -lt 1 ] && per=1
-  echo "$per"
-}
-
-# 并行分片要 N 棵 asan 树。**磁盘不足时的失败长得很像 OOM**——2026-11-04
-# 现场：`/tmp` 是 16G tmpfs，被历次留下的临时构建树吃掉只剩 3.7GB，
-# negctl 连红三次，每次都是"随机几片日志 0 字节"，我先按 OOM 查了两轮
-# （`/proc/vmstat` 与 cgroup 的 `oom_kill` 都是 0）、又按 killpg 查了一轮，
-# 都不是。真相是 `df -h /tmp`。⇒ **先量再开工，让失败因为对的理由响。**
-#
-# 阈值**现量**：拿本仓 `build-asan` 的实际大小当一棵树的估计（实测 457MB），
-# 乘 2 留余量。写死的常数会随着库变大而失效（AGENTS 记过三次）。
-negctl_require_space() {
-  local workers="${NEGCTL_WORKERS:-5}" per need base avail_mb
-  per=$(du -sm build-asan 2>/dev/null | cut -f1)
-  [ -z "$per" ] && per=600
-  need=$(( workers * per * 2 ))
-  base=$(dirname "$NEGCTL_TREES")
-  avail_mb=$(df -Pm "$base" 2>/dev/null | awk 'NR==2 {print $4}')
-  [ -z "$avail_mb" ] && { echo "量不到 $base 的可用空间"; return 1; }
-  if [ "$avail_mb" -lt "$need" ]; then
-    echo "磁盘空间不足：$NEGCTL_TREES 需要 ≥${need}MB" \
-         "(${workers} 棵 × ${per}MB × 2)，实际 ${avail_mb}MB"
-    echo "  **这不是 OOM**：分片日志会变成 0 字节、随机死几片，和内存问题长得一样。"
-    echo "  先清临时构建树：du -sh $base/* | sort -hr | head"
-    return 1
-  fi
-  echo "  可用 ${avail_mb}MB ≥ 需要 ${need}MB（${workers} 棵 × ${per}MB × 2）"
-}
-
-negctl_prepare_trees() {
-  local n="$1" i d pids=()
-  git worktree prune
-  rm -rf "$NEGCTL_TREES"; mkdir -p "$NEGCTL_TREES"
-  for i in $(seq 1 "$n"); do
-    d="$NEGCTL_TREES/w$i"
-    git worktree add --detach --force "$d" HEAD >/dev/null 2>&1 || return 1
-    cmake -S "$d" -B "$d/build-asan" -G Ninja \
-      -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-      -DLUACPP_SANITIZERS=ON -DLUACPP_LTO=OFF >/dev/null 2>&1 || return 1
-  done
-  local j; j=$(mem_jobs_per_tree "$n")
-  echo "  分片树并发：每树 -j$j（$n 棵，按可用内存夹）" >&2
-  for i in $(seq 1 "$n"); do
-    ( cmake --build "$NEGCTL_TREES/w$i/build-asan" -j"$j" >/dev/null 2>&1 ) &
-    pids+=($!)
-  done
-  for p in "${pids[@]}"; do wait "$p" || return 1; done
-}
-
-# 等后台的工作树准备（见 negctl 分支里的重叠）。失败时把它的日志尾巴打出来。
-negctl_wait_prep() {
-  [ -n "${NEGCTL_PREP_PID:-}" ] || { echo "没有在跑的工作树准备"; return 1; }
-  wait "$NEGCTL_PREP_PID" || {
-    echo "工作树准备失败，日志尾部："
-    tail -20 /tmp/opencode/prep.log | sed 's/^/    /'
-    return 1
-  }
-}
-
-negctl_cleanup_trees() {
-  local i d
-  for i in $(seq 1 "${NEGCTL_WORKERS:-5}"); do
-    d="$NEGCTL_TREES/w$i"
-    [ -d "$d" ] && git worktree remove --force "$d" >/dev/null 2>&1
-  done
-  git worktree prune
-  rm -rf "$NEGCTL_TREES"
 }
 
 case "$MODE" in
@@ -495,68 +357,25 @@ case "$MODE" in
     step "shape-reconcile" $PY tools/ffi/reconcile.py
     ;;
   negctl)
-    # **10 分钟是硬上限**（用户 2026-11-02 定）：negctl 也用它，没有 30 分钟的
-    # 豁免。历史：源码档曾因为"每条变异都全量重建"要 43 分钟，被 600s 砍成
-    # HANG，那一档被放宽到 1800s；"跳过已插桩变异 + 只建要跑的目标"之后降到
-    # 481s / 560s。**切片顺序跑不减总墙钟**（用户明确否过那条路），所以现在
-    # 分片是**并发**的，且源码档每片一棵独立树——墙钟真的除以 N。
-    # 单步阈值仍是挂死探测（600s），不是限速器；要临时调整用
-    # `NEGCTL_STEP_TIMEOUT=… ./test.sh negctl`。
-    # **不再是限速器**（2026-11-04 实测源码档 642.5s）：主判据换成
-    # `negctl_watch` 的静默时长；这个值只是"某片慢得离谱"的兜底。
+    # 共享库变异工装：常规构建把 lua_core 编成共享库、探针源码编成插件、可执行
+    # 文件只是 Boost.DLL 固定宿主；每条变异只编译被改 TU + 重链临时
+    # liblua_core.so，用 LD_LIBRARY_PATH 注入探针进程。构建关 ThinLTO（只验行为，
+    # 不验性能），并显式打开 -DLUACPP_PLUGIN_RIG=ON。
     STEP_TIMEOUT=${NEGCTL_STEP_TIMEOUT:-3600}
-    say "负对照：插桩档 + 源码变异档（缺一档就不是全量）"
-    if [ "${NEGCTL_WORKERS:-5}" -gt 1 ]; then
-      step "工作树预检（并行分片要求工作区 == HEAD）" negctl_require_clean
-      if [ ${#FAILS[@]} -gt 0 ]; then summary; exit 1; fi
-      step "磁盘空间预检（\${NEGCTL_WORKERS} 棵 asan 树）" negctl_require_space
-      if [ ${#FAILS[@]} -gt 0 ]; then summary; exit 1; fi
-    fi
-    # **先 configure，再让生成器用整树构建做裁决**：生成器默认会逐文件
-    # 语法检查（~180s）；给了 `--build-dir` 就只整树构建一次，通过即跳过逐文件。
-    # 这一步和下面 "插桩构建 ninja" 共享同一棵树，ninja 随后基本是 no-op。
-    # **negctl 构建关 ThinLTO**：它只验行为，不验性能；CMake 自己的账说
-    # 源码变异档 345s→~550s 就是每条变异一次 LTO 链接。正式 build / build-asan
-    # 仍然开 LTO（test.sh full 两档）。
-    step "插桩构建配置" env CC=clang++ cmake -S . -B /tmp/opencode/bneg -G Ninja \
+    NEGCTL_BUILD_DIR=${NEGCTL_BUILD:-/tmp/opencode/bneg}
+    say "负对照：共享库变异（每条只重编被改 TU + 重链共享库）"
+    step "变异构建配置" env CC=clang++ cmake -S . -B "$NEGCTL_BUILD_DIR" -G Ninja \
           -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-          -DLUACPP_SANITIZERS=ON -DLUACPP_LTO=OFF \
-          -DCMAKE_CXX_FLAGS=-DLUACPP_NEGCTL
-    step "插桩生成器（整树构建裁决）" $PY \
-          tools/reftable/negctl_instrument.py --all \
-          --build-dir=/tmp/opencode/bneg --jobs="$JOBS"
-    step "插桩构建 ninja" cmake --build /tmp/opencode/bneg -j"$JOBS"
+          -DLUACPP_SANITIZERS=ON -DLUACPP_LTO=OFF -DLUACPP_PLUGIN_RIG=ON
+    step "变异构建 ninja" cmake --build "$NEGCTL_BUILD_DIR" -j"$JOBS"
     if [ "${NEGCTL_WORKERS:-5}" -le 1 ]; then
-      step "negctl [插桩档]" $PY tools/reftable/negctl.py \
-            --instrumented=/tmp/opencode/bneg ${EXTRA[@]+"${EXTRA[@]}"}
+      step "negctl [共享库]" $PY tools/reftable/negctl.py \
+            --build-dir="$NEGCTL_BUILD_DIR" ${EXTRA[@]+"${EXTRA[@]}"}
     else
-      # **工作树准备与插桩档重叠**：两者互不依赖（worktree 来自 HEAD；插桩档
-      # 只读 /tmp/opencode/bneg）。串行时这一步白等 ~90s。
-      negctl_prepare_trees "${NEGCTL_WORKERS}" >/tmp/opencode/prep.log 2>&1 &
-      NEGCTL_PREP_PID=$!
-      step "negctl [插桩档 ${NEGCTL_WORKERS} 路]" negctl_fan "${NEGCTL_WORKERS}" instr \
-            $PY tools/reftable/negctl.py --instrumented=/tmp/opencode/bneg \
-            ${EXTRA[@]+"${EXTRA[@]}"}
+      step "negctl [共享库 ${NEGCTL_WORKERS} 路]" negctl_fan \
+            "${NEGCTL_WORKERS}" mut $PY tools/reftable/negctl.py \
+            --build-dir="$NEGCTL_BUILD_DIR" ${EXTRA[@]+"${EXTRA[@]}"}
     fi
-    # 插桩态的源码里锚点已被生成器替换 ⇒ 源码变异档必须回到干净树才跑得了。
-    step "还原 src/" git checkout -- src/
-    if [ "${NEGCTL_WORKERS:-5}" -le 1 ]; then
-      step "negctl [源码档]" $PY tools/reftable/negctl.py ${EXTRA[@]+"${EXTRA[@]}"}
-    else
-      step "源码档工作树（${NEGCTL_WORKERS} 棵 + asan 构建，与上一步重叠）" \
-            negctl_wait_prep
-      step "negctl [源码档 ${NEGCTL_WORKERS} 路]" negctl_fan_trees \
-            "${NEGCTL_WORKERS}" src $PY tools/reftable/negctl.py \
-            ${EXTRA[@]+"${EXTRA[@]}"}
-      step "清理工作树" negctl_cleanup_trees
-    fi
-    # **两档都要重建**：源码变异档是拿 `build-asan/` 做增量重建的，`还原 src/`
-    # 只还原源码、不还原二进制 ⇒ 收尾若不重建 asan，下一次直接跑网（或跑
-    # `negctl --instrumented` 的预检）会拿到**最后一条变异的产物**。波 8 现场：
-    # gc_tests 在 check_invariant 里 SEGV、vm_tests 355/356、lex_tests 27/28，
-    # 看起来像"探针坏了"，其实是二进制还停在变异态。
-    step "收尾全量重建（build）" cmake --build build -j"$JOBS"
-    step "收尾全量重建（build-asan）" cmake --build build-asan -j"$JOBS"
     ;;
   selftest)
     # **test.sh 自己的负对照。** 一个不会变红的测试入口比没有入口更糟：它造出

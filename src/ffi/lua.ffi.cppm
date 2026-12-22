@@ -238,13 +238,13 @@ template <class T>
 void destroy_owned(void* p) {
   delete static_cast<T*>(p);
 }
-inline void close_owned(OwnedCtrl* c) {
+void close_owned(OwnedCtrl* c) {
   if (c == nullptr || c->closed) return;
   c->closed = true;
   if (c->destroy != nullptr) c->destroy(c->p);
   c->p = nullptr;
 }
-inline OwnedCtrl* owned_ctrl(const Value& v) {
+OwnedCtrl* owned_ctrl(const Value& v) {
   return reinterpret_cast<OwnedCtrl*>(
       obj::getudatamem(obj::gco2u(v.payload.gc)));
 }
@@ -257,11 +257,11 @@ struct SharedCtrl {
   void* p = nullptr;
   bool closed = false;
 };
-inline SharedCtrl* shared_ctrl(const Value& v) {
+SharedCtrl* shared_ctrl(const Value& v) {
   return reinterpret_cast<SharedCtrl*>(
       obj::getudatamem(obj::gco2u(v.payload.gc)));
 }
-inline void close_shared(SharedCtrl* c) {
+void close_shared(SharedCtrl* c) {
   if (c == nullptr || c->closed) return;
   c->closed = true;
   c->owner.reset();  // 释放 Lua 这一份；C++ 还持有则对象继续活
@@ -324,7 +324,7 @@ inline constexpr std::size_t kUpArgBase = 2;
 /// 错误消息的唯一构造点。形状照参考的 luaL_argerror：
 /// `bad argument #N to 'name' (integer expected, got string)`。
 /// `N` 是 **1-based 的"第几个参数"**——给人看的编号，不适用 0-based 铁律。
-inline std::string bad_arg_message(VM& vm, std::string_view want,
+std::string bad_arg_message(VM& vm, std::string_view want,
                                    const Value& got, int idx,
                                    std::string_view name) {
   std::string m = "bad argument #";
@@ -339,13 +339,13 @@ inline std::string bad_arg_message(VM& vm, std::string_view want,
   return m;
 }
 
-[[noreturn]] inline void bad_type(VM& vm, std::string m) {
+[[noreturn]] void bad_type(VM& vm, std::string m) {
   vm.error(std::move(m), 1);  // skip=1：位置取调用点（luaL_error level 1）
 }
 
 /// epoch 过期：**不是"类型不对"，是"这个引用已经死了"**。分开报是因为两者的
 /// 修法完全不同——类型不对改调用，过期是"别把它存下来，每次重新取"。
-[[noreturn]] inline void bad_stale(VM& vm, std::string_view want, int idx,
+[[noreturn]] void bad_stale(VM& vm, std::string_view want, int idx,
                                    std::string_view name) {
   std::string m = "bad argument #";
   m += std::to_string(idx + 1);
@@ -355,6 +355,48 @@ inline std::string bad_arg_message(VM& vm, std::string_view want,
   m += want;
   m += " expected, got a stale borrow)";
   bad_type(vm, std::move(m));
+}
+
+// 下面这些是 Arg<...> / put_result / extern_thunk 里**运行期**部分抽出来的
+// 非模板函数：模板体会在探针插件里按 T 实例化，变异只重链 liblua_core.so 时
+// 改不到探针里那份；把可变的运行期判定留在共享库里，模板只负责类型转换。
+
+bool extern_scalar_tag_match(const Value& v, std::uint32_t want) {
+  if (v.tt == tt::VEXTERN && v.type_id == want)
+    return true;
+  return false;
+}
+
+bool borrow_epoch_matches(VM& vm, const Value& v) {
+  if (v.payload.raw[1] == vm.borrow_epoch)
+    return true;
+  return false;
+}
+
+bool owned_ctrl_is_open(const Value& v) {
+  detail::OwnedCtrl* c = detail::owned_ctrl(v);
+  if (!c->closed)
+    return true;
+  return false;
+}
+
+bool shared_ctrl_is_open(const Value& v) {
+  detail::SharedCtrl* c = detail::shared_ctrl(v);
+  if (!c->closed && c->p != nullptr)
+    return true;
+  return false;
+}
+
+std::int64_t arg_int64_get(VM& vm, int slot, int idx, std::string_view name) {
+  const Value& v = vm.s(slot);
+  if (v.tt == tt::VNUMINT) return v.payload.i;
+  // 参考 luaL_checkinteger：浮点**当且仅当**是整值时才接受。
+  if (v.tt == tt::VNUMFLT) {
+    const double d = v.payload.n;
+    const auto i = static_cast<std::int64_t>(d);
+    if (static_cast<double>(i) == d) return i;
+  }
+  bad_type(vm, bad_arg_message(vm, "integer", v, idx, name));
 }
 
 /// 参数槽 → C++ 值。每个特化都必须**先检查 tag 再读 payload**：读错的 tag
@@ -371,7 +413,7 @@ struct Arg {
                std::uint32_t want) {
     const Value& v = vm.s(slot);
     if constexpr (std::is_enum_v<T>) {
-      if (v.tt == tt::VEXTERN && v.type_id == want)
+      if (extern_scalar_tag_match(v, want))
         return static_cast<T>(v.payload.i);
     } else if constexpr (sizeof(T) <= 16) {
       static_assert(std::is_trivially_copyable_v<T> &&
@@ -412,23 +454,24 @@ struct Arg<Borrowed<T>> {
     if (v.tt == tt::VEXTERN_BORROW && v.type_id == want) {
       // epoch 检查。摘掉它，"存下来下一帧再用"就变成读已释放的对象——
       // 而 asan 未必抓得到（宿主池子可能还活着），值也常常还是旧值。
-      if (v.payload.raw[1] == vm.borrow_epoch)
+      if (borrow_epoch_matches(vm, v))
         return Borrowed<T>{reinterpret_cast<T*>(v.payload.raw[0])};
       detail::bad_stale(vm, vm.extern_type_name(want), idx, name);
     }
     if (v.tt == tt::VEXTERN_OWNED && v.type_id == want) {
       // VM 拥有的对象：控制块活到 GC 回收；`close` 之后控制块还在，
       // 但 `closed` 标了 ⇒ 方法必须报错，而不是解引用已 delete 的指针。
-      detail::OwnedCtrl* c = detail::owned_ctrl(v);
-      if (!c->closed) return Borrowed<T>{static_cast<T*>(c->p)};
+      if (owned_ctrl_is_open(v))
+        return Borrowed<T>{
+            static_cast<T*>(detail::owned_ctrl(v)->p)};
       vm.error("attempt to use a closed '" +
                    std::string(vm.extern_type_name(want)) + "' object",
                /*skip=*/1);
     }
     if (v.tt == tt::VEXTERN_SHARED && v.type_id == want) {
-      detail::SharedCtrl* c = detail::shared_ctrl(v);
-      if (!c->closed && c->p != nullptr)
-        return Borrowed<T>{static_cast<T*>(c->p)};
+      if (shared_ctrl_is_open(v))
+        return Borrowed<T>{
+            static_cast<T*>(detail::shared_ctrl(v)->p)};
       vm.error("attempt to use a closed '" +
                    std::string(vm.extern_type_name(want)) + "' object",
                /*skip=*/1);
@@ -481,15 +524,7 @@ template <>
 struct Arg<std::int64_t> {
   static std::int64_t get(VM& vm, int slot, int idx, std::string_view name,
                           std::uint32_t = 0) {
-    const Value& v = vm.s(slot);
-    if (v.tt == tt::VNUMINT) return v.payload.i;
-    // 参考 luaL_checkinteger：浮点**当且仅当**是整值时才接受。
-    if (v.tt == tt::VNUMFLT) {
-      const double d = v.payload.n;
-      const auto i = static_cast<std::int64_t>(d);
-      if (static_cast<double>(i) == d) return i;
-    }
-    bad_type(vm, bad_arg_message(vm, "integer", v, idx, name));
+    return arg_int64_get(vm, slot, idx, name);
   }
 };
 
@@ -762,6 +797,10 @@ template <> struct Label<std::string_view> {
 /// 借用的标签带尾随 `&`（`Transform&`）。**只在清单里出现**，不进报错消息
 /// （那边借用与按值同名单）。校验器要靠它分辨"`transform_of` 交回的是借用
 /// 还是一个可按值存表的 `Transform`"——两者的脚本用法完全不同。
+std::string borrowed_type_label(VM& vm, std::int64_t id) {
+  return std::string(vm.extern_type_name(
+             static_cast<std::uint32_t>(id))) + "&";
+}
 template <class T>
 struct Label<Borrowed<T>> {
   static std::string of(VM& vm) {
@@ -769,8 +808,7 @@ struct Label<Borrowed<T>> {
     // `typeid(Borrowed<T>)` 上（lua.ffi.cppm 的 Borrowable），只可借用的类型
     // （Transform）在表里根本没有 `typeid(Transform)` 这一项。写成 `<T>` 的
     // 症状是启动期 abort "类型未注册"——第一版就是这么炸的。
-    return std::string(vm.extern_type_name(
-               static_cast<std::uint32_t>(registered_id<Borrowed<T>>(vm)))) + "&";
+    return borrowed_type_label(vm, registered_id<Borrowed<T>>(vm));
   }
 };
 
@@ -779,7 +817,7 @@ struct Label<Borrowed<T>> {
 /// 一个 `true`（见 `Result<void,E>` 的注释），校验器按"may_fail 且无返回值 ⇒
 /// 成功给 true"读。
 template <class R>
-inline std::pair<std::vector<std::string>, std::string> ret_label(VM& vm) {
+std::pair<std::vector<std::string>, std::string> ret_label(VM& vm) {
   std::vector<std::string> r;
   std::string err;
   using D = std::decay_t<R>;
@@ -802,18 +840,26 @@ inline std::pair<std::vector<std::string>, std::string> ret_label(VM& vm) {
 /// 那个"+2"给的，但**钩子路径**（run_c 里按参考落点重摆结果那段）会写到
 /// `base + narg + n`，两处都得够。少一次 ensure 的症状不是崩，是踩掉栈顶之上
 /// 那个还没被任何帧拥有的槽——通常没人立刻读它。
+int put_result_fail(VM& vm, int slot, const RetIds& ids, std::int64_t err_code) {
+  vm.ensure(slot + 2);
+  set_nil(&vm.s(slot));
+  set_extern(&vm.s(slot + 1), static_cast<std::uint32_t>(ids.err),
+             static_cast<std::int64_t>(err_code));
+  return 2;
+}
+
+int put_result_void_ok(VM& vm, int slot) {
+  set_bool(&vm.s(slot), true);  // **不是 0 个值**，见 Result<void,E> 的注释
+  return 1;
+}
+
 template <class T, class E>
 int put_result(VM& vm, int slot, Result<T, E>&& r, const RetIds& ids) {
-  if (!r.is_ok()) {
-    vm.ensure(slot + 2);
-    set_nil(&vm.s(slot));
-    set_extern(&vm.s(slot + 1), static_cast<std::uint32_t>(ids.err),
-               static_cast<std::int64_t>(r.error()));
-    return 2;
-  }
+  if (!r.is_ok())
+    return put_result_fail(vm, slot, ids,
+                           static_cast<std::int64_t>(r.error()));
   if constexpr (std::is_void_v<T>) {
-    set_bool(&vm.s(slot), true);  // **不是 0 个值**，见 Result<void,E> 的注释
-    return 1;
+    return put_result_void_ok(vm, slot);
   } else {
     return Ret<T>::put(vm, slot, r.take(),
                        static_cast<std::uint32_t>(ids.main));
@@ -830,7 +876,7 @@ using VM = state::VM;
 using FieldInfo = state::VM::ExternField;
 using ExternFieldCache = state::ExternFieldCache;
 
-inline std::uint32_t field_bytes(VM& vm, const FieldInfo& f) {
+std::uint32_t field_bytes(VM& vm, const FieldInfo& f) {
   using K = FieldInfo::Kind;
   switch (f.kind) {
     case K::Integer: return 8;
@@ -855,7 +901,7 @@ inline std::uint32_t field_bytes(VM& vm, const FieldInfo& f) {
 /// 宿主函数是**宿主的契约**（它自己返回过 nullptr 就知道会有；签名收
 /// `Borrowed<T>` 就能 `if (!b)`）。在参数边界一律拒绝反而更糟——那会让"宿主
 /// 函数自己判空"这条路彻底走不了。
-inline const unsigned char* field_base(VM& vm, const Value& o,
+const unsigned char* field_base(VM& vm, const Value& o,
                                        std::uint32_t off, const char* action,
                                        std::string_view fname) {
   if (o.tt == tt::VEXTERN_AGG)
@@ -911,7 +957,7 @@ inline const unsigned char* field_base(VM& vm, const Value& o,
 }
 
 /// `t.<name>`：未知字段回 nil（与表一致，不报错）。
-inline int c_extern_index(VM& vm, int base, int narg) {
+int c_extern_index(VM& vm, int base, int narg) {
   const Value o = vm.s(base);  // **先拷贝**：结果就写在 base
   if (narg < 2) {
     set_nil(&vm.s(base));
@@ -995,7 +1041,7 @@ inline int c_extern_index(VM& vm, int base, int narg) {
 /// 按值副本不可写。单独一个函数是为了让**负对照有唯一锚点**：这段 if 里的
 /// 条件形状（`o.tt == tt::VEXTERN_AGG`）在文件里出现两次，直接改条件会命中
 /// 两处或零处，而"删掉一处"等于测了半个变异。
-[[noreturn]] inline void reject_copy_assign(VM& vm, std::string_view name,
+[[noreturn]] void reject_copy_assign(VM& vm, std::string_view name,
                                             const Value& o) {
   vm.error("cannot assign to field '" + std::string(name) + "' of a '" +
                std::string(vm.typename_of(o)) +
@@ -1007,7 +1053,7 @@ inline int c_extern_index(VM& vm, int base, int narg) {
 /// 里（看得见），也可能刚从表字段拷出来（看不见），同一个表达式两种结果。
 /// 这和 C++ 是同一条规则：`get_vec3().x = 5` 在 C++ 里也编译不过（prvalue
 /// 不能当左值）。
-inline int c_extern_newindex(VM& vm, int base, int narg) {
+int c_extern_newindex(VM& vm, int base, int narg) {
   const Value o = vm.s(base);
   if (narg < 3) vm.error("bad argument count to '__newindex'", /*skip=*/1);
   const Value& k = vm.s(base + 1);
@@ -1142,7 +1188,7 @@ inline int c_extern_newindex(VM& vm, int base, int narg) {
 //   ③ 字段是 >16B 的 boxed 值、或值类型不匹配 → 返回 false，通用路径负责
 //      分配/报错。缓存只保存**能够无错误完成**的形状。
 
-inline bool extern_meta_builtin(VM& vm, std::uint32_t id, bool write) {
+bool extern_meta_builtin(VM& vm, std::uint32_t id, bool write) {
   obj::Table* m = vm.extern_meta(id);
   // TmIndex = 0 / TmNewindex = 1（ltm.h 的 ORDER TM）。这里用 VM 的驻留名，
   // 不新建字符串；`tmname` 由 lts 装配期填好。
@@ -1158,7 +1204,7 @@ inline bool extern_meta_builtin(VM& vm, std::uint32_t id, bool write) {
 
 /// 快路径能安全读取的对象：借用未过期且非空、owned/shared 未关闭。
 /// 聚合体/boxed 值总是可读（boxed 值不是可写目标，但字段读可以）。
-inline bool extern_readable(VM& vm, const Value& o) {
+bool extern_readable(VM& vm, const Value& o) {
   switch (o.tt) {
     case tt::VEXTERN_AGG:
     case tt::VEXTERN_BOX: return true;
@@ -1175,7 +1221,7 @@ inline bool extern_readable(VM& vm, const Value& o) {
 
 /// 快路径能安全写入的对象：只有借用/owned/shared。按值副本与 boxed 值
 /// 的赋值必须由通用路径拒绝（带各自的文案），不能在快路径里静默写。
-inline bool extern_writable(VM& vm, const Value& o) {
+bool extern_writable(VM& vm, const Value& o) {
   switch (o.tt) {
     case tt::VEXTERN_BORROW:
       return o.payload.raw[1] == vm.borrow_epoch && o.payload.raw[0] != 0;
@@ -1188,7 +1234,7 @@ inline bool extern_writable(VM& vm, const Value& o) {
   }
 }
 
-inline const unsigned char* extern_field_ptr(const Value& o,
+const unsigned char* extern_field_ptr(const Value& o,
                                              std::uint32_t off) {
   switch (o.tt) {
     case tt::VEXTERN_AGG:
@@ -1209,7 +1255,7 @@ inline const unsigned char* extern_field_ptr(const Value& o,
   }
 }
 
-inline unsigned char* extern_field_ptr_mut(const Value& o,
+unsigned char* extern_field_ptr_mut(const Value& o,
                                            std::uint32_t off) {
   switch (o.tt) {
     case tt::VEXTERN_OWNED:
@@ -1225,7 +1271,7 @@ inline unsigned char* extern_field_ptr_mut(const Value& o,
 }
 
 /// 缓存/首访共用的读实现。调用方已保证对象可读、字段在缓存里。
-inline bool extern_read_value(VM& vm, const Value& o,
+bool extern_read_value(VM& vm, const Value& o,
                               const ExternFieldCache& c, Value& out) {
   if (c.nbytes == 0 || c.nbytes > 16) return false;
   const unsigned char* src = extern_field_ptr(o, c.offset);
@@ -1263,7 +1309,7 @@ inline bool extern_read_value(VM& vm, const Value& o,
 
 /// 缓存/首访共用的写实现。调用方已保证对象可写、字段在缓存里。
 /// 值类型不匹配时返回 false，由通用路径给出原有报错。
-inline bool extern_write_value(const Value& o, const ExternFieldCache& c,
+bool extern_write_value(const Value& o, const ExternFieldCache& c,
                                const Value& v) {
   if (c.nbytes == 0 || c.nbytes > 16) return false;
   unsigned char tmp[16] = {};
@@ -1315,7 +1361,7 @@ inline bool extern_write_value(const Value& o, const ExternFieldCache& c,
 
 /// `GETFIELD` / `GETTABUP` 的快路径。返回 false 时**一条指令都还没有执行**，
 /// 调用方继续走 `finishget`/`step`。
-inline bool extern_fast_get(VM& vm, const state::RProto* p,
+bool extern_fast_get(VM& vm, const state::RProto* p,
                             std::uint32_t site, const Value& o,
                             const Value& key, Value& out) {
   if (!state::is_extern_value(o)) return false;
@@ -1359,7 +1405,7 @@ inline bool extern_fast_get(VM& vm, const state::RProto* p,
 
 /// `SETFIELD` / `SETTABUP` 的快路径。语义同 `extern_fast_get`：
 /// false = 完全交回通用路径。
-inline bool extern_fast_set(VM& vm, const state::RProto* p,
+bool extern_fast_set(VM& vm, const state::RProto* p,
                             std::uint32_t site, const Value& o,
                             const Value& key, const Value& v) {
   if (!state::is_extern_value(o)) return false;
@@ -1395,7 +1441,7 @@ inline bool extern_fast_set(VM& vm, const state::RProto* p,
 /// 确定性 close（`<close>`/`o:close()`）与 GC 兜底；`OwnedCtrl::closed`
 /// 保证幂等。GC 传进来的是 UData（VUSERDATA），`<close>` 传进来的是
 /// `VEXTERN_OWNED` 句柄；两者都能从 `gc_value` 拿到同一个控制块。
-inline int owned_finalize(VM& vm, int base, int) {
+int owned_finalize(VM& vm, int base, int) {
   const Value& v = vm.s(base);
   if (v.is_collectable()) {
     GCObject* g = gc_value(&v);
@@ -1409,7 +1455,7 @@ inline int owned_finalize(VM& vm, int base, int) {
 /// 共主对象的 `__gc` / `__close`。`__close` 只释放 Lua 这一份；
 /// `__gc`（UData）在 close 之后还要 `destroy_at` 控制块——UData 的裸内存
 /// 不会自动跑 shared_ptr 的析构器。
-inline int shared_finalize(VM& vm, int base, int) {
+int shared_finalize(VM& vm, int base, int) {
   const Value& v = vm.s(base);
   if (!v.is_collectable()) return 0;
   GCObject* g = gc_value(&v);
@@ -1423,7 +1469,7 @@ inline int shared_finalize(VM& vm, int base, int) {
 
 /// 建该类型的共享元表并**立刻存进注册表**（存进去的那一刻起它才是根，
 /// 之后才允许再分配——`set_str` 要 intern 两个名字）。
-inline void ensure_meta(VM& vm, std::uint32_t id) {
+void ensure_meta(VM& vm, std::uint32_t id) {
   if (vm.extern_meta(id) != nullptr) return;
   obj::Table* t = vm.gc_.new_table(0, 2);
   vm.set_extern_meta(id, t);
@@ -1489,6 +1535,10 @@ static_assert(member_name<&MemberNameProbe::x>() == "x");
 static_assert(member_name<&MemberNameProbe::y>() == "y");
 }  // namespace detail
 
+std::string_view default_field_name(std::string_view derived) {
+  return derived;
+}
+
 /// 注册之后拿到的 builder：`.Field<&T::x>()` 声明可访问的字段。
 /// **偏移由成员指针在编译期给出，名字也由成员指针推出来**——两样都不是手抄的。
 /// 想给脚本换一个名字时用 `.FieldAs<&T::x>("health")`，那是**故意的改名**，
@@ -1501,7 +1551,7 @@ class TypeBuilder {
   /// 名字 = 成员名（推荐写法）。
   template <auto M>
   TypeBuilder& Field() {
-    return Field(member_name<M>(), M);
+    return Field(default_field_name(member_name<M>()), M);
   }
 
   /// 显式改名：脚本侧看到 `name`，但偏移仍来自成员指针。
@@ -1688,7 +1738,7 @@ TypeBuilder<T> SharedType(state::VM& vm, std::string_view name) {
 ///
 /// 细节只往 stderr 写，**不进 Lua 消息**：这里可能正走在 bad_alloc 的路径上，
 /// 而把 `what()` 拼进消息要分配。Lua 侧拿到的是注册期就 intern 好的固定串。
-[[noreturn]] inline void host_failed(state::VM& vm, const Value& preinterned,
+[[noreturn]] void host_failed(state::VM& vm, const Value& preinterned,
                                      std::string_view name) {
   try {
     throw;  // 取回当前异常只为打印；打印失败也不许再抛
@@ -1700,6 +1750,24 @@ TypeBuilder<T> SharedType(state::VM& vm, std::string_view name) {
                  static_cast<int>(name.size()), name.data());
   }
   vm.raise_value(preinterned);
+}
+
+[[noreturn]] void on_raise_exception(state::VM& vm, const Value& preinterned,
+                                     std::string_view name) {
+  (void)vm;
+  (void)preinterned;
+  (void)name;
+  throw;  // 方言自己的错误：原样走，不当宿主异常、也不推 epoch
+}
+
+[[noreturn]] void on_host_exception(state::VM& vm, const Value& preinterned,
+                                    std::string_view name, bool invalidates,
+                                    bool& bumped) {
+  if (invalidates && !bumped) {  // 抛出路径的 epoch（负对照锚点）
+    bumped = true;
+    ++vm.borrow_epoch;
+  }
+  host_failed(vm, preinterned, name);
 }
 
 template <bool HasCtx, class R, class... A>
@@ -1818,19 +1886,12 @@ int extern_thunk(state::VM& vm, int base, int narg) {
       }
     }
   } catch (const Raise&) {
-    throw;  // 方言自己的错误：原样走，不当宿主异常、也不推 epoch
+    on_raise_exception(vm, cl->upvalues[kUpHostErr], name);
   } catch (...) {
     // 抛异常**也算**毁掉了对象——而且"改了一半"比"改完了"更危险：借用还指向
     // 合法内存，里面是别人的组件。所以这里同样要推 epoch。
-    // 写成展开的形式（而不是复用 bump()）是为了给负对照一个**唯一锚点**：
-    // `bump();` 在两个正常分支里各出现一次，改它等于同时改三处或零处。
-    // 下面这行的行尾注释是锚点的一部分——lambda 体里的同形语句没有它，
-    // 于是"抛出路径推 epoch"这一条有且只有一个可改点。
-    if (invalidates && !bumped) {  // 抛出路径的 epoch（负对照锚点）
-      bumped = true;
-      ++vm.borrow_epoch;
-    }
-    host_failed(vm, cl->upvalues[kUpHostErr], name);
+    on_host_exception(vm, cl->upvalues[kUpHostErr], name, invalidates,
+                      bumped);
   }
 }
 
@@ -1849,6 +1910,33 @@ struct Attrs {
   /// 而藏在函数体里的 `vm.bump()` 只能靠人眼。
   bool invalidates_borrows = false;
 };
+
+namespace detail {
+// register_extern 的运行期收尾：模板体只算签名，这些可见行为留共享库。
+void set_extern_attrs_upvalue(Value* ups, std::size_t idx, bool invalidates) {
+  set_int(&ups[idx], invalidates ? 1 : 0);
+}
+
+void set_extern_ctx_upvalue(Value* ups, std::size_t idx, bool has_ctx,
+                            void* context) {
+  if (has_ctx) set_lightuserdata(&ups[idx], context);
+}
+
+void* extern_context_arg(void* context) {
+  return static_cast<void*>(context);
+}
+
+void push_contract_param(state::VM::ContractFn& c, std::string label) {
+  c.params.push_back(std::move(label));
+}
+
+void finish_contract(state::VM& vm, state::VM::ContractFn c, bool HasCtx,
+                     bool add_ctx_param) {
+  (void)add_ctx_param;
+  c.has_context = HasCtx;
+  vm.record_contract(std::move(c));
+}
+}  // namespace detail
 
 /// 把一个 C++ 函数接进 Lua 的全局表。
 ///
@@ -1896,14 +1984,14 @@ void register_extern(state::VM& vm, std::string_view name, void* fnptr,
   const detail::RetIds ids = detail::ret_ids<R>(vm);
   set_int(&ups[kUpRetId], ids.main);
   set_int(&ups[kUpRetErr], ids.err);
-  set_int(&ups[kUpAttrs], attrs.invalidates_borrows ? 1 : 0);
+  detail::set_extern_attrs_upvalue(ups, kUpAttrs, attrs.invalidates_borrows);
   // 宿主异常的消息**在注册期 intern**（运行期抛出点不许分配，见 host_failed）。
   // 这里可以随便分配：还在装配期，且栈上已有 kslot 当根。
   std::string msg = "error in host function '";
   msg += name;
   msg += "'";
   vm.set_str(&ups[kUpHostErr], msg);
-  if constexpr (HasCtx) set_lightuserdata(&ups[kUpCtx], context);
+  detail::set_extern_ctx_upvalue(ups, kUpCtx, HasCtx, context);
 
   state::Closure* cl =
       vm.new_c_closure(&extern_thunk<HasCtx, R, A...>,
@@ -1924,7 +2012,7 @@ void register_extern(state::VM& vm, std::string_view name, void* fnptr,
     c.name = std::string(name);
     auto add_param = [&](auto id) {
       using T = typename decltype(id)::type;
-      c.params.push_back(detail::Label<std::decay_t<T>>::of(vm));
+      detail::push_contract_param(c, detail::Label<std::decay_t<T>>::of(vm));
     };
     (add_param(std::type_identity<A>{}), ...);
     auto [r, e] = detail::ret_label<R>(vm);
@@ -1932,8 +2020,7 @@ void register_extern(state::VM& vm, std::string_view name, void* fnptr,
     c.error = std::move(e);
     c.may_fail = is_result_v<std::decay_t<R>>;
     c.invalidates_borrows = attrs.invalidates_borrows;
-    c.has_context = HasCtx;
-    vm.record_contract(std::move(c));
+    detail::finish_contract(vm, std::move(c), HasCtx, false);
   }
 }
 
@@ -1967,8 +2054,8 @@ void Extern(state::VM& vm, std::string_view name, C& context,
   static_assert(std::is_void_v<R> || detail::is_supported_v<R>,
                 "unsupported return type in extern signature (M7)");
   detail::register_extern<true, R, A...>(
-      vm, name, reinterpret_cast<void*>(fn), static_cast<void*>(&context),
-      attrs);
+      vm, name, reinterpret_cast<void*>(fn),
+      detail::extern_context_arg(static_cast<void*>(&context)), attrs);
 }
 
 /// 带 `void*` 上下文的 extern：给 C 互操作 / 类型擦除场景留的门。

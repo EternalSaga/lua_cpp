@@ -133,14 +133,14 @@ inline constexpr std::size_t udatamemoffset(std::uint16_t nuv) {
 inline constexpr std::size_t sizeudata(std::uint16_t nuv, std::size_t nb) {
   return udatamemoffset(nuv) + nb;
 }
-inline char* getudatamem(Udata* u) {
+char* getudatamem(Udata* u) {
   return reinterpret_cast<char*>(u) + udatamemoffset(u->nuvalue);
 }
 
 // GCObject ↔ 具体类型（C 的 obj2gco/gco2t 族）
-inline GCObject* obj2gco(GCObject* o) { return o; }
-inline TString* gco2ts(GCObject* o) { return static_cast<TString*>(o); }
-inline Table* gco2t(GCObject* o) { return static_cast<Table*>(o); }
-inline Udata* gco2u(GCObject* o) { return static_cast<Udata*>(o); }
+GCObject* obj2gco(GCObject* o) { return o; }
+TString* gco2ts(GCObject* o) { return static_cast<TString*>(o); }
+Table* gco2t(GCObject* o) { return static_cast<Table*>(o); }
+Udata* gco2u(GCObject* o) { return static_cast<Udata*>(o); }
 
 }  // namespace lua::obj

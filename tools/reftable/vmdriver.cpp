@@ -46,20 +46,8 @@ using state::kMultRet;
 //   * 有 RLIMIT_AS 时用更小的那个（那条限制本来就是"分不出内存"的判据）。
 // 这不改变"真失败"的语义：低于上限的分配仍然真去要，真失败照样抛 bad_alloc。
 // 产品（luacpp）**不带**这段：它要的是宿主分配器的原样行为。
-static constexpr std::size_t kDriverMaxAlloc = std::size_t{1} << 40;  // 1 TiB
-
-void* operator new(std::size_t n) {
-  struct rlimit rl {};
-  if (::getrlimit(RLIMIT_AS, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
-      n > static_cast<std::size_t>(rl.rlim_cur))
-    throw std::bad_alloc();
-  if (n > kDriverMaxAlloc) throw std::bad_alloc();
-  void* p = std::malloc(n);
-  if (p == nullptr) throw std::bad_alloc();
-  return p;
-}
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+// 分配上限的 operator new/delete 在 vmdriver_alloc.cpp（挂在可执行目标上，
+// 插件模式下不能留在探针 .so 里——见该文件注释）。
 
 // ---- 测试 C 函数（参考侧用同名 stdlib，语义对齐） ----
 static int c_setmt(VM& vm, int base, int) {
