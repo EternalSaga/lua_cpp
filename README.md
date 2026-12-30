@@ -38,9 +38,11 @@ module fragment 里 `#include`（PLAN §9）。
 装 pre-push 钩子）。负对照回答的是"这些网真的会响吗"：一个不可能失败的检查
 比没有检查更糟。
 
-参考实现是 `../lua-5.5.1`（只读）；官方测试套件由 `tools/fetch_tests.sh`
-取到 `/tmp/opencode`。参考侧**必须**用 `tools/reftable/refrun`（固定 hash 种子），
-不然 `pairs` 顺序与带洞表的 `#t` 每进程都不同。
+参考源码与官方测试套件随仓库放在 `reference/`（Git LFS 跟踪：
+`lua-5.5.1-src.tar.gz`、`lua-5.5.1-tests.tar.gz`）；`tools/build_ref.sh` /
+`tools/fetch_tests.sh` 默认从本地包解压到 `/tmp/opencode`，不再联网下载。
+首次 clone 后先 `git lfs pull`。参考侧**必须**用 `tools/reftable/refrun`
+（固定 hash 种子），不然 `pairs` 顺序与带洞表的 `#t` 每进程都不同。
 
 ## 状态
 

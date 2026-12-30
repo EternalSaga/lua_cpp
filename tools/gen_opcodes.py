@@ -2,13 +2,20 @@
 """gen_opcodes.py — 从参考源机械提取 opcode 枚举/名称/opmodes 表 →
 src/proto/opcodes_gen.inc（ADR-0007：指令集逐字节照抄，禁手抄错序）。
 
-用法：tools/gen_opcodes.py [参考src目录]（默认 ../lua-5.5.1/src）
+用法：tools/gen_opcodes.py [参考src目录]（默认取 tools/.refdir 里的参考源码，
+先跑 tools/build_ref.sh）
 重生成即校验：CI 手工跑，diff 非空即指令集漂移（对参考 luac 是破坏性变更）。
 """
 import re
 import sys
+from pathlib import Path
 
-SRC = sys.argv[1] if len(sys.argv) > 1 else "../lua-5.5.1/src"
+if len(sys.argv) > 1:
+    SRC = sys.argv[1]
+else:
+    ROOT = Path(__file__).resolve().parent.parent
+    refdir = ROOT / "tools" / ".refdir"
+    SRC = str(Path(refdir.read_text().strip()) / "src") if refdir.exists() else "../lua-5.5.1/src"
 
 # 1) OpCode 枚举：lopcodes.h 的 typedef enum { OP_*, ... } OpCode;
 h = open(f"{SRC}/lopcodes.h").read()

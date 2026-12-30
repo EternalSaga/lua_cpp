@@ -4,7 +4,8 @@
 
 本项目是对 Lua 5.5.1 的 C++23 重写，其中 GC、字符串哈希等部分直接移植或逐行改写自
 Lua 5.5.1 源码（`lgc.c`、`lstrlib.c` 等）。Lua 5.5.1 以 MIT 许可证发布，相关部分保留
-以下版权与许可声明：
+以下版权与许可声明（`reference/lua-5.5.1-src.tar.gz` 与
+`reference/lua-5.5.1-tests.tar.gz` 是 Lua 5.5.1 官方源码与测试套件，同样适用）：
 
 ```
 Copyright (C) 1994-2026 Lua.org, PUC-Rio.

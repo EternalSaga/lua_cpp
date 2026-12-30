@@ -44,8 +44,9 @@
   `replcheck`/`sigintcheck`/`shape-reconcile`）。
 - `m8diff` 降门/全门均 25/34 PASS、0 DIFF；GATED/MODULE/HARNESS/MEMLIMIT 是显式
   账本，不是认领。两档都进 `full`，asan 档也跑。
-- 参考实现 `../lua-5.5.1` 只读；测试资产由 `tools/build_ref.sh` / `tools/fetch_tests.sh`
-  重建。参考侧一律用 **`refrun`**（固定 hash 种子），别用 CLI。
+- 参考源码/官方测试套件随仓库在 `reference/`（Git LFS，先 `git lfs pull`）；
+  `tools/build_ref.sh` / `tools/fetch_tests.sh` 从本地包重建到 `/tmp/opencode`。
+  参考侧一律用 **`refrun`**（固定 hash 种子），别用 CLI。
 - `tools/reftable/testconfig.toml` 只管跑多少/跑多久/探针表；**判据不可配**，
   推导值不落盘。自测：`testconfig_selftest.py`。
 - 两个构建都是 `RelWithDebInfo` + `-DNDEBUG`，**`assert` 被编掉**：要响的检查走

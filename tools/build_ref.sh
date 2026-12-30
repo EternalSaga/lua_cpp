@@ -1,16 +1,29 @@
 #!/usr/bin/env bash
 # 构建参考 Lua 5.5.1（静态 liblua.a + 头文件）供差分 harness 链接。
-# 设计：参考树只读——复制到构建目录再 make，产物路径写入 tools/.refdir。
+# 设计：参考源码随仓库存放在 reference/lua-5.5.1-src.tar.gz（Git LFS），
+# 解压到临时构建目录再 make，产物路径写入 tools/.refdir；不再依赖外部源码树。
+# 首次 clone 后若包是 LFS 指针，先 `git lfs pull`。
 # 用法：tools/build_ref.sh [构建目录]（默认 /tmp/opencode/lua551）
+#       REF_SRC=/path/to/lua-5.5.1 tools/build_ref.sh   # 仍可用外部参考树覆盖
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-REF_SRC="${REF_SRC:-$ROOT/../lua-5.5.1}"
+ARCHIVE="$ROOT/reference/lua-5.5.1-src.tar.gz"
+SHA256="f5d684fbcbb703282b41d5e7b27db6ee6130281e65625ba054180198d92c6d25"
+REF_SRC="${REF_SRC:-}"
 BUILD="${1:-/tmp/opencode/lua551}"
-[ -d "$REF_SRC/src" ] || { echo "找不到参考树 $REF_SRC" >&2; exit 1; }
 rm -rf "$BUILD"
 mkdir -p "$BUILD"
-cp -r "$REF_SRC/src" "$BUILD/src"
-cp "$REF_SRC/Makefile" "$BUILD/Makefile"
+if [ -n "$REF_SRC" ] && [ -d "$REF_SRC/src" ]; then
+  cp -r "$REF_SRC/src" "$BUILD/src"
+  cp "$REF_SRC/Makefile" "$BUILD/Makefile"
+else
+  [ -f "$ARCHIVE" ] || { echo "找不到参考源码包 $ARCHIVE" >&2; exit 1; }
+  if ! echo "$SHA256  $ARCHIVE" | sha256sum -c --status 2>/dev/null; then
+    echo "参考源码包校验失败：$ARCHIVE（若是 Git LFS 指针，先 git lfs pull）" >&2
+    exit 1
+  fi
+  tar xzf "$ARCHIVE" -C "$BUILD" --strip-components=1
+fi
 cd "$BUILD"
 make -j"$(nproc)" linux >/dev/null 2>&1 || make -j"$(nproc)" posix >/dev/null
 [ -f src/liblua.a ] || { echo "liblua.a 未产出" >&2; exit 1; }
@@ -68,5 +81,11 @@ else
 fi
 
 echo "$BUILD" > "$ROOT/tools/.refdir"
+# 顺带编官方测试套件的 C 模块（先 fetch_tests.sh 再 build_ref.sh 的常见顺序里，
+# fetch 时还没有参考树，这一步会漏掉；在这里补上，顺序反过来也仍然有效）。
+if [ -n "$TESTS_DIR" ] && [ -f "$TESTS_DIR/libs/makefile" ]; then
+  make -C "$TESTS_DIR/libs" LUA_DIR="$BUILD/src" >/dev/null 2>&1 \
+    || echo "警告：$TESTS_DIR/libs 编译失败（attrib/main 的 C 模块段无法执行）" >&2
+fi
 echo "参考构建完成：$BUILD/src/liblua.a"
 "$BUILD/src/lua" -v

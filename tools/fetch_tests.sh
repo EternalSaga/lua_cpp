@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
-# 获取官方测试套件 lua-5.5.1-tests.tar.gz（M3+ 语法/执行差分语料）。
-# 设计：与 build_ref.sh 同构——产物路径写入 tools/.testsdir；参考资产只读。
+# 解包官方测试套件 lua-5.5.1-tests.tar.gz（M3+ 语法/执行差分语料）。
+# 设计：与 build_ref.sh 同构——测试包随仓库在 reference/ 下（Git LFS），
+# 解压到临时目录，产物路径写入 tools/.testsdir；参考资产只读，不再联网下载。
+# 首次 clone 后若包是 LFS 指针，先 `git lfs pull`。
 # 用法：tools/fetch_tests.sh [目录]（默认 /tmp/opencode/lua-5.5.1-tests）
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="${1:-/tmp/opencode/lua-5.5.1-tests}"
-URL="https://www.lua.org/tests/lua-5.5.1-tests.tar.gz"
 SHA256="da07b543872dc0bb2ff12aabd0c248578d78df3eb6b67efdc537a46d455c7f31"
-TARBALL="/tmp/opencode/lua-5.5.1-tests.tar.gz"
-if [ ! -f "$TARBALL" ] || ! echo "$SHA256  $TARBALL" | sha256sum -c --status 2>/dev/null; then
-  # `--http1.1` 是实测加的（2026-11-03）：这台机器上 HTTP/2 拉这个大文件会
-  # `curl: (35) TLS connect error: ... unexpected eof while reading`，而同一条
-  # URL 加 --http1.1 一次就成（`https://www.lua.org/` 本身 200，不是断网）。
-  curl --http1.1 -fsSL --retry 3 --retry-delay 2 -o "$TARBALL" "$URL"
+TARBALL="$ROOT/reference/lua-5.5.1-tests.tar.gz"
+[ -f "$TARBALL" ] || { echo "找不到测试套件包 $TARBALL" >&2; exit 1; }
+if ! echo "$SHA256  $TARBALL" | sha256sum -c --status 2>/dev/null; then
+  echo "测试套件包校验失败：$TARBALL（若是 Git LFS 指针，先 git lfs pull）" >&2
+  exit 1
 fi
-echo "$SHA256  $TARBALL" | sha256sum -c - || { echo "sha256 不符" >&2; exit 1; }
 rm -rf "$DEST"
 mkdir -p "$(dirname "$DEST")"
 tar xzf "$TARBALL" -C "$(dirname "$DEST")"
