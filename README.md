@@ -4,37 +4,39 @@
 modules / coroutines / ranges / concepts / `std::expected` / 严格 RAII-管根，
 GC 逐行照抄 `lgc.c`，FFI 重设计为类型化 extern，JIT 接缝第一天就留好。
 
-- 计划与宪法：[PLAN.md](PLAN.md)
+- 计划、现状与重开条件：[PLAN.md](PLAN.md)
 - 方言规范：[DIALECT.md](DIALECT.md)
 - FFI 方言手册：[docs/FFI-方言手册.md](docs/FFI-方言手册.md)
 - C++ 读取 Lua table：[docs/host-table.md](docs/host-table.md)
-- 宿主回调句柄 / extern 上下文：[docs/需求-宿主回调与-extern-context.md](docs/需求-宿主回调与-extern-context.md)
-- 可编辑数据表（序列化/反序列化/修改）：[docs/需求-table序列化与修改.md](docs/需求-table序列化与修改.md)
+- 文件头策略、外部沙箱与受控导入：[docs/规范-文件头与受控导入.md](docs/规范-文件头与受控导入.md)
+- 宿主回调句柄 / extern 上下文：[docs/规范-宿主回调与extern上下文.md](docs/规范-宿主回调与extern上下文.md)
+- 可编辑数据表（序列化/反序列化/修改）：[docs/规范-数据表序列化与修改.md](docs/规范-数据表序列化与修改.md)
 - 决策记录：[docs/adr/](docs/adr/)
 
 ## 构建与测试
 
 ```sh
-./build.sh            # clang 22 + CMake + Ninja，构建 + 冒烟
+./build.sh            # clang++ + CMake + Ninja，构建 + 冒烟
 ./build.sh asan       # ASan + UBSan
 ```
 
-要求：clang ≥ 22、CMake ≥ 30、libstdc++ 15 + Boost 头（探针宿主用
-`Boost.DLL`，头文件库）。**没有 `import std`**——标准库一律在 `.cppm` 的 global
+要求：clang++（当前实测 23.1.6）、CMake ≥ 3.30、Ninja、libstdc++ 15 +
+Boost 头（探针宿主用 `Boost.DLL`，头文件库）。**没有 `import std`**——标准库一律在 `.cppm` 的 global
 module fragment 里 `#include`（PLAN §9）。
 
 **测试只有一个入口 `./test.sh`**，网清单从磁盘派生，不手抄：
 
 ```sh
 ./test.sh check       # 完整性 + 资产预检（秒级，不建不跑）
-./test.sh quick       # + 常规构建 + 八张单测网 + 全部差分网 + m8diff   ≈ 40s
-./test.sh full        # + asan 双构建 + 单测网×2 + 差分网 asan 档        ≈ 60s
+./test.sh quick       # + 常规构建 + 全部单测/宿主/工具闸 + 差分网 + m8diff
+./test.sh full        # + asan 双构建 + 全部网×2 + 全门 m8diff
 ./test.sh negctl      # 负对照（共享库变异：每条只重编被改 TU + 重链核心）
 ./test.sh selftest    # 测试入口自己的负对照
 ```
 
-提交门槛是 `full` **和** `negctl` 全绿。负对照回答的是"这些网真的会响吗"：
-一个不可能失败的检查比没有检查更糟。
+提交门槛是 `full` 全绿；push 门槛是 `negctl` 全绿（`tools/install_hooks.sh`
+装 pre-push 钩子）。负对照回答的是"这些网真的会响吗"：一个不可能失败的检查
+比没有检查更糟。
 
 参考实现是 `../lua-5.5.1`（只读）；官方测试套件由 `tools/fetch_tests.sh`
 取到 `/tmp/opencode`。参考侧**必须**用 `tools/reftable/refrun`（固定 hash 种子），
@@ -52,18 +54,28 @@ module fragment 里 `#include`（PLAN §9）。
 | M5 | VM：协程 / pcall / 可恢复 `__close` / yield 穿 pcall / `__gc` / 写屏障 | ✅ `vm_tests` 370+ |
 | M6 | 标准库：base / string / utf8 / table / math / io / os / debug / package | ✅ 22 张差分网 |
 | M7 | 新 FFI + CLI（REPL / SIGINT）+ 四件硬隔离 + 契约清单与离线校验 | ✅ 见下 |
-| M8 | 官方测试套件转换（`tools/m8/m8diff.py`） | 25/34 同形、**0 个 DIFF**；余下是显式登记的 GATED |
+| M8 | 官方测试套件转换（`tools/m8/m8diff.py`） | 25/34 同形、**0 个 DIFF**；余下是显式登记的 GATED / MODULE / HARNESS / MEMLIMIT |
 | M9 | baseline copy-and-patch JIT | 另立项 |
 
-八张单测网：`gc_tests` `str_tests` `num_tests` `lex_tests` `parse_tests`
-`dump_tests` `code_tests` `vm_tests`。差分网（逐层对参考）：
+2026-11 至 12 月增补（均已落地并进闸）：`lua.data` 数据表序列化/修改、
+宿主回调与 extern 上下文、类型表 / Lua stub 生成器、`lua.header` 文件头策略、
+`Lib::External` 收口与受控 `import(id)`、显式 opt-in native `.so` 加载、
+`vecmath` 进标准 CLI。
+
+单测网（`test.sh` 的 `UNIT_NETS`，10 张）：`gc_tests` `str_tests` `num_tests`
+`lex_tests` `parse_tests` `dump_tests` `code_tests` `vm_tests` `data_tests`
+`data_bridge_tests`。另有宿主机验收 `ffi_host` / `object_host` / `table_host` /
+`multivm_host` / `vecmath_cli` / `vecmath_selftest`，以及工具闸
+`ffisigcheck` / `fficontract` / `apigen` / `replcheck` / `sigintcheck` /
+`shape-reconcile`。差分网（逐层对参考）：
 `difftest` `floatdiff` `strdiff` `lexdiff` `parsediff` `dumpdiff` `codediff`
 `vmdiff` `orderdiff` `matchdiff` `mathdiff` `namediff` `tablediff` `basediff`
 `weakdiff` `dbgdiff` `clidiff` `iodiff` `osdiff` `packdiff` `utf8diff` `memcap`。
 
 M8 的账本不是"多少文件全过"：`PASS` / `MODULE`（单跑无输出但被某张 PASS 网
-加载）/ `GATED:<原因>`（ltests 门后、CLI 能力、C 模块能力差——**每次现量**）/
-`UNCLASSIFIED`（判红）。`--gate=full` 与默认降门档都跑，档位名打在汇总行上。
+加载）/ `GATED:<原因>`（ltests 门后、CLI / C 模块能力差——**每次现量**）/
+`HARNESS` / `MEMLIMIT` / `UNCLASSIFIED`（判红）。`--gate=full` 与默认降门档都跑，
+档位名打在汇总行上。
 
 ## 嵌入形状（M7 的窄接口）
 
@@ -150,6 +162,8 @@ python3 tools/ffi/apigen.py check    # 闸里跑：重新生成 + 逐字节比�
 - extern 上下文 v1 只支持自由函数 `R(*)(C&, A...)`（无捕获 lambda 加 `+` 也行）；
   **成员函数指针**留作后续语法糖（Itanium ABI 上 16B，且虚函数里是 vtable 偏移）。
 - 严格全局是**宿主入口的编译期策略**，不是沙箱边界：`load()` 出来的 chunk 仍按
-  参考语义解析（差分网需要这一档）。
+  参考语义解析（差分网需要这一档）。`Lib::External` 不含 `Load`，且
+  `embed::State` 构造时会清空动态加载钩子；`--!` 文件头策略在解析 AST 前裁决
+  （见 `docs/规范-文件头与受控导入.md`）。
 
-更细的偏差与"为什么"在 [AGENTS.md](AGENTS.md) §7 与 [PLAN.md](PLAN.md)。
+更细的偏差与"为什么"在 [AGENTS.md](AGENTS.md) 的「已知偏差 / 边界」与 [PLAN.md](PLAN.md)。

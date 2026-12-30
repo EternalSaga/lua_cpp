@@ -105,7 +105,7 @@ static_assert(alignof(UValue) == 16, "payload 的对齐靠它，io 句柄里的 
 ///
 /// **为什么住在 obj、走 gc 的直接分发，而不是 `Collector::Ext` 钩子**：
 /// Ext 那组函数指针存在的唯一理由是"gc 认不得 state 的 struct"（依赖方向
-/// core←obj←gc←state，见 AGENTS §6），而 Udata 只认 `Table*` 与 `Value`——
+/// core←obj←gc←state，见 git:AGENTS.md §6），而 Udata 只认 `Table*` 与 `Value`——
 /// 它和 Table 同级。放 obj 里 ⇒ gc 像处理表一样处理它：少四处热路径间接，
 /// 且负对照的变异能直接打在 gc 的分发上（钩子里的机制摘不掉，只能摘钩子）。
 ///

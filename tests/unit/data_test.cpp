@@ -1,5 +1,5 @@
 // lua.data 单元测试：纯数据值树 / 反序列化 / 修改 / 规范化序列化 / 上限 /
-// 拒绝用例 / 与 lua.embed 的显式深拷贝桥（需求-table序列化与修改 §6）。
+// 拒绝用例 / 与 lua.embed 的显式深拷贝桥（docs/规范-数据表序列化与修改.md §1/§7/§8）。
 #include <cmath>
 #include <cstdint>
 #include <cstring>

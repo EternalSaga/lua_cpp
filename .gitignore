@@ -6,7 +6,7 @@ tools/reftable/refdriver
 __pycache__/
 build-entt/
 
-# 性能测量的输出（run_bench --json 的落点）。会漂的数字不落盘（AGENTS §4"推导值不落盘"）。
+# 性能测量的输出（run_bench --json 的落点）。会漂的数字不落盘（git:AGENTS.md §4"推导值不落盘"）。
 /tools/perf/out-*.json
 /*.json
 !compile_commands.json

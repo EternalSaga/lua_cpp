@@ -1523,7 +1523,7 @@ static void check_call(embed::State& st) {
   // State 放在堆上再 delete（不是栈上的块作用域）：摘掉存活检查之后，
   // 读的是**已释放的堆块**——asan 有页可报，而且报的是 heap-use-after-free
   // 这个确定的种类。放在栈上时同一个 bug 可能只是读到还没被覆盖的旧字节，
-  // 那会让探针看起来"过了"（AGENTS §4.2：值比对对 UAF 天生失明）。
+  // 那会让探针看起来"过了"（git:AGENTS.md §4.2：值比对对 UAF 天生失明）。
   embed::LuaFunction stale;
   {
     auto* dying = new embed::State;
@@ -1602,7 +1602,7 @@ static void check_budget(embed::State& st) {
   //    下界 50、上界 100000：变异"每帧只数到 1 条"落在 1~2，与 206 差两个数量级，
   //    而正确实现离两端都远 ⇒ 不会因为加了几条指令就脆断。
   //    （第一版把下界写成 300，是**按"100 次循环 × 每次若干条"推的**，实测 206
-  //    当场判红 —— 又一次印证 AGENTS §8"期望值必须量，不能推"。）
+  //    当场判红 —— 又一次印证 git:AGENTS.md §8"期望值必须量，不能推"。）
   //    为什么必须有下界：`trace_exec` 里那个"只剩 call/ret 钩子就关 trap"的
   //    参考优化，若不同_guard 预算，会让每帧只数到 1 条 —— 表现是"预算永远
   //    用不完"，与"预算设得很大"在输出上**一模一样**。
@@ -1625,7 +1625,7 @@ static void check_budget(embed::State& st) {
   // **判据为什么是三样一起、而不是只看 over_budget**：第一次 trip 之后预算会
   // 重新充满（清理也要计费），所以就算 pcall 把错误吞掉，脚本跑一阵还会再撞、
   // 最后走 BudgetAbort 结束，`over_budget` 照样为真。只判它，这一格**两侧都绿**
-  // ——一条不可能失败的检查（AGENTS §1.3）。真正分得开的是这两条：
+  // ——一条不可能失败的检查（git:AGENTS.md §1.3）。真正分得开的是这两条：
   //   · `finalizers_ran` 必须仍为 true（= 第一次 trip 就穿出去了，不是清理烧完）
   //   · `note_close` 一次都不许被调到（= 控制流从没越过那个 pcall）
   {
@@ -1867,7 +1867,7 @@ static int run_file(embed::State& st, const char* path) {
 ///   ① 无帽 + 超大预算跑一遍 ⇒ 拿到这份脚本的真实用量 `used` 与指令数 `ins`；
 ///   ② 设 `2×used` / `2×ins` 再跑一遍 ⇒ 必须在配额之内跑通。
 /// 写死的道理在这里尤其站不住：脚本会长、库会长、基线会涨，而**一个宽到测不出
-/// 东西的帽与一个没有帽，在输出上完全一样**（AGENTS §4 记过三次腐化）。
+/// 东西的帽与一个没有帽，在输出上完全一样**（git:AGENTS.md §4 记过三次腐化）。
 static int run_external_acceptance(embed::State& st, const char* path) {
   // **这行文案必须机器可验**：它写着"严格全局"，而 embed 曾经根本没开
   // （2026-11-17 实测 `foo = 1` 在 CLI 报错、在 embed 通过）。现在默认档就是
@@ -2094,7 +2094,7 @@ int main(int argc, char** argv) {
   st.Extern("compact_pool", &compact_pool, {.invalidates_borrows = true});
   st.Extern("rebind", &rebind, {.invalidates_borrows = true});
   st.Extern("noop_touch", &noop_touch);
-  // 带上下文的重载（需求 B）：脚本看到 `bump_a()`，宿主拿到 `Counter&`。
+  // 带上下文的重载（docs/规范-宿主回调与extern上下文.md §4）：脚本看到 `bump_a()`，宿主拿到 `Counter&`。
   // 两个 extern 共享 a、b 是另一个对象——判据在 check_call 的 ⑩。
   st.Extern("bump_a", g_counter_a, &bump);
   st.Extern("bump_a_by", g_counter_a, &bump_by);
@@ -2159,7 +2159,7 @@ int main(int argc, char** argv) {
 
   // `--dump-contract`：把注册表打成 JSON 就走人。**注册表就是唯一真相源**，
   // 所以清单必须由注册它的这个进程当场生成，而不是由工具去 grep 源码数
-  // `Extern(` 有几处——后者是一份会漂移的手抄名单（AGENTS §4）。
+  // `Extern(` 有几处——后者是一份会漂移的手抄名单（git:AGENTS.md §4）。
   // 消费方：`tools/fficontract.py`（校验清单 + 扫脚本调用点）。
   //
   // `--run FILE`：跑一份**外部**脚本。M7 的验收项写的是"外部样例脚本跑通"，
@@ -2220,7 +2220,7 @@ int main(int argc, char** argv) {
   const embed::Idle before = st.idle();
   // **这里必须自己接住逃逸的异常**，否则摘掉边界之后进程直接 std::terminate：
   // 探针照样变红，但红的理由是"没人接异常"，而不是登记的那条"留下脏帧"。
-  // 本仓的规矩是"抓到了"还要"按登记的道理抓到"（AGENTS §5）。接住之后先查
+  // 本仓的规矩是"抓到了"还要"按登记的道理抓到"（git:AGENTS.md §5）。接住之后先查
   // 帧表与栈顶，让脏帧的证据先打出来，再报逃逸。
   bool escaped = false;
   int rc = 0;
@@ -2259,7 +2259,7 @@ int main(int argc, char** argv) {
 #endif
   // ---- 每帧指令预算（ADR-0008 第三件硬隔离）----
   check_budget(st);
-  // ---- 宿主回调句柄 + extern 上下文（需求-宿主回调与-extern-context）----
+  // ---- 宿主回调句柄 + extern 上下文（docs/规范-宿主回调与extern上下文.md）----
   check_call(st);
   // ---- 堆上限（ADR-0008 第四件硬隔离）----
   check_memory(st);

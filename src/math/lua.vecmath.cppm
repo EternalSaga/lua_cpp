@@ -274,7 +274,7 @@ void open_mat4(state::VM& vm) {
 /// 未声明的全局名是错误；而且往全局命名空间里塞十几个短名与"标准库"
 /// 这个定位不相容。表只占一个全局名，进来之后再 `local v3 = vec3` 就行。
 ///
-/// **GC 顺序照 `libs::open_string` 的范例**（AGENTS §4.3）：
+/// **GC 顺序照 `libs::open_string` 的范例**（git:AGENTS.md §4.3）：
 /// `new_table` 之后立刻 `anchor_obj`，因为下面每一步（intern 名字、
 /// `t_set` 建哈希）都可能分配。
 void open(state::VM& vm) {

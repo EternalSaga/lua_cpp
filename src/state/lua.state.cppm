@@ -241,7 +241,7 @@ inline constexpr int kMinStack = 20;    // LUA_MINSTACK（钩子/调用点保证
 /// `free`，那个指针当场悬空，再写一次就是释放后使用。
 ///
 /// 为什么这里要 abort 而不是 assert：两个构建都是 `RelWithDebInfo -DNDEBUG`，
-/// `assert` 被整个编掉（AGENTS §2），而"写进已 free 的 deque 节点"在 asan 之外
+/// `assert` 被整个编掉（git:AGENTS.md §2），而"写进已 free 的 deque 节点"在 asan 之外
 /// **完全静默**——它不会立刻崩，只会在很久以后以不相干的形状出现。走
 /// "返回值 + 显式 abort"，范例是 `Collector::check_invariant`。
 ///
@@ -250,7 +250,7 @@ inline constexpr int kMinStack = 20;    // LUA_MINSTACK（钩子/调用点保证
 /// 之后，"重置不释放"这条隐含前提没人继承过来。
 [[noreturn]] void ci_chain_lost(const char* site) {
   // 只用 fputs，不用 fprintf：模块接口里引 libc 的格式化函数会触发
-  // `-WTU-local-entity-exposure`（AGENTS §6，`hex_ptr` 是同一个坑的先例）。
+  // `-WTU-local-entity-exposure`（git:AGENTS.md §6，`hex_ptr` 是同一个坑的先例）。
   std::fputs("CI chain lost at ", stderr);
   std::fputs(site, stderr);
   std::fputs(": 调用帧已被清空，而调用方还要往回写。\n"
@@ -354,7 +354,7 @@ struct PendingErr {
 ///
 /// **缓存不会悄悄过期——这是选包装类而不是加注释的理由**：变更只能走
 /// push_back/emplace_back/pop_back/clear，底层 deque 是私有的，直接碰的写法
-/// 编不过（AGENTS §5：判据要机制化，不能靠人记得）。
+/// 编不过（git:AGENTS.md §5：判据要机制化，不能靠人记得）。
 ///
 /// 不许拷贝也不许移动：`top_` 指向 `d_` 里的元素，复制一份就会指向别人的节点。
 /// （编译不过 = 证明过去没人这么用；真需要移动时再写 fixup，别静默留坑。）
@@ -495,7 +495,7 @@ struct Thread {
   /// 256 槽只要 4KB。实测每个 `coroutine.create` 的开销随这个数线性走
   /// （256→139ms、128→96ms、64→69ms、32→58ms，6 万次创建），而协程跑起来
   /// 之后 `ensure` 会按需翻倍扩，32 与 256 在"创建+跑一轮"的格子上测不出差别。
-  /// **栈的字节数不是可观测面**（AGENTS §7 已登记 `collectgarbage("count")`
+  /// **栈的字节数不是可观测面**（git:AGENTS.md §7 已登记 `collectgarbage("count")`
   /// 绝对值不可对拍；栈深度阈值锚在 kMaxStack，与初值无关），所以这里可以选。
   /// 主线程也走这个初值：多出来的那几次 resize 是一次性的，startup 格实测不动。
   std::vector<Value> stack{std::size_t(32)};
@@ -716,7 +716,7 @@ struct VM {
   // 两个 C 闭包的上值）；本侧 UData 还没做，直接放 VM。**表示不同但不可观察**
   // （那个 UData 从 Lua 侧看不见，math.random 不是它）。
   // **引擎与参考不同形**是明确决策，后果（官方 math.lua 853-877 行永远过不去）
-  // 见 AGENTS §7。初值掺一个 ASLR 派生的量，让"不播种直接 random()"两侧都
+  // 见 git:AGENTS.md §7。初值掺一个 ASLR 派生的量，让"不播种直接 random()"两侧都
   // 不可预测（参考掺的是时间与地址，luaL_makeseed）。
   std::uint64_t rng_s0 =
       reinterpret_cast<std::uintptr_t>(this) + 0x9E3779B97F4A7C15ull;
@@ -881,7 +881,7 @@ struct VM {
   }
   /// luaD_errerr（ldo.c:215）：**不再跑 msgh**、直接以 LUA_ERRERR 抛出。
   ///
-  /// **这条路径不许分配，也不许 ensure**（AGENTS §4.4 的同一条纪律：报错的路径
+  /// **这条路径不许分配，也不许 ensure**（git:AGENTS.md §4.4 的同一条纪律：报错的路径
   /// 自己再分配，就可能触发回收/再失败）。
   ///
   /// **但"再 push 一次就是 errerr→ensure→errerr 无限递归"这句要说清条件**
@@ -973,7 +973,7 @@ struct VM {
   /// 逐指令计数耗尽的那一下（`hook::trace_exec` 里调）。
   ///
   /// **两次机会，都计费**：第一次抛普通错误（于是 `<close>` 照常跑），并给
-  /// 清理**再一份**与本题等额的预算——不是常量（AGENTS §4："锚在常量上的
+  /// 清理**再一份**与本题等额的预算——不是常量（git:AGENTS.md §4："锚在常量上的
   /// 判据一定会失效"，而库越长越大 ⇒ 固定的清理额度会越来越松或越来越紧）。
   /// 第二次（清理自己也烧完）放弃剩下的清理、硬展开。
   ///
@@ -1161,8 +1161,9 @@ struct VM {
     std::string error;                 ///< may_fail 时是错误码枚举的短名
     bool may_fail = false;             ///< 返回 `Result<T,E>`
     bool invalidates_borrows = false;  ///< 契约 B：会让已发出的借用失效
-    /// **脚本不可见**的宿主上下文（extern 带着一个宿主对象进来，见需求文档
-    /// §3）。清单里要能区分它，但 `arity`/`params` **不含**它——校验器比的是
+    /// **脚本不可见**的宿主上下文（extern 带着一个宿主对象进来，见
+    /// docs/规范-宿主回调与extern上下文.md §4）。清单里要能区分它，但
+    /// `arity`/`params` **不含**它——校验器比的是
     /// 脚本调用点，多算一个参数会让所有带上下文的 extern 误报。
     bool has_context = false;
   };
@@ -1305,7 +1306,7 @@ struct VM {
   ///
   /// 这是严格模式"预声明名单"的**唯一来源**（ADR-0011 §91 说"名单是方言规格，
   /// 启动时与 openlibs 一致性断言"——**推导比断言更强：根本没有第二份名单可以
-  /// 漂移**，AGENTS §4"推导值不落盘"的同一条）。
+  /// 漂移**，git:AGENTS.md §4"推导值不落盘"的同一条）。
   ///
   /// 三个后果都是刻意的：
   ///   · 开了哪些库 ⇒ 能免声明用哪些名字。将来 `libs::open` 做逐库裁剪

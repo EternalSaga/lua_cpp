@@ -1,7 +1,7 @@
 # ADR-0013: 模块接口只放声明，标准库实现搬进模块实现单元
 
 日期：2026-10-31 ｜ 状态：已接受 ｜ 关联：ADR-0009（hash/长度可观测面）、
-PLAN "negctl 提速"段、`docs/计划-模块接口实现分离.md`
+git:PLAN.md "negctl 提速"段、`git:docs/计划-模块接口实现分离.md`
 
 ## 上下文
 
@@ -23,16 +23,19 @@ PLAN "negctl 提速"段、`docs/计划-模块接口实现分离.md`
 
 ## 决策
 
-1. 接口 `src/lib/lua.libs.cppm` 只留 `open` / `alias_flat` 两个声明（39 行）。
+1. 接口 `src/lib/lua.libs.cppm` 只留跨模块真要调用的声明。切分时为
+   `open` / `alias_flat` 两个；后续按同一门槛增加了 `external_lib()`（探针读取
+   运行期档位）、`traceback()` / `callmeta()`（CLI 的 lauxlib 入口）。**当前导出
+   以 `src/lib/lua.libs.cppm` 为准**，不要把这句读成"永远只有两个名字"。
 2. 实现 `src/lib/lua.libs.impl.cpp` 是**模块实现单元**：文件头写 `module
    lua.libs;`（不是 `export module`），不是普通 TU。
 3. CMake 里按**普通源文件**登记：
    `target_sources(lua_core PRIVATE src/lib/lua.libs.impl.cpp)`，
    **不进** `FILE_SET CXX_MODULES`。
-4. **接口门槛**：只有驱动真的要从模块外调的名字才许进接口。当前 253 个函数体
-   没有一个需要——它们只被 `open()` 自己注册进表。
+4. **接口门槛**：只有驱动真的要从模块外调的名字才许进接口。标准库函数体
+   没有一个需要导出——它们只被 `open()` 自己注册进表。
 
-## 为什么不是普通 TU（计划里的 Shape B）
+## 为什么不是普通 TU（`git:docs/计划-模块接口实现分离.md` 里的 Shape B）
 
 计划原本押"在普通 TU 里定义模块接口声明的具名命名空间函数"，理由是
 `lua::libs` 是具名非 inline 命名空间、成员是外部链接。**这条实测不成立**：
@@ -43,12 +46,12 @@ error: declaration of 'f' in the global module follows declaration in module m
 ```
 
 原因是把**链接性**当成了**模块归属**：接口里的声明附着在模块 `m` 上，不论链接性
-如何，定义都不能落在全局模块里。计划 §3 的"出 42"没有出现，于是按预案改走
+如何，定义都不能落在全局模块里。`git:docs/计划-模块接口实现分离.md` §3 的"出 42"没有出现，于是按预案改走
 Shape A。
 
 ## 为什么不是 `FILE_SET CXX_MODULES` 里的实现单元
 
-计划把 Shape A 描述成"把 `m_impl.cpp` 挪进 `FILE_SET CXX_MODULES`"。CMake 4.3.4
+`git:docs/计划-模块接口实现分离.md` 把 Shape A 描述成"把 `m_impl.cpp` 挪进 `FILE_SET CXX_MODULES`"。CMake 4.3.4
 直接拒绝：
 
 ```
@@ -66,7 +69,7 @@ but does not provide a module interface unit or partition
 
 - **dlopen 热重载**：变异打的是 `push_code` 这类内联进调用方的辅助函数，换掉它
   仍要重编模块；asan 探针还要求全程序一致插桩，dlopen 会把内存报告现场搞浑。
-- **压平模块依赖图**：AGENTS §2 已实测否掉——整条模块链只值 2.3s，中间层本来
+- **压平模块依赖图**：git:AGENTS.md §2 已实测否掉——整条模块链只值 2.3s，中间层本来
   就在并行；花钱的是扇出。
 - **ccache**：机器上没装，CMake 也没配 launcher；C++20 modules 的 `.pcm` 缓存键
   支持未验证，不能假设它有用。
@@ -75,11 +78,11 @@ but does not provide a module interface unit or partition
 
 - **实测**：同一处函数体改动，asan 增量重建 **16.49s → 3.55s**（三次
   3.541 / 3.550 / 3.585s），消费者 TU 重编 **2 → 0**。约 **4.6×**。
-- **没有达到计划里的 ≤3s 门槛**：波 5 把实现长到 5124 行，单个 TU 在
+- **没有达到 `git:docs/计划-模块接口实现分离.md` 里的 ≤3s 门槛**：波 5 把实现长到 5124 行，单个 TU 在
   `-O2 -g` 下编译约 3.5s，这是目前的下限。要再往下拆就得多开实现单元，而
   那需要把共享 helper 的声明重新跨 TU 暴露（或走私有头文件），等于把刚关上的
   接口面又打开一截；当前收益不值，登记为已知代价。
-- **行为不变**：八网在两套构建全绿（vm_tests 354/354），18 张差分网在常规与
+- **行为不变**（2026-10-31 当时的量）：8 张单测网在两套构建全绿（vm_tests 354/354），18 张差分网在常规与
   asan 两侧各跑 `--seeds=1-2 --per=60` 全绿（含 `utf8diff` / `packdiff`）；
   锚点校验 183 条变异各命中一次；三条相关负对照（`pack-missing-arg-says-no-value`、
   `utf8-codepoint-drops-last-char`、`unpack-next-position-ref-frame`）探针全响应；
@@ -87,7 +90,7 @@ but does not provide a module interface unit or partition
 - **没有解决的部分**：改 `src/vm/lua.vm.cppm`（38 条变异）**仍然扇出**——
   `lua.libs.impl.cpp` import `lua.vm`，vm 的 BMI 一变，实现 TU 和三个消费者照旧
   重编。同一种病在上一层。将来若要治，先量 `lua.vm` 的跨模块使用面；**别照抄
-  本 ADR 的"只用两个名字"**，那是 `lua.libs` 的巧合，不是规律。
+  本 ADR 当初"只用两个名字"的观察**，那是 `lua.libs` 当时的巧合，不是规律。
 - **后续代码放哪里**：波 6 写 `io`/`os` 等标准库时，函数体直接写进
   `src/lib/lua.libs.impl.cpp`；只有驱动真的要跨模块调用的名字才许加进接口。
 - **回滚**：一次提交做完，`git revert <sha>` 即可；没有数据迁移、没有格式变更。

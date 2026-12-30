@@ -6,7 +6,7 @@
 1. **math 没有位置参数**，所以两侧的程序除了 `SEL0` 完全相同。matchdiff 那套
    "位置实参各自平移"在这里**没有对象**——这也是官方 `math.lua` 的表达式可以
    **原样重放**的原因（`string.find` 那些就不行）。
-2. **随机数不比值**（AGENTS §7：本侧引擎与参考不同形）。驱动对
+2. **随机数不比值**（git:AGENTS.md §7：本侧引擎与参考不同形）。驱动对
    `math.random`/`math.randomseed` 只打印**与引擎无关的性质**（返回值个数、
    类型、是否落在请求的区间内、重播是否复现），不打印随机值本身；但**错误消息
    照比**（"interval is empty" / "wrong number of arguments" / 参数类型那些
@@ -292,7 +292,7 @@ local function emit(ok, ...)
   return "R" .. SEP .. show(...)
 end
 
--- 随机数：**不比值**，只比与引擎无关的性质（AGENTS §7）
+-- 随机数：**不比值**，只比与引擎无关的性质（git:AGENTS.md §7）
 local function randprops(ok, ...)
   if not ok then return err((...)) end
   local n = select("#", ...)

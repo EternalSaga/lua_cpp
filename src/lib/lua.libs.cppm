@@ -1,20 +1,21 @@
-// lua.libs —— 标准库的**接口**：只有两个名字。
+// lua.libs —— 标准库的**接口**：只放跨模块真要调用的名字。
 //
 // 为什么接口这么小（ADR-0013）：模块接口里的 `inline` 函数体是 BMI 的一部分，
 // 而 BMI 一变，所有 `import lua.libs` 的 TU 全部重编。实测改一个函数体：
 // vm_test.cpp 8.9s + vmdriver.cpp 7.0s = 15.9s，占 asan 全量的 76%，
-// 而那三个消费者实际只用到 open 与 alias_flat。
+// 而当时三个消费者实际只用到 open 与 alias_flat。后续按同一门槛增加了
+// `external_lib()`、`traceback()`、`callmeta()`；**当前导出以本文件为准**。
 // ⇒ **实现住在 src/lib/lua.libs.impl.cpp**。
 //
 // 实现是**模块实现单元**（`module lua.libs;`），不是普通 TU：Clang 22 不允许在
 // 全局模块里定义模块接口声明的函数（实测报 "declaration of 'f' in the global
-// module follows declaration in module m"），所以计划里的 Shape B 被推翻。
+// module follows declaration in module m"），所以 git:docs/计划-模块接口实现分离.md 里的 Shape B 被推翻。
 // CMake 侧它按**普通源文件**登记（target_sources PRIVATE），**不进**
 // FILE_SET CXX_MODULES——CMake 4.3.4 会把 FILE_SET 里的实现单元当成接口单元，
 // 报 "does not provide a module interface unit or partition"。
 //
 // 于是这里加东西的门槛是明确的：**只有驱动真的要从模块外调，才许进接口**。
-// 标准库的 250 多个函数没有一个需要——它们只被 open() 自己注册进表。
+// 标准库函数体不需要导出——它们只被 open() 自己注册进表。
 module;
 #include <cstdint>
 #include <initializer_list>

@@ -14,4 +14,4 @@ ZGC 式并发/relocation：load barrier 杀解释器热循环；tagged pointer �
 
 ## 后果
 - 对象地址稳定 → JIT 可硬编码字段偏移（M1 起 `offsetof` static_assert 焊死）。
-- 非移动是 deopt 可行性的前提之一（PLAN §7.2）。
+- 非移动是 deopt 可行性的前提之一（git:PLAN.md §7.2）。

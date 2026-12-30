@@ -7,11 +7,11 @@
 
 三条纪律：
 
-1. **期望值的来源是"外部化之前的常量"，不是 `DEFAULTS` 自己**（AGENTS §8）。
+1. **期望值的来源是"外部化之前的常量"，不是 `DEFAULTS` 自己**（git:AGENTS.md §8）。
    下面 `PRE_EXTERNALIZATION` 是手抄的历史常量表；如果 `DEFAULTS` 与它不一致，
    说明外部化的时候把某个数抄错了——而 `DEFAULTS` 与断言同源的话，这条网
    就只是实现的复述，永远绿（lex_tests L8d 的 46/45 现场）。
-2. **每个正向断言配一条"机制缺席必挂"的负对照**（AGENTS §1.3）。`--negctl`
+2. **每个正向断言配一条"机制缺席必挂"的负对照**（git:AGENTS.md §1.3）。`--negctl`
    档会逐个把解析规则摘掉（忽略 CLI / 忽略文件 / 关掉校验），断言对应的检查
    **必须变红**。没人抓到的就是盲区。
 3. **可删除性是可验证的，不是口头承诺**。`src/`、`CMakeLists.txt` 里出现
@@ -323,7 +323,7 @@ def check_probe_flags_match_negctl_shape():
 
 
 def check_no_criteria_configurable():
-    """判据不许变成旋钮（AGENTS §1.3：给"把红改绿"开后门）。"""
+    """判据不许变成旋钮（git:AGENTS.md §1.3：给"把红改绿"开后门）。"""
     cfg = load_config(enabled=False).effective()
     for path, _ in _walk_keys(cfg):
         leaf = path.rsplit(".", 1)[-1].lower()
@@ -409,7 +409,7 @@ def check_gate_scanner_not_vacuous():
     """上面那个扫描器自己必须会响：造一份"build.sh 里定义了宏"的假树。
 
     没有这条，`_scan_build_for_negctl_macro` 与"搜错了词所以永远搜不到"无法区分
-    （AGENTS §1.3）。这条尤其必要：它守的是"发布版零痕迹"，而它一旦空转，
+    （git:AGENTS.md §1.3）。这条尤其必要：它守的是"发布版零痕迹"，而它一旦空转，
     没有任何别的检查会发现。
     """
     with tempfile.TemporaryDirectory() as td:
@@ -469,7 +469,7 @@ def check_scanner_not_vacuous():
     """耦合扫描器自己必须会响：造一份"src/ 里引用了 testconfig"的假树。
 
     没有这条，`check_deletable` 与"搜索写错了所以永远搜不到"无法区分
-    （AGENTS §1.3：一个不可能失败的检查比没有检查更糟）。
+    （git:AGENTS.md §1.3：一个不可能失败的检查比没有检查更糟）。
     """
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)

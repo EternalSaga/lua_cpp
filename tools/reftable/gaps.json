@@ -1,6 +1,6 @@
 {
  "_说明": [
-  "口子台账（长程计划 §1）。三类口子 + 一类'还没轮到的活'：",
+  "口子台账（git:docs/长程计划-M6收尾与M8.md §1）。三类口子 + 一类'还没轮到的活'：",
   "  PLANNED = 波次排期内要做的工作，**不是口子**。登记它只为让 gapcheck 反向核对：",
   "          实现了却还挂在台账上 = 过期登记（记分板不许撒谎，两个方向都要响）。",
   "  HOST    = 能力来自宿主 FFI，本仓只写薄壳或不写（用户 2026-10-30：require/package",
@@ -95,7 +95,7 @@
    "check": "none",
    "reason": "T/_soft/_port 是 ltests.c（测试版解释器）装的宿主全局，官方 release 的 lua 二进制里没有",
    "evidence": "tests/ltests/ltests.c 在测试套件里（59KB），但**参考侧的 refrun 也没装它** ⇒ 两侧同样没有，测试里 `if T then` 的段落两侧一起跳过",
-   "why-not-checkable": "两侧一致地没有 = 差分判据上不可观察。要跑那些段落得给两侧各装一份 ltests（波 7 之前决定，长程计划 §7 债-7）"
+   "why-not-checkable": "两侧一致地没有 = 差分判据上不可观察。要跑那些段落得给两侧各装一份 ltests（波 7 之前决定，git:docs/长程计划-M6收尾与M8.md §7 债-7）"
   },
   {
    "id": "c-test-modules",
@@ -114,7 +114,7 @@
    "symbols": [],
    "check": "none",
    "reason": "本侧换确定性引擎（状态 2×64 位），不与参考逐位同形",
-   "evidence": "AGENTS §7：官方 math.lua **第 853-877 行**写死'seed 1007 后第一次调用 == 0x7a7040a5a323c9d6'，那段永远过不去，M8 转换时整体删除",
+   "evidence": "git:AGENTS.md §7：官方 math.lua **第 853-877 行**写死'seed 1007 后第一次调用 == 0x7a7040a5a323c9d6'，那段永远过不去，M8 转换时整体删除",
    "why-not-checkable": "要等 M8 转换器把'删掉那 25 行'这条人工分支落进台账才能核对（波 7）"
   },
   {
@@ -135,7 +135,7 @@
    "check": "none",
    "reason": "arg 是 CLI（lua.c）装的全局，不是库；参考侧驱动 refrun 也不装 ⇒ 两侧都读到 nil",
    "evidence": "实测 `global <const> * print(arg)` 两侧都是 nil；all.lua 第 18 行 `_G.ARG = arg` 因此两侧同样得 nil",
-   "why-not-checkable": "两侧一致地是 nil ⇒ 差分上不可观察。M8 若要让 CLI 提供 arg（lua.c:230 那套），要连 `arg[-1]`/`arg[0]` 的方言像一起定（长程计划 §5）"
+   "why-not-checkable": "两侧一致地是 nil ⇒ 差分上不可观察。M8 若要让 CLI 提供 arg（lua.c:230 那套），要连 `arg[-1]`/`arg[0]` 的方言像一起定（git:docs/长程计划-M6收尾与M8.md §5）"
   },
   {
    "id": "debug-gethook-external",

@@ -4,8 +4,8 @@
 # 用法：
 #   ./test.sh              # = quick
 #   ./test.sh check        # 只跑完整性 + 资产预检（不建不跑，秒级）
-#   ./test.sh quick        # check + 常规构建 + 八网 + 全部差分网
-#   ./test.sh full         # quick + asan 构建 + asan 八网 + 差分网 asan 档
+#   ./test.sh quick        # check + 常规构建 + 全部单测/宿主/工具闸 + 差分网 + m8diff
+#   ./test.sh full         # + asan 构建 + 上述网×2 + 全门 m8diff
 #   ./test.sh negctl [--only=…]   # 负对照（共享库变异：每条只重编被改 TU）
 #
 # 为什么要有这个文件：此前"跑哪些测试"散在 build.sh 的内联行、AGENTS 的表格和
@@ -15,7 +15,7 @@
 #   1. 网清单**从磁盘派生**（`netcheck.py --nets`），这里不手抄名单。
 #   2. 跑之前先过 `netcheck`：清单闭合 + 资产预检。**空语料判红**（实测
 #      lexdiff 在空 TESTSDIR 下全绿）。
-#   3. 分档只按"跑哪个构建"分，不按网分——19 张网在两个构建上都该跑。给网分档
+#   3. 分档只按"跑哪个构建"分，不按网分——全部差分网在两个构建上都该跑。给网分档
 #      要新增一个 `tier` 键，而它换不来任何东西：整套差分网默认档实测 21 秒。
 #      **不发明不值钱的旋钮**（ADR-0014 记着参数化那笔账）。
 #
@@ -228,7 +228,7 @@ case "$MODE" in
     say "完整性 + 资产预检";            gate
     step "hostsurface" $PY tools/hostsurface.py
     say "常规构建";                     step "build (regular)" build_dir build
-    say "八网（常规）"
+    say "单测网（常规）"
     for t in $UNIT_NETS; do step "$t" "./build/$t"; done
     # FFI 宿主验收（ADR-0015）：脚本自带断言，退出码即判据。
     step "ffi_host" ./build/ffi_host
@@ -289,7 +289,7 @@ case "$MODE" in
     say "双构建"
     step "build (regular)" build_dir build
     step "build (asan)"    build_dir build-asan
-    say "八网 × 两个构建"
+    say "单测网 × 两个构建"
     for d in build build-asan; do
       for t in $UNIT_NETS; do step "$d/$t" "./$d/$t"; done
       step "$d/ffi_host" "./$d/ffi_host"
@@ -315,7 +315,7 @@ case "$MODE" in
     # 契约清单自洽 + 脚本调用点静态校验（M7 追加项 ①②）。**两个构建都跑**：
     # 清单是宿主进程当场生成的，asan 构建下的注册路径（含 abort 分支、字符串
     # 生命周期）与常规构建不是同一条代码路径，只验一边会把另一边留在盲区。
-    # **为什么这条不能省**（PLAN §4 原文）："契约破了编不过"是 C++ 才有的性质，
+    # **为什么这条不能省**（git:PLAN.md §4 原文）："契约破了编不过"是 C++ 才有的性质，
     # 动态派发下少传一个参数只有跑到才知道。清单从注册表现场生成，
     # AST 用我们自己的解析器（正则扫 .lua 会漏 `f{1}` / `f"..."` / 遮蔽）。
     for d in build build-asan; do
@@ -329,7 +329,7 @@ case "$MODE" in
     for n in $NETS; do
       step "$n [asan]" env LUACPP_BUILD=build-asan $PY "tools/reftable/$n.py"
     done
-    # **m8diff 也在 full 里，而且两个构建都跑**：full 是提交门槛（AGENTS §1.4），
+    # **m8diff 也在 full 里，而且两个构建都跑**：full 是提交门槛（git:AGENTS.md §1.4），
     # M8 的验收预言机不在门槛里就等于"提交可以带着 M8 回归过关"。
     #
     # 为什么必须双档（2026-11-02，付过钱的）：原先这里只跑常规档，理由写的是
@@ -338,7 +338,7 @@ case "$MODE" in
     # 把 `c_pcall` 的 CoClose 判据摘掉（就是本文件下面提到的那个 UAF），
     #   · 常规档 `coroutine` **照样 PASS**（写进已 free 内存的字节没改任何输出）；
     #   · asan 档 `coroutine` **FAIL**（降门、全门两档都响）。
-    # 这就是 AGENTS §4.2"值比对型测试对 use-after-free 天生失明"的正面证据。
+    # 这就是 git:AGENTS.md §4.2"值比对型测试对 use-after-free 天生失明"的正面证据。
     #
     # asan 档此前一直没加，卡在内存帽：`RLIMIT_AS` 卡的是**地址空间预留**，
     # 而 asan 启动要预留 ~14TB 影子（实测 VmPeak 20TiB / VmRSS 17MiB），
@@ -379,7 +379,7 @@ case "$MODE" in
     ;;
   selftest)
     # **test.sh 自己的负对照。** 一个不会变红的测试入口比没有入口更糟：它造出
-    # 假的信心（AGENTS §1.3）。这里验三件事——失败被记账、有失败就退出非 0、
+    # 假的信心（git:AGENTS.md §1.3）。这里验三件事——失败被记账、有失败就退出非 0、
     # 全绿才退出 0；外加一条端到端的：资产不齐时 `check` 必须判红。
     say "test.sh 自己的负对照"
     # 判据的判据：gate 里那条 negctl-anchors 必须真的会响。它自己带四格

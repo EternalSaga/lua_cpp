@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """lua_cpp vs 参考 Lua 5.5.1 的性能对拍（**测量装置**，不进 ./test.sh）。
 
-方法学（都是这个仓库付过学费的，见 AGENTS §4 / PLAN 切片 15）：
+方法学（都是这个仓库付过学费的，见 git:AGENTS.md §4 / git:PLAN.md 切片 15）：
   * 两侧跑同一份源码，只差基常量 B（gen_bench.py），**输出必须逐字节相同**，
     否则那一格是"比的不是同一件事"，单独列出、不进汇总。
   * A/B 交替跑，每格取 **min**：均值会被别的进程污染。
-  * 比值 = ours/ref。目标线（PLAN §0）：不慢于参考 20% ⇒ 比值 ≤ 1.2。
+  * 比值 = ours/ref。目标线（PLAN §0.1）：不慢于参考 20% ⇒ 比值 ≤ 1.2。
 
 用法:  python3 run_bench.py [--rounds=5] [--only=a,b] [--bin=PATH] [--tag=名字]
 """

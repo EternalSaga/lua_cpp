@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""m8diff — 转换器的**预言机**（长程计划 §5 红线 1）。
+"""m8diff — 转换器的**预言机**（git:docs/长程计划-M6收尾与M8.md §5 红线 1）。
 
 对每个官方测试文件：
     参考侧：refrun 跑**原始**文件（1-based）
@@ -21,7 +21,7 @@
   * 行号：本侧 0-based ⇒ `CHUNK:<n>: ` 里的 n 加一回参考系（dbgdiff 同一条映射）。
   * 参考侧的 stack traceback 不比对（里面有地址与 C 帧，方言映射未定），只取
     首行错误消息。
-  * 随机种子：`math.randomseed` 是已知引擎偏差（AGENTS §7），`seeds 0X…:…`
+  * 随机种子：`math.randomseed` 是已知引擎偏差（git:AGENTS.md §7），`seeds 0X…:…`
     掩成 `seeds SEED`，不把随机数当语义比。
   * `all.lua` 是总控 harness（dofile 其余文件），单列 HARNESS、不作为语料；
     `heavy.lua` 是内存上限压力文件，进度/`memory:`/`size:` 是分配器口径，
@@ -95,7 +95,7 @@ TIMEOUT = int(os.environ.get("M8_TIMEOUT", "90"))
 #   · `verybig`  生成串里的索引是参考写法 ⇒ 转换器人工分支（已修，见 HAND）
 #   · `errors`   ① `errerr` 在栈顶还要 new_string+push ⇒ 无限递归打崩进程；
 #                ② 处理栈溢出期间收栈把保护点剪掉 ⇒ ERRERR 从内层 pcall 穿出去；
-#                ③ 输出里的绝对深度 999965/999966 是 AGENTS §7 的已登记偏差
+#                ③ 输出里的绝对深度 999965/999966 是 git:AGENTS.md §7 的已登记偏差
 #                （norm 掩计数；深度机制由 cstack.lua 的 250044 逐字节钉着）
 #   · `attrib`   要 libs/*.so（现在由 fetch_tests.sh 编）；编出来之后差异才
 #                真正落在 dlopen 上 —— 之前 refrun 加载不了 .so，**两侧在同一行
@@ -187,7 +187,7 @@ def _as_usable(exe):
 
 
 def _kill_tree(p):
-    """杀**整个进程组**（AGENTS §5）：官方 files.lua 会 spawn 子进程，只杀父
+    """杀**整个进程组**（git:AGENTS.md §5）：官方 files.lua 会 spawn 子进程，只杀父
     进程会留下吃内存的孤儿，而外层超时一消失，连它自己的定时器都没了。"""
     try:
         os.killpg(os.getpgid(p.pid), signal.SIGKILL)
@@ -288,7 +288,7 @@ def cli_side(exe, script, prelude, lua_path):
     * 解释器路径本身（`progname`）会出现在输出里（`main.lua` 直接打印它，
       错误行也以它开头），掩成 PRG；被测程序用 progname 起的**子进程**也因此
       继承同一个解释器。
-    * 版本横幅（`-v`）**刻意不同**（AGENTS §7 / clidiff 的排除项），两侧都掩成
+    * 版本横幅（`-v`）**刻意不同**（git:AGENTS.md §7 / clidiff 的排除项），两侧都掩成
       一行 BANNER；`main.lua` 只从里面 `string.match("Lua %d+%.%d+%.%d+")`，
       两侧都得到 5.5.1。
     """
@@ -330,10 +330,10 @@ def norm(text, path, bump, conv=None):
         # `LUA_INIT:1: ` 开头。
         text = re.sub(r"(LUA_INIT(?:_5_5)?):(-?\d+)",
                       lambda m: f"{m.group(1)}:{int(m.group(2)) + 1}", text)
-    # 随机数引擎是**已知偏差**（AGENTS §7）：`nextvar.lua` 把 randomseed 的两个
+    # 随机数引擎是**已知偏差**（git:AGENTS.md §7）：`nextvar.lua` 把 randomseed 的两个
     # 返回值打进输出。随机数不比值只比性质，这两个种子按同一口径掩掉。
     text = re.sub(r"seeds 0X[0-9a-fA-F]+:[0-9a-fA-F]+", "seeds SEED", text)
-    # `math.randomseed` 的两个返回值是**引擎状态**（AGENTS §7 的已知偏差：
+    # `math.randomseed` 的两个返回值是**引擎状态**（git:AGENTS.md §7 的已知偏差：
     # 本侧用确定性 2×64 位引擎）。math.lua 会把它们和统计范围打印出来；
     # 统计断言本身仍然跑（不满足就 goto doagain，打不出这行）。
     text = re.sub(r"random seeds: .*", "random seeds: SEED", text)
@@ -342,17 +342,17 @@ def norm(text, path, bump, conv=None):
     text = re.sub(r"integer random range in \d+ calls: \[.*\]",
                   "integer random range in N calls: RANGE", text)
     # constructs.lua 用 `math.random(0,1)` 选常量折叠分支（0/1），两个分支
-    # 语义等价，只影响这一行打印；随机引擎是已知偏差（AGENTS §7）。
+    # 语义等价，只影响这一行打印；随机引擎是已知偏差（git:AGENTS.md §7）。
     text = re.sub(r"testing short-circuit optimizations \([01]\)",
                   "testing short-circuit optimizations (GLOB1)", text)
-    # `table.sort` 在 n > 128 时用**随机主元**（AGENTS §7：参考自己也不复现），
+    # `table.sort` 在 n > 128 时用**随机主元**（git:AGENTS.md §7：参考自己也不复现），
     # 官方 sort.lua 把耗时和比较次数打进输出。两者都是诊断数字，不是排序结果；
     # 排序正确性由同一文件里的逐元素断言把关。
     text = re.sub(r"in \d+\.\d+ msec", "in TIME msec", text)
     text = re.sub(r"with \d+ comparisons", "with N comparisons", text)
     # `errors.lua` 的"把 Lua 栈打爆"那一段会把**触发深度**打印出来
     # （`(expected stack overflow after 999965 calls)`）。两侧的绝对槽数不同是
-    # **已登记偏差**（AGENTS §7：Lua 栈上限相关的阈值差 +1 到 +20，随形状变；
+    # **已登记偏差**（git:AGENTS.md §7：Lua 栈上限相关的阈值差 +1 到 +20，随形状变；
     # 本形状实测 +1）。这里只掩计数，不掩"溢出确实发生了"——前后还有
     # `checkstackmessage` 的 `string.find(m, "stack overflow")` 断言在跑。
     # 深度机制本身由 `cstack.lua` 的 `final count: 250044` **逐字节**钉着
@@ -433,7 +433,7 @@ def convert(path, tmpdir):
 
 # ------------------------------------------------------------------ 账本分类
 #
-# VACUOUS 的原意是对的："这条对拍不可能失败，所以不算通过"（AGENTS §1.3）。
+# VACUOUS 的原意是对的："这条对拍不可能失败，所以不算通过"（git:AGENTS.md §1.3）。
 # 但**作为覆盖率账本它是错的**：它把两种完全不同的东西塞进同一个标签——
 #   · `bwcoercion`/`tracegc` 是**模块文件**，单跑当然没输出，可它们真的被跑过
 #     （`bitwise` require bwcoercion；`cstack`/`locals` 调 tracegc.start/stop，
@@ -449,7 +449,7 @@ def convert(path, tmpdir):
 #   UNCLASSIFIED  两者都不是 ⇒ **判红**。新增一个"单跑没输出又没人加载"的文件
 #                 会当场响，而不是悄悄多一个 VACUOUS。
 #
-# 覆盖图是**从测试文件里扫出来的**，不是手抄的（AGENTS §4 推导值不落盘）。
+# 覆盖图是**从测试文件里扫出来的**，不是手抄的（git:AGENTS.md §4 推导值不落盘）。
 # 于是"bitwise 不再 require bwcoercion"或"bitwise 不过了"都会让 bwcoercion
 # 掉进 UNCLASSIFIED —— 这条覆盖声明自己是有负对照的（见 --negctl）。
 _LOAD_PAT = re.compile(
@@ -627,7 +627,7 @@ def one(path, tmpdir, moddir, keep=False):
     if name == "heavy":
         # heavy.lua 是**内存上限压力**文件：它靠 `for i = 1, math.huge` 把分配
         # 逼到失败，输出里的 `memory:` / `size:` 直接是分配器口径（参考 8+ 字节
-        # 标签槽、本侧 16 字节 Value），两侧必然不同（AGENTS §7 的同类偏差）。
+        # 标签槽、本侧 16 字节 Value），两侧必然不同（git:AGENTS.md §7 的同类偏差）。
         # 它不在 all.lua 的常规清单里；OOM 行为由 memcap.py 的"加帽前后同结果"
         # 把关，不在这里假装逐字节可比。
         return name, "MEMLIMIT", [
@@ -679,7 +679,7 @@ def one(path, tmpdir, moddir, keep=False):
             b = norm(our_side(conv, moddir), path, bump=True, conv=conv)
     nedit = sum(len(v) for v in hits["rules"].values())
     nflag = sum(len(v) for v in hits["flags"].values())
-    # **VACUOUS：参考侧压根没跑才算"这条对拍不可能失败"**（AGENTS §1.3）。
+    # **VACUOUS：参考侧压根没跑才算"这条对拍不可能失败"**（git:AGENTS.md §1.3）。
     # 判据不能按"输出字节数"一刀切：`verybig.lua` 跑完 152 行只打印
     # "testing RK"（11 字节），`utf8.lua` 也只多一行 "ok"——它们是真跑完的，
     # 按 32 字节门槛会被误判成空条。真正的空条只有三种形状：零输出（`_soft`
@@ -795,7 +795,7 @@ def _negctl() -> int:
     # ---- F/G：**内存帽自己也要有负对照**（这两格要跑子进程，是本函数唯一的例外）
     #
     # 一条不封顶的帽比没有帽更糟：它造出"跑飞的总会被拦住"的假信心，而实际的
-    # 失效方式是机器被推到 OOM、内核挑一个**不相干**的程序下手（AGENTS §5 记过
+    # 失效方式是机器被推到 OOM、内核挑一个**不相干**的程序下手（git:AGENTS.md §5 记过
     # 现场："dmesg 里看不到凶手"）。而 asan 档现在**只有**看门狗这一条帽，
     # 看门狗是轮询，写错一次（比如读错 /proc 字段、单位算错）就永远不响。
     saved, RSS_CAP_MB = RSS_CAP_MB, 256
@@ -889,7 +889,7 @@ def main():
     # 的降门档报过一次红，紧接着单独跑与整档重跑都是绿）。
     # **不是**"重跑一遍就信第二次"——那会把真回归藏起来。做法与 negctl 的复跑
     # 同一条：两次不一致就点名 `不可复现`、**仍然判红**，只是把"这是负载下的抖动
-    # 还是真回归"变成打在输出上的事实，而不是让下一个人自己猜（AGENTS §5：
+    # 还是真回归"变成打在输出上的事实，而不是让下一个人自己猜（git:AGENTS.md §5：
     # 假盲区的代价比假通过更坏，反过来也一样）。
     flaky = []
     for i, (name, st, diffs) in enumerate(rows):

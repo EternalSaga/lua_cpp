@@ -6,7 +6,7 @@
 math 库一个位置参数都没有，所以 matchdiff 那套"起点 +1 / 尾端点不动"在这里没有
 对象——这也是官方 `math.lua` 的表达式能原样重放的原因。
 
-**随机数不比值**（AGENTS §7 的决策）：`math.random`/`randomseed` 走"性质档"
+**随机数不比值**（git:AGENTS.md §7 的决策）：`math.random`/`randomseed` 走"性质档"
 （返回个数、类型、区间、重播、逐位均衡），错误消息照比。
 
 用法：mathdiff.py [--seeds=1-6] [--per=400] [--official=200] [--keep] [--slow-ok]

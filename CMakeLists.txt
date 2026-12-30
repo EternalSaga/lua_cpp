@@ -148,16 +148,16 @@ target_sources(lua_core PUBLIC FILE_SET CXX_MODULES FILES
 target_sources(lua_core PRIVATE src/lib/lua.libs.impl.cpp)
 
 # 阶段 4：受控 native shared library 加载直接走 POSIX dlopen/dlsym/dlclose，
-# 不把 Boost.DLL 强绑进 lua_core（见 docs/计划-头注解与受控导入.md §5.2）。
+# 不把 Boost.DLL 强绑进 lua_core（见 docs/规范-文件头与受控导入.md §5）。
 target_link_libraries(lua_core PRIVATE ${CMAKE_DL_LIBS})
 
 lua_probe(luacpp src/main.cpp)
 
-# M5 spike：宪法 3/4/5 共存验证（PLAN §4，先于 M1）
+# M5 spike：宪法 3/4/5 共存验证（git:PLAN.md §4，先于 M1）
 lua_probe(m5_spike spikes/m5/m5_spike.cpp)
 
 # 阶段 4 测试插件：受控 native shared library 加载的最小 .so（不是探针目标）。
-# 只在共享库工装下验证（计划 §5.3）：插件直接链接共享的 lua_core，与宿主用
+# 只在共享库工装下验证（docs/规范-文件头与受控导入.md §5）：插件直接链接共享的 lua_core，与宿主用
 # 同一份进程内核心；若 lua_core 是静态库，跨 DSO 会各有一份核心副本。
 if(LUACPP_PLUGIN_RIG)
   add_library(test_native_mod SHARED tests/native/test_native_mod.cpp)

@@ -1037,7 +1037,7 @@ void rethook(VM& vm, std::size_t idx, int nres) {
 void trace_call(VM& vm, CallInfo& ci) {
   Thread& th = vm.cur->thread;
   // 参考 startfunc 的 `trap = L->hookmask`。多出来的 `budget_armed` 是预算进场
-  // 的地方：预算**不新增逐指令检查点**，它复用这个已经存在的闸门（AGENTS §4
+  // 的地方：预算**不新增逐指令检查点**，它复用这个已经存在的闸门（git:AGENTS.md §4
   // "机制要挂在已经付过钱的地方"）。没开预算时这里与参考逐字同形。
   ci.trap = th.hookmask != 0 || vm.budget_armed;
   if (!ci.trap || ci.pc != 0) return;
@@ -2934,7 +2934,7 @@ std::string got_text(VM& vm, const Value& v, bool present) {
   if (!present) return "no value";
   if (obj::Table* mt = vm.metatable_of(v)) {
     // 每次报错 intern 一枚 "__name"：参考同一路（luaS_new），且报错路径不是
-    // OOM 路径（AGENTS §4.4 禁的是**报 OOM 时**再分配）。
+    // OOM 路径（git:AGENTS.md §4.4 禁的是**报 OOM 时**再分配）。
     Value k;
     vm.set_str(&k, "__name");
     if (const Value* n = vm.gc_.t_get(mt, k); n != nullptr && is_string(n))
@@ -2995,7 +2995,7 @@ int c_pcall(VM& vm, int base, int narg) {
     if (e.reason != DeoptReason::Yield) throw;
     // 链空 = 上面那句推理断了（今天唯一的"清当前线程 CI 链"就是关自己，
     // 而它抛的是 CoClose）。**这里 abort 而不是继续写**：RelWithDebInfo 两个
-    // 构建都没有 assert，继续写就是一次没人看得见的释放后使用（AGENTS §4.2）。
+    // 构建都没有 assert，继续写就是一次没人看得见的释放后使用（git:AGENTS.md §4.2）。
     if (vm.cis().empty()) state::ci_chain_lost("pcall");
     // 本帧的 C++ 保护随展开消失，保护点改由 CI 链承担：挂上续延，
     // resume 后 execute 重入本帧时由 run_c 收尾（M5c-2）。
@@ -3322,7 +3322,7 @@ std::pair<Kind, int> resume_into(VM& vm, Coroutine* c,
   // 有**长到越限，也就永远不会走到 `luaD_growstack` 那句 luaG_runerror。
   //
   // 判据面是 negctl 的 `resume-cap` 探针。它**不钉 n**：绝对阈值两侧本来就差
-  // 1~20（一个程序占几格栈是实现细节，AGENTS §7 的 C 栈 +3 同族），钉 n 会
+  // 1~20（一个程序占几格栈是实现细节，git:AGENTS.md §7 的 C 栈 +3 同族），钉 n 会
   // 造出一条"一改帧布局就假红"的格子。探针改成把**调用者的栈基抬深**
   // （60 万个实参）再交回 50 万个值，两侧各有 10 万格余量。
   if (resbase + static_cast<int>(out.size()) + 1 > state::kMaxStack)

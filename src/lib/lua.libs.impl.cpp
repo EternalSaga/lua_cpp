@@ -350,7 +350,7 @@ inline bool call_metafield(VM& vm, const Value& o, std::string_view name,
 /// 摘掉了——因此摘掉这个判断在 asan 下也**观测不到**（实测）。原来的探针
 /// `msgh-lightc` 走的是 `xpcall` 的锚，那条路在波 18 改成"msgh 留在栈上、
 /// 不上锚"之后已经不存在了。判断本身保留：它是 `ScopedAnchor` 的前置条件，
-/// 将来谁在这个窗口里加一次分配，没有它就是一条静默的 UAF（AGENTS §5 的
+/// 将来谁在这个窗口里加一次分配，没有它就是一条静默的 UAF（git:AGENTS.md §5 的
 /// "等价变异"登记方式，不是"测过了"）。
 class ScopedAnchor {
  public:
@@ -650,7 +650,7 @@ inline int c_xpcall(VM& vm, int base, int narg) {
   // **不锚 msgh**：新布局让它一直待在 base+1（栈上，`traverse_thread` 会标），
   // 被保护的调用从 base+2 起，永远不会盖到它。旧布局把实参下移盖掉 base+1，
   // 才需要「只活在 C++ 局部里 ⇒ 必须上锚」那条补丁；布局改掉之后补丁成了
-  // 死机制，按 AGENTS §5「没有判据的机制不留」删掉（连带它的负对照）。
+  // 死机制，按 git:AGENTS.md §5「没有判据的机制不留」删掉（连带它的负对照）。
   // 布局照抄参考 luaB_xpcall 的 rotate 结果：
   //   [F: xpcall][base+0: f][base+1: msgh][base+2: true 占位][base+3: f][args…]
   // base+2 那个 `true` 在参考里是"第一个结果"的预置位（finishpcall 之后
@@ -1563,7 +1563,7 @@ inline void add_literal(VM& vm, int base, int narg, int arg, std::string& out) {
 /// 会读到未初始化字节。实测 `string.format("%.99f", 1e308)`（要 311 字节 > MAX_ITEM=120）：
 /// 参考走 `luaL_prepbuffsize(&b, maxitem)`，**luaL_Buffer 会按需扩容**，snprintf 直接
 /// 写在缓冲尾部，所以它拿到的是完整的 311 字节；本侧照抄这个形状才同形。
-/// 参考末尾那句 `lua_assert(nb < maxitem)` 在 -DNDEBUG 下不存在（AGENTS §2），
+/// 参考末尾那句 `lua_assert(nb < maxitem)` 在 -DNDEBUG 下不存在（git:AGENTS.md §2），
 /// 它本来就靠"缓冲够大"而不是靠断言。
 struct Out {
   std::string buf;
@@ -1580,7 +1580,7 @@ struct Out {
   /// 就是这件事；checkformat 保证宽度/精度**各只吃两位**（`%1000d` 整条作废），把其余
   /// 规格的输出全压在 120 以内。
   /// 留余量的理由是我**推**出来的（“snprintf 的返回值可能大于缓冲”），量出来发现在可达
-  /// 范围内不成立 ⇒ 按 AGENTS §5 的规矩，**没有判据的机制不留**（把余量改成 0，
+  /// 范围内不成立 ⇒ 按 git:AGENTS.md §5 的规矩，**没有判据的机制不留**（把余量改成 0，
   /// 342 格 basediff 一格都不翻脸，这就是它不该存在的证据）。
 
   /// luaL_prepbuffsize：把尾部腾出 room 个字节并返回起点。
@@ -1791,7 +1791,7 @@ inline void open_string(VM& vm) {
   reg("gsub", &strlib::c_gsub);
   reg("format", &fmtlib::c_format);
   // 波 3：参考的 strlib 表里 dump 排在 find 之前，本表整体与参考不同序
-  // （长程计划 §7 债-10），先挂在末尾不动既有格。
+  // （git:docs/长程计划-M6收尾与M8.md §7 债-10），先挂在末尾不动既有格。
   reg("dump", &strlib::c_dump);
   // 波 5：二进制打包三件套。同样挂末尾（参考把它们排在 upper 之后、表尾）。
   reg("pack", &packlib::c_pack);
@@ -1821,7 +1821,7 @@ inline void open_string(VM& vm) {
 // **不比较也不报错**（实测，见 tools/reftable/mathgen.py 的锚点）。这几条
 // 都不是"顺手写对"能靠住的，逐函数照抄 + 差分网钉。
 //
-// 唯一刻意偏离参考的地方是**随机数引擎**（AGENTS §7 已把后果钉到官方
+// 唯一刻意偏离参考的地方是**随机数引擎**（git:AGENTS.md §7 已把后果钉到官方
 // math.lua 的 853-877 行）：`nextrand`/`setseed` 换成本侧的，而 `I2d`（高位
 // 取小数）与 `project`（梅森数掩码 + 拒绝）**逐字照抄参考**——它们决定分布
 // 性质，官方那组逐位统计检验吃的就是这两支。
@@ -2255,14 +2255,14 @@ using strlib::opt_str_at;
 enum : int { kTabR = 1, kTabW = 2, kTabL = 4 };  // ltablib.c:28 TAB_R/TAB_W/TAB_L
 
 /// 临时槽窗口：把 [from, from+n) 划给本函数当栈用。两件事都必须做：
-///   * **抬 top** —— 本侧的挂根方式就是"在 [0, top) 里"（AGENTS §4.3），窗口里
+///   * **抬 top** —— 本侧的挂根方式就是"在 [0, top) 里"（git:AGENTS.md §4.3），窗口里
 ///     常常是刚 intern 出来的新对象，而下面任何一次调用都可能推进 GC；
 ///     **诚实记录（第八批负对照）**：这条目前**没有任何探针能验证**。本侧 GC 不挂
 ///     分配点（gc.cppm:289），C 函数体内也没有 VM 指令边界 ⇒ 窗口内唯一可能推进
 ///     GC 的是"分配失败后的紧急回收"，而 `--gc-stress` 推的是指令边界、
 ///     `--max-mem` 的八档帽实测要么压不到那次 rehash、要么紧到整程序 OOM。
 ///     机制**保留**（它保证局部不变式，且紧急回收这条路确实存在），
-///     缺的那件工具记在 docs/长程计划-M6收尾与M8.md §7 债-6b。
+///     缺的那件工具记在 git:docs/长程计划-M6收尾与M8.md §7 债-6b。
 ///   * **先清成 nil** —— 这些槽位是上一个调用留下的**旧 GC 指针**，抬了 top
 ///     却不清，等于让 GC 去扫已释放的对象。
 /// **析构刻意不还原 top**：`vm.error` 是把错误对象压在当前 top 上再抛的，展开
@@ -2371,7 +2371,7 @@ inline int c_concat(VM& vm, int base, int narg) {
   const std::int64_t i = opt_int_at(vm, base, narg, 3, 0);  // 站点 #9：默认 0
   last = opt_int_at(vm, base, narg, 4, last);
   // 缓冲用 std::string：语义与 luaL_Buffer 等价（结果只有一个串），差别只在
-  // 内存记账口径——那条本来就是已知不可对拍面（AGENTS §7 的 count 那行）。
+  // 内存记账口径——那条本来就是已知不可对拍面（git:AGENTS.md §7 的 count 那行）。
   std::string out;
   // 参考写的是 `for (; i < last; i++) …` 然后 `if (i == last) addfield(i)`——
   // **判据用的是循环变量本身**。区间为空（i > last）时循环一步不走、i 还是初值，
@@ -2571,7 +2571,7 @@ inline int c_unpack(VM& vm, int base, int narg) {
 ///
 /// 栈纪律也照抄：参考用 Lua 栈当临时区（"P 在栈顶"是 partition 的前提），本侧
 /// 用 base+2 之上的槽位区间，`sp` 就是参考的 `L->top`。用栈槽而不是 C++ 局部，
-/// 是为了让"临时值挂在根上"这件事由 top 自动保证（AGENTS §4.3）——比较器一调用
+/// 是为了让"临时值挂在根上"这件事由 top 自动保证（git:AGENTS.md §4.3）——比较器一调用
 /// 就可能推进 GC，而那时 pivot 与两个待比较值必须都是根。
 struct Sorter {
   VM& vm;
@@ -2712,8 +2712,8 @@ struct Sorter {
     }
   }
   /// l_randomizePivot = luaL_makeseed：**参考是每进程随机的**，所以 n > 128 的
-  /// 排序连参考自己都不复现（AGENTS §7 的不可对拍面）。本侧接自己的引擎
-  /// （mathlib 那台，见 AGENTS §7 的随机数条目）——反正这一档两侧都不复现。
+  /// 排序连参考自己都不复现（git:AGENTS.md §7 的不可对拍面）。本侧接自己的引擎
+  /// （mathlib 那台，见 git:AGENTS.md §7 的随机数条目）——反正这一档两侧都不复现。
   std::uint32_t randomize_pivot() {
     return static_cast<std::uint32_t>(mathlib::rng_next(vm));
   }
@@ -2923,7 +2923,7 @@ inline int c_searcher_lua(VM& vm, int base, int narg) {
   const int slot = vm.load_file_fn(vm, file, load_err, nullptr);
   if (slot < 0) load_error(vm, name, file, load_err);
   // 顺序是承重的：**先把闭包写进 base（在 [0,top) 里挂上根），再 intern 文件名**。
-  // 反过来做的话，intern 那次分配触发 GC 时闭包只活在 C++ 局部里（AGENTS §4.3）。
+  // 反过来做的话，intern 那次分配触发 GC 时闭包只活在 C++ 局部里（git:AGENTS.md §4.3）。
   const Value cl = vm.s(slot);
   vm.top() = slot;
   vm.ensure(base + 1);
@@ -3019,7 +3019,7 @@ inline int c_require(VM& vm, int base, int narg) {
   find_loader(vm, base, name);
   // 参考的栈序是 [data, func, name, data] → call(2,1) → [data, result]：
   // data 在整个调用期间**留在栈上**（它是 loader 的第二个实参，也是文件名串
-  // 唯一的根），所以我照抄这个布局而不是攥在 C++ 局部里（AGENTS §4.3）。
+  // 唯一的根），所以我照抄这个布局而不是攥在 C++ 局部里（git:AGENTS.md §4.3）。
   const Value loader = vm.s(base), data = vm.s(base + 1);
   const int sp = vm.top();
   vm.ensure(sp + 4);
@@ -3357,7 +3357,7 @@ inline int c_tonumber(VM& vm, int base, int narg) {
 /// 全在宿主侧的状态机里（lauxlib.c 的 warnfon/warnfcont/checkcontrol）。
 /// **5.5 没有 `__warn` 这个东西**（实测 grep 参考 src 与官方 34 个测试文件都是
 /// 零命中）——官方测试里的 `_WARN`/`warn("@store")` 是 ltests.c 测试版解释器的
-/// 宿主行为，属 ASSET 口子（长程计划 §1）。
+/// 宿主行为，属 ASSET 口子（git:docs/长程计划-M6收尾与M8.md §1）。
 inline int c_warn(VM& vm, int base, int narg) {
   // **用 arg_str_at（= luaL_checklstring），不是 check_str（= checktype STRING）**：
   // 参考这里是 checkstring ⇒ **数字可以**（`warn(1)` 不报错，实测），
@@ -3405,7 +3405,7 @@ inline int c_dofile(VM& vm, int base, int narg);
 // ============================================================
 // utf8 库（lutf8lib.c 的标量移植；M6 波 5）
 //
-// **标量版是刻意的**（AGENTS §"M6 开工前的定位" + 债-5）：SIMD（simdutf）属 M7
+// **标量版是刻意的**（git:AGENTS.md 的"M6 开工前的定位" + 债-5）：SIMD（simdutf）属 M7
 // 的性能项，不是正确性项。换实现时这一段的判据（utf8diff）不许动。
 //
 // 方言位置（DIALECT §2 的 utf8 行）：**所有位置 0-based**，映射规则与 strdiff
@@ -3744,7 +3744,7 @@ inline std::size_t get_num(const char** fmt, std::size_t df) {
 /// 而 `sz` 是 `size_t` —— `%d` 只吃低 32 位（x86-64 的 vararg 约定），于是
 /// `string.packsize("i1i18446744073709551614")` 在参考里报
 /// "integral size (-1717986919) ..."（0x1999999999999999 的低 32 位）。
-/// 这是参考自己的格式串事故，但它是**可观测行为**，照抄（AGENTS §1.2）。
+/// 这是参考自己的格式串事故，但它是**可观测行为**，照抄（git:AGENTS.md §1.2）。
 inline std::uint32_t get_num_limit(Header& h, const char** fmt, std::size_t df) {
   const std::size_t sz = get_num(fmt, df);
   if (sz - 1u >= kMaxIntSize) {
@@ -4167,7 +4167,7 @@ inline void open_base(VM& vm, bool with_load) {
   };
   reg("assert", &c_assert);
   // 波 3 的三个入口。参考的 base_funcs 顺序是 …dofile…loadfile, load…，本表整体
-  // 与参考不同序（那是长程计划 §7 债-10：各库 pairs 顺序未对拍，先不单独动 base），
+  // 与参考不同序（那是 git:docs/长程计划-M6收尾与M8.md §7 债-10：各库 pairs 顺序未对拍，先不单独动 base），
   // 这里只保证**这三者之间**的相对顺序照参考。
   // `Load` 位缺席（外部档）时一个都不注册：它们是绕过宿主白名单的读盘/执行入口。
   if (with_load) reg("dofile", &c_dofile);
@@ -4240,7 +4240,7 @@ inline void open_table(VM& vm) {
 // ============================================================
 //
 // 范围：参考的 16 个里**不需要往 VM 里加新机制的 13 个**。sethook/gethook
-// 要的是 CALL/LINE/RET/RETURN 事件与 CIST_HOOKED（AGENTS §7 namediff 欠的
+// 要的是 CALL/LINE/RET/RETURN 事件与 CIST_HOOKED（git:AGENTS.md §7 namediff 欠的
 // 那两格就是它），debug（REPL）是 HOST 口子，三条排在波 2c。
 //
 // **跨线程（`debug.getinfo(co, ...)`）的做法**值得单独说明：参考是"把结果压到
@@ -4617,7 +4617,7 @@ inline int c_getmetatable(VM& vm, int base, int narg) {
 /// debug.setmetatable(obj, nil|table)（db_setmetatable）：同上不拦 `__metatable`。
 /// 交回的是**第一个实参**（不是元表）。非表对象走 `vm.mt[type]`（这就是
 /// `debug.setmetatable(1, mt)` 能给"所有数字"装元表的机制）；表对象走
-/// gc_.set_metatable（**屏障 + checkfinalizer 都在那里**，AGENTS §6 的
+/// gc_.set_metatable（**屏障 + checkfinalizer 都在那里**，git:AGENTS.md §6 的
 /// 元表屏障负对照盯的就是它）。
 inline int c_setmetatable(VM& vm, int base, int narg) {
   const Value mtv = arg_at(vm, base, narg, 2);
@@ -5146,7 +5146,7 @@ inline int c_gethook(VM& vm, int base, int narg) {
     return 1;
   }
   // 参考这里还有一支 `hook != hookf` → 交回 "external hook"（宿主注册的 C
-  // 钩子）。本侧没有宿主钩子 API ⇒ 那条**不可达**，不做（AGENTS §5：没有
+  // 钩子）。本侧没有宿主钩子 API ⇒ 那条**不可达**，不做（git:AGENTS.md §5：没有
   // 判据的机制不留；登记见 PLAN 波 2c 段）。
   obj::Table* ht = hook_table(vm);  // 参考注释："hook table must exist"
   Value key;
@@ -5199,7 +5199,7 @@ Value tostring(state::VM& vm, const Value& v) { return tostring_value(vm, v); }
 /// debug 库（ldblib.c 的 dblib，去掉 `debug` 那一格 REPL——HOST 口子）。
 /// **注册面 15/16**（波 2c 补上 sethook/gethook）。
 /// 注册顺序照参考的 `dblib` 数组：它决定这张表的哈希插入历史，而 `pairs(debug)`
-/// 的顺序按 ADR-0009 是可观测面（各库的这条统一记进 docs/长程计划 §7 债-9）。
+/// 的顺序按 ADR-0009 是可观测面（各库的这条统一记进 git:docs/长程计划-M6收尾与M8.md §7 债-9）。
 inline void open_debug(VM& vm) {
   obj::Table* lib = vm.gc_.new_table(0, 16);
   vm.gc_.anchor_obj(reinterpret_cast<GCObject*>(lib));
@@ -5263,7 +5263,7 @@ inline int load_fail(VM& vm, int base, const std::string& msg) {
 }
 
 /// 同上，但错误值是**任意类型**（reader 里 `error({code=1})` 实测原样交回那个表）。
-/// 错误值住在 top 之上（不是根），而 ensure 会分配 ⇒ 必须先上锚（AGENTS §4.3）。
+/// 错误值住在 top 之上（不是根），而 ensure 会分配 ⇒ 必须先上锚（git:AGENTS.md §4.3）。
 inline int load_fail_value(VM& vm, int base, const Value& e) {
   const ScopedAnchor keep(vm.gc_, e);
   vm.ensure(base + 2);
@@ -6682,7 +6682,7 @@ void open(VM& vm, Lib which) {
   if (has(which, Lib::Io)) iolib::open_io(vm);  // M6 第八批：io 库（全 userdata 的产品入口）
   if (has(which, Lib::Os)) open_os(vm);     // M6 第七批：os 库（11 个，含 os.date 的格式校验）
   if (has(which, Lib::String)) open_string(vm);  // M6 第四批：string 库（含第五批的匹配器与 pack 三件套）
-  if (has(which, Lib::Math)) open_math(vm);  // M6 第六批：math 库（+ 本侧自己的随机数引擎，见 AGENTS §7）
+  if (has(which, Lib::Math)) open_math(vm);  // M6 第六批：math 库（+ 本侧自己的随机数引擎，见 git:AGENTS.md §7）
   if (has(which, Lib::Utf8)) open_utf8(vm);  // M6 波 5：utf8 库（标量版，SIMD 属 M7）
   if (has(which, Lib::Debug)) open_debug(vm);  // M6 波 2a：debug 的内省面 13 个（sethook/gethook 在波 2c）
 }

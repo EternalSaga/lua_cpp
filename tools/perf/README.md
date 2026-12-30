@@ -11,7 +11,7 @@ python3 tools/perf/run_bench.py --rounds=5 # 交替跑，每格取 min，报 our
 python3 tools/perf/run_bench.py --only=loop,call --bin=build/luacpp
 ```
 
-三条不许破的方法学（都是 AGENTS §4 / PLAN 切片 15 付过学费的）：
+三条不许破的方法学（都是 git:AGENTS.md §4 / git:PLAN.md 切片 15 付过学费的）：
 
 1. **两侧同一份源码，只差一个基常量**（`B=0` 本侧 / `B=1` 参考）。
    **不用 `dialect_trans.py`**：那是 M8 的验收预言机，带人工分支表，拿它当基准
@@ -19,7 +19,7 @@ python3 tools/perf/run_bench.py --only=loop,call --bin=build/luacpp
 2. **输出逐字节相同才算一格**。不同就是"比的不是同一件事"，单独列在"无效格子"，
    不进汇总。已用计数钩子验过：同一形状两侧**指令条数逐条相同**。
 3. **A/B 交替 + 取 min**。单跑的数字不能判性能（刚跑完构建的机器噪声能把 0%
-   的改动读成"慢了 12%"，PLAN 切片 15 现场）。
+   的改动读成"慢了 12%"，git:PLAN.md 切片 15 现场）。
 
 比值的目标线以 PLAN §0.1 为准（原"不慢于参考 20% ⇒ ≤ 1.2"已降为拉伸目标）：
 **主判据是 `ours/CPython ≤ 2.0`**；真实程序回到参考 Lua **2.5x 以内**是拉伸目标。

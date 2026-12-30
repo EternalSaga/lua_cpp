@@ -48,13 +48,13 @@ sys.path.insert(0, str(HERE))
 # 排除表：磁盘上叫 *diff.py 但**不是网**的东西。每一项都要被机器核（见
 # `check_exclusions_are_libraries`），所以这张表不能用来藏网。
 LIBRARIES = ("libdiff",)
-# 额外两张不叫 *diff.py 的网（AGENTS §2 的差分网清单里有它们的位置）
+# 额外两张不叫 *diff.py 的网（git:AGENTS.md §2 的差分网清单里有它们的位置）
 EXTRA_NETS = ("difftest", "memcap")
 UNIT_NETS = ("gc_tests", "str_tests", "num_tests", "lex_tests",
              "parse_tests", "dump_tests", "code_tests", "vm_tests",
              "data_tests", "data_bridge_tests")
 # refdriver 在 .gitignore 里（其余是入库的静态二进制），所以 `build_ref.sh`
-# 之后必须手工重建它——AGENTS §3 记着这个坑，这里把它变成机器检查。
+# 之后必须手工重建它——git:AGENTS.md §3 记着这个坑，这里把它变成机器检查。
 REF_DRIVERS = ("refdriver", "strdriver", "parsedriver", "tokdump_ref",
                "floatdriver")
 
@@ -172,7 +172,7 @@ def check_assets(cfg) -> int:
         bad.append(f"refdir 不存在：{ref}（bash tools/build_ref.sh）")
     else:
         # refrun 是**锁了 hash 种子**的参考侧运行器。用官方 CLI 跑参考会让
-        # `pairs` 顺序与带洞表的 `#t` 每进程随机（AGENTS §3）⇒ 差分不可复现。
+        # `pairs` 顺序与带洞表的 `#t` 每进程随机（git:AGENTS.md §3）⇒ 差分不可复现。
         if not (ref / "refrun").exists():
             bad.append(f"{ref}/refrun 缺（bash tools/build_ref.sh 产出）")
     if not tests.is_dir():
@@ -183,7 +183,7 @@ def check_assets(cfg) -> int:
     for d in REF_DRIVERS:
         if not (HERE / d).exists():
             bad.append(f"参考侧驱动缺：tools/reftable/{d}"
-                       "（refdriver 不入库，重建命令见 AGENTS §3）")
+                       "（refdriver 不入库，重建命令见 git:AGENTS.md §3）")
     if bad:
         print("  ✗ 资产预检失败：")
         for b in bad:
@@ -241,7 +241,7 @@ def run_all() -> int:
 def negctl() -> int:
     """给 A/B/C 各造一个"机制缺席必挂"的现场。
 
-    **不碰工作树**（AGENTS §5：跑别的网时也可能执行这条）——A 用内存里的清单
+    **不碰工作树**（git:AGENTS.md §5：跑别的网时也可能执行这条）——A 用内存里的清单
     与临时目录，C 用改过的 cfg 副本。
     """
     global LIBRARIES
@@ -304,7 +304,7 @@ def negctl() -> int:
     def check_without_refrun():
         # 变量名别叫 noref：内层的 `def noref()` 会把外层同名绑定改掉，于是
         # `str(noref)` 打出来的是**函数对象**而不是目录。上一版就是这么"抓到了"，
-        # 但抓的理由是"路径字符串是垃圾"而不是"缺 refrun"——AGENTS §5：
+        # 但抓的理由是"路径字符串是垃圾"而不是"缺 refrun"——git:AGENTS.md §5：
         # 探针抓到了 ≠ 按登记的道理抓到了。
         cfg.values["paths"]["refdir"] = str(noref_dir)
         try:

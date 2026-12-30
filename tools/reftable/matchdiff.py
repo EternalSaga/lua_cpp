@@ -17,7 +17,7 @@ strdiff 只覆盖非匹配器面。
 
 **语料是"一个大程序"**（几千个常量 + 若干嵌套函数），不是很多小程序：加载期的
 分代周期只有大程序才踩得进去——加载期屏障那条真 bug 正是这个形状先抓到的
-（AGENTS §2 的网表里专门标了这条，别拿小程序替代）。
+（git:AGENTS.md §2 的网表里专门标了这条，别拿小程序替代）。
 
 用法：matchdiff.py [--seeds=1-6] [--per=400] [--keep] [--slow-ok]
 环境：LUACPP_BUILD 指定 build 目录（默认 build）；VMFLAGS 透传给 vmdriver

@@ -499,7 +499,7 @@ class State {
   ///
   /// **为什么这是宿主必须能拿到的东西**：ADR-0008 说"宿主注册表是契约的唯一
   /// 真相源"，而"真相源"只有在**能被机器读**的时候才成立——否则离线调用点
-  /// 校验器只能读一份手抄名单，而手抄名单一定会过期（AGENTS §4：推导值不落盘、
+  /// 校验器只能读一份手抄名单，而手抄名单一定会过期（git:AGENTS.md §4：推导值不落盘、
   /// 锚在常量上的判据一定会失效）。清单从注册表**当场生成**，没有第二条路可以
   /// 走，也就没有可以漂移的第二份真相。
   std::string dump_contract() const { return vm_.contract_json(); }
@@ -552,7 +552,7 @@ class State {
   ///     实参个数/类型错也是 Lua 错误（值通道），不抛 C++ 异常；
   ///   · **不可重入**：从 extern 里再调 `call` 返回
   ///     `"State::call is not reentrant"`，外层调用仍正常返回。v1 不做重入——
-  ///     "看起来支持、实际在 pcall 里丢帧"是最坏的半成品（见需求文档 §2.4）；
+  ///     "看起来支持、实际在 pcall 里丢帧"是最坏的半成品（见 docs/规范-宿主回调与extern上下文.md §3）；
   ///   · 函数必须来自**本 State**；State 析构后句柄 `valid() == false`，
   ///     `call` 返回点名 State 的错误，不读悬垂内存；
   ///   · 调用结束（成功或失败）后回到静止态：`frames=0`、栈顶回到入口值。
@@ -809,7 +809,7 @@ void State::set_module_resolver(ModuleResolver fn) {
     return;
   }
 
-  // 注册 `import` 为带 `State*` upvalue 的轻 C 闭包。声明顺序照 AGENTS §4:
+  // 注册 `import` 为带 `State*` upvalue 的轻 C 闭包。声明顺序照 git:AGENTS.md §4:
   // 名字先上栈当根 → 建闭包 → 立刻进栈 → 才 t_set。
   vm_.ensure(entry + 3);
   const int kslot = entry;
@@ -1654,7 +1654,7 @@ RunResult State::call(const LuaFunction& fn,
 
   // ---- 实参同源 ----
   // 跨 State 的句柄是**值通道**错误，不是 abort：宿主很可能只是拿错了句柄，
-  // 而 abort 会让一次误用在产品里变成不可诊断的现场（需求文档 §7 开放问题 1）。
+  // 而 abort 会让一次误用在产品里变成不可诊断的现场（决策见 docs/规范-宿主回调与extern上下文.md §3）。
   for (const CallArg& a : args) {
     const auto* v = std::get_if<LuaValue>(&a.value_);
     if (v == nullptr || !v->root_) continue;  // 标量 / nil
@@ -1666,7 +1666,7 @@ RunResult State::call(const LuaFunction& fn,
   const int narg = static_cast<int>(args.size());
 
   // ---- 函数先落槽、把 top 抬过去 ----
-  // 之后每个实参的 intern/拷贝都可能分配并触发 GC（AGENTS §4.3：新建对象在
+  // 之后每个实参的 intern/拷贝都可能分配并触发 GC（git:AGENTS.md §4.3：新建对象在
   // 挂上根之前不会遇到 GC）。所以函数必须**先**成为根，实参逐个 push。
   vm_.ensure(entry_top + 1);
   vm_.s(entry_top) = *fv;

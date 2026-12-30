@@ -36,7 +36,7 @@ int gfmt(char* buf, std::size_t sz, const char* fmt, double n) {
 /// **通用** snprintf 薄层（M6 波 4 起给 string.format 用）。
 ///
 /// 为什么单开一条而不是让调用方直接 `std::snprintf`：模块接口里用 libc 格式化
-/// 函数会触发 `-WTU-local-entity-exposure`（AGENTS §6 那条规矩），所以 libc 的
+/// 函数会触发 `-WTU-local-entity-exposure`（git:AGENTS.md §6 那条规矩），所以 libc 的
 /// 出码入口在本仓**只有这一个**（`gfmt` 是它的定精度特例）。
 ///
 /// **M7 换引擎时这条不许换成 dragon4**：`string.format("%g", x)` 的判据是

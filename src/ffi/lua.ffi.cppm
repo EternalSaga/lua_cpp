@@ -1837,7 +1837,7 @@ int extern_thunk(state::VM& vm, int base, int narg) {
   //     → 跑 `<close>` → 收回错误额外区 → top 收回函数槽）。手写清理会漏的，
   //     恰好就是实测脏掉的那几样。
   //  ② **抛出点不许分配**。异常源可能就是内存不足，而 intern 要分配
-  //     （AGENTS §4.4 同族：报 OOM 的路径自己不许分配）。所以消息串在
+  //     （git:AGENTS.md §4.4 同族：报 OOM 的路径自己不许分配）。所以消息串在
   //     **注册期** intern 好放进 upvalue，这里只 push 现成的 Value。
   //     代价：这条消息没有 `文件:行: ` 前缀（拼前缀要分配）。位置由消息处理
   //     函数补——`xpcall(f, debug.traceback)` 拿到的回溯带位置。
@@ -1939,7 +1939,7 @@ void finish_contract(state::VM& vm, state::VM::ContractFn c, bool HasCtx,
 
 /// `register_extern` 的最终落表步骤单独留成非模板核心函数：模板体在探针
 /// 插件/调用方 TU 里实例化，跨共享库边界做 negctl 变异时只剩这里能被
-/// `liblua_core.so` 的变异版本替换（AGENTS §2「跨探针共享库边界的模板/常量」）。
+/// `liblua_core.so` 的变异版本替换（git:AGENTS.md §2「跨探针共享库边界的模板/常量」）。
 void store_extern_fn(state::VM& vm, obj::Table* target, int kslot, int cslot) {
   vm.gc_.t_set(target, vm.s(kslot), vm.s(cslot));
 }
@@ -1955,7 +1955,7 @@ namespace detail {
 
 /// 三个 `Extern` 重载共用的装配体。`HasCtx` 只影响两件事：多一个 upvalue
 /// （宿主对象）与换一个 thunk；**脚本可见的签名、契约清单的 arity/params 一律
-/// 不含上下文**（需求文档 §3.3）。
+/// 不含上下文**（docs/规范-宿主回调与extern上下文.md §4.1）。
 template <bool HasCtx, class R, class... A>
 void register_extern(state::VM& vm, obj::Table* target, std::string_view name,
                      void* fnptr, void* context, Attrs attrs) {
@@ -1970,7 +1970,7 @@ void register_extern(state::VM& vm, obj::Table* target, std::string_view name,
   constexpr std::size_t kUpCtx = kUpHostErr + 1;
   constexpr std::size_t kUp = kUpCtx + (HasCtx ? 1 : 0);
 
-  // **顺序是有讲究的**（AGENTS §4 的"新建对象在挂上根之前不会遇到 GC"）：
+  // **顺序是有讲究的**（git:AGENTS.md §4 的"新建对象在挂上根之前不会遇到 GC"）：
   //   1. 名字先写进栈槽（分配在前，且立刻有根）；
   //   2. 闭包创建后**立刻**写进下一个栈槽，中间不许有任何分配；
   //   3. t_set 可能触发哈希扩容/GC，此时 key 与闭包都在栈上。
@@ -2016,7 +2016,7 @@ void register_extern(state::VM& vm, obj::Table* target, std::string_view name,
 
   // ---- 契约清单（ADR-0015 §10）----
   // 放在最后：上面那段"名字进栈当根 → 建闭包 → 立刻进槽 → t_set"是 GC 承重
-  // 的顺序（AGENTS §4.3），中间插任何东西都要重新论证。这里只是往 C++ 的
+  // 的顺序（git:AGENTS.md §4.3），中间插任何东西都要重新论证。这里只是往 C++ 的
   // vector 里塞字符串，不碰 GC，但**顺序上的干净**本身值得保住。
   {
     state::VM::ContractFn c;

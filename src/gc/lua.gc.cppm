@@ -2256,7 +2256,7 @@ class Collector {
       case tt::VUSERDATA: {
         // freeobj:861。payload 与 uservalue 数组都在同一块里（getudatamem 是头后
         // 内联），所以**一次释放**——谁要是在这里再 reallocate 一次 payload，
-        // 就是在 free 别人拥有的内存，而判据是 asan 不是值比对（AGENTS §4.2）。
+        // 就是在 free 别人拥有的内存，而判据是 asan 不是值比对（git:AGENTS.md §4.2）。
         auto* u = obj::gco2u(o);
         reallocate(o, obj::sizeudata(u->nuvalue, u->len), 0);
         return;

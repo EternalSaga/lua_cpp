@@ -660,7 +660,7 @@ void install_sigint() {
 }
 
 /// 版本横幅。**刻意不与参考逐字同**：这不是 Lua，是 0-based 方言。
-/// clidiff 会把这一行归一化掉（那张网不比较版本行，见 AGENTS §2）。
+/// clidiff 会把这一行归一化掉（那张网不比较版本行，见 git:AGENTS.md §2）。
 void print_version() {
   std::printf("Luacpp 0.1 (Lua 5.5.1 dialect, 0-based)\n"
               "Copyright (C) 1994-2026 Lua.org, PUC-Rio\n");

@@ -137,7 +137,7 @@ def main() -> int:
         return 1
     base = outs[1][0]
     if "PLANTED-DIFF" not in base[0]:
-        print("\nFAIL：植入的差异一个都没进报告 ⇒ 这个 A/B 是空跑（AGENTS §1.3）")
+        print("\nFAIL：植入的差异一个都没进报告 ⇒ 这个 A/B 是空跑（git:AGENTS.md §1.3）")
         return 1
     bad = [w for w in (8, 16) if outs[w][0] != base]
     if bad:

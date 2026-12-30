@@ -46,7 +46,7 @@
 **两个驱动都没装**，所以"分段合成"（前缀、换行、`@on`/`@off` 控制消息）
 在两侧都不可观察 ⇒ 它不进判据，那条变异也刻意不做（negctl 里记着原因）。
 要把它变成可测面，得给 refrun 与 vmdriver **各**装一份 warnfon 等价物
-（参考那份是 lauxlib.c 的 static，拿不到），已记长程计划 §7 债-6c。
+（参考那份是 lauxlib.c 的 static，拿不到），已记 git:docs/长程计划-M6收尾与M8.md §7 债-6c。
 """
 import argparse
 
@@ -475,7 +475,7 @@ PKG: list[tuple[str, str]] = [
     ("pkg-loaded-type", "type(package.loaded)"),
     ("pkg-preload-type", "type(package.preload)"),
     # **只查本侧已实现的六个**：io/os/debug/utf8 还没做，那是登记在
-    # tools/reftable/gaps.json 的缺口（长程计划 §1 的三类口子），不是网要报的差异。
+    # tools/reftable/gaps.json 的缺口（git:docs/长程计划-M6收尾与M8.md §1 的三类口子），不是网要报的差异。
     # 等对应库落地，把名字加进这张表就是"过期登记"的机器判据。
     ("pkg-loaded-has", "(function() local o = {}"
      " for _, n in ipairs({'_G', 'coroutine', 'math', 'package', 'string', 'table'}) do"

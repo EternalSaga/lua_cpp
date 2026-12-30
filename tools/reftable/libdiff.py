@@ -29,12 +29,12 @@ binary+latin-1 读取、`chunk:line:` 归一化、逐行比对与 FAIL 打印、
 
 **墙钟预算是判据，不是日志**（用户 2026-10-30 的启发式："测试时间过长很可能代表
 潜在错误"）。本批的现场证据有两条：`table.create(2^31-1)` 在参考上跑 9 秒，顺着
-它挖出了内存口径差异（AGENTS §7）；`closure.lua` 在本侧**超时**，顺着它挖出了
-"弱表从来没生效"这个 M1 遗留洞（长程计划 §7b）。所以超线默认算失败，
+它挖出了内存口径差异（git:AGENTS.md §7）；`closure.lua` 在本侧**超时**，顺着它挖出了
+"弱表从来没生效"这个 M1 遗留洞（git:docs/长程计划-M6收尾与M8.md §7b）。所以超线默认算失败，
 `--slow-ok` 只能降级成警告，且降级要写在提交信息里。
 
 用法：`prog.py [--seeds=1-6] [--per=200] [--keep] [--slow-ok]`
-     （**参数必须用 `=`**，空格形式会被忽略——AGENTS §2 的老坑，这里统一处理）
+     （**参数必须用 `=`**，空格形式会被忽略——git:AGENTS.md §2 的老坑，这里统一处理）
 环境：`LUACPP_BUILD` 指定 build 目录（默认 `build`）；`VMFLAGS` 透传给 vmdriver
      （`VMFLAGS="--gc-stress --inv-check=8"` 就把任何一张网变成 GC 压力档）。
 """
@@ -59,7 +59,7 @@ ADDR = re.compile(r"0x[0-9a-fA-F]+")
 
 
 def _paths(cfg):
-    """定位两侧可执行文件；参考侧**必须**走 refrun（锁 hash 种子，AGENTS §3）。"""
+    """定位两侧可执行文件；参考侧**必须**走 refrun（锁 hash 种子，git:AGENTS.md §3）。"""
     refdir = str(cfg.refdir())
     refrun = os.path.join(refdir, "refrun")
     reflua = refrun if os.path.exists(refrun) else os.path.join(refdir, "src", "lua")

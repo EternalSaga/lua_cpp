@@ -44,7 +44,7 @@ def limits(cpu_s: int):
     """**必须带地址空间帽**：failscan 是"手写循环跑官方套件"的那一类工具，
     而官方 `heavy.lua` 的 `toomanyidx()` 就是 `for i = 1, math.huge` —— 它
     要求分配失败才算通过，没有帽时由内核 OOM killer 决定，测试就变成事故
-    （AGENTS §4 / 长程计划 §8 的原话）。m8diff 早就有这道帽，failscan 没有；
+    （git:AGENTS.md §4 / git:docs/长程计划-M6收尾与M8.md §8 的原话）。m8diff 早就有这道帽，failscan 没有；
     2026-11-01 实测就因此把一台 30GB 的机器吃到 27GB。"""
     def apply():
         cap = MEM_MB * 1024 * 1024

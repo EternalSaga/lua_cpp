@@ -96,8 +96,8 @@ int main() {
 > **踩过的坑**：`int` 曾经**能过编译期**（它平凡可复制且 ≤16B，被当成合法聚合体），
 > 到运行期注册时才 abort，消息是 mangled 的 `typeid=i`。写 `int` 而不是 `int64_t`
 > 恰是最容易犯的错。现在聚合体那一支显式排除算术类型与指针。判据：
-> `tools/ffisigcheck.py`（17 格，其中 **6 格是"必须编过"** —— 编译失败类测试没有
-> 这几格就是假的）。
+> `tools/ffisigcheck.py`（23 格，其中 **9 格是"必须编过"** —— 编译失败类测试没有
+> 这几格就是假的；带上下文与无上下文 extern 的正反形态也在这 23 格内）。
 
 **注册顺序承重**：字段/参数/返回值用到的类型必须**先注册**。`Body` 的 `pos`
 字段是 `Vec3` ⇒ `Vec3` 必须先 `Aggregate`。没先注册就当场 abort，不会静默给出
@@ -170,8 +170,9 @@ b.nope                         -- ✅ nil（读未知字段与表一致）
 想给脚本换名字用 `.FieldAs<&T::x>("health")` —— 那是**故意的改名**，与"抄错"在
 代码上长得不一样；推导本身有编译期自检（换编译器导致解析错会**编不过**）。
 
-**还没覆盖的是"数量"**：宿主**加**了一个字段而注册表没跟上，编译期看不出来
-（没有反射），靠 `tools/ffi/reconcile.py` 的对账抓（§10）。
+**数量覆盖分两条路**：生成的类型表（`tools/ffi/apigen.py fields`）由 AST 生成、
+闸里逐字节比对，宿主加字段而不重生成会红；手写注册（如 `vecmath`）靠
+`tools/ffi/reconcile.py` 的对账抓（§10）。
 
 **首访/未命中时**每次字段访问是一次元方法调用（`t.pos.x` 是两次）。实测
 （-O2 干净构建，三轮一致，已扣掉空循环基线 ~23 ns）：**一次字段读净成本
@@ -442,17 +443,17 @@ error in host function 'compact'
 | 5 | `tostring(聚合体)` 打有效字节的 hex（`Vec3:0000803f0000004000004040`，24 个 hex 字符 = `sizeof(Vec3)` 的 12 字节） | 端序相关、对用户无意义、字段多的结构体不可读 | 任何 `print(v)` | **要填**：定成 `Vec3(x=1, y=2, z=3)` 之类（字段名现成，就在字段表里）。ADR 的开放项 #2 早就记了"稳定、不带地址"，但 hex 也不带地址，得把规格写死 |
 | 6 | `tostring(借用)` 只有 `Transform(borrowed)`，没有身份 | 调试时看不出是哪个实体 | 排障 | 建议带宿主提供的身份：`Transform(entity 7)`，靠一个可选的 `tostring` 回调（宿主注册）。**未定** |
 | 7 | ~~字段访问 ~200 ns/次（元方法）~~ | **已填（2026-11-18，内联缓存）**：首访/未命中仍走元方法，同一访问点命中后约 **10–20 ns**（顶层 local / 闭包捕获；见 §5 与 PLAN §0.2m）。守卫是"类型 id + 注册表代数 + `__index`/`__newindex` 仍是内建函数"；任何一条不成立就回退。 | 脚本里密集读字段 | 第三档"偏移进字节码"（~2ns）暂不做：边际只剩十几 ns，且要类型注解/重编/热重载决策 |
-| 8 | ~~类型表由手写注册，字段名手抄~~ | **已解决两半**：名字从成员指针推（编译期，§5）；布局与字段清单由 `tools/ffi/reconcile.py` 三方对账（含真实 `glm::vec3`，§10） | 宿主**加**字段而注册表没跟上 ⇒ 对账抓；改名字段 ⇒ 编不过 | **剩一段**：运行时注册表 ↔ AST 的自动闭环（要宿主能 dump 契约清单，§10.6）。**不做生成器**（理由见 §10.5） |
-| 9 | 插件（`.so` 自注册）未做 | 只有静态注册；`lua_core` 还是静态库 | RGL 真正接入时 | 有消费者再做。它要把 `lua_core` 改共享库，是动构建的不可逆动作 |
-| 10 | 宿主注册表没有机器可读清单 / 没有离线校验器 | 无 | "契约破了编不过"是 C++ 才有的性质，VM 动态派发下少传一个参数**只有跑到才知道** | **M7 计划内**（PLAN §4 的 ①②）。这条不能省，否则 FFI 的类型身份在脚本层就是装饰 |
+| 8 | ~~类型表由手写注册，字段名手抄~~ | **已填（§10.5）**：名字从成员指针推（§5）；`tools/ffi/apigen.py` 从 AST + 契约清单生成类型表注册码与 Lua stub，`apigen check` 闸内逐字节比对；手写类型表的布局/字段清单仍由 `tools/ffi/reconcile.py` 三方对账（§10） | 宿主改字段/加字段/改注册点而未重生成或对账 ⇒ 闸红；改名字段 ⇒ 编不过 | 所有权档仍是策略：`Aggregate`/`Boxed` 按尺寸自动，`Borrowable`/`Owned`/`Shared` 需手写（生成器不猜） |
+| 9 | ~~插件（`.so` 自注册）未做~~ | **已填（ADR-0017）**：显式 opt-in 的 `import(id)` + resolver 返回 `ResolvedNativeModule` 才 `dlopen`；`kNativeAbiVersion` 预检 + `ExternInto(exports,...)` 挂表不污染 `_G`；独立构建 `lua_core` SHARED + `test_native_mod.so` | 宿主白名单内的同树编译原生模块；脚本仍不能 `package.loadlib`/按路径 `require` | 规范见 [规范-文件头与受控导入.md](规范-文件头与受控导入.md)。RGL 子项目默认静态 `lua_core`，启用运行期 `.so` 前须统一单份共享核心；`State` 存活期不卸载/不热重载（重开条件见 PLAN） |
+| 10 | ~~宿主注册表没有机器可读清单 / 没有离线校验器~~ | **已填**：`State::dump_contract()` 从注册表现场生成 JSON；`tools/ffisigcheck.py` 编译期签名闭合（23 格/9 格必须编过）、`tools/fficontract.py` 清单自洽 + 脚本调用点校验、`tools/ffi/apigen.py` 生成类型表/注解 stub | 契约/签名/生成物漂移 | 闸内都在跑；工具各自有负对照（`--negctl`） |
 | 11 | **Lua 侧没有判空借用的原语** | 只能碰字段接错误，或宿主另开谓词 | 任何返回 `Borrowed<T>` 的函数 + 脚本想写 `if 有对象 then` | **建议填，但先定形状**：要么每个类型注册一个显式宿主谓词，要么把"用 `Result<Borrowed<T>,E>` 表达没有"升格成**规范**（推荐这条：零新机制，`if b then` 自然正确）。定了就把 §6.1 的"推荐"改成"必须" |
-| 12 | 事件通道（C++ 持有 Lua 回调） | **有真实消费者了**（RGL 物理脚本 system）；当前用 ADR-0015 §11c 的"每帧 `run("on_frame()")`"绕，需求与 API 设计 → [需求-宿主回调与-extern-context.md](需求-宿主回调与-extern-context.md) | 宿主想在帧与帧之间持有一个 Lua 函数、直接调用而不重解析 | 按需求文档补 `LuaFunction` / `State::call`；**这不是"再把 `run` 包一层"**，要求零重解析 + 类型化实参 + State 析构后不悬垂 |
+| 12 | ~~事件通道（C++ 持有 Lua 回调）~~ | **已填**：`LuaFunction`（共用宿主根槽、State 析构后失效）+ `State::call`（类型化实参、零重解析、v1 顶层调用不可重入）；规范 → [规范-宿主回调与extern上下文.md](规范-宿主回调与extern上下文.md) | 宿主在帧与帧之间持有并调用 Lua 函数 | 不可重入/跨 State 均为值通道错误；需要重入或 C++ 对象持久持值时先按规范重开条件立判据 |
 | 13 | ~~方法 / `close` 不在 `contract_json`~~ | **已填**：清单新增 `"methods"`（owner/name/arity/params/returns/error/…）；`fficontract` 按接收者类型查 `o:m()`，类型推不出来时只在同名方法签名唯一的情况下查 arity | 临时全局名已经 `pop_contract()` 弹掉 | 剩余：接收者经表/局部间接传递时仍推不出类型（与全局函数同一类盲区，保守跳过） |
 | 14 | ~~`shared`（C++/Lua 共主、引用计数）没做~~ | **已填**：`SharedType<T>` / `Shared<T>` / `SharedRef<T>`；控制块里放 `shared_ptr`，close/`__gc` 只释放 Lua 那份 | C++ 和 Lua 同时持有一个对象 | 一个 box = 一个 Lua 引用；别名共享控制块，`a:close()` 会关掉 `w`（Lua 赋值不可拦截） |
 | 15 | Owned 对象的字段偏移 | `.Field` 要求 standard-layout；`lua::Object` 有虚析构 ⇒ 不满足 | 想用 `w.x` 直接读写 Owned 对象的数据 | 用成员函数访问（`w:get()`/`w:set()`）；要做字段就得加 accessor thunk 档 |
 | 16 | C++ 对象内部持有 Lua 引用 | shared/owned 的控制块只 trace 自己的 `shared_ptr`/对象指针；任意成员里的 `lua::Value`/函数 GC 看不见 | C++ 对象里塞 Lua 回调/值 | **暂不做**。规范：Lua 值放 UData uservalue 或 registry；要支持任意成员需宿主 trace 钩子 |
 | 17 | `lua::SharedObject<T>` 不强制 | `SharedType<T>` 不会 static_assert 继承 | C++ 从裸指针再造一个 `shared_ptr` | 可选基类；忘继承的 double free 靠 C++ 审查/工具。**暂不做静态强制** |
-| 18 | extern 无宿主上下文 | extern 是裸函数指针，拿不到 `this`；RGL 物理脚本只能放文件静态 `g_context`（并被 ECS 全局护栏点名） | 任何「extern 要操作宿主对象」的脚本 system | 需求与 API 设计 → [需求-宿主回调与-extern-context.md](需求-宿主回调与-extern-context.md)；typed `C&` + 裸 `void*` 两个重载，脚本可见签名不含 context |
+| 18 | ~~extern 无宿主上下文~~ | **已填**：`Extern(name, C& ctx, fn)` 强类型上下文 + `Extern(name, void* ctx, fn)` 裸上下文（`State::Extern`/`ExternInto` 同形）；脚本可见签名与契约 `arity`/`params` 不含 context，清单标 `has_context`；规范 → [规范-宿主回调与extern上下文.md](规范-宿主回调与extern上下文.md) | extern 要操作宿主对象（`this`） | v1 只支持自由函数指针 `R(*)(C&, A...)`；成员函数指针/热重绑不在 v1，需要时写适配器或无捕获 lambda（加 `+`） |
 
 ---
 
@@ -530,11 +531,20 @@ libclang **没有 API 读**（clang 21/22 连符号都没有）；AST JSON 里�
 ⇒ 语义放**类型**（`Borrowed<T>`/`Result<T,E>`/强类型标量）与 **traits 特化**
 （编译期 `static_assert` 可查、改名会失配），annotate 只当"能 grep 的注释"。
 
-### 10.5 不做什么：生成器
+### 10.5 生成器（`tools/ffi/apigen.py`）：生成事实，策略留人
 
-名字与偏移都已经由成员指针给出（§5），"缺字段 / 布局变"靠对账就够。生成器多买到
-的只是"少写几行 `.Field<&T::f>()`"，代价是一个入库文件 + 防漂移 + 评审。等真出现
-40 字段的平凡结构体，从同一个 AST 倒 `.Field` 链只是加一个输出模式，不是重构。
+手抄的字段表与 `---@param` 注解由 `apigen` 从 **C++ AST + 运行时契约清单**生成
+（入口与生成物见仓库根 `README.md`「生成物」）：
+
+- `fields`：从 AST 生成类型表注册代码（`Aggregate`/`Boxed` 按尺寸推导；非平凡
+  类型在生成物的 `static_assert` 上编不过，需手写 `Borrowable`/`Owned`/`Shared`）；
+- `stub`：Lua 注解 stub，语义（名字/arity/返回值/可失败/所有权/`has_context`）
+  来自 `<producer> --dump-contract`，参数名来自 AST（`tools/ffi/sig_dump.cpp`）；
+- `check`：闸内重新生成两份并逐字节比对，缺 `sig_dump`（libclang）判红不跳过；
+- `--negctl`：工具自己的负对照。
+
+**策略仍在人手里**：暴露哪些函数/脚本侧名字由注册点与 `/// @lua name` 定；
+`/// @ffi skip` 让类型/函数不进生成物。生成器不倒推布局、不猜所有权档。
 
 ### 10.6 改了 FFI 之后，跑哪些判据
 
@@ -544,15 +554,20 @@ libclang **没有 API 读**（clang 21/22 连符号都没有）；AST JSON 里�
 | `build/ffi_host` | 运行时语义：参数形状、借用 epoch、预算、帽、`<close>` | `./test.sh quick`（直接跑）＋ negctl 的 `ffi-host` 探针 |
 | `tools/ffisigcheck.py` | 宿主**签名**与声明的一致性（C++ 侧那份） | `./test.sh quick` |
 | `tools/fficontract.py` | 契约清单自洽 + **脚本调用点**（实参个数、字面量冒充外部类型） | `./test.sh quick` / `full` |
+| `tools/ffi/apigen.py check` | 类型表注册码与 Lua stub 重新生成后逐字节一致 | `./test.sh quick` / `full` |
 | `tests/m7/external_acceptance.sh` | 四件隔离（白名单库 / 严格全局 / 帽 / 预算）下跑通外部脚本 | `./test.sh quick` / `full` |
 | `tools/hostsurface.py` | 宿主只 `import lua.embed`（窄接口够不够用） | `./test.sh check` |
 | `tools/reftable/iodiff.py` | userdata 四条机制（`__index`/`__close`/`__gc`/`__tostring`） | 差分网（quick / full） |
 
-### 10.7 还没闭环的一段
+### 10.7 闭环现状
 
-现在对账的是"AST ↔ 编译器 ↔ 期望表"，**运行时注册表还没拉进来**。要闭环，得让
-宿主侧能 dump 自己的契约清单（`ffi_host` 有 `--dump-contract`，`vecmath_bench`
-还没有）。那之后才能自动抓"注册了 x/y/z 但 glm 改了布局"和"注册漏了 y"。
+`generated_api` 这条参考产线已经把三侧接通：运行时契约清单（`--dump-contract`）
++ C++ AST（`sig_dump`）→ 生成的类型表注册码与 Lua stub，`apigen check` 在闸里
+逐字节比对；`generated_api` 程序本身跑端到端脚本验收，证明生成物可用而不是
+只比字符串。另有 `reconcile.py` 覆盖手写形状/真实类型（`glm::vec3`）的
+AST ↔ 编译器 ↔ 期望表三方对账。未纳入自动生成的宿主（如 `vecmath_bench` 的
+手写注册）仍按 §10.1 的三人对账与运行时判据覆盖；要让某个 producer 进入生成
+闭环，它必须能 `--dump-contract`，并在头文件标注 `/// @lua` / `/// @ffi skip`。
 
 ---
 

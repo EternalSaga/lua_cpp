@@ -24,7 +24,7 @@ DIALECT §2 把两者都定成 **0-based 偏移**（= 已消费字节数），�
   * 'c' 缺尺寸、非法选项、"result too long"、"format result too large"；
   * 端序：'<' '>' '=' 与 native 的比较（本侧 native 是小端，见 init_header）。
 
-**两条到不了的错误路径**（认下来，不留假格子；同 AGENTS §5"等价变异要报名"）：
+**两条到不了的错误路径**（认下来，不留假格子；同 git:AGENTS.md §5"等价变异要报名"）：
   * `"result too long"`（pack 侧）：要 totalsize 逼近 2^63，而 pack 会**先把这些
     字节真的写进缓冲** ⇒ 先 OOM 才到那句检查。getnum 的夹取上限
     `(MAX_SIZE-9)/10 ≈ 9.2e17` 决定了单个选项也越不过去。

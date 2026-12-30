@@ -63,10 +63,26 @@ t->set("nested", t->value());     // LuaValue
 `set` 是**原始写**（不走 `__newindex`），失败（类型/OOM/跨 State）返回 `false`。
 `LuaValue` 不能从一个 `State` 带到另一个 `State` 写；`same_state` 会拒绝。
 
+## 调用已加载的 Lua 函数
+
+```cpp
+auto r = st.run_values("return on_frame", "@setup");
+embed::LuaFunction onFrame = *r.values[0].as_function();
+auto out = st.call(onFrame, std::int64_t(frame), 1.0 / 60.0);
+if (!out.outcome.ok) log(out.outcome.message);
+```
+
+- `LuaFunction` 与 `LuaValue`/`LuaTable` 共用宿主根槽，`collectgarbage` 不会回收
+  它；`State` 析构后 `valid() == false`，`call` 返回值通道错误、不读悬垂。
+- `State::call` 用类型化实参（`CallArg` / `CallArgCompatible`）直接调用，零重解析；
+  返回全部返回值（`values[0]` 是第一个）；错误进 `Outcome`。
+- v1 只允许宿主顶层调用，从 extern 里再调返回 `"State::call is not reentrant"`。
+  完整语义与判据见 [规范-宿主回调与extern上下文.md](规范-宿主回调与extern上下文.md)。
+
 ## 生命周期与安全
 
-- `LuaValue` / `LuaTable` 持有一个 `shared_ptr<Root>`，Root 指向 VM 的
-  `host_roots` 槽；**句柄存活期间值一直被 GC 标根**，所以可以安全地活过
+- `LuaValue` / `LuaTable` / `LuaFunction` 持有一个 `shared_ptr<Root>`，Root 指向
+  VM 的 `host_roots` 槽；**句柄存活期间值一直被 GC 标根**，所以可以安全地活过
   `collectgarbage`。
 - 句柄不持 VM 栈指针、不持表节点指针；表 rehash / 栈 resize 都不影响下一次
   `get`。
@@ -77,15 +93,21 @@ t->set("nested", t->value());     // LuaValue
 
 ## 不做什么
 
-- **不做** `table ↔ struct` 隐式转换，也不生成 `from_table<T>()`。
+- **不做** `table ↔ struct` 隐式转换，也不生成 `from_table<T>()`；需要纯数据
+  值树/规范化写回时用 `lua.data`（见 [规范-数据表序列化与修改.md](规范-数据表序列化与修改.md)）。
 - 不做元方法语义（`__index`/`__newindex`/`__pairs`）——宿主读的是数据。
-- 不暴露 Lua 函数调用/执行；需要回宿主调用就走 typed extern。
-- 不暴露 `lua::Value` 内部类型；宿主词汇表只有 `embed::LuaValue` /
-  `LuaTable` / `RunResult`。
+- 不暴露 raw VM / Lua C 栈 API；调用已加载 Lua 函数用 `LuaFunction` +
+  `State::call`，回调宿主用 typed extern（上下文见
+  [规范-宿主回调与extern上下文.md](规范-宿主回调与extern上下文.md)）。
+- 不暴露 `lua::Value` 内部类型；宿主词汇表是 `embed::LuaValue` / `LuaTable` /
+  `LuaFunction` / `CallArg` / `RunResult` / `Outcome`。
 
 ## 判据
 
 - `spikes/m7/table_host.cpp`：返回值、嵌套表、数组、entries、写入、类型不匹配、
   `collectgarbage` 后句柄仍有效；普通 + asan 双构建。
 - `negctl` 的 `host-roots-not-marked`：摘掉 `mark_roots_vm` 里的宿主根标记，
-  `table_host` 在 GC 后读表必须红（asan 抓 UAF）。
+  `table_host` 在 GC 后读表必须红（asan 抓 UAF）；`ffi_host` 的 `LuaFunction`
+  GC 后调用格也由同一根标记探针覆盖。
+- `LuaFunction` / `State::call` 的完整判据见
+  `spikes/m7/ffi_host.cpp` 的 `check_call` 与规范 §5。

@@ -118,7 +118,7 @@ CORPUS: list[tuple] = [
     # 看 LUA_NOENV）。这一格钉的就是"别把 -E 做成全局屏蔽"。
     ("E-getenv", 'print(os.getenv("LUA_PATH"))\n', [],
      {"LUA_PATH": "zzz-marker", "-E": ""}),
-    # ★★ 这一组格子上连两个"跨侧语料别用跟着索引基变的形状"（AGENTS §6），
+    # ★★ 这一组格子上连两个"跨侧语料别用跟着索引基变的形状"（git:AGENTS.md §6），
     # 而且**两个都是我这一刀里现犯的**：
     #   ① 标记串里不能有 `-`：`string.find` 默认按 **Lua 模式**匹配，`-` 是
     #      "前一个字符零或多次"的量词，于是 `find("zzz-marker")` 找的是
@@ -127,7 +127,7 @@ CORPUS: list[tuple] = [
     #   ② 更不能给 `find` 传 **init**：`find(x, 1, true)` 的第二个参数是
     #      **位置**，方言 0-based ⇒ 本侧从第 2 个字符开始找，参考从第 1 个。
     #      表现是"参考 true / 本侧 false"，长得像一个 LUA_PATH 的产品 bug，
-    #      差点去改 set_path。AGENTS §6 明列 `s:sub(a, b)` 是这一族，我照样踩了。
+    #      差点去改 set_path。git:AGENTS.md §6 明列 `s:sub(a, b)` 是这一族，我照样踩了。
     # ⇒ 一律用**不含模式元字符的标记 + 不传 init** 的模式匹配（无元字符时
     #    模式匹配与纯文本匹配等价）。
     ("E-path", 'print(package.path:find("zzzmarker") ~= nil)\n', [],

@@ -2306,7 +2306,7 @@ int main() {
               is_s(r121, 11, "float/integer"));
   }
   {
-    // V122: 随机数**不比值**（本侧引擎与参考不同形，AGENTS §7），所以这里钉的
+    // V122: 随机数**不比值**（本侧引擎与参考不同形，git:AGENTS.md §7），所以这里钉的
     // 全是与引擎无关的性质：返回类型、区间与端点、重播复现、错误文案。
     auto r122 = run(f, R"lua(
       math.randomseed(7)
@@ -3827,7 +3827,7 @@ int main() {
   // ============================================================
   // V132: xpcall 的 msgh 是**轻 C 函数**（波 2a 收尾顺带修的核心洞）。
   // 这里钉的是**值**（三种 handler 形状的结果必须一致）；那个 use-after-free
-  // 本身值比对看不见（AGENTS §4.2），判据是 negctl 的 msgh-lightc 探针
+  // 本身值比对看不见（git:AGENTS.md §4.2），判据是 negctl 的 msgh-lightc 探针
   // （asan + --gc-stress）与变异 anchor-ignores-collectable-bit。
   // ============================================================
   {
@@ -3863,7 +3863,7 @@ int main() {
   // V133: 调试钩子（M6 波 2c）。
   // 期望值全部来自**实测**（`/tmp/opencode/measure.py` 逐条量过），而实测的
   // 正确性由 dbgdiff 的 158 格对拍背书 —— 单测在这里的角色是"没有参考时也能
-  // 跑的红/绿"，不是判据的来源（AGENTS §8：断言的正确来源是参考的行为）。
+  // 跑的红/绿"，不是判据的来源（git:AGENTS.md §8：断言的正确来源是参考的行为）。
   // 片段一律**多行**：单行 chunk 里所有指令同一行，行钩子本来就不该响
   // （这本身就是一条判据，见 V133a 的第二段）。
   // ============================================================
@@ -4124,7 +4124,7 @@ int main() {
               )"), 0, "R R R "));
 
     // V133l 钩子函数是 **C 函数**且它报参数错 ⇒ 它的调用者帧就是被钩住的那一帧，
-    // 参考对带 CIST_HOOKED 的帧给 ("?")/"hook"（AGENTS §7 namediff 欠账 ③）。
+    // 参考对带 CIST_HOOKED 的帧给 ("?")/"hook"（git:AGENTS.md §7 namediff 欠账 ③）。
     // 摘掉那条分支，名字会从被钩住那帧的字节码推出来（实测是 'pcall' 一类）。
     CHECK("V133l 被钩住的帧：报错名走 '?'（namewhat=hook）",
           is_s(run(f, R"(
@@ -4160,7 +4160,7 @@ int main() {
 
   {
     // ===== M6 波 3：load / loadfile / dofile / string.dump =====
-    // 期望值全部来自**跑参考实测**（AGENTS §8：断言的来源是参考的行为，不是推）。
+    // 期望值全部来自**跑参考实测**（git:AGENTS.md §8：断言的来源是参考的行为，不是推）。
     // 参考是 1-based 的位置，这里换回方言的 0-based。basediff 那 87 格守的是
     // "行为 + 消息本体"（网里把行号剥成 :L:，两侧都不许在那儿丢判据），
     // 所以**行号必须由这一批钉死**——这是 basediff docstring 里写的分工。
@@ -4476,7 +4476,7 @@ int main() {
     // 且迭代器读的是**控制变量**（官方 utf8.lua:140 就手工调它）。
     // 参考实测：初值 0、f("ab",0)=1,97、f("ab",1)=2,98、f("ab",2)= 0 个值。
     // 注意 `select(2, utf8.codes(...))` 里的 2 是**方言的 0-based 第三个值**
-    // （参考要写 3）——这条本身就是 AGENTS §6"跨侧语料别用跟着索引基变的形状"
+    // （参考要写 3）——这条本身就是 git:AGENTS.md §6"跨侧语料别用跟着索引基变的形状"
     // 的一个实例，这里因为只跑本侧所以直接写方言档。
     CHECK("V135e utf8.codes 的初值 −1 与手工调迭代器 [参考]",
           is_i(run(f, "return select(2, utf8.codes(\"ab\"))"), 0, -1) &&
@@ -4579,7 +4579,7 @@ int main() {
     // 表里多了 pack/packsize/unpack。
     CHECK("V135k utf8 注册面与 charpattern 逐字节 [参考]",
           // **排序后**断言集合：pairs(utf8) 是哈希序而不是插入序，而本侧各库表的
-          // 顺序与参考本就不同（长程计划 §7 债-10），所以这里判"有哪些字段"，
+          // 顺序与参考本就不同（git:docs/长程计划-M6收尾与M8.md §7 债-10），所以这里判"有哪些字段"，
           // 不判"以什么顺序被看到"。填表用 `o[n]` + `n = n + 1`（方言的 0-based
           // 数组），不是 `o[#o+1]`——后者是参考系写法，在本侧会跳过 0 号槽。
           is_s(run(f, "local o, n = {}, 0 for k in pairs(utf8) do o[n] = k n = n + 1 end "
@@ -4602,7 +4602,7 @@ int main() {
   // 两条规则同源不同规，必须分开钉：`__name` 与"light userdata"都只作用于
   // luaL_typeerror 这一条路，而 `type()` 走 luaL_typename，**两条都没有**。
   // 判据来源是参考的实测行为（errors.lua 的 "named objects (field '__name')" 块
-  // 在 M8 会打这里），不是从本侧实现推的（AGENTS §8）。
+  // 在 M8 会打这里），不是从本侧实现推的（git:AGENTS.md §8）。
   CHECK("V136a __name 进参数报错文案，且只在它是字符串时进",
         has_err(run(f, R"lua(
           local named = setmetatable({}, {__name = "Foo"})
@@ -4644,7 +4644,7 @@ int main() {
   // 跑不了任何普通脚本，而 compat 档的 26 格差分全绿。
   {
     // 名单**从实际装上的全局推导**，所以这里不写任何字面量名单——写了就等于
-    // 造出第二份可以漂移的真相（AGENTS §4"推导值不落盘"）。
+    // 造出第二份可以漂移的真相（git:AGENTS.md §4"推导值不落盘"）。
     std::set<std::string> names;
     f.vm.collect_global_names(names);
     CHECK("V138a 名单非空且含 base 库的名字（推导，不是手写）",

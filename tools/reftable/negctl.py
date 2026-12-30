@@ -888,7 +888,7 @@ CI_CHAIN = """-- `coroutine.close()` 关自己会清掉**当前线程整条 CI �
 --
 -- **判据不是值**（实测）：常规构建（无 asan）下把 xpcall 那处的两道保护都摘掉，
 -- 本探针照样打 `OK` —— 写进去的字节落在刚 free、暂时没被复用的内存里，一个
--- 字节都没改变结果。AGENTS §4.2："值比对型测试对 use-after-free 天生失明"。
+-- 字节都没改变结果。git:AGENTS.md §4.2："值比对型测试对 use-after-free 天生失明"。
 -- 同族的先例是 `upval-unlink-asan`。
 --
 -- 两条负对照**响的方式不同**（都实测过，不是推的）：
@@ -970,7 +970,7 @@ RESUME_CAP = """-- auxresume 的**结果侧 checkstack**（lcorolib.c:41-45）�
 -- nres+1 时，参考**一个值都不搬**，返回 (false, "too many results to resume")。
 --
 -- 形状选"把调用者的栈基抬深"，不选"把 nres 顶到 100 万"：后者的阈值两侧本来
--- 就不同（一个程序占几格栈是实现细节，同 AGENTS §7 的 C 栈 +3 偏移那一族），
+-- 就不同（一个程序占几格栈是实现细节，同 git:AGENTS.md §7 的 C 栈 +3 偏移那一族），
 -- 钉死 n 会造出一条"一改帧布局就假红"的格子。这里两侧各有 10 万格余量。
 --
 -- **两条从失败里长出来的结构约束**（第一版两条都踩了，报的是假盲区）：
@@ -1501,7 +1501,7 @@ def run_caps(drv, path, caps=None):
     # **梯子内部并行**：各档之间彼此独立（同一份只读语料、各自一个驱动进程）。
     # 串行时一档一次进程启动，实测 `cap-closure` 一条探针就能到 400s，把一个
     # 并行分片从 45s 拖到 402s——分片的墙钟由最慢的那条探针决定。
-    # 梯子的**密度是判据的一部分**（AGENTS §4：窗口可能只有一次分配那么宽），
+    # 梯子的**密度是判据的一部分**（git:AGENTS.md §4：窗口可能只有一次分配那么宽），
     # 所以这里只能并行，不能减档。
     # 按批提交：命中 asan 就停，浪费最多一批。
     from concurrent.futures import ThreadPoolExecutor
@@ -1937,7 +1937,7 @@ MUTATIONS = [
               "后者。**反面教训（登记在此，别再造这种变异）**：第一版登记的是"
               "`debug-getinfo-accepts-gt-option`（往 auxgetinfo 加一个 `case '>'`），"
               "首跑两条探针全绿——那不是盲区，是**假反命题**：库层已经先拦了，加进去的 "
-              "`case '>'` 是**不可达代码**，摘它等于没摘。判据同 AGENTS §5 的"
+              "`case '>'` 是**不可达代码**，摘它等于没摘。判据同 git:AGENTS.md §5 的"
               "'等价变异'：先手工验'摘掉之后输出真的变了'再登记",
         probes=["dbg-plain", "vm_tests"],
     ),
@@ -2237,7 +2237,7 @@ MUTATIONS = [
                           "而那条指令通常不是 CALL/SETPARAMS ⇒ funcnamefromcode 本来就"
                           "推不出名字，摘掉 CIST_HOOKED 分支也照样退回 '?'。判据的家在 "
                           "dbgdiff 的 hn-errname（那里的行形状第一条指令是 pcall 的调用，"
-                          "摘掉分支会报 'pcall'）。**探针不抓就别挂**（AGENTS §5）",
+                          "摘掉分支会报 'pcall'）。**探针不抓就别挂**（git:AGENTS.md §5）",
         },
         claim="钩子函数是 **C 函数**且它报参数错时，它的调用者帧就是那个被钩住的帧，"
               "而参考对带 CIST_HOOKED 的帧给 ?/hook。语料 hn-errname 用 "
@@ -2277,13 +2277,13 @@ MUTATIONS = [
         new="  // NEGCTL: 发钩子前不抬 top（参考 ldo.c:455 同一句）",
         claim="钩子在**任意指令边界**进来，那时 top 只覆盖到参数区，活动寄存器全在 top "
               "之上；而发钩子必然分配（intern 事件名）⇒ 标记路径扫不到那些槽。**预期是"
-              "【值全对、只有 asan/内存帽看得见】**（AGENTS §4.2 的老账）。实现照抄参考，"
+              "【值全对、只有 asan/内存帽看得见】**（git:AGENTS.md §4.2 的老账）。实现照抄参考，"
               "不因判据缺席而删",
         blind=["dbg-plain", "dbg-stress"],
         miss_why={
             "dbg-plain": "常规档 GC 按 debt 推进，钩子事件名是短串（intern 命中即不分配），"
                          "压不出【刚扫过、对象只活在未扫槽里】的时机",
-            "dbg-stress": "--gc-stress 的循环头本来就把 top 抬到 ci.top（AGENTS §4.1），"
+            "dbg-stress": "--gc-stress 的循环头本来就把 top 抬到 ci.top（git:AGENTS.md §4.1），"
                           "抬不抬看不出区别",
         },
         uncatchable="需要【钩子事件正好落在标记期、且白对象只活在 top 之上的槽里】，而 "
@@ -2612,7 +2612,7 @@ MUTATIONS = [
     ),
     # **不做的变异**：warn 的"先查完再合成"（半条警告）。我们的宿主 sink 默认不装
     # （参考的 refrun 也不装），发没发出去在两侧都不可观察 ⇒ 现在挂上去就是空挂。
-    # 要测它得先给 vmdriver/refrun 各装一个 warnfon 等价物，记进长程计划 §7。
+    # 要测它得先给 vmdriver/refrun 各装一个 warnfon 等价物，记进 git:docs/长程计划-M6收尾与M8.md §7。
     # ============ M6 波 1.5：弱表（__mode）与"缺席"判据 ============
     # 这一族的来头就是本批的立项理由：机器件从 M1 就在、gc_tests 全绿，
     # 而 Lua 侧从来没生效过（**机器件被测过 ≠ 接线存在**）。
@@ -3592,7 +3592,7 @@ MUTATIONS = [
     if (static_cast<int>(cur->thread.stack.size()) <= kMaxStack) {""",
         new="""    const Value& msg = gc_.errerrmsg();
     if (true) {  // NEGCTL: 走 push 那一条（错误路径自己压栈）""",
-        claim="错误处理路径不许分配、不许再 ensure（AGENTS §4.4 的同一条纪律）。",
+        claim="错误处理路径不许分配、不许再 ensure（git:AGENTS.md §4.4 的同一条纪律）。",
         # **等价变异（2026-11-03 实测，三个形状全压不出差别）**：
         #   1. 把 errerr 换成 `push(msg)` + 原样抛出：h5、V139a/b、errors.lua
         #      全门**全部照旧**。原因——现在的 `ensure` 把数组扩到"errerr 触发
@@ -3796,11 +3796,11 @@ MUTATIONS = [
     return fail("LuaFunction is no longer valid (State has been destroyed)");""",
         claim="State 析构后句柄必须报\"State 已销毁\"。摘掉存活判定之后，跨 State "
               "检查会先撞上（消息变成 different State）⇒ 宿主拿不到根因，"
-              "而这正是需求文档 §2.3 点名要求的那条诊断。",
+              "而这正是 docs/规范-宿主回调与extern上下文.md §3 点名要求的那条诊断。",
         probes=["ffi-host"],
     ),
     # ② 真正的安全网：句柄 → 根槽的翻译点必须查存活令牌。这一条摘掉是 UAF，
-    #   判据只可能是 asan（值比对对 UAF 天生失明，AGENTS §4.2）。
+    #   判据只可能是 asan（值比对对 UAF 天生失明，git:AGENTS.md §4.2）。
     dict(
         name="handle-liveness-not-checked",
         file="src/embed/lua.embed.cppm",
@@ -3826,7 +3826,7 @@ MUTATIONS = [
               "于是脚本与宿主都以为重入是支持的。",
         probes=["ffi-host"],
     ),
-    # ---- extern 的宿主上下文（需求 B）----
+    # ---- extern 的宿主上下文（docs/规范-宿主回调与extern上下文.md §4）----
     # ④ 上下文传递。摘成 nullptr 之后，带上下文的 extern 拿到空 this。
     dict(
         name="extern-context-dropped",
@@ -3906,7 +3906,7 @@ MUTATIONS = [
     # boxed 值（>16B，如 glm::mat4）的 UData 生命周期归 GC：Value 必须是
     # collectable，否则 mark_value 不会沿它标 UData。摘掉 ctb 之后一轮
     # collectgarbage 就把结果收掉，下一次 `mat4_equals` 读已释放内存。
-    # 这条的判据是 **asan**（值比对对 UAF 天生失明，见 AGENTS §4.2）。
+    # 这条的判据是 **asan**（值比对对 UAF 天生失明，见 git:AGENTS.md §4.2）。
     dict(
         name="extern-box-not-collectable",
         file="src/core/lua.core.cppm",
@@ -4106,7 +4106,7 @@ MUTATIONS = [
     ),
     # 消息必须**注册期** intern。改成抛出时现拼（vm.error 会 intern + 拼位置
     # 前缀），探针那格"精确相等"就红。为什么这条值得钉：异常源可能就是内存
-    # 不足，在 catch 里再分配就是"报错自己还要分配 ⇒ 无限递归"（AGENTS §4.4
+    # 不足，在 catch 里再分配就是"报错自己还要分配 ⇒ 无限递归"（git:AGENTS.md §4.4
     # 同族）。判据是消息形状，机制是"不在抛出点分配"——**这条是代理判据，
     # 不是直接判据**，登记清楚。
     dict(
@@ -4311,7 +4311,7 @@ MUTATIONS = [
               "的值**物化进表**、concat 会读 __index、ipairs(3) 要报错而不是零次循环",
         probes=["table-plain", "vm_tests", "corpus-plain", "name-plain"],
         miss_why={"corpus-plain": "vmdiff 语料不生成「洞 + __index」的调用形状"
-                                  "（补它是 vmgen 的活，已记长程计划 §7）"},
+                                  "（补它是 vmgen 的活，已记 git:docs/长程计划-M6收尾与M8.md §7）"},
     ),
     dict(
         name="table-seti-raw-only",
@@ -4385,9 +4385,9 @@ MUTATIONS = [
         #      程序直接 OOM——**没有一档能稳定落在窗口里**。
         # 所以这条不是"网有洞"，是"缺一件工具"：要一条**第 N 次分配必失败**的
         # 确定性探针（vm_tests 里 set_allocator 数着次数返 nullptr）。已记
-        # 长程计划 §7 债-6b。机制本身**保留**：它保证的是局部不变式，
+        # git:docs/长程计划-M6收尾与M8.md §7 债-6b。机制本身**保留**：它保证的是局部不变式，
         # 而紧急回收这条路确实存在（memcap.py 整张网就是为它建的）。
-        uncatchable="缺'第 N 次分配必失败'的确定性探针（长程计划 §7 债-6b）",
+        uncatchable="缺'第 N 次分配必失败'的确定性探针（git:docs/长程计划-M6收尾与M8.md §7 债-6b）",
         probes=[],
     ),
     # ---- M6 第七批：报错消息里的函数名（luaL_argerror 那条解析链）----
@@ -4505,7 +4505,7 @@ MUTATIONS = [
         name="got-text-ignores-absent",
         # **两个重载都要摘**：机制"缺席 ⇒ no value"现在同时存在于收标签的
         # got_text 与收 Value 的 got_text 里（ADR 之外的本次改动），只摘一处
-        # 另一处还在兜，探针不会响 ⇒ 等价变异（假对照，AGENTS §5 债-6d）。
+        # 另一处还在兜，探针不会响 ⇒ 等价变异（假对照，git:AGENTS.md §5 债-6d）。
         # 两条 old 的正文一模一样，所以各带上**函数签名行**来消歧（预检按
         # "恰好一次"判，不带签名就是 0 次或 2 次）。
         patches=[
@@ -4629,7 +4629,7 @@ MUTATIONS = [
                         "而新建的白值在存进表之前至少有一个边界躺在被扫的槽里 ⇒ 当场被标。"
                         "更糟的是锚点只在**新键**路径（lua.gc.cppm:459），语料 "
                         "`o.k = v` 的键恒定 ⇒ 只有第 0 轮走那条路，那时 t 还是白的。"
-                        "（AGENTS §4.1 的镜像：压力档既掩盖 bug，也造不出 bug）",
+                        "（git:AGENTS.md §4.1 的镜像：压力档既掩盖 bug，也造不出 bug）",
         },
     ),
     dict(
@@ -4812,7 +4812,7 @@ MUTATIONS = [
     #     （坏类型 ⇒ 有消息、会终止）"，所以摘掉 nil/空串判据是**换一条消息**而不是
     #     挂 1800s 超时（basegen 的 rd-nil-eof / rd-empty-eof 注释）。
     #   * `dump-accepts-c-function` 会**当场踩内存**（拿 C 闭包的字段当 RProto 用）：
-    #     判据是 asan/段错误，不是消息——AGENTS §4.2 那条"值比对对 UAF 天生失明"
+    #     判据是 asan/段错误，不是消息——git:AGENTS.md §4.2 那条"值比对对 UAF 天生失明"
     #     在这里是反过来用（崩得响正是我们要的）。
     dict(
         name="load-mode-check-gone",
@@ -4886,7 +4886,7 @@ MUTATIONS = [
         # **注释必须用 /* */ 不能用 //**：锚点不到行尾时，`//` 会把同一行剩下的
         # 实参一起吞掉（实测：`mode, // NEGCTL` 吞掉了后面的
         # `/*file_semantics=*/true,`，于是 err 被当 bool 传进去，构建失败）。
-        # 构建失败是**假对照**，比记成盲区更糟（AGENTS §5 债-6e）。
+        # 构建失败是**假对照**，比记成盲区更糟（git:AGENTS.md §5 债-6e）。
         old="\"=stdin\", mode,",
         new="\"stdin\", mode, /* NEGCTL: 少 = 前缀 */",
         claim="参考读 stdin 时 chunkname 是 \"=stdin\"（lauxlib.c:829）。'=' 是\"字面名\""
@@ -5214,7 +5214,7 @@ MUTATIONS = [
 
     # ================= M6 波 5：utf8 库 + string.pack 三件套 =================
     # 这一批的机制几乎全是"差一格 / 差一个掩码位"级别的语义，**不会崩、不会报错，
-    # 只是安静地给出另一个数**——正是 AGENTS §1.3 说的"一个不可能失败的检查比
+    # 只是安静地给出另一个数**——正是 git:AGENTS.md §1.3 说的"一个不可能失败的检查比
     # 没有检查更糟"要防的形状。所以每条变异都必须被 utf8-plain / pack-plain 抓住。
     dict(
         name="utf8-push-code-first-byte-mask",
@@ -5286,7 +5286,7 @@ MUTATIONS = [
         claim="u_posrelat 越界负数在参考里返回 **0**，靠调用点的 `1 <= posi` 失败；"
               "本侧整体减一 ⇒ 那个哨兵必须是 **−1**，靠 `i0 >= 0` 失败。照抄 0 ⇒ "
               "越界负数被当成\"首字节\"，utf8.len(s, -99) 从参数错变成静默返回一个"
-              "数（AGENTS §1.3 最坏的那类失败：不报错，只是安静差一格）。"
+              "数（git:AGENTS.md §1.3 最坏的那类失败：不报错，只是安静差一格）。"
               "**映射不是单值的：连哨兵也要跟着映射**",
         probes=["utf8-plain", "vm_tests"],
     ),
@@ -5363,7 +5363,7 @@ MUTATIONS = [
               "'>' 与 '<' 两档全废（参考实测 \">i4\" 是 00 00 00 01）。"
               "pack_int 的端序是另一处实现（它自己按 islittle 逐字节写），"
               "所以这条变异只打 float/double/zstr 那几支——**同一件事有两处实现"
-              "就要有两处判据**（AGENTS §8\"改一处漏一处\"的同族）",
+              "就要有两处判据**（git:AGENTS.md §8\"改一处漏一处\"的同族）",
         probes=["pack-plain", "vm_tests"],
     ),
     dict(
@@ -5386,7 +5386,7 @@ MUTATIONS = [
         claim="参考那句是 `luaL_error(..., \"integral size (%d) out of limits "
               "[1,%d]\", sz, MAXINTSIZE)` 而 sz 是 size_t ⇒ **%d 只吃低 32 位**"
               "（x86-64 vararg 约定）。这是参考自己的格式串事故，但它是可观测"
-              "行为，照抄（AGENTS §1.2）。按值打印 ⇒ 越界宽度那条文案从 "
+              "行为，照抄（git:AGENTS.md §1.2）。按值打印 ⇒ 越界宽度那条文案从 "
               "\"(-1486618625)\" 变成 \"(999999999999999999)\"",
         probes=["pack-plain", "vm_tests"],
     ),
@@ -5618,7 +5618,7 @@ MUTATIONS = [
               "这么漏掉的，见 sigintcheck 的 LOOP_SHAPES）。",
         probes=["sigintcheck"],
     ),
-    # ---- lua.data：纯数据 table 序列化/反序列化/修改（需求-table序列化与修改）----
+    # ---- lua.data：纯数据 table 序列化/反序列化/修改（docs/规范-数据表序列化与修改.md）----
     dict(
         name="data-string-quote-not-escaped",
         file="src/data/lua.data.cppm",
@@ -5651,7 +5651,7 @@ MUTATIONS = [
     out += "{ }";  // NEGCTL: 空表不是规范形式 {}
     return {};
   }""",
-        claim="空表规范化写出必须是 `{}`（需求 §2.4 固定字节契约）；写成 `{ }` "
+        claim="空表规范化写出必须是 `{}`（docs/规范-数据表序列化与修改.md §5 固定字节契约）；写成 `{ }` "
               "破坏确定性与 golden 判据。",
         probes=["data-tests"],
     ),
@@ -5675,7 +5675,7 @@ MUTATIONS = [
       return std::unexpected(std::move(advanced.error()));
     return Value::nil();  // NEGCTL: 变量引用不拒绝（返回 nil）""",
         claim="数据源里的裸标识符是未求值变量引用，必须拒绝；摘掉后 `return x` "
-              "会静默解析成 nil，正是需求 §2.1 禁止的静默降级。",
+              "会静默解析成 nil，正是 docs/规范-数据表序列化与修改.md §1 禁止的静默降级。",
         probes=["data-tests"],
     ),
     # ---- 阶段 4：受控 native shared library 加载 ----

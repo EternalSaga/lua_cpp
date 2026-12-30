@@ -56,7 +56,7 @@ static Value gcv(GCObject* o) {
 // 注意：TestAlloc 必须比 Collector 先声明（后析构）——~Collector 还要用它记账
 /// 弱性**必须经由元表的 `__mode` 得到**。M1b 那批测试是直接 `set_mode` 喂字段，
 /// 于是"谁去写字段"这件事从来没被测过——第八批实测：Lua 侧弱表两百万次迭代
-/// 都不清（`closure.lua` 因此死循环），而 T11-T17 一直全绿。这正是 AGENTS §1.3
+/// 都不清（`closure.lua` 因此死循环），而 T11-T17 一直全绿。这正是 git:AGENTS.md §1.3
 /// 说的"造出假信心的检查"：**机器件被测过 ≠ 接线存在**。
 /// 现在 mode 字段整个删掉了（5.5 的 Table 里就没有这一项，`traversetable`
 /// 每轮现场 `getmode`），弱性只能从元表来，测试也就必须造元表。
@@ -748,11 +748,11 @@ int main() {
     //
     // **为什么这一格从 C++ 打、而不是补一条 Lua 语料**：bar4-inv/bar5-inv 在
     // `--gc-stress` 下响不了——新建的白对象在存进表之前，至少有一个指令边界躺在
-    // "被扫的槽"里，压力档当场把它标了，屏障缺没缺观测不出差别（AGENTS §4.1 的
+    // "被扫的槽"里，压力档当场把它标了，屏障缺没缺观测不出差别（git:AGENTS.md §4.1 的
     // 镜像：压力档既掩盖 bug，也造不出 bug）。**"响不了"是测出来的**（negctl 的
     // 源码档与插桩档都报这两条变异无人抓到），**"为什么响不了"是推的**。
     // 这里从收集器的产品入口 `t_set` 打进去——VM 执行 `t[k]=v` 调的就是它，与
-    // T31d 走 `set_metatable` 同一层级，不是绕过被测函数的裸写（AGENTS §5
+    // T31d 走 `set_metatable` 同一层级，不是绕过被测函数的裸写（git:AGENTS.md §5
     // "从产品入口还是内部接口"那条判据）。
     Fixture f;
     auto* t = f.c.new_table(0);
@@ -768,7 +768,7 @@ int main() {
     f.run_to_pause();
     CHECK("T31f2 屏障让新键值活过一整轮", f.c.in_allgc(fresh));
     // 负对照：绕过屏障裸写哈希槽 ⇒ 自检必须响。少了它，上面的"0 违规"可能只是
-    // check_invariant 看不见哈希值——那就是一条不可能失败的检查（AGENTS §1.3）。
+    // check_invariant 看不见哈希值——那就是一条不可能失败的检查（git:AGENTS.md §1.3）。
     f.c.full_gc();
     f.c.single_step();
     f.c.single_step();
