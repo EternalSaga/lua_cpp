@@ -167,3 +167,9 @@ python3 tools/ffi/apigen.py check    # 闸里跑：重新生成 + 逐字节比�
   （见 `docs/规范-文件头与受控导入.md`）。
 
 更细的偏差与"为什么"在 [AGENTS.md](AGENTS.md) 的「已知偏差 / 边界」与 [PLAN.md](PLAN.md)。
+
+## 许可证
+
+本项目以 GNU General Public License v3.0 发布，全文见 [LICENSE](LICENSE)。
+其中移植/改写自 Lua 5.5.1 的部分保留 Lua 的 MIT 许可声明，见
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
