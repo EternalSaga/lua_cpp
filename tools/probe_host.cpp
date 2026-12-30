@@ -35,6 +35,14 @@ fs::path exe_dir(const char* argv0) {
 
 std::string stem_of(const char* argv0) {
   std::error_code ec;
+  // 插件名必须跟着**真实可执行文件**走，不能跟 argv[0] 走：CLI 兼容档包装器
+  // 用 `exec -a "$0" build/luacpp --lua55-compat ...` 保住 progname（m8diff 的
+  // main/attrib/files 靠它做 argv[0] 断言），此时 argv[0] 是包装脚本名
+  // `luacpp-compat.sh`，按它找 `libprobe_luacpp-compat.so` 必然 208。
+#if defined(__linux__)
+  const fs::path self = fs::canonical("/proc/self/exe", ec);
+  if (!ec && !self.empty()) return self.filename().stem().string();
+#endif
   const fs::path p = argv0 != nullptr ? fs::path(argv0).filename() : fs::path();
   return p.stem().string();
 }

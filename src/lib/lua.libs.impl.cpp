@@ -4158,7 +4158,7 @@ inline void open_utf8(VM& vm) {
 /// lua_getmetatable 的 __metatable 保护语义。
 /// （③ ipairsaux 走 __index 已在第七批收口；第八批再把它手抄的那段换成 vm::geti，
 /// 于是 rawlen 的 __len 与 ipairsaux 的 geti 都归到那一条 TODO 之外了。）
-inline void open_base(VM& vm) {
+inline void open_base(VM& vm, bool with_load) {
   auto reg = [&](std::string_view n, CFn f) {
     Value k, v;
     set_str(vm, &k, n);
@@ -4169,13 +4169,16 @@ inline void open_base(VM& vm) {
   // 波 3 的三个入口。参考的 base_funcs 顺序是 …dofile…loadfile, load…，本表整体
   // 与参考不同序（那是长程计划 §7 债-10：各库 pairs 顺序未对拍，先不单独动 base），
   // 这里只保证**这三者之间**的相对顺序照参考。
-  reg("dofile", &c_dofile);
+  // `Load` 位缺席（外部档）时一个都不注册：它们是绕过宿主白名单的读盘/执行入口。
+  if (with_load) reg("dofile", &c_dofile);
   reg("type", &c_type);
   reg("next", &c_next);
   reg("pairs", &c_pairs);
   reg("ipairs", &c_ipairs);
-  reg("loadfile", &c_loadfile);
-  reg("load", &c_load);
+  if (with_load) {
+    reg("loadfile", &c_loadfile);
+    reg("load", &c_load);
+  }
   reg("select", &c_select);
   reg("rawget", &c_rawget);
   reg("rawset", &c_rawset);
@@ -6673,7 +6676,7 @@ void open(VM& vm, Lib which) {
   // **顺序固定、与 `which` 无关**（理由见接口注释）：base 最先，其余照参考的
   // luaL_openlibs。每个库各自判一次位——漏判一个位就等于那个库永远开不出来，
   // 而"某库缺失"在多数脚本里表现为一个难以定位的 nil。
-  if (has(which, Lib::Base)) open_base(vm);
+  if (has(which, Lib::Base)) open_base(vm, has(which, Lib::Load));
   if (has(which, Lib::Package)) open_package(vm);
   if (has(which, Lib::Table)) open_table(vm);
   if (has(which, Lib::Io)) iolib::open_io(vm);  // M6 第八批：io 库（全 userdata 的产品入口）

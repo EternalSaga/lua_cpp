@@ -144,7 +144,11 @@ def check_registry_closes(cfg, nets: list[str]) -> int:
 
 # ---------------------------------------------------------------- B
 def check_unit_targets_close(cmake_text: str) -> int:
-    targets = set(re.findall(r"add_executable\(([A-Za-z0-9_]+)", cmake_text))
+    # 探针目标统一经 `lua_probe(name src)` 登记（普通构建里它自己调
+    # `add_executable`；插件构建里先建 `libprobe_<name>.so` 再建同名 shim）。
+    # 只认 `add_executable(` 会把 lua_probe 之后的单测全判成"已不存在"。
+    targets = set(
+        re.findall(r"(?:add_executable|lua_probe)\(([A-Za-z0-9_]+)", cmake_text))
     tests = sorted(t for t in targets if t.endswith("_tests"))
     unrun = sorted(set(tests) - set(UNIT_NETS))
     stale = sorted(set(UNIT_NETS) - set(tests))

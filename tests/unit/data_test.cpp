@@ -5,11 +5,14 @@
 #include <cstring>
 #include <expected>
 #include <limits>
+#include <optional>
 #include <print>
 #include <string>
 #include <string_view>
+#include <vector>
 
 import lua.data;
+import lua.header;
 
 static int g_total = 0, g_passed = 0;
 #define CHECK(name, cond)                                             \
@@ -592,6 +595,181 @@ return {
     CHECK("D12 写出再解析相等", text && parse_ok(*text, reread) &&
           reread == project &&
           get_string(reread, {"scenes", 0, "label"}).value_or("") == "场景");
+  }
+
+  // H1: lua.header 基本解析：连续 `--!` 行、任意顺序、BOM/shebang/空白/CRLF
+  {
+    namespace hdr = lua::header;
+    auto a = hdr::parse("--!role sidecar asset\n--!strict\n");
+    CHECK("H1 角色与严格指令任意顺序",
+          a && a->strict == hdr::StrictDirective::Strict &&
+          a->roles.size() == 2 && a->roles[0] == "sidecar" &&
+          a->roles[1] == "asset");
+    auto b = hdr::parse(
+        "\xEF\xBB\xBF#!/usr/bin/env lua\r\n"
+        "  --!strict  \r\n"
+        "\t--!role sidecar asset-2_x\r\n"
+        "-- ordinary comment\n"
+        "--!role ignored\n");
+    CHECK("H1 BOM/shebang/空白/CRLF + 遇普通注释即停",
+          b && b->strict == hdr::StrictDirective::Strict &&
+          b->roles.size() == 2 && b->roles[0] == "sidecar" &&
+          b->roles[1] == "asset-2_x");
+    auto c = hdr::parse("--!compat\n");
+    CHECK("H1 compat 指令",
+          c && c->strict == hdr::StrictDirective::Compat && c->roles.empty());
+    auto d = hdr::parse("--!compat\n--!strict\n");
+    CHECK("H1 strict 不被 compat 放宽",
+          d && d->strict == hdr::StrictDirective::Strict);
+  }
+
+  // H2: 扫描边界（正文/空行/普通注释不参与）
+  {
+    namespace hdr = lua::header;
+    auto empty = hdr::parse("");
+    CHECK("H2 空源无头",
+          empty && empty->strict == hdr::StrictDirective::Unspecified &&
+          empty->roles.empty());
+    auto mid = hdr::parse("local x = 1\n--!strict\n--!role a\n");
+    CHECK("H2 正文中间的 --! 不被误认",
+          mid && mid->strict == hdr::StrictDirective::Unspecified &&
+          mid->roles.empty());
+    auto blank = hdr::parse("\n--!strict\n");
+    CHECK("H2 空行截断扫描（不连续即停）",
+          blank && blank->strict == hdr::StrictDirective::Unspecified);
+    auto comment = hdr::parse("-- normal\n--!strict\n");
+    CHECK("H2 普通注释行截断扫描",
+          comment && comment->strict == hdr::StrictDirective::Unspecified);
+  }
+
+  // H3: 语法错误（未知指令/空 role/重复/非法字符），行号 0-based
+  {
+    namespace hdr = lua::header;
+    auto unknown = hdr::parse("--!rloe sidecar\n");
+    CHECK("H3 未知指令报错",
+          !unknown && unknown.error().line == 0 &&
+          unknown.error().message.find("--!rloe") != std::string::npos);
+    auto empty_role = hdr::parse("--!role\n");
+    CHECK("H3 裸 --!role 报错",
+          !empty_role && empty_role.error().line == 0 &&
+          empty_role.error().message.find("--!role") != std::string::npos);
+    auto dup_decl = hdr::parse("--!role a\n--!role b\n");
+    CHECK("H3 跨行重复 --!role 报错",
+          !dup_decl && dup_decl.error().line == 1 &&
+          dup_decl.error().message.find("duplicate") != std::string::npos);
+    auto dup_tok = hdr::parse("--!role a a\n");
+    CHECK("H3 同行重复 role 词报错",
+          !dup_tok && dup_tok.error().line == 0 &&
+          dup_tok.error().message.find("duplicate") != std::string::npos);
+    auto bad_char = hdr::parse("--!role Sidecar\n");
+    CHECK("H3 role 非法字符报错",
+          !bad_char && bad_char.error().line == 0 &&
+          bad_char.error().message.find("invalid role token") !=
+              std::string::npos);
+    auto shebang_err = hdr::parse("#!/usr/bin/lua\n--!role\n");
+    CHECK("H3 行号计入 shebang 行",
+          !shebang_err && shebang_err.error().line == 1);
+    auto strict_arg = hdr::parse("--!strict extra\n");
+    CHECK("H3 strict 不接受参数", !strict_arg && strict_arg.error().line == 0);
+  }
+
+  // H4: 规范化写出与 roundtrip
+  {
+    namespace hdr = lua::header;
+    hdr::Header none{};
+    CHECK("H4 空头写出空串", hdr::emit(none).empty());
+    hdr::Header h;
+    h.strict = hdr::StrictDirective::Strict;
+    h.roles = {"sidecar", "asset"};
+    const std::string text = hdr::emit(h);
+    CHECK("H4 规范化写出顺序与格式",
+          text == "--!strict\n--!role sidecar asset\n");
+    auto reparsed = hdr::parse(text);
+    CHECK("H4 emit→parse roundtrip",
+          reparsed && reparsed->strict == hdr::StrictDirective::Strict &&
+          reparsed->roles == h.roles && hdr::emit(*reparsed) == text);
+    hdr::Header compat;
+    compat.strict = hdr::StrictDirective::Compat;
+    CHECK("H4 compat 写出", hdr::emit(compat) == "--!compat\n");
+    hdr::Header roles_only;
+    roles_only.roles = {"data"};
+    CHECK("H4 仅 role 写出", hdr::emit(roles_only) == "--!role data\n");
+  }
+
+  // H5: lua.data 解析读取/校验文件头（复用 lua.header::parse）
+  {
+    namespace hdr = lua::header;
+    hdr::Header seen;
+    ParseOptions opts;
+    opts.out_header = &seen;
+    auto parsed = parse_data_source(
+        "--!strict\n--!role sidecar asset\nreturn { id = \"x\" }\n",
+        "@data_hdr", opts);
+    CHECK("H5 数据解析返回完整 Header 与值",
+          parsed && parsed->as_table().has_value() &&
+          parsed->as_table().value_or(nullptr)->get("id").as_string() ==
+              "x" &&
+          seen.strict == hdr::StrictDirective::Strict &&
+          seen.roles == (std::vector<std::string>{"sidecar", "asset"}));
+
+    ParseOptions bad_opts;
+    auto bad = parse_data_source("--!rloe sidecar\nreturn 1\n",
+                                 "@data_bad_hdr", bad_opts);
+    CHECK("H5 坏文件头在值解析前拒绝（0-based 行号）",
+          !bad && bad.error().code == DataError::Code::Syntax &&
+          bad.error().line == 0 &&
+          bad.error().message.find("--!rloe") != std::string::npos);
+
+    ParseOptions policy_opts;
+    policy_opts.header_policy = [](const hdr::Header& h)
+        -> std::optional<std::string> {
+      if (h.roles.empty() || h.roles[0] != "sidecar")
+        return std::string("missing role 'sidecar'");
+      return std::nullopt;
+    };
+    // 正文故意语法不完整：策略必须先拒绝，而不是让值解析器报语法错
+    auto denied = parse_data_source("--!role data\nreturn { broken = ",
+                                    "@data_denied", policy_opts);
+    CHECK("H5 头策略拒绝先于值解析且原因保留",
+          !denied && denied.error().code == DataError::Code::Rejected &&
+          denied.error().message.find("missing role 'sidecar'") !=
+              std::string::npos);
+    auto allowed = parse_data_source(
+        "--!role sidecar asset\nreturn 5\n", "@data_allowed", policy_opts);
+    CHECK("H5 头策略放行", allowed && allowed->as_integer().value_or(0) == 5);
+  }
+
+  // H6: emit_data_source 规范化写出文件头 + 解析 roundtrip
+  {
+    namespace hdr = lua::header;
+    auto value = parse_data_source("return { id = \"x\", n = 2 }\n");
+    CHECK("H6 基础值解析", value.has_value());
+    hdr::Header h;
+    h.strict = hdr::StrictDirective::Strict;
+    h.roles = {"sidecar", "asset"};
+    EmitOptions eo;
+    eo.header = h;
+    auto text = emit_data_source(*value, eo);
+    CHECK("H6 写出先输出规范化头",
+          text &&
+          text->starts_with("--!strict\n--!role sidecar asset\nreturn {") &&
+          !text->starts_with("--!strict\n--!role sidecar asset\n--!strict"));
+    hdr::Header reread_hdr;
+    ParseOptions ropts;
+    ropts.out_header = &reread_hdr;
+    auto reread = parse_data_source(*text, "@data_rt", ropts);
+    auto retext = reread ? emit_data_source(*reread, eo)
+                         : std::expected<std::string, DataError>{};
+    CHECK("H6 头+值导出再解析相等",
+          reread && *reread == *value &&
+          reread_hdr.strict == h.strict && reread_hdr.roles == h.roles &&
+          text && retext && *retext == *text);
+    EmitOptions empty_hdr;
+    empty_hdr.header = hdr::Header{};
+    auto plain = emit_data_source(*value);
+    auto empty_out = emit_data_source(*value, empty_hdr);
+    CHECK("H6 空 Header 写出不插入头",
+          plain && empty_out && *empty_out == *plain);
   }
 
   std::print("== lua.data: {}/{} ==\n", g_passed, g_total);

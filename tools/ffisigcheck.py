@@ -31,8 +31,17 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 BUILD = os.environ.get("LUACPP_BUILD") or os.path.join(ROOT, "build")
-MODMAP = os.path.join(
-    BUILD, "CMakeFiles/ffi_host.dir/spikes/m7/ffi_host.cpp.o.modmap")
+# 普通构建里 ffi_host 是直接目标（CMakeFiles/ffi_host.dir）；插件工装里
+# ffi_host.cpp 属于探针插件目标 lua_probe_ffi_host（shim 可执行文件本身只
+# 编 tools/probe_host.cpp）。两棵树的 `.modmap` 都要能找到。
+_MODMAP_CANDIDATES = (
+    "CMakeFiles/ffi_host.dir/spikes/m7/ffi_host.cpp.o.modmap",
+    "CMakeFiles/lua_probe_ffi_host.dir/spikes/m7/ffi_host.cpp.o.modmap",
+)
+MODMAP = next(
+    (os.path.join(BUILD, p) for p in _MODMAP_CANDIDATES
+     if os.path.exists(os.path.join(BUILD, p))),
+    os.path.join(BUILD, _MODMAP_CANDIDATES[0]))
 # 必须与构建 `.pcm` 的编译器一致（build.sh 传 `-DCMAKE_CXX_COMPILER=clang++`，即 PATH 上的
 # clang++）。写死某个版本会随机器升级漂：22 会读不了 23 产出的 PCM，报 "module file uses a
 # newer format"，看起来像签名判据红，其实编译器都不是同一套。

@@ -136,6 +136,7 @@ target_sources(lua_core PUBLIC FILE_SET CXX_MODULES FILES
   src/lib/lua.libs.cppm
   src/ffi/lua.ffi.cppm
   src/math/lua.vecmath.cppm
+  src/header/lua.header.cppm
   src/data/lua.data.cppm
   src/embed/lua.embed.cppm
   src/data/lua.data_embed.cppm
@@ -146,13 +147,30 @@ target_sources(lua_core PUBLIC FILE_SET CXX_MODULES FILES
 # 当成接口单元，报 "does not provide a module interface unit or partition"。
 target_sources(lua_core PRIVATE src/lib/lua.libs.impl.cpp)
 
+# 阶段 4：受控 native shared library 加载直接走 POSIX dlopen/dlsym/dlclose，
+# 不把 Boost.DLL 强绑进 lua_core（见 docs/计划-头注解与受控导入.md §5.2）。
+target_link_libraries(lua_core PRIVATE ${CMAKE_DL_LIBS})
+
 lua_probe(luacpp src/main.cpp)
 
 # M5 spike：宪法 3/4/5 共存验证（PLAN §4，先于 M1）
 lua_probe(m5_spike spikes/m5/m5_spike.cpp)
 
+# 阶段 4 测试插件：受控 native shared library 加载的最小 .so（不是探针目标）。
+# 只在共享库工装下验证（计划 §5.3）：插件直接链接共享的 lua_core，与宿主用
+# 同一份进程内核心；若 lua_core 是静态库，跨 DSO 会各有一份核心副本。
+if(LUACPP_PLUGIN_RIG)
+  add_library(test_native_mod SHARED tests/native/test_native_mod.cpp)
+  target_compile_features(test_native_mod PRIVATE cxx_std_23)
+  target_link_libraries(test_native_mod PRIVATE lua_core)
+endif()
+
 # M7 spike：FFI 的宿主侧验收（ADR-0015）。脚本自带断言，退出码即判据。
 lua_probe(ffi_host spikes/m7/ffi_host.cpp)
+if(LUACPP_PLUGIN_RIG)
+  add_dependencies(lua_probe_ffi_host test_native_mod)
+  target_compile_definitions(lua_probe_ffi_host PRIVATE LUACPP_HAVE_TEST_NATIVE_MOD)
+endif()
 
 # 三个方向的单次成本（**测量装置，不进 ./test.sh**：会漂的判据比没有判据更糟）。
 # 它要直接拿 VM 搭回调桥，所以**不能**和宿主验收程序同一个文件——否则

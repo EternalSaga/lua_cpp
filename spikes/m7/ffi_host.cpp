@@ -19,6 +19,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
+#include <expected>
+#include <filesystem>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -843,6 +846,504 @@ static void check_strict(embed::State& st) {
 }
 
 // ============================================================
+// 受控 Lua `import(id)`（阶段 3）
+//
+// 判据形状：
+//   * 未设置 resolver 时全局不注册 `import`；
+//   * 嵌套 import 时 resolver 拿到的是**直接发起方**的 chunkname/roles；
+//   * 循环依赖报完整链并清栈；失败不缓存；
+//   * 子模块同受 header_policy、严格全局、缓存根槽（GC 压力不丢）约束。
+// ============================================================
+static std::int64_t g_import_eval_count = 0;
+static std::int64_t count_import_eval() { return ++g_import_eval_count; }
+
+static void check_module_import() {
+  embed::State st;
+  st.Extern("import_eval", &count_import_eval);
+
+  // ① 默认不可见：未设 resolver 时不注册 `import`
+  const auto no_resolver = st.run_values("return import", "@imp_default");
+  expect(!no_resolver.outcome.ok &&
+             no_resolver.outcome.message.find("not declared") !=
+                 std::string::npos,
+         "import: 未设置 resolver 时严格模式报未声明全局");
+  st.set_strict(false);
+  const auto default_nil =
+      st.run_values("return rawget(_G, 'import')", "@imp_default_nil");
+  st.set_strict(true);
+  expect(default_nil.outcome.ok && !default_nil.values.empty() &&
+             default_nil.values[0].is_nil(),
+         "import: 默认不注册全局（非严格下为 nil）");
+
+  struct Rec {
+    std::string requester;
+    std::vector<std::string> roles;
+    std::string id;
+  };
+  std::vector<Rec> records;
+  bool fail_flaky = true;
+
+  st.set_header_policy([](std::string_view chunk,
+                          const lua::header::Header& hdr)
+                           -> std::optional<std::string> {
+    // 只约束模块 chunk（模拟宿主"模块必须声明角色"的目录白名单策略）。
+    if (chunk.starts_with("@mod_") && hdr.roles.empty())
+      return std::string("module must declare --!role");
+    return std::nullopt;
+  });
+
+  embed::ModuleResolver resolver =
+      [&](const embed::ImportRequest& req)
+      -> std::expected<embed::ModuleResolution, std::string> {
+    records.push_back({std::string(req.requester_chunk),
+                       std::vector<std::string>(req.requester_roles.begin(),
+                                                req.requester_roles.end()),
+                       std::string(req.module_id)});
+    const std::string id(req.module_id);
+    if (id == "denied")
+      return std::unexpected(
+          std::string("role 'app' may not import 'denied'"));
+    if (id == "math")
+      return embed::ResolvedLuaModule{
+          "mod.math", "@mod_math", "--!role lib\nreturn import_eval()"};
+    if (id == "a")
+      return embed::ResolvedLuaModule{
+          "mod.a", "@mod_a", "--!role app\nreturn import('b')"};
+    if (id == "b")
+      return embed::ResolvedLuaModule{
+          "mod.b", "@mod_b", "--!role lib\nreturn import('c') + 1"};
+    if (id == "c")
+      return embed::ResolvedLuaModule{"mod.c", "@mod_c",
+                                      "--!role leaf\nreturn 40"};
+    if (id == "cyc_a")
+      return embed::ResolvedLuaModule{
+          "mod.cyc_a", "@mod_cyc_a", "--!role app\nreturn import('cyc_b')"};
+    if (id == "cyc_b")
+      return embed::ResolvedLuaModule{
+          "mod.cyc_b", "@mod_cyc_b", "--!role app\nreturn import('cyc_a')"};
+    if (id == "after_cycle")
+      return embed::ResolvedLuaModule{
+          "mod.after_cycle", "@mod_after_cycle", "--!role app\nreturn 99"};
+    if (id == "badhdr")
+      return embed::ResolvedLuaModule{"mod.badhdr", "@mod_badhdr",
+                                      "--!rloe x\nreturn 1"};
+    if (id == "noro")
+      return embed::ResolvedLuaModule{
+          "mod.noro", "@mod_noro",
+          "global noro_ran; noro_ran = 1\nreturn 1"};
+    if (id == "leak")
+      return embed::ResolvedLuaModule{"mod.leak", "@mod_leak",
+                                      "--!role app\nleaked_global = 1\nreturn 1"};
+    if (id == "flaky") {
+      const bool fail = fail_flaky;
+      fail_flaky = false;
+      return embed::ResolvedLuaModule{
+          "mod.flaky", "@mod_flaky",
+          fail ? "--!role app\nerror('first failure')"
+               : "--!role app\nreturn 77"};
+    }
+    if (id == "tbl")
+      return embed::ResolvedLuaModule{
+          "mod.tbl", "@mod_tbl",
+          "--!role app\nreturn { answer = 42, eval = import_eval() }"};
+    if (id == "voidmod")
+      return embed::ResolvedLuaModule{
+          "mod.voidmod", "@mod_voidmod", "--!role app\nimport_eval()"};
+    return std::unexpected(std::string("unknown module '") + id + "'");
+  };
+  st.set_module_resolver(resolver);
+
+  // ② 正常导入 + 多处导入只求值一次（计数器验证）
+  g_import_eval_count = 0;
+  records.clear();
+  const auto once = st.run_values(
+      "--!role app\nlocal a = import('math')\nlocal b = import('math')\n"
+      "local c = import('math')\nreturn a, b, c",
+      "@imp_once");
+  expect(once.outcome.ok && once.values.size() == 3 &&
+             once.values[0].as_int().value_or(-1) == 1 &&
+             once.values[1].as_int().value_or(-1) == 1 &&
+             once.values[2].as_int().value_or(-1) == 1 &&
+             g_import_eval_count == 1,
+         "import: 多处导入同一 canonical_id 只求值一次");
+  expect(!records.empty() && records[0].requester == "@imp_once" &&
+             records[0].roles == std::vector<std::string>{"app"} &&
+             records[0].id == "math",
+         "import: resolver 收到发起方 chunk 与 roles");
+
+  // ③ 多层 A -> B -> C：每层看到直接发起方的 chunk / roles
+  records.clear();
+  const auto nested = st.run_values(
+      "--!role app\nreturn import('a')", "@imp_nested");
+  expect(nested.outcome.ok && nested.values[0].as_int().value_or(-1) == 41,
+         "import: 嵌套 A -> B -> C 返回 41");
+  expect(records.size() == 3 && records[0].id == "a" &&
+             records[0].requester == "@imp_nested" &&
+             records[0].roles == std::vector<std::string>{"app"} &&
+             records[1].id == "b" && records[1].requester == "@mod_a" &&
+             records[1].roles == std::vector<std::string>{"app"} &&
+             records[2].id == "c" && records[2].requester == "@mod_b" &&
+             records[2].roles == std::vector<std::string>{"lib"},
+         "import: 嵌套时 requester_chunk/roles 逐层准确传递");
+
+  // ④ resolver 拒绝可由 pcall 捕获且原因可见
+  const auto denied = st.run_values(
+      "--!role app\nlocal ok, msg = pcall(import, 'denied')\nreturn ok, msg",
+      "@imp_denied");
+  expect(denied.outcome.ok && denied.values.size() == 2 &&
+             denied.values[0].as_bool().value_or(true) == false &&
+             denied.values[1].as_string().value_or("").find(
+                 "role 'app' may not import 'denied'") != std::string::npos,
+         "import: resolver 拒绝经 pcall 捕获且保留原因");
+
+  // ⑤ 循环依赖报完整链，且退栈干净、失败不缓存
+  const auto cycle = st.run_values(
+      "--!role app\nlocal ok, msg = pcall(import, 'cyc_a')\nreturn ok, msg",
+      "@imp_cycle");
+  expect(cycle.outcome.ok && cycle.values.size() == 2 &&
+             cycle.values[0].as_bool().value_or(true) == false &&
+             cycle.values[1].as_string().value_or("").find(
+                 "import cycle: mod.cyc_a -> mod.cyc_b -> mod.cyc_a") !=
+                 std::string::npos,
+         "import: 间接循环依赖报完整链");
+  const auto after_cycle = st.run_values(
+      "--!role app\nreturn import('after_cycle')", "@imp_after_cycle");
+  expect(after_cycle.outcome.ok &&
+             after_cycle.values[0].as_int().value_or(-1) == 99,
+         "import: 循环失败后退栈干净，后续导入可继续");
+
+  records.clear();
+  const auto flaky = st.run_values(
+      "--!role app\nlocal ok, msg = pcall(import, 'flaky')\n"
+      "local v = import('flaky')\nreturn ok, msg, v",
+      "@imp_flaky");
+  expect(flaky.outcome.ok && flaky.values.size() == 3 &&
+             flaky.values[0].as_bool().value_or(true) == false &&
+             flaky.values[1].as_string().value_or("").find("first failure") !=
+                 std::string::npos &&
+             flaky.values[2].as_int().value_or(-1) == 77 &&
+             records.size() == 2,
+         "import: 运行期失败不写缓存（第二次可重新导入）");
+
+  // ⑥ 子模块走 header_policy / 严格全局（与 run_impl 同一口径）
+  const auto noro = st.run_values(
+      "--!role app\nlocal ok, msg = pcall(import, 'noro')\n"
+      "return ok, msg, rawget(_G, 'noro_ran') == nil",
+      "@imp_noro");
+  expect(noro.outcome.ok && noro.values.size() == 3 &&
+             noro.values[0].as_bool().value_or(true) == false &&
+             noro.values[1].as_string().value_or("").find(
+                 "module must declare --!role") != std::string::npos &&
+             noro.values[2].as_bool().value_or(false) == true,
+         "import: 子模块缺角色被 header_policy 拒绝且一行未执行");
+
+  const auto badhdr = st.run_values(
+      "--!role app\nlocal ok, msg = pcall(import, 'badhdr')\nreturn ok, msg",
+      "@imp_badhdr");
+  expect(badhdr.outcome.ok && badhdr.values.size() == 2 &&
+             badhdr.values[0].as_bool().value_or(true) == false &&
+             badhdr.values[1].as_string().value_or("").find("--!rloe") !=
+                 std::string::npos,
+         "import: 子模块坏文件头在 AST 解析前拒绝");
+
+  const auto leak = st.run_values(
+      "--!role app\nlocal ok, msg = pcall(import, 'leak')\n"
+      "return ok, msg, rawget(_G, 'leaked_global') == nil",
+      "@imp_leak");
+  expect(leak.outcome.ok && leak.values.size() == 3 &&
+             leak.values[0].as_bool().value_or(true) == false &&
+             leak.values[1].as_string().value_or("").find("not declared") !=
+                 std::string::npos &&
+             leak.values[2].as_bool().value_or(false) == true,
+         "import: 子模块严格模式拦截隐式全局写入");
+
+  // ⑦ 缓存值由宿主根槽锚定：GC 压力下不丢；无返回值缓存 true
+  g_import_eval_count = 0;
+  const auto gc_cache = st.run_values(
+      "--!role app\nlocal eval\ndo local a = import('tbl') eval = a.eval end\n"
+      "for i = 1, 20 do collectgarbage('collect') end\n"
+      "local b = import('tbl')\nreturn eval, b.answer, b.eval",
+      "@imp_gc_cache");
+  expect(gc_cache.outcome.ok && gc_cache.values.size() == 3 &&
+             gc_cache.values[0].as_int().value_or(-1) == 1 &&
+             gc_cache.values[1].as_int().value_or(-1) == 42 &&
+             gc_cache.values[2].as_int().value_or(-1) == 1 &&
+             g_import_eval_count == 1,
+         "import: 缓存表在 GC 压力下不丢且不重复求值");
+
+  g_import_eval_count = 0;
+  const auto voidmod = st.run_values(
+      "--!role app\nlocal a = import('voidmod')\n"
+      "local b = import('voidmod')\nreturn a, b",
+      "@imp_voidmod");
+  expect(voidmod.outcome.ok && voidmod.values.size() == 2 &&
+             voidmod.values[0].as_bool().value_or(false) == true &&
+             voidmod.values[1].as_bool().value_or(false) == true &&
+             g_import_eval_count == 1,
+         "import: 模块无返回值时缓存 true 且只求值一次");
+
+  // ⑧ 实参约束：只接受单个非空字符串
+  const auto args = st.run_values(
+      "--!role app\nlocal a = {pcall(import, '')}\n"
+      "local b = {pcall(import, 5)}\nlocal c = {pcall(import)}\n"
+      "local d = {pcall(import, 'math', 'x')}\n"
+      "return not a[0] and not b[0] and not c[0] and not d[0]",
+      "@imp_args");
+  expect(args.outcome.ok && args.values[0].as_bool().value_or(false),
+         "import: 非字符串/空串/参数个数错直接报 Lua 错误");
+
+  // ⑨ 清除 resolver 后恢复默认不可见
+  st.set_module_resolver(embed::ModuleResolver{});
+  st.set_header_policy(embed::HeaderPolicy{});
+  const auto cleared =
+      st.run_values("return rawget(_G, 'import')", "@imp_cleared");
+  expect(cleared.outcome.ok && !cleared.values.empty() &&
+             cleared.values[0].is_nil(),
+         "import: 清除 resolver 后全局移除");
+}
+
+// ============================================================
+// 阶段 4：受控 native shared library 加载（显式 opt-in）
+//
+// 判据形状：
+//   · 默认关闭时 resolver 返回 ResolvedNativeModule 直接拒绝（绝不 dlopen）；
+//   · 显式开启后 import 成功、导出函数只挂在 exports 表（不污染 _G）、
+//     插件注册的 OwnedType 可构造/调用方法/关闭；
+//   · 重复 import 命中缓存，不重复调用插件 init；
+//   · ABI 版本错 / 符号缺失 / 库不存在 / init 返回 false 都干净报错；
+//   · 插件 OwnedType 对象活到 State 析构，__gc 时插件 .so 必须仍加载
+//     （ASan 构型下析构序错误会直接 UAF/崩溃）。
+// ============================================================
+#ifdef LUACPP_HAVE_TEST_NATIVE_MOD
+static std::string native_plugin_path() {
+  std::error_code ec;
+  const std::filesystem::path exe =
+      std::filesystem::canonical("/proc/self/exe", ec);
+  if (!ec)
+    return (exe.parent_path() / "libtest_native_mod.so").string();
+  return "libtest_native_mod.so";
+}
+
+static void check_native_import() {
+  const std::string plugin = native_plugin_path();
+  embed::State st;
+
+  embed::ModuleResolver resolver =
+      [&](const embed::ImportRequest& req)
+      -> std::expected<embed::ModuleResolution, std::string> {
+    const std::string id(req.module_id);
+    if (id == "native_ok")
+      return embed::ResolvedNativeModule{"native.ok", plugin,
+                                         "luacpp_module_init"};
+    if (id == "native_bad_abi")
+      return embed::ResolvedNativeModule{"native.bad_abi", plugin,
+                                         "luacpp_module_init_bad_abi"};
+    if (id == "native_fail")
+      return embed::ResolvedNativeModule{"native.fail", plugin,
+                                         "luacpp_module_init_fail"};
+    if (id == "native_missing_symbol")
+      return embed::ResolvedNativeModule{"native.missing_symbol", plugin,
+                                         "luacpp_module_init_missing"};
+    if (id == "native_missing_lib")
+      return embed::ResolvedNativeModule{"native.missing_lib",
+                                         plugin + ".does_not_exist",
+                                         "luacpp_module_init"};
+    return std::unexpected(std::string("unknown module '") + id + "'");
+  };
+  st.set_module_resolver(resolver);
+
+  // ① 默认关闭：即使 resolver 给出 ResolvedNativeModule 也必须拒绝。
+  const auto off = st.run_values(
+      "local ok, err = pcall(import, 'native_ok')\nreturn ok, err",
+      "@native_off");
+  expect(off.outcome.ok && off.values.size() == 2 &&
+             off.values[0].as_bool().value_or(true) == false &&
+             off.values[1].as_string().value_or("").find("disabled") !=
+                 std::string::npos,
+         "native: 默认关闭时返回 ResolvedNativeModule 被拒");
+
+  st.set_native_import_enabled(true);
+
+  // ② 正常导入：导出函数只进 exports 表、OwnedType 可构造/调方法/close。
+  const auto okmod = st.run_values(R"LUA(
+local m = import('native_ok')
+local p = m.mul(6, 7)
+local o = m.new_box(10)
+local tn = type(o)
+o:add(5)
+local v = o:get()
+o:close()
+local leaked = rawget(_G, 'mul') == nil and rawget(_G, 'new_box') == nil
+return p, v, tn, leaked, m.init_count()
+)LUA", "@native_ok");
+  expect(okmod.outcome.ok && okmod.values.size() == 5 &&
+             okmod.values[0].as_int().value_or(-1) == 42 &&
+             okmod.values[1].as_int().value_or(-1) == 15 &&
+             okmod.values[2].as_string().value_or("") == "NativeBox" &&
+             okmod.values[3].as_bool().value_or(false) == true &&
+             okmod.values[4].as_int().value_or(-1) == 1,
+         "native: 显式开启后可 import、函数挂 exports 表、OwnedType 可用");
+
+  // ③ 重复 import 走缓存，不重复调用 init。
+  const auto again = st.run_values(
+      "local a = import('native_ok')\nlocal b = import('native_ok')\n"
+      "return a.init_count(), a == b, a.mul(3, 4)",
+      "@native_again");
+  expect(again.outcome.ok && again.values.size() == 3 &&
+             again.values[0].as_int().value_or(-1) == 1 &&
+             again.values[1].as_bool().value_or(false) == true &&
+             again.values[2].as_int().value_or(-1) == 12,
+         "native: 重复 import 命中缓存，不重复调用 init");
+
+  // ④ 失败路径：ABI 错配 / 符号缺失 / 库不存在 / init 返回 false 均干净报错。
+  auto pcall_import = [&](const char* id, const char* chunk) {
+    return st.run_values(
+        std::string("local ok, err = pcall(import, '") + id +
+            "')\nreturn ok, err",
+        chunk);
+  };
+  const auto bad_abi = pcall_import("native_bad_abi", "@native_bad_abi");
+  expect(bad_abi.outcome.ok && bad_abi.values.size() == 2 &&
+             bad_abi.values[0].as_bool().value_or(true) == false &&
+             bad_abi.values[1].as_string().value_or("").find("ABI mismatch") !=
+                 std::string::npos,
+         "native: ABI 版本不匹配在调用 init 前干净拒绝");
+
+  const auto missing_sym =
+      pcall_import("native_missing_symbol", "@native_missing_sym");
+  expect(missing_sym.outcome.ok && missing_sym.values.size() == 2 &&
+             missing_sym.values[0].as_bool().value_or(true) == false &&
+             missing_sym.values[1].as_string().value_or("").find(
+                 "missing entry symbol") != std::string::npos,
+         "native: 入口符号缺失干净报错");
+
+  const auto missing_lib =
+      pcall_import("native_missing_lib", "@native_missing_lib");
+  expect(missing_lib.outcome.ok && missing_lib.values.size() == 2 &&
+             missing_lib.values[0].as_bool().value_or(true) == false &&
+             missing_lib.values[1].as_string().value_or("").find(
+                 "cannot load native module") != std::string::npos,
+         "native: .so 不存在干净报错");
+
+  const auto init_fail = pcall_import("native_fail", "@native_fail");
+  expect(init_fail.outcome.ok && init_fail.values.size() == 2 &&
+             init_fail.values[0].as_bool().value_or(true) == false &&
+             init_fail.values[1].as_string().value_or("").find(
+                 "refused to initialize") != std::string::npos,
+         "native: init 返回 false 时把 err_out 带回脚本错误");
+
+  // 失败之后同一 State 仍可正常用缓存导入。
+  const auto after_fail = st.run_values(
+      "return import('native_ok').mul(2, 9)", "@native_after_fail");
+  expect(after_fail.outcome.ok && after_fail.values.size() == 1 &&
+             after_fail.values[0].as_int().value_or(-1) == 18,
+         "native: 失败路径不破坏缓存与 VM 状态");
+
+  // 关闭开关后即使模块已缓存也拒绝。
+  st.set_native_import_enabled(false);
+  const auto off_again = pcall_import("native_ok", "@native_off_again");
+  expect(off_again.outcome.ok && off_again.values.size() == 2 &&
+             off_again.values[0].as_bool().value_or(true) == false &&
+             off_again.values[1].as_string().value_or("").find("disabled") !=
+                 std::string::npos,
+         "native: 关闭开关后 ResolvedNativeModule 再次被拒");
+  st.set_native_import_enabled(true);
+
+  // ⑤ ASan 析构序验收：插件 OwnedType 对象活到 State 析构，由 __gc 回收；
+  //    此时 native_libs_ 必须仍持有 .so（声明顺序保证最后 dlclose）。
+  {
+    embed::State life;
+    life.set_module_resolver(
+        [&](const embed::ImportRequest& req)
+        -> std::expected<embed::ModuleResolution, std::string> {
+          if (req.module_id == "native_ok")
+            return embed::ResolvedNativeModule{"native.life", plugin,
+                                               "luacpp_module_init"};
+          return std::unexpected(std::string("unknown module"));
+        });
+    life.set_native_import_enabled(true);
+    const auto r = life.run_values(R"LUA(
+global keep_native_obj
+local m = import('native_ok')
+keep_native_obj = m.new_box(123)
+return keep_native_obj:get()
+)LUA", "@native_life");
+    expect(r.outcome.ok && r.values.size() == 1 &&
+               r.values[0].as_int().value_or(-1) == 123,
+           "native: 析构序验收对象创建成功（State 析构时由 __gc 回收）");
+  }
+}
+#endif  // LUACPP_HAVE_TEST_NATIVE_MOD
+
+// ============================================================
+// 文件头校验策略（`--!` 指令由 lua.header 统一解析）
+//
+// 判据形状：坏头必须在 AST 解析前拒绝；策略放行时能看见完整 Header；策略
+// 拒绝时原因进 Outcome 且正文一行都没执行。
+// ============================================================
+static void check_header_policy(embed::State& st) {
+  int calls = 0;
+  std::string seen_chunk;
+  lua::header::StrictDirective seen_strict = lua::header::StrictDirective::Unspecified;
+  std::vector<std::string> seen_roles;
+  st.set_header_policy([&](std::string_view chunk,
+                           const lua::header::Header& hdr)
+                           -> std::optional<std::string> {
+    ++calls;
+    seen_chunk = std::string(chunk);
+    seen_strict = hdr.strict;
+    seen_roles = hdr.roles;
+    return std::nullopt;
+  });
+
+  // ① 头语法错误先于 AST 解析：正文里故意再放一个语法错误，消息必须指向头
+  const auto bad = st.run_values("--!rloe sidecar\nreturn (", "@hdr_bad");
+  expect(!bad.outcome.ok &&
+             bad.outcome.message.find("--!rloe") != std::string::npos &&
+             bad.outcome.message.find(":0:") != std::string::npos && calls == 0,
+         "header: 未知指令在 AST 解析前拒绝（0-based 行号、策略不调用）");
+
+  // ② 放行：策略看到 chunkname 与完整 Header（strict + roles 原序）
+  const auto ok = st.run_values(
+      "--!strict\n--!role sidecar asset\nreturn 7", "@hdr_ok");
+  expect(ok.outcome.ok && ok.values.size() == 1 &&
+             ok.values[0].as_int().value_or(-1) == 7 && calls == 1 &&
+             seen_chunk == "@hdr_ok" &&
+             seen_strict == lua::header::StrictDirective::Strict &&
+             seen_roles == std::vector<std::string>{"sidecar", "asset"},
+         "header: 策略放行且收到 chunkname 与完整 Header");
+
+  // ③ 拒绝：原因原样进 Outcome.message，正文一行都不执行（global 不得留下）
+  std::string denied_chunk;
+  st.set_header_policy([&](std::string_view chunk,
+                           const lua::header::Header& hdr)
+                           -> std::optional<std::string> {
+    denied_chunk = std::string(chunk);
+    if (hdr.roles.empty() || hdr.roles[0] != "sidecar")
+      return std::string("missing role 'sidecar'");
+    return std::nullopt;
+  });
+  const auto denied = st.run_values(
+      "--!role data\nglobal header_ran; header_ran = 1; return 1",
+      "@hdr_denied");
+  expect(!denied.outcome.ok &&
+             denied.outcome.message == "missing role 'sidecar'" &&
+             denied_chunk == "@hdr_denied",
+         "header: 策略拒绝原因原样进 Outcome.message");
+  const auto after_denied = st.run_values("return header_ran",
+                                          "@hdr_after_denied");
+  expect(!after_denied.outcome.ok,
+         "header: 被拒 chunk 一行都没执行（global 未留下）");
+
+  // ④ 清除策略后恢复默认全放行
+  st.set_header_policy(embed::HeaderPolicy{});
+  const auto cleared = st.run_values("--!role anything\nreturn 3",
+                                     "@hdr_cleared");
+  expect(cleared.outcome.ok && cleared.values[0].as_int().value_or(-1) == 3,
+         "header: 传空策略恢复默认全放行");
+}
+
+// ============================================================
 // 宿主回调句柄（LuaFunction / State::call）与 extern 上下文
 //
 // 这一族的判据面是"宿主**在帧与帧之间**持有并调用一个 Lua 函数"：
@@ -1284,10 +1785,38 @@ assert(rawget(_G, "package") == nil, "package 不该在外部档里")
 -- **这一条单独钉**：它是"删了 package 表但留下 require"这类半吊子实现的漏点，
 -- 而 require 能加载任意模块，等于把整个白名单绕过去。
 assert(rawget(_G, "require") == nil, "require 不该在外部档里")
+-- `Load` 位缺席时，base 里的读盘/执行入口也不许注册。
+assert(rawget(_G, "dofile") == nil, "dofile 不该在外部档里")
+assert(rawget(_G, "loadfile") == nil, "loadfile 不该在外部档里")
+assert(rawget(_G, "load") == nil, "load 不该在外部档里")
 print("libs external ok")
 )LUA", "@libs_external");
   if (!r.ok) std::fprintf(stderr, "libs external: %s\n", r.message.c_str());
   expect(r.ok, "外部档：白名单库在**且能用**，四处逃逸口（含 require）都不在");
+
+  // 严格模式下直接引用 `dofile` 必须是 parse 期的未声明全局（不只是运行时
+  // 为 nil）；非严格模式则确认它们真的是 nil，而不是"看不见但存在"。
+  const auto strict_load = st.run("return dofile", "@libs_external_load_strict");
+  expect(!strict_load.ok,
+         "外部档：严格模式下 dofile 报未声明全局（Load 位缺席）");
+  st.set_strict(false);
+  const auto compat_load = st.run_values(
+      "return dofile == nil and loadfile == nil and load == nil",
+      "@libs_external_load_compat");
+  st.set_strict(true);
+  expect(compat_load.outcome.ok && !compat_load.values.empty() &&
+             compat_load.values[0].as_bool().value_or(false),
+         "外部档：非严格模式下 dofile/loadfile/load 均为 nil");
+
+  // 显式 `External | Load` 必须恢复这三个入口（装配位是正交的，不是硬砍）。
+  embed::State with_load(
+      embed::operator|(embed::external_lib(), embed::Lib::Load));
+  const auto restored = with_load.run(
+      "assert(type(dofile) == 'function' and type(loadfile) == 'function' "
+      "and type(load) == 'function')", "@libs_external_load_restored");
+  if (!restored.ok)
+    std::fprintf(stderr, "libs external|load: %s\n", restored.message.c_str());
+  expect(restored.ok, "外部档 | Load：可显式恢复 dofile/loadfile/load");
 }
 
 /// 引擎档的**对照**：同一批名字必须全在。没有这一格，"白名单"与"什么都没开"
@@ -1720,6 +2249,14 @@ int main(int argc, char** argv) {
 
   // ---- 严格全局（ADR-0011）：embedding 与 CLI 同一档 ----
   check_strict(st);
+  // ---- 文件头校验策略 ----
+  check_header_policy(st);
+  // ---- 受控 Lua import(id) ----
+  check_module_import();
+#ifdef LUACPP_HAVE_TEST_NATIVE_MOD
+  // ---- 阶段 4：受控 native shared library 加载 ----
+  check_native_import();
+#endif
   // ---- 每帧指令预算（ADR-0008 第三件硬隔离）----
   check_budget(st);
   // ---- 宿主回调句柄 + extern 上下文（需求-宿主回调与-extern-context）----

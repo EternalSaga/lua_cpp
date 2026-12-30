@@ -49,9 +49,15 @@ enum class Lib : std::uint32_t {
   Math = 1u << 6,
   Utf8 = 1u << 7,
   Debug = 1u << 8,
+  /// 控制 `Base` 里的 `dofile` / `loadfile` / `load`（以及 `load::open` 挂的
+  /// 读盘/读 stdin/加载文本钩子）。外部档**不含这一位**，否则脚本可绕开宿主
+  /// 白名单直接读盘/执行任意 chunk；引擎档（`All`）与显式 `External | Load`
+  /// 保持既有行为。
+  Load = 1u << 9,
 
-  All = (1u << 9) - 1,
-  /// 外部用户脚本档（ADR-0008 档位节）：不给 `io`/`os`/`debug`/`package`。
+  All = (1u << 10) - 1,
+  /// 外部用户脚本档（ADR-0008 档位节）：不给 `io`/`os`/`debug`/`package`，
+  /// 也不给 `Load`（`dofile`/`loadfile`/`load`）。
   /// **四样各有理由**：`io` 读写宿主文件系统；`os` 起子进程、读时钟（`os.time`
   /// 让脚本能测出自己被限流）；`debug` 能读**别的**脚本的栈与上值，还能改钩子
   /// （那正是指令预算不能挂在钩子上的原因）；`package` 能加载任意模块。

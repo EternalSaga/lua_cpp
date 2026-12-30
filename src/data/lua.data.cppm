@@ -34,6 +34,7 @@ module;
 export module lua.data;
 
 import lua.num;
+import lua.header;
 
 export namespace lua::data {
 
@@ -356,6 +357,19 @@ struct EmitOptions {
   /// （仅供诊断，不保证能被数据解析器读回）。
   bool allow_non_finite = false;
   std::size_t max_depth = 256;  ///< 序列化递归深度上限（0 = 不限）
+  /// 若非空，规范化写出时先输出 `lua.header::emit(*header)` 再写值，防止
+  /// 编辑器写回数据档/sidecar 时抹掉 `--!role` 等文件头。
+  std::optional<header::Header> header;
+};
+
+/// 数据源码解析选项：上限 + 可选文件头读取/校验。
+struct ParseOptions {
+  ParseLimits limits;
+  /// 若非空，解析成功后把 `--!` 文件头写入 `*out_header`（即使为空头也写默认值）。
+  header::Header* out_header = nullptr;
+  /// 可选文件头策略：返回 `std::nullopt` 放行，返回非空字符串为拒绝原因
+  /// （在解析值之前裁决，拒绝时值正文一行都不解析）。
+  std::function<std::optional<std::string>(const header::Header&)> header_policy;
 };
 
 /// 解析纯数据字面量源码。顶层接受 `return <值>` 或裸 `<值>`；只接受一个值。
@@ -363,6 +377,11 @@ struct EmitOptions {
 std::expected<Value, DataError> parse_data_source(
     std::string_view source, std::string_view chunk_name = "<data>",
     const ParseLimits& limits = {});
+
+/// 带文件头读取/校验的解析入口（`--!` 语法统一由 `lua.header::parse` 裁决）。
+std::expected<Value, DataError> parse_data_source(
+    std::string_view source, std::string_view chunk_name,
+    const ParseOptions& options);
 
 /// 规范化写出 Lua 数据字面量源码；确定性（同值同选项逐字节相同）。
 std::expected<std::string, DataError> emit_data_source(
@@ -1942,6 +1961,15 @@ class DataParser {
 std::expected<Value, DataError> parse_data_source(std::string_view source,
                                                    std::string_view chunk_name,
                                                    const ParseLimits& limits) {
+  ParseOptions options;
+  options.limits = limits;
+  return parse_data_source(source, chunk_name, options);
+}
+
+std::expected<Value, DataError> parse_data_source(std::string_view source,
+                                                   std::string_view chunk_name,
+                                                   const ParseOptions& options) {
+  const ParseLimits& limits = options.limits;
   if (limits.max_source_bytes != 0 &&
       source.size() > limits.max_source_bytes)
     return std::unexpected(detail::make_parse_error(
@@ -1949,6 +1977,19 @@ std::expected<Value, DataError> parse_data_source(std::string_view source,
         "source length " + std::to_string(source.size()) +
             " bytes exceeds max_source_bytes=" +
             std::to_string(limits.max_source_bytes)));
+  auto hdr = header::parse(source);
+  if (!hdr) {
+    return std::unexpected(detail::make_parse_error(
+        chunk_name, hdr.error().line, 0, DataError::Code::Syntax,
+        hdr.error().message));
+  }
+  if (options.out_header != nullptr) *options.out_header = *hdr;
+  if (options.header_policy) {
+    if (auto why = options.header_policy(*hdr)) {
+      return std::unexpected(detail::make_parse_error(
+          chunk_name, 0, 0, DataError::Code::Rejected, *why));
+    }
+  }
   detail::DataParser parser(source, chunk_name, limits);
   return parser.parse();
 }
@@ -2198,6 +2239,7 @@ std::expected<void, DataError> emit_value(const Value& value, std::size_t indent
 std::expected<std::string, DataError> emit_data_source(
     const Value& value, const EmitOptions& options) {
   std::string out;
+  if (options.header) out += header::emit(*options.header);
   if (options.include_return) out += "return ";
   auto emitted = detail::emit_value(value, 0, "$", options, 0, out);
   if (!emitted) return std::unexpected(std::move(emitted.error()));

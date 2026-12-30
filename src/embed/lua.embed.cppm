@@ -19,7 +19,14 @@
 module;
 #include <cstddef>
 #include <cstdint>
+#include <algorithm>
 #include <concepts>
+#include <cstdio>
+#include <cstdlib>
+#include <dlfcn.h>
+#include <exception>
+#include <expected>
+#include <functional>
 #include <memory>
 #include <new>
 #include <optional>
@@ -28,6 +35,7 @@ module;
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -45,6 +53,9 @@ import lua.libs;
 import lua.parse;
 import lua.ast;
 import lua.proto;
+/// 文件头指令的类型词汇表（`Header` / `StrictDirective`）是宿主写
+/// `HeaderPolicy` 时必须看见的东西，随本模块一并导出。
+export import lua.header;
 /// **export import**：宿主的类型词汇表（`Borrowed<T>`、`Attrs`、
 /// `TypeBuilder<T>`）就住在 lua.ffi 里。不导出的话宿主为了写一个
 /// `Borrowed<Transform>` 还得自己去 import 内部模块，窄接口就白设了。
@@ -53,12 +64,20 @@ export import lua.ffi;
 
 export namespace lua::embed {
 
+namespace detail {
+/// `import(id)` 的 C 函数入口（State 持有它的 C 闭包，upvalue 是 `State*`）。
+int c_import(state::VM& vm, int base, int narg);
+}
+
 /// 标准库选择（ADR-0008 档位节第 2 条）。**导出成 `embed::Lib`**：宿主的词汇表
 /// 里不该出现 `lua::libs`——那个模块的门槛是"只有驱动真的要从模块外调，才许进
 /// 接口"，而"我要哪一档"是宿主**必须**能指定的东西，所以它属于窄接口。
 /// 只导出这一个名字（不 `export import lua.libs`），`open`/`alias_flat` 仍然
 /// 留在那个模块里。
 using Lib = libs::Lib;
+/// 让宿主能组合档位（如 `external_lib() | Lib::Load`）。
+using libs::operator|;
+using libs::operator&;
 
 /// 运行期读取外部档位（见 lua.libs `external_lib`）。
 Lib external_lib();
@@ -105,12 +124,48 @@ struct Liveness {};
 /// 宿主句柄的根槽。句柄只持 `shared_ptr<Root>`，**不持 VM 栈指针**：
 /// 栈会 resize，表会 rehash，裸指针一个月后就是 UAF。
 struct Root;
+/// 极薄的 `dlopen` RAII 句柄：析构时 `dlclose`。失败路径（dlsym/ABI/init）
+/// 随局部对象析构立即释放；成功时移交给 `State::native_libs_`（最后析构）。
+struct LoadedSharedLib {
+  void* handle = nullptr;
+  LoadedSharedLib() = default;
+  explicit LoadedSharedLib(void* h) noexcept : handle(h) {}
+  LoadedSharedLib(const LoadedSharedLib&) = delete;
+  LoadedSharedLib& operator=(const LoadedSharedLib&) = delete;
+  LoadedSharedLib(LoadedSharedLib&& o) noexcept : handle(o.handle) {
+    o.handle = nullptr;
+  }
+  LoadedSharedLib& operator=(LoadedSharedLib&& o) noexcept {
+    if (this != &o) {
+      if (handle != nullptr) ::dlclose(handle);
+      handle = o.handle;
+      o.handle = nullptr;
+    }
+    return *this;
+  }
+  ~LoadedSharedLib() {
+    if (handle != nullptr) ::dlclose(handle);
+  }
+};
 }  // namespace detail
 
 class State;
 class LuaTable;
 class LuaFunction;
 class CallArg;
+
+/// 原生共享库模块的 ABI 版本（宿主与插件共同约定）。插件入口必须接收宿主
+/// 传入的 `host_abi_version`；也可额外导出 `<entry_symbol>_abi()` 供宿主在
+/// 调用入口前预检（存在时先比对，不匹配直接拒绝并 `dlclose`）。
+inline constexpr std::uint32_t kNativeAbiVersion = 1;
+
+/// 插件 `.so` 导出的入口函数契约：必须 `noexcept`，异常不过界。返回值：
+/// `true` = 初始化成功且 `exports` 表即为 `import()` 的返回值；`false` =
+/// 失败（错误原因写入 `err_out`）。
+using NativeModuleInitFn = bool (*)(std::uint32_t host_abi_version, State& state,
+                                    LuaTable& exports,
+                                    std::string* err_out) noexcept;
+
 /// 句柄 → 根槽里的内部 Value；State 析构/根无效时返回 nullptr。
 const Value* lua_value_of(const std::shared_ptr<detail::Root>&);
 
@@ -209,6 +264,7 @@ class LuaTable {
   bool same_state(const LuaValue& v) const;
   LuaValue table_;
   friend class LuaValue;
+  friend class State;
 };
 
 /// 一个**被宿主根住的 Lua 函数值**。装载期取一次，之后每帧直接调。
@@ -290,6 +346,42 @@ struct RunResult {
   Outcome outcome;
   std::vector<LuaValue> values;
 };
+
+/// 文件头校验策略（`--!` 头指令见 `lua.header`）。**在解析 AST 之前**被调用：
+/// 返回 `std::nullopt` 表示放行；返回非空字符串表示拒绝原因（原样进
+/// `Outcome.message`，正文一行都不执行）。默认未设置 = 全放行。
+using HeaderPolicy = std::function<std::optional<std::string>(
+    std::string_view chunkname, const header::Header& hdr)>;
+
+/// `import(id)` 的宿主解析请求。`requester_chunk` / `requester_roles` 描述
+/// **直接发起 import 的那一层 chunk**（见 `State::set_module_resolver`）。
+struct ImportRequest {
+  std::string_view requester_chunk;              // 发起 import 的 chunk 名
+  std::span<const std::string> requester_roles;  // 发起方的 --!role 列表
+  std::string_view module_id;                    // 脚本传入的模块标识
+};
+
+/// resolver 解析出的 Lua 模块。
+struct ResolvedLuaModule {
+  std::string canonical_id;  // 规范化唯一键（缓存与循环检测键）
+  std::string chunkname;     // 错误栈显示名（如 "@scripts/lib/math.lua"）
+  std::string source;        // 模块源码文本
+};
+
+/// resolver 解析出的 **native shared library** 模块。脚本永远看不到磁盘路径：
+/// 路径与入口符号都来自宿主白名单（resolver），且仅当
+/// `State::set_native_import_enabled(true)` 显式开启后才进入 `dlopen` 路径。
+struct ResolvedNativeModule {
+  std::string canonical_id;     // 规范化唯一键（缓存与循环检测键）
+  std::string shared_lib_path;  // 宿主白名单内的 .so 路径
+  std::string entry_symbol;     // 插件入口符号（如 "luacpp_module_init"）
+};
+
+using ModuleResolution =
+    std::variant<ResolvedLuaModule, ResolvedNativeModule>;
+
+using ModuleResolver = std::function<
+    std::expected<ModuleResolution, std::string>(const ImportRequest&)>;
 
 /// 一个解释器实例。拥有收集器、VM、语法树暂存区。
 class State {
@@ -382,6 +474,27 @@ class State {
     ffi::Extern(vm_, name, context, fn, attrs);
   }
 
+  /// 把 C++ 函数接进**指定的 Lua 表**（不写全局表）。native 插件用它在
+  /// `import()` 的 `exports` 表上挂导出函数；trampoline / 类型检查 / 契约
+  /// 记录与 `Extern` 完全同一条路。
+  template <class R, class... A>
+  void ExternInto(LuaTable& target, std::string_view name, R (*fn)(A...),
+                  ffi::Attrs attrs = {}) {
+    ffi::ExternInto(vm_, table_for_register(target), name, fn, attrs);
+  }
+  /// 带强类型宿主上下文的表级注册（见 `Extern`）。
+  template <class C, class R, class... A>
+  void ExternInto(LuaTable& target, std::string_view name, C& context,
+                  R (*fn)(C&, A...), ffi::Attrs attrs = {}) {
+    ffi::ExternInto(vm_, table_for_register(target), name, context, fn, attrs);
+  }
+  /// 带 `void*` 上下文的表级注册（见 `Extern`）。
+  template <class R, class... A>
+  void ExternInto(LuaTable& target, std::string_view name, void* context,
+                  R (*fn)(void*, A...), ffi::Attrs attrs = {}) {
+    ffi::ExternInto(vm_, table_for_register(target), name, context, fn, attrs);
+  }
+
   /// 契约清单（JSON，字段见 `state::VM::contract_json`）。
   ///
   /// **为什么这是宿主必须能拿到的东西**：ADR-0008 说"宿主注册表是契约的唯一
@@ -390,6 +503,28 @@ class State {
   /// 锚在常量上的判据一定会失效）。清单从注册表**当场生成**，没有第二条路可以
   /// 走，也就没有可以漂移的第二份真相。
   std::string dump_contract() const { return vm_.contract_json(); }
+
+  /// 设置文件头校验策略（`--!role` 等）。不设置 = 全放行；传空函数清除策略。
+  /// 头语法错误与策略拒绝都在解析 AST 之前返回，不执行任何一行脚本。
+  void set_header_policy(HeaderPolicy fn) {
+    header_policy_ = std::move(fn);
+  }
+
+  /// 设置受控 `import(id)` 的宿主 resolver。**不设置 = 全局不注册 `import`**
+  /// （纯数据档零可见面）；传空函数清除 resolver 并移除 `import` 全局与缓存。
+  ///
+  /// 模块的执行仍落在同一台 VM 上：头校验、严格全局、指令预算与内存帽全部
+  /// 继承本 State 当前口径。`canonical_id` 是缓存/循环检测键；模块返回值为
+  /// 空时按惯例缓存 `true`。解析/执行失败不缓存，`import` 的错误可由 `pcall`
+  /// 捕获。
+  void set_module_resolver(ModuleResolver fn);
+
+  /// 显式开启受控 native shared library 加载（默认 `false`）。即使 resolver
+  /// 返回 `ResolvedNativeModule`，开关关着也必须直接拒绝、绝不 `dlopen`。
+  void set_native_import_enabled(bool enabled) {
+    native_import_enabled_ = enabled;
+  }
+  bool native_import_enabled() const { return native_import_enabled_; }
 
   /// 跑一段脚本（解析 → 加载 → 执行）。**不抛异常**：解析失败与运行期错误
   /// 都进 `Outcome`。
@@ -510,6 +645,28 @@ class State {
   LuaValue make_value(const Value& v);
   void release_root(int index);
 
+  /// 活动 chunk 栈条目（供 import resolver 拿到直接发起方的 chunk + roles）。
+  struct ActiveChunk {
+    std::string chunkname;
+    std::vector<std::string> roles;
+  };
+
+  /// `import(id)` 的实现（由 `detail::c_import` 从 C 闭包取回 State* 后调用）。
+  int import_entry(state::VM& vm, int base, int narg);
+  friend int detail::c_import(state::VM& vm, int base, int narg);
+  /// 把宿主 `LuaTable` 句柄解析成 VM 内部的表指针；无效/跨 State 是注册期
+  /// 错误，直接 abort（与 `ffi::Extern` 的装配期错误同档）。
+  obj::Table* table_for_register(const LuaTable& target) const;
+  /// native import 路径：dlopen + ABI 预检 + init；成功时把句柄交给
+  /// `native_libs_` 并返回 `exports` 表的 Value。失败走 `vm.error`。
+  Value load_native_module(state::VM& vm, std::string_view module_id,
+                           const ResolvedNativeModule& mod);
+
+  /// **生命周期铁律**：`native_libs_` 必须声明在 `roots_` / `collector_` / `vm_`
+  /// 之前 ⇒ 逆序析构时它在最后 `dlclose`，保证 `~vm_()` 跑完所有 `__gc`
+  /// 终结器（其中可能调用插件注册的类型析构/方法代码）时 `.so` 仍加载。
+  std::vector<detail::LoadedSharedLib> native_libs_;
+
   /// 句柄存活令牌；**声明在 vm_ 之前**没有语义依赖，析构函数里会先 reset。
   std::shared_ptr<detail::Liveness> alive_ =
       std::make_shared<detail::Liveness>();
@@ -526,9 +683,148 @@ class State {
   libs::Lib which_ = libs::Lib::All;
   /// 严格全局（ADR-0011）。默认开——**embedding 与 CLI 是同一档**。
   bool strict_ = true;
+  /// 文件头校验策略；空 = 全放行（既有默认行为）。
+  HeaderPolicy header_policy_;
+  /// 受控 import 的状态。全部声明在 `vm_` 之后：析构反序时它们先于 VM 释放，
+  /// `LuaValue` 根槽归还时 vm_ 还活着。
+  ModuleResolver module_resolver_;
+  std::vector<ActiveChunk> active_chunks_;
+  std::unordered_map<std::string, LuaValue> loaded_modules_;
+  std::vector<std::string> loading_stack_;
+  bool native_import_enabled_ = false;
 };
 
 Lib external_lib() { return libs::external_lib(); }
+
+namespace detail {
+template <class F>
+struct ScopeExit {
+  F fn;
+  explicit ScopeExit(F f) : fn(std::move(f)) {}
+  ScopeExit(const ScopeExit&) = delete;
+  ScopeExit& operator=(const ScopeExit&) = delete;
+  ~ScopeExit() { fn(); }
+};
+
+[[noreturn]] void native_import_error(state::VM& vm,
+                                      std::string_view module_id,
+                                      std::string msg) {
+  vm.error("import '" + std::string(module_id) + "': " + std::move(msg),
+           /*skip=*/1);
+}
+}  // namespace detail
+
+Value State::load_native_module(state::VM& vm, std::string_view module_id,
+                                const ResolvedNativeModule& mod) {
+  ::dlerror();
+  void* raw = ::dlopen(mod.shared_lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+  if (raw == nullptr) {
+    const char* e = ::dlerror();
+    detail::native_import_error(
+        vm, module_id,
+        "cannot load native module '" + mod.canonical_id + "': " +
+            (e != nullptr ? e : "dlopen failed"));
+  }
+  detail::LoadedSharedLib lib(raw);
+
+  // 可选 ABI 预检：若插件导出 `<entry_symbol>_abi()`，宿主必须在调用 init
+  // 前比对版本（同时 init 强制接收 host_abi_version 参数，由插件侧再校验）。
+  const std::string abi_symbol = mod.entry_symbol + "_abi";
+  ::dlerror();
+  void* abi_ptr = ::dlsym(lib.handle, abi_symbol.c_str());
+  const char* abi_err = ::dlerror();
+  if (abi_ptr != nullptr && abi_err == nullptr) {
+    auto abi_fn = reinterpret_cast<std::uint32_t (*)()>(abi_ptr);
+    const std::uint32_t module_abi = abi_fn();
+    if (module_abi != kNativeAbiVersion) {
+      detail::native_import_error(
+          vm, module_id,
+          "native module '" + mod.canonical_id + "' ABI mismatch (host " +
+              std::to_string(kNativeAbiVersion) + ", module " +
+              std::to_string(module_abi) + ")");
+    }
+  }
+
+  ::dlerror();
+  void* sym = ::dlsym(lib.handle, mod.entry_symbol.c_str());
+  const char* sym_err = ::dlerror();
+  if (sym == nullptr || sym_err != nullptr) {
+    detail::native_import_error(
+        vm, module_id,
+        "native module '" + mod.canonical_id + "' missing entry symbol '" +
+            mod.entry_symbol + "'" +
+            (sym_err != nullptr ? std::string(": ") + sym_err : std::string{}));
+  }
+
+  LuaTable exports = new_table();
+  if (!exports.valid())
+    detail::native_import_error(vm, module_id, "not enough memory");
+
+  // 不直接把 dlsym 的 void* 当 noexcept 函数指针调用：先经非 noexcept 类型
+  // 接一层 try/catch，对不守契约的插件也不让异常越过 C 帧边界。
+  using RawInitFn = bool (*)(std::uint32_t, State&, LuaTable&, std::string*);
+  auto init = reinterpret_cast<RawInitFn>(sym);
+  std::string init_err;
+  bool ok = false;
+  try {
+    ok = init(kNativeAbiVersion, *this, exports, &init_err);
+  } catch (const std::exception& e) {
+    ok = false;
+    init_err = std::string("native module init threw: ") + e.what();
+  } catch (...) {
+    ok = false;
+    init_err = "native module init threw an exception";
+  }
+  if (!ok) {
+    if (init_err.empty()) init_err = "native module init returned false";
+    detail::native_import_error(vm, module_id, init_err);
+  }
+
+  const Value* tv = exports.table_value();
+  if (tv == nullptr)
+    detail::native_import_error(vm, module_id,
+                                "native module returned an invalid exports table");
+  Value result = *tv;
+
+  // 成功：句柄移交 `native_libs_`（最后析构 ⇒ dlclose 晚于所有 __gc）。
+  native_libs_.push_back(std::move(lib));
+  return result;
+}
+
+void State::set_module_resolver(ModuleResolver fn) {
+  module_resolver_ = std::move(fn);
+  loaded_modules_.clear();
+  loading_stack_.clear();
+
+  const int entry = vm_.top();
+  if (!module_resolver_) {
+    // 默认不可见：清除 resolver 时连全局名一起去掉。
+    vm_.ensure(entry + 1);
+    vm_.set_str(&vm_.s(entry), "import");
+    vm_.top() = entry + 1;
+    Value nilv;
+    set_nil(&nilv);
+    vm_.gc_.t_set(vm_.globals, vm_.s(entry), nilv);
+    vm_.top() = entry;
+    return;
+  }
+
+  // 注册 `import` 为带 `State*` upvalue 的轻 C 闭包。声明顺序照 AGENTS §4:
+  // 名字先上栈当根 → 建闭包 → 立刻进栈 → 才 t_set。
+  vm_.ensure(entry + 3);
+  const int kslot = entry;
+  vm_.set_str(&vm_.s(kslot), "import");
+  vm_.top() = kslot + 1;
+  Value up;
+  set_lightuserdata(&up, this);
+  state::Closure* cl =
+      vm_.new_c_closure(&detail::c_import, std::span<const Value>(&up, 1));
+  const int cslot = kslot + 1;
+  state::set_closure(&vm_.s(cslot), cl);
+  vm_.top() = cslot + 1;
+  vm_.gc_.t_set(vm_.globals, vm_.s(kslot), vm_.s(cslot));
+  vm_.top() = entry;
+}
 
 State::State(libs::Lib which) : vm_(collector_), which_(which) {
   load::open(vm_);
@@ -536,33 +832,27 @@ State::State(libs::Lib which) : vm_(collector_), which_(which) {
   // loaded / base 桩 / **coroutine 库**），后者按掩码挂标准库。所以 coroutine
   // 对所有档都在——它不在 `libs::Lib` 里，见那个枚举的注释。
   libs::open(vm_, which);
+  // 纵深防御：外部档不给 `Load` 位时，`load::open` 无条件挂上的三个读盘/加载
+  // 钩子也必须清掉——不依赖"base 没注册 load/dofile 所以够不到"这一层。
+  if (!libs::has(which, libs::Lib::Load)) {
+    vm_.load_file_fn = nullptr;
+    vm_.load_stdin_fn = nullptr;
+    vm_.load_text_fn = nullptr;
+  }
 }
 
 State::~State() {
   // 先让存活令牌失效：**之后**任何仍活着的 `LuaValue`/`LuaTable` 句柄都不会
   // 回头碰已经析构的 VM。句柄的 Root 析构时 weak_ptr 已过期，直接跳过。
   alive_.reset();
-}  // 声明顺序保证 vm_ 先于 collector_ 析构
+}  // 声明顺序保证 vm_ 先于 collector_/roots_ 析构，native_libs_ 最后 dlclose
 
 namespace detail {
-/// 首行 pragma：`--!strict` / `--!compat`。**只能收紧，不能放宽**——宿主给一批
-/// 脚本定了严格，单个脚本写 `--!compat` 无效（否则策略就由被检查方决定）。
-///
-/// 为什么是注释而不是关键字：零 grammar 成本、不产生保留字，且与 `global`
-/// 逐 chunk 生效同构（ADR-0011）。第一行之外的 pragma 不认（不做全文扫描：
-/// "注释在哪儿生效"一旦变成规则，就是第二套作用域）。
-bool pragma_strict(std::string_view src, bool host_strict) {
-  const auto nl = src.find('\n');
-  std::string_view first =
-      src.substr(0, nl == std::string_view::npos ? src.size() : nl);
-  while (!first.empty() &&
-         (first.front() == ' ' || first.front() == '\t' || first.front() == '\r'))
-    first.remove_prefix(1);
-  while (!first.empty() &&
-         (first.back() == ' ' || first.back() == '\t' || first.back() == '\r'))
-    first.remove_suffix(1);
-  if (first == "--!strict") return true;
-  if (first == "--!compat") return host_strict;  // 只能收紧
+/// 头部严格指令（`--!strict` / `--!compat`，语法见 `lua.header`）。**只能收紧，
+/// 不能放宽**——宿主给一批脚本定了严格，单个脚本写 `--!compat` 无效（否则策略
+/// 就由被检查方决定）。
+bool effective_strict(const header::Header& hdr, bool host_strict) {
+  if (hdr.strict == header::StrictDirective::Strict) return true;
   return host_strict;
 }
 }  // namespace detail
@@ -585,10 +875,37 @@ Outcome State::run_impl(std::string_view src, std::string_view chunkname,
     // 而"每帧进一次脚本"的引擎恰恰靠这个断言决定能不能关状态、换脚本。
     vm_.top() = entry_top;
   };
+  // 文件头（`lua.header`）：**在解析 AST 之前**解析并交给宿主策略裁决。头语法
+  // 错误或策略拒绝都直接返回值通道失败——不解析一行 AST、不执行一行代码。
+  auto hdr = header::parse(src);
+  if (!hdr) {
+    out.ok = false;
+    out.message = chunk_id(chunkname) + ":" +
+                  std::to_string(hdr.error().line) + ": " +
+                  hdr.error().message;
+    out.error_was_string = true;
+    restore();
+    return out;
+  }
+  if (header_policy_) {
+    if (auto why = header_policy_(chunkname, *hdr)) {
+      out.ok = false;
+      out.message = *why;
+      out.error_was_string = true;
+      restore();
+      return out;
+    }
+  }
+  // 活动 chunk 栈：`import` 的 resolver 据此拿到直接发起方的 chunk/roles。
+  const std::size_t active_mark = active_chunks_.size();
+  active_chunks_.push_back(ActiveChunk{std::string(chunkname), hdr->roles});
+  detail::ScopeExit active_pop{[this, active_mark] {
+    if (active_chunks_.size() > active_mark) active_chunks_.resize(active_mark);
+  }};
   ast::Arena arena;
-  // 严格全局（ADR-0011）与首行 pragma。**embedding 与 CLI 是同一档**：
+  // 严格全局（ADR-0011）与头部 pragma。**embedding 与 CLI 是同一档**：
   // 默认严格，免声明名单从当前 globals 现量推导（不落第二份名单）。
-  const bool chunk_strict = detail::pragma_strict(src, strict_);
+  const bool chunk_strict = detail::effective_strict(*hdr, strict_);
   std::set<std::string> predeclared;
   parse::Parser::Options opts;
   opts.default_strict = chunk_strict;
@@ -711,7 +1028,173 @@ Outcome State::call_pushed(int func, int narg,
   }
 }
 
+int State::import_entry(state::VM& vm, int base, int narg) {
+  const int entry_top = vm.top();
+  if (narg != 1) {
+    vm.error("bad argument count to 'import' (1 expected, got " +
+                 std::to_string(narg) + ")", /*skip=*/1);
+  }
+  const Value& arg = vm.s(base);
+  if (tt::novariant(arg.tt) != tt::TSTRING) {
+    vm.error("bad argument #1 to 'import' (string expected, got " +
+                 std::string(state::VM::typename_of(arg.tt)) + ")",
+             /*skip=*/1);
+  }
+  const std::string module_id(state::VM::string_view_of(arg));
+  if (module_id.empty()) {
+    vm.error("bad argument #1 to 'import' (module id must not be empty)",
+             /*skip=*/1);
+  }
+  if (!module_resolver_) vm.error("import is not available", /*skip=*/1);
+
+  ImportRequest req;
+  req.module_id = module_id;
+  if (active_chunks_.empty()) {
+    req.requester_chunk = std::string_view{};
+    req.requester_roles = std::span<const std::string>{};
+  } else {
+    const ActiveChunk& ac = active_chunks_.back();
+    req.requester_chunk = ac.chunkname;
+    req.requester_roles =
+        std::span<const std::string>(ac.roles.data(), ac.roles.size());
+  }
+
+  std::expected<ModuleResolution, std::string> res;
+  try {
+    res = module_resolver_(req);
+  } catch (const std::exception& e) {
+    res = std::unexpected(std::string("resolver threw: ") + e.what());
+  } catch (...) {
+    res = std::unexpected(std::string("resolver threw an exception"));
+  }
+  if (!res) {
+    vm.error("import '" + module_id + "': " + res.error(), /*skip=*/1);
+  }
+
+  ModuleResolution resolution = std::move(*res);
+  // 双重显式开启：`native_import_enabled_` 默认 false，即使 resolver 返回
+  // `ResolvedNativeModule` 也必须在进入 dlopen 前直接拒绝。
+  if (std::holds_alternative<ResolvedNativeModule>(resolution) &&
+      !native_import_enabled_) {
+    vm.error("import '" + module_id +
+                 "': native module loading is disabled",
+             /*skip=*/1);
+  }
+  const std::string canonical_id =
+      std::visit([](const auto& m) -> const std::string& {
+        return m.canonical_id;
+      }, resolution);
+
+  // 缓存命中：直接返回此前缓存的返回值（根槽保证 GC 压力下不丢）。
+  if (auto it = loaded_modules_.find(canonical_id);
+      it != loaded_modules_.end()) {
+    const Value* cached = lua_value_of(it->second.root_);
+    if (cached == nullptr) set_nil(&vm.s(base));
+    else vm.s(base) = *cached;
+    vm.top() = entry_top;
+    return 1;
+  }
+
+  // 循环检测：当前 canonical_id 仍在 loading_stack_ 里 ⇒ 完整链报错。
+  if (auto cyc = std::find(loading_stack_.begin(), loading_stack_.end(),
+                           canonical_id);
+      cyc != loading_stack_.end()) {
+    std::string msg = "import cycle: ";
+    for (auto it = cyc; it != loading_stack_.end(); ++it)
+      msg += *it + " -> ";
+    msg += canonical_id;
+    vm.error(msg, /*skip=*/1);
+  }
+
+  // 入栈即登记 RAII 退栈：头错/策略拒/解析错/运行期错/构建失败都不能留栈。
+  const std::size_t load_mark = loading_stack_.size();
+  loading_stack_.push_back(canonical_id);
+  detail::ScopeExit pop_loading{[this, load_mark] {
+    if (loading_stack_.size() > load_mark) loading_stack_.resize(load_mark);
+  }};
+
+  Value result;
+  if (auto* mod = std::get_if<ResolvedLuaModule>(&resolution)) {
+    auto hdr = header::parse(mod->source);
+    if (!hdr) {
+      const std::string msg = chunk_id(mod->chunkname) + ":" +
+                              std::to_string(hdr.error().line) + ": " +
+                              hdr.error().message;
+      vm.error(msg, /*skip=*/1);
+    }
+    if (header_policy_) {
+      std::optional<std::string> why;
+      try {
+        why = header_policy_(mod->chunkname, *hdr);
+      } catch (const std::exception& e) {
+        why = std::string("header policy threw: ") + e.what();
+      } catch (...) {
+        why = std::string("header policy threw an exception");
+      }
+      if (why) vm.error(*why, /*skip=*/1);
+    }
+
+    // 子模块执行期间成为"直接发起方"；嵌套 import 看到的是它而不是外层。
+    const std::size_t active_mark = active_chunks_.size();
+    active_chunks_.push_back(ActiveChunk{mod->chunkname, hdr->roles});
+    detail::ScopeExit pop_active{[this, active_mark] {
+      if (active_chunks_.size() > active_mark)
+        active_chunks_.resize(active_mark);
+    }};
+
+    // 与 run_impl 同一口径：头策略之后，再走严格全局 + 同一 VM 的预算/内存帽。
+    const bool chunk_strict = detail::effective_strict(*hdr, strict_);
+    std::set<std::string> predeclared;
+    parse::Parser::Options opts;
+    opts.default_strict = chunk_strict;
+    if (chunk_strict) {
+      vm.collect_global_names(predeclared);
+      opts.predeclared_globals = &predeclared;
+    }
+    ast::Arena arena;
+    parse::Parser p(mod->source, mod->chunkname, arena, opts);
+    auto chunk = p.parse_chunk();
+    if (!chunk) vm.error(chunk.error().message, /*skip=*/1);
+    const int func = load::load_main(vm, p.take_proto());
+
+    // import 是 C 帧且没有续延：禁止模块顶层 yield 穿过它（否则 resume 会从头
+    // 重跑 c_import ⇒ 重复求值/双份缓存）。受保护调用把错误交回 Lua 错误通道。
+    state::VM::NoYieldGuard nog{vm};
+    auto called = vm.try_call(func, 0, state::kMultRet);
+    if (!called) {
+      const DeoptReason why = called.error().deopt;
+      if (why == DeoptReason::Budget)
+        vm.raise_value_budget(vm.s(func));
+      vm.raise_value(vm.s(func));  // 原错误值仍在 func 槽（try_call 的约定）
+    }
+
+    const int nres = vm.top() - func;
+    if (nres == 0) set_bool(&result, true);
+    else result = vm.s(func);
+  } else {
+    const auto& nmod = std::get<ResolvedNativeModule>(resolution);
+    result = load_native_module(vm, module_id, nmod);
+  }
+
+  // 先做成宿主根再进缓存：缓存值必须活过 GC 压力；写入失败（bad_alloc）时
+  // ScopeExit 仍会把 loading_stack_ 退回，且不留下缓存项。
+  LuaValue rooted = make_value(result);
+  loaded_modules_.emplace(canonical_id, rooted);
+
+  // 返回值写回 base（CFn 契约：base 同时是第一个实参槽，实参已读完）。
+  vm.s(base) = result;
+  vm.top() = entry_top;
+  return 1;
+}
+
 namespace detail {
+int c_import(state::VM& vm, int base, int narg) {
+  Value& self = vm.s(base - 1);
+  auto* cl = state::cl_value(&self);
+  State* st = static_cast<State*>(cl->upvalues[0].payload.p);
+  return st->import_entry(vm, base, narg);
+}
+
 struct Root {
   State* state = nullptr;
   std::weak_ptr<Liveness> alive;
@@ -724,6 +1207,21 @@ struct Root {
   }
 };
 }  // namespace detail
+
+obj::Table* State::table_for_register(const LuaTable& target) const {
+  if (!target.table_.root_ || target.table_.root_->alive.expired() ||
+      target.table_.root_->state != this) {
+    std::fprintf(stderr,
+                 "lua.embed: ExternInto 目标表无效或属于另一台 State\n");
+    std::abort();
+  }
+  const Value* v = target.table_value();
+  if (v == nullptr || tt::novariant(v->tt) != tt::VTABLE) {
+    std::fprintf(stderr, "lua.embed: ExternInto 目标不是表\n");
+    std::abort();
+  }
+  return obj::gco2t(gc_value(v));
+}
 
 Outcome State::run(std::string_view src, std::string_view chunkname) {
   return run_impl(src, chunkname, nullptr);

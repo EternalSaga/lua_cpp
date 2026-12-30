@@ -1936,6 +1936,13 @@ void finish_contract(state::VM& vm, state::VM::ContractFn c, bool HasCtx,
   c.has_context = HasCtx;
   vm.record_contract(std::move(c));
 }
+
+/// `register_extern` 的最终落表步骤单独留成非模板核心函数：模板体在探针
+/// 插件/调用方 TU 里实例化，跨共享库边界做 negctl 变异时只剩这里能被
+/// `liblua_core.so` 的变异版本替换（AGENTS §2「跨探针共享库边界的模板/常量」）。
+void store_extern_fn(state::VM& vm, obj::Table* target, int kslot, int cslot) {
+  vm.gc_.t_set(target, vm.s(kslot), vm.s(cslot));
+}
 }  // namespace detail
 
 /// 把一个 C++ 函数接进 Lua 的全局表。
@@ -1950,8 +1957,12 @@ namespace detail {
 /// （宿主对象）与换一个 thunk；**脚本可见的签名、契约清单的 arity/params 一律
 /// 不含上下文**（需求文档 §3.3）。
 template <bool HasCtx, class R, class... A>
-void register_extern(state::VM& vm, std::string_view name, void* fnptr,
-                     void* context, Attrs attrs) {
+void register_extern(state::VM& vm, obj::Table* target, std::string_view name,
+                     void* fnptr, void* context, Attrs attrs) {
+  if (target == nullptr) {
+    std::fprintf(stderr, "lua.ffi: ExternInto 的目标表为空\n");
+    std::abort();
+  }
   constexpr std::size_t kUpRetId = detail::kUpArgBase + sizeof...(A);
   constexpr std::size_t kUpRetErr = kUpRetId + 1;
   constexpr std::size_t kUpAttrs = kUpRetErr + 1;
@@ -2000,7 +2011,7 @@ void register_extern(state::VM& vm, std::string_view name, void* fnptr,
   state::set_closure(&vm.s(cslot), cl);
   vm.top() = cslot + 1;
 
-  vm.gc_.t_set(vm.globals, vm.s(kslot), vm.s(cslot));
+  detail::store_extern_fn(vm, target, kslot, cslot);
   vm.top() = kslot;
 
   // ---- 契约清单（ADR-0015 §10）----
@@ -2035,7 +2046,7 @@ void Extern(state::VM& vm, std::string_view name, R (*fn)(A...),
   static_assert(std::is_void_v<R> || detail::is_supported_v<R>,
                 "unsupported return type in extern signature (M7)");
   detail::register_extern<false, R, A...>(
-      vm, name, reinterpret_cast<void*>(fn), nullptr, attrs);
+      vm, vm.globals, name, reinterpret_cast<void*>(fn), nullptr, attrs);
 }
 
 /// 带**强类型宿主上下文**的 extern（推荐形状）。
@@ -2054,7 +2065,7 @@ void Extern(state::VM& vm, std::string_view name, C& context,
   static_assert(std::is_void_v<R> || detail::is_supported_v<R>,
                 "unsupported return type in extern signature (M7)");
   detail::register_extern<true, R, A...>(
-      vm, name, reinterpret_cast<void*>(fn),
+      vm, vm.globals, name, reinterpret_cast<void*>(fn),
       detail::extern_context_arg(static_cast<void*>(&context)), attrs);
 }
 
@@ -2068,7 +2079,44 @@ void Extern(state::VM& vm, std::string_view name, void* context,
   static_assert(std::is_void_v<R> || detail::is_supported_v<R>,
                 "unsupported return type in extern signature (M7)");
   detail::register_extern<true, R, A...>(
-      vm, name, reinterpret_cast<void*>(fn), context, attrs);
+      vm, vm.globals, name, reinterpret_cast<void*>(fn), context, attrs);
+}
+
+/// 把 extern 挂进**指定表**（不写全局表）。供 native 插件把导出函数挂到
+/// `import()` 返回的 `exports` 表，避免污染脚本可见的 `_G`。与上面的 `Extern`
+/// 共享同一套 trampoline/类型检查/契约记录，只把最终 `t_set` 的目标参数化。
+template <class R, class... A>
+void ExternInto(state::VM& vm, obj::Table* target, std::string_view name,
+                R (*fn)(A...), Attrs attrs = {}) {
+  static_assert(((detail::is_supported_v<A>) && ...),
+                "unsupported argument type in extern signature (M7)");
+  static_assert(std::is_void_v<R> || detail::is_supported_v<R>,
+                "unsupported return type in extern signature (M7)");
+  detail::register_extern<false, R, A...>(
+      vm, target, name, reinterpret_cast<void*>(fn), nullptr, attrs);
+}
+
+template <class C, class R, class... A>
+void ExternInto(state::VM& vm, obj::Table* target, std::string_view name,
+                C& context, R (*fn)(C&, A...), Attrs attrs = {}) {
+  static_assert(((detail::is_supported_v<A>) && ...),
+                "unsupported argument type in extern signature (M7)");
+  static_assert(std::is_void_v<R> || detail::is_supported_v<R>,
+                "unsupported return type in extern signature (M7)");
+  detail::register_extern<true, R, A...>(
+      vm, target, name, reinterpret_cast<void*>(fn),
+      detail::extern_context_arg(static_cast<void*>(&context)), attrs);
+}
+
+template <class R, class... A>
+void ExternInto(state::VM& vm, obj::Table* target, std::string_view name,
+                void* context, R (*fn)(void*, A...), Attrs attrs = {}) {
+  static_assert(((detail::is_supported_v<A>) && ...),
+                "unsupported argument type in extern signature (M7)");
+  static_assert(std::is_void_v<R> || detail::is_supported_v<R>,
+                "unsupported return type in extern signature (M7)");
+  detail::register_extern<true, R, A...>(
+      vm, target, name, reinterpret_cast<void*>(fn), context, attrs);
 }
 
 // ---------------------------------------------------------------------------

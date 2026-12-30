@@ -3463,6 +3463,17 @@ MUTATIONS = [
               "跑不了的外部档，与一个安全的外部档在输出上完全同形",
         probes=["ffi-host-external"],
     ),
+    dict(
+        name="libs-load-not-gated",
+        file="src/lib/lua.libs.impl.cpp",
+        old="inline void open_base(VM& vm, bool with_load) {",
+        new="inline void open_base(VM& vm, bool with_load) {\n  with_load = true;  // NEGCTL: 忽略 Load 位，恒注册 dofile/loadfile/load",
+        claim="`Lib::Load` 位必须真的控制 base 里的 dofile/loadfile/load：外部档"
+              "缺席这一位时三者都不许注册。摘掉之后外部档仍能 `dofile`/`loadfile`"
+              "读盘、`load` 执行任意 chunk，绕开宿主白名单；ffi-host-external "
+              "的严格/宽松两格都会红。",
+        probes=["ffi-host-external"],
+    ),
     # ---- 堆上限（ADR-0008 档位节第四件硬隔离）----
     # 三条变异各打一个**不同的**半边，缺一条就有一类实现能混过去：
     # 忽略帽（③ 红）、跳过紧急回收（⑥ 红）、加载期 OOM 逃到宿主（⑦ 崩）。
@@ -5102,8 +5113,12 @@ MUTATIONS = [
     dict(
         name="embed-strict-not-applied",
         file="src/embed/lua.embed.cppm",
-        old="  opts.default_strict = chunk_strict;",
-        new="  opts.default_strict = false;  // NEGCTL: 装配了 strict 却不喂给解析器",
+        old="""  opts.default_strict = chunk_strict;
+  if (chunk_strict) {
+    vm_.collect_global_names(predeclared);""",
+        new="""  opts.default_strict = false;  // NEGCTL: 装配了 strict 却不喂给解析器
+  if (chunk_strict) {
+    vm_.collect_global_names(predeclared);""",
         claim="strict 开关必须真的进 `Parser::Options`。摘掉之后 `strict()` 仍报 "
               "true（宿主以为自己是严格的），而未声明全局照过——这正是"
               "「配置存在但没生效」的形状，只有行为判据抓得到。",
@@ -5112,8 +5127,10 @@ MUTATIONS = [
     dict(
         name="embed-predeclared-not-seeded",
         file="src/embed/lua.embed.cppm",
-        old="    opts.predeclared_globals = &predeclared;",
-        new="    opts.predeclared_globals = nullptr;  // NEGCTL: 不享受声明名单",
+        old="""    vm_.collect_global_names(predeclared);
+    opts.predeclared_globals = &predeclared;""",
+        new="""    vm_.collect_global_names(predeclared);
+    opts.predeclared_globals = nullptr;  // NEGCTL: 不享受声明名单""",
         claim="严格模式必须把「实际装上的全局」喂给解析器，否则宿主注册的 extern "
               "一个都叫不到（`add` not declared）。这条与 `strict-predeclared-"
               "derivation-empty` 是一对：那条断推导，这条断喂给解析器。",
@@ -5122,11 +5139,37 @@ MUTATIONS = [
     dict(
         name="embed-pragma-cannot-tighten",
         file="src/embed/lua.embed.cppm",
-        old='  if (first == "--!strict") return true;',
-        new='  if (false) return true;  // NEGCTL: 首行 pragma 不生效',
-        claim="首行 `--!strict` 必须能在非严格宿主上**收紧**。摘掉之后那格"
+        old='  if (hdr.strict == header::StrictDirective::Strict) return true;',
+        new='  if (false) return true;  // NEGCTL: 头部 pragma 不生效',
+        claim="`--!strict` 必须能在非严格宿主上**收紧**。摘掉之后那格"
               "从「报 not declared」变成跑通——与 `--!compat` 的「只能收紧」"
               "合起来，pragma 的策略方向才有判据。",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="embed-header-policy-bypassed",
+        file="src/embed/lua.embed.cppm",
+        old='''  if (header_policy_) {
+    if (auto why = header_policy_(chunkname, *hdr)) {''',
+        new='''  if (false && header_policy_) {  // NEGCTL: 头校验策略不生效
+    if (auto why = header_policy_(chunkname, *hdr)) {''',
+        claim="`run_impl` 必须在解析 AST 前把解析出的 Header 交给宿主策略；"
+              "拒绝时正文一行都不执行。摘掉之后 ffi-host 的拒绝格会放行执行"
+              "（`global header_ran` 留下），后续格按预期报红。",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="header-unknown-directive-ignored",
+        file="src/header/lua.header.cppm",
+        old='''    } else {
+      return std::unexpected(error_at(
+          line_no, "unknown header directive '--!" + std::string(name) + "'"));
+    }''',
+        new='''    } else {
+      // NEGCTL: 未知 --! 指令静默忽略
+    }''',
+        claim="未知 `--!<name>` 必须直接报头解析错误（防止 `--!rloe` 拼写错"
+              "静默失效）。摘掉之后 ffi-host 的 `--!rloe` 头错误格会放行。",
         probes=["ffi-host"],
     ),
 
@@ -5633,6 +5676,127 @@ MUTATIONS = [
     return Value::nil();  // NEGCTL: 变量引用不拒绝（返回 nil）""",
         claim="数据源里的裸标识符是未求值变量引用，必须拒绝；摘掉后 `return x` "
               "会静默解析成 nil，正是需求 §2.1 禁止的静默降级。",
+        probes=["data-tests"],
+    ),
+    # ---- 阶段 4：受控 native shared library 加载 ----
+    dict(
+        name="native-import-disabled-bypassed",
+        file="src/embed/lua.embed.cppm",
+        old="""  if (std::holds_alternative<ResolvedNativeModule>(resolution) &&
+      !native_import_enabled_) {""",
+        new="""  if (false && std::holds_alternative<ResolvedNativeModule>(resolution) &&
+      !native_import_enabled_) {  // NEGCTL: 默认关闭守卫被摘掉""",
+        claim="`native_import_enabled_` 默认 false 时必须拒绝 resolver 返回的 "
+              "`ResolvedNativeModule`（绝不 dlopen）；摘掉守卫后 ffi-host 的"
+              "默认关闭格会真的加载插件并成功，探针必红。",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="native-abi-check-bypassed",
+        file="src/embed/lua.embed.cppm",
+        old="""    if (module_abi != kNativeAbiVersion) {""",
+        new="""    if (false && module_abi != kNativeAbiVersion) {  // NEGCTL: 摘掉 ABI 预检""",
+        claim="宿主必须在调用插件 init 前比对 `<entry>_abi()` 版本；摘掉后 "
+              "ABI=999 的错配入口会被放行执行并成功，ffi-host 的 ABI 错配格"
+              "必红。",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="extern-into-writes-globals",
+        file="src/ffi/lua.ffi.cppm",
+        old="  vm.gc_.t_set(target, vm.s(kslot), vm.s(cslot));",
+        new="  vm.gc_.t_set(vm.globals, vm.s(kslot), vm.s(cslot));  // NEGCTL: 表级注册写回全局",
+        claim="`ExternInto` 只许把函数挂到目标表（插件 exports 表），不许污染 "
+              "`_G`；摘掉后 ffi-host 的 native 模块导出函数既不在 exports 上"
+              "也污染全局，探针必红。",
+        probes=["ffi-host"],
+    ),
+    # ---- 阶段 3：受控 Lua import(id) ----
+    dict(
+        name="import-cycle-detection-disabled",
+        file="src/embed/lua.embed.cppm",
+        old="""  if (auto cyc = std::find(loading_stack_.begin(), loading_stack_.end(),
+                           canonical_id);
+      cyc != loading_stack_.end()) {""",
+        new="""  if (auto cyc = std::find(loading_stack_.begin(), loading_stack_.end(),
+                           canonical_id);
+      false && cyc != loading_stack_.end()) {  // NEGCTL: 不做循环检测""",
+        claim="`loading_stack_` 命中必须报完整 `import cycle:` 链；摘掉后 "
+              "a↔b 循环会一直递归到栈溢出，ffi-host 的循环链格必红。",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="import-child-policy-bypassed",
+        file="src/embed/lua.embed.cppm",
+        old="""    if (header_policy_) {
+      std::optional<std::string> why;
+      try {
+        why = header_policy_(mod->chunkname, *hdr);""",
+        new="""    if (false && header_policy_) {  // NEGCTL: 子模块跳过宿主头策略
+      std::optional<std::string> why;
+      try {
+        why = header_policy_(mod->chunkname, *hdr);""",
+        claim="子模块必须和顶层 `run` 一样过 `header_policy_`；摘掉后缺 "
+              "`--!role` 的模块被放行执行（留下 `noro_ran`），ffi-host 的"
+              "子模块策略拒绝格必红。",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="import-child-strict-disabled",
+        file="src/embed/lua.embed.cppm",
+        old="""    opts.default_strict = chunk_strict;
+    if (chunk_strict) {
+      vm.collect_global_names(predeclared);""",
+        new="""    opts.default_strict = false;  // NEGCTL: 子模块不继承宿主 strict_
+    if (chunk_strict) {
+      vm.collect_global_names(predeclared);""",
+        claim="子模块必须继承 `strict_`（`--!compat` 也不能把宿主严格放宽）；"
+              "摘掉后隐式写全局的模块会成功并留下 `leaked_global`，ffi-host "
+              "的严格全局格必红。",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="import-cache-disabled",
+        file="src/embed/lua.embed.cppm",
+        old="""  LuaValue rooted = make_value(result);
+  loaded_modules_.emplace(canonical_id, rooted);""",
+        new="""  LuaValue rooted = make_value(result);
+  (void)rooted;  // NEGCTL: 不写加载缓存""",
+        claim="同一 canonical_id 重复 import 必须命中缓存、只求值一次；摘掉"
+              "后 ffi-host 的求值计数与 GC 缓存格都红。",
+        probes=["ffi-host"],
+    ),
+    dict(
+        name="data-emit-header-dropped",
+        file="src/data/lua.data.cppm",
+        old="  if (options.header) out += header::emit(*options.header);",
+        new="  // NEGCTL: emit_data_source 不写出文件头",
+        claim="emit_data_source 在 options.header 非空时必须先输出规范化文件头；"
+              "摘掉后 data_tests 的 H6 写出/roundtrip 格会丢 `--!strict` / "
+              "`--!role`，重新解析也读不到角色头。",
+        probes=["data-tests"],
+    ),
+    dict(
+        name="data-parse-header-not-rejected",
+        file="src/data/lua.data.cppm",
+        old="""  auto hdr = header::parse(source);
+  if (!hdr) {""",
+        new="""  auto hdr = header::parse(source);
+  if (false && !hdr) {  // NEGCTL: 坏文件头不拒绝""",
+        claim="parse_data_source 必须在值解析前用 lua.header 裁决文件头，未知 "
+              "`--!` 指令直接报错（0-based 行号）。摘掉后 `--!rloe` 被当成普通"
+              "注释，值照常解析成功，data_tests H5 坏头格变红。",
+        probes=["data-tests"],
+    ),
+    dict(
+        name="data-parse-header-policy-bypassed",
+        file="src/data/lua.data.cppm",
+        old="""  if (options.header_policy) {
+    if (auto why = options.header_policy(*hdr)) {""",
+        new="""  if (false && options.header_policy) {  // NEGCTL: 头策略不生效
+    if (auto why = options.header_policy(*hdr)) {""",
+        claim="ParseOptions::header_policy 必须在值解析前裁决；摘掉后拒绝格"
+              "会落到值解析器的语法错误（或放行），data_tests H5 策略拒绝格变红。",
         probes=["data-tests"],
     ),
     dict(
