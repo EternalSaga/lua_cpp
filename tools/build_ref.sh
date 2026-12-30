@@ -50,6 +50,12 @@ cc -O2 -std=c11 -Wall -Wextra -Isrc "$ROOT/tools/reftable/refrun.c" src/liblua.a
    -lm -lpthread -o "$BUILD/refrun"
 [ -x "$BUILD/refrun" ] || { echo "refrun 未产出" >&2; exit 1; }
 
+# refdriver：差分 harness 的参考端（difftest 需要）。.gitignore 忽略、不入库，
+# 所以必须在重建参考后一并重编，否则新 clone 上 netcheck 会判红。
+cc -O2 -std=c11 -Wall -Wextra -Isrc "$ROOT/tools/reftable/refdriver.c" src/liblua.a \
+   -lm -lpthread -o "$ROOT/tools/reftable/refdriver"
+[ -x "$ROOT/tools/reftable/refdriver" ] || { echo "refdriver 未产出" >&2; exit 1; }
+
 # refdbg：**测试版**参考解释器（ltests.c 的 T 库 + 断言全开，见 tools/reftable/refdbg.c）。
 # 官方机制是 -DLUA_USER_H='"ltests.h"'：lua.h:149 会把它 include 进每一个编译单元。
 # 单独一个对象目录——$BUILD/src 里那些 .o 是**不带** ltests.h 编出来的（liblua.a
